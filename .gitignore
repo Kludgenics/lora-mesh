@@ -1,0 +1,25 @@
+# Target & build artifacts
+/target/
+**/target/
+*.profraw
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.pytest_cache/
+
+# Formal verification temp outputs
+formal/quint/node_modules/
+formal/alloy/.tmp/
+
+# Captured live MQTT traces (large, keep out of git)
+data/traces/*.jsonl
+data/traces/*.parquet
+data/traces/*.pcap
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
