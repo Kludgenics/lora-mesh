@@ -72,6 +72,9 @@ Actions logs and artifacts for 14 days; the workflow does not upload build artif
 Proof jobs can be skipped when their inputs are unchanged and the comparison commit
 has a successful CI run. Missing history or API errors run every proof, as do scheduled
 and manually dispatched runs.
+Kani runs four harnesses concurrently on the 16 GiB x64 runner; Alloy runs up to eight
+checks and witnesses concurrently on the 20-core ARM runner. Quint configures Z3 for
+16 threads and runs verification and simulation as separate jobs.
 
 Install the local hooks with `uvx pre-commit install`; use `uvx pre-commit run --all-files`
 to run them manually. Formal verification requires Java and the Alloy 6.2.0 distribution;

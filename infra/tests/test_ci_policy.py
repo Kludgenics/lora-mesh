@@ -1,5 +1,6 @@
 """Protect the repository's verification and CI trust boundaries."""
 
+import json
 import lzma
 import os
 import re
@@ -70,8 +71,10 @@ class CiPolicyTests(unittest.TestCase):
         for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertRegex(job, r"runs-on:\s*\n\s+group: Default\s*\n\s+labels: \[self-hosted, Linux,")
-                if name in {"formal", "quint-sim", "alloy"}:
+                if name in {"formal", "quint-sim"}:
                     self.assertIn("labels: [self-hosted, Linux, fast]", job)
+                if name == "alloy":
+                    self.assertIn("labels: [self-hosted, Linux, ARM64, fast]", job)
                 if name == "kani":
                     self.assertIn("labels: [self-hosted, Linux, X64, fast]", job)
         for name in ("rust", "kani", "security"):
@@ -82,7 +85,10 @@ class CiPolicyTests(unittest.TestCase):
             self.assertIn("actions/setup-java@", jobs[name])
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
-        self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
+        self.assertIn("-p meshanthrope-core -j 4", jobs["kani"])
+        self.assertIn("--apalache-config=formal/quint/apalache-ci.json", jobs["formal"])
+        config = json.loads((ROOT / "formal/quint/apalache-ci.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["checker"]["tuning"]["z3.smt.threads"], "16")
         self.assertIn("python3 infra/scripts/proof_changes.py", jobs["proof-plan"])
         for name, output in (("formal", "quint"), ("quint-sim", "quint"), ("alloy", "alloy"), ("kani", "kani")):
             self.assertIn("needs: proof-plan", jobs[name])
