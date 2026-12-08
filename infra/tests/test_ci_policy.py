@@ -18,6 +18,8 @@ class CiPolicyTests(unittest.TestCase):
             "formal/quint/node_modules/.bin/quint typecheck",
             "formal/quint/node_modules/.bin/quint verify",
             "formal/quint/node_modules/.bin/quint run",
+            "sha256sum --check",
+            "github.com/zricethezav/gitleaks/v8@",
             "python3 formal/verify_formal_sync.py",
             "model-checking/kani-github-action@",
             "gitleaks\" git --redact --exit-code 1",

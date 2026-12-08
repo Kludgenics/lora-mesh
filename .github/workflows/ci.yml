@@ -64,10 +64,16 @@ jobs:
         run: |
           formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_reconcile.qnt
           formal/quint/node_modules/.bin/quint typecheck formal/quint/wire_sync_flaw_proofs.qnt
+      - name: Install verified Apalache distribution
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/apalache.tgz" https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz
+          echo '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2  '"$RUNNER_TEMP/apalache.tgz" | sha256sum --check
+          mkdir -p "$HOME/.quint/apalache-dist-0.62.4"
+          tar -xzf "$RUNNER_TEMP/apalache.tgz" -C "$HOME/.quint/apalache-dist-0.62.4"
       - name: Check Quint invariant and temporal model
         run: |
           formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
-          formal/quint/node_modules/.bin/quint run --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
+          formal/quint/node_modules/.bin/quint run --backend=typescript --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
       - name: Install Alloy 6.2.0
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/alloy.jar" https://github.com/AlloyTools/org.alloytools.alloy/releases/download/v6.2.0/org.alloytools.alloy.dist.jar
@@ -96,7 +102,7 @@ jobs:
           fetch-depth: 0
       - name: Scan Git history for secrets
         run: |
-          go install github.com/gitleaks/gitleaks/v8@v8.30.0
+          go install github.com/zricethezav/gitleaks/v8@v8.30.0
           "$(go env GOPATH)/bin/gitleaks" git --redact --exit-code 1 .
       - name: Audit Rust dependencies
         run: |

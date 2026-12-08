@@ -17,7 +17,9 @@ use meshanthrope_core::reconcile::{
     commutative_fingerprint, decode_neg_mode1, decode_neg_mode2, MmrLog, NegMode, NegRangeFp,
     NegStepAction, NegentropyStore, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
-use meshanthrope_core::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision, UlpWakeReason};
+use meshanthrope_core::ulp::{
+    evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision, UlpWakeReason,
+};
 
 fn sim_sync_item(event_id: u32, origin_node_uid: u32, ts_delta_ms: u32) -> SyncItem {
     // Exact ID packing used by `crates/mesh-sim/src/protocols.rs::make_sync_item`
@@ -211,8 +213,12 @@ fn proof_flaw_3_negentropy_wire_missing_skip_mode0_subrange_framing_and_tie_trun
     assert_eq!(n_ranges, 2);
     assert_eq!(dec_ranges[0].upper_ts_delta_ms, 1_500);
     // Wire-only receiver B starts from implicit `(0, [0; 4])` because no `Mode 0 Skip(1000)` exists:
-    let b_wire_fp0 =
-        peer_b.fingerprint_range_bound(0, [0; 4], dec_ranges[0].upper_ts_delta_ms, dec_ranges[0].id_prefix);
+    let b_wire_fp0 = peer_b.fingerprint_range_bound(
+        0,
+        [0; 4],
+        dec_ranges[0].upper_ts_delta_ms,
+        dec_ranges[0].id_prefix,
+    );
     assert_ne!(
         b_wire_fp0, dec_ranges[0].fingerprint,
         "wire-only receiver falsely sees mismatch on identical [1000, 1500) sub-range"
@@ -225,7 +231,10 @@ fn proof_flaw_3_negentropy_wire_missing_skip_mode0_subrange_framing_and_tie_trun
         let mut id = [0u8; 16];
         id[0] = i * 4; // < 0x80 (shared)
         id[15] = i;
-        let it = SyncItem { ts_delta_ms: 100, id };
+        let it = SyncItem {
+            ts_delta_ms: 100,
+            id,
+        };
         tie_a.insert(it);
         tie_b.insert(it);
     }
@@ -233,19 +242,28 @@ fn proof_flaw_3_negentropy_wire_missing_skip_mode0_subrange_framing_and_tie_trun
         let mut id = [0u8; 16];
         id[0] = 0x80 + i * 4; // >= 0x80 (shared, already converged in upper half)
         id[15] = 0x80 + i;
-        let it = SyncItem { ts_delta_ms: 100, id };
+        let it = SyncItem {
+            ts_delta_ms: 100,
+            id,
+        };
         tie_a.insert(it);
         tie_b.insert(it);
     }
     let mut a_only = [0u8; 16];
     a_only[0] = 0x30;
     a_only[15] = 0xAA;
-    tie_a.insert(SyncItem { ts_delta_ms: 100, id: a_only });
+    tie_a.insert(SyncItem {
+        ts_delta_ms: 100,
+        id: a_only,
+    });
 
     let mut b_only = [0u8; 16];
     b_only[0] = 0x34;
     b_only[15] = 0xBB;
-    tie_b.insert(SyncItem { ts_delta_ms: 100, id: b_only });
+    tie_b.insert(SyncItem {
+        ts_delta_ms: 100,
+        id: b_only,
+    });
 
     // Round 2 on mismatching lower prefix half `[(100, 0x00..), (100, 0x80..))`:
     let b_lo_fp = tie_b.fingerprint_range_bound(100, [0; 4], 100, [0x80, 0, 0, 0]);
@@ -269,15 +287,25 @@ fn proof_flaw_3_negentropy_wire_missing_skip_mode0_subrange_framing_and_tie_trun
 
     let mut miss_exact = [[0u8; 16]; 32];
     let mut need_exact = [[0u8; 16]; 32];
-    let (ml_exact, np_exact) =
-        tie_b.diff_mode2_ids(100, ub_ms as u32, &peer_ids[..cnt], &mut miss_exact, &mut need_exact);
+    let (ml_exact, np_exact) = tie_b.diff_mode2_ids(
+        100,
+        ub_ms as u32,
+        &peer_ids[..cnt],
+        &mut miss_exact,
+        &mut need_exact,
+    );
     // Exact `ub = 100` -> `bounds_slice(100, 100)` is empty: `b_only` lost (`np=0`), 8 owned items flagged missing (`ml=9`)!
     assert_eq!((ml_exact, np_exact), (9, 0));
 
     let mut miss_clamped = [[0u8; 16]; 32];
     let mut need_clamped = [[0u8; 16]; 32];
-    let (ml_clamp, np_clamp) =
-        tie_b.diff_mode2_ids(100, (ub_ms as u32) + 1, &peer_ids[..cnt], &mut miss_clamped, &mut need_clamped);
+    let (ml_clamp, np_clamp) = tie_b.diff_mode2_ids(
+        100,
+        (ub_ms as u32) + 1,
+        &peer_ids[..cnt],
+        &mut miss_clamped,
+        &mut need_clamped,
+    );
     // Clamped `ub + 1 = 101` -> sweeps all 7 already-matched `>= 0x80` items into `needed_by_peer` (`1 + 7 = 8`)!
     assert_eq!((ml_clamp, np_clamp), (1, 8));
 
@@ -287,7 +315,10 @@ fn proof_flaw_3_negentropy_wire_missing_skip_mode0_subrange_framing_and_tie_trun
         let mut id = [0u8; 16];
         id[0..4].copy_from_slice(&[0x42, 0x00, 0x00, 0x00]);
         id[15] = k;
-        atomic_store.insert(SyncItem { ts_delta_ms: 100, id });
+        atomic_store.insert(SyncItem {
+            ts_delta_ms: 100,
+            id,
+        });
     }
     let act_atomic = atomic_store
         .reconcile_step_bounded(
@@ -531,14 +562,8 @@ fn proof_flaw_6_recipient_bloom64_and_640_h2_collapse_100pct_adjacent_uid_false_
             mac_trunc: 0,
             ext_mailbox_bloom: Some(b64.0),
         };
-        let wake = evaluate_ulp_beacon_check(
-            &mut cache,
-            &beacon,
-            1,
-            Some(innocent_uid as u64),
-            5,
-            62,
-        );
+        let wake =
+            evaluate_ulp_beacon_check(&mut cache, &beacon, 1, Some(innocent_uid as u64), 5, 62);
         assert_eq!(
             wake,
             UlpWakeDecision::WakeMainCore(UlpWakeReason::MailboxBloomHit)
@@ -565,8 +590,8 @@ fn proof_flaw_6_recipient_bloom64_and_640_h2_collapse_100pct_adjacent_uid_false_
 ///     `DataBundleHeader.{cell_id, base_seq}` on chunks `1..K` and silently splicing chunks
 ///     from two different cells/sequences into corrupted output bytes!
 #[test]
-fn proof_flaw_7_varint_u32_roundtrip_failure_overlong_malleability_and_databundle_cross_cell_splicing()
-{
+fn proof_flaw_7_varint_u32_roundtrip_failure_overlong_malleability_and_databundle_cross_cell_splicing(
+) {
     // (A1) Roundtrip failure for every `u32 >= 2^28`
     let v_28: u32 = 1 << 28;
     let mut vbuf = [0u8; 8];
@@ -596,9 +621,9 @@ fn proof_flaw_7_varint_u32_roundtrip_failure_overlong_malleability_and_databundl
     let mut chunker_cell1 = DataBundleChunker::new(
         HeaderProfile::Baseline,
         TransportAdapter::NativeLora,
-        1,    // cell_id = 1
-        10,   // base_seq = 10
-        7,    // bundle_id = 7
+        1,  // cell_id = 1
+        10, // base_seq = 10
+        7,  // bundle_id = 7
         &payload_cell1,
     )
     .unwrap();
@@ -629,11 +654,19 @@ fn proof_flaw_7_varint_u32_roundtrip_failure_overlong_malleability_and_databundl
         .unwrap()
         .unwrap();
 
-    let (_, body_cell1_chunk0) = decode_frame(HeaderProfile::Baseline, &c1_f0[..c1_f0_len]).unwrap();
-    let (_, body_cell2_chunk1) = decode_frame(HeaderProfile::Baseline, &c2_f1[..c2_f1_len]).unwrap();
+    let (_, body_cell1_chunk0) =
+        decode_frame(HeaderProfile::Baseline, &c1_f0[..c1_f0_len]).unwrap();
+    let (_, body_cell2_chunk1) =
+        decode_frame(HeaderProfile::Baseline, &c2_f1[..c2_f1_len]).unwrap();
 
-    assert_eq!(DataBundleHeader::decode(body_cell1_chunk0).unwrap().cell_id, 1);
-    assert_eq!(DataBundleHeader::decode(body_cell2_chunk1).unwrap().cell_id, 99);
+    assert_eq!(
+        DataBundleHeader::decode(body_cell1_chunk0).unwrap().cell_id,
+        1
+    );
+    assert_eq!(
+        DataBundleHeader::decode(body_cell2_chunk1).unwrap().cell_id,
+        99
+    );
 
     let mut reasm = DataBundleReassembler::<512, 8>::new();
     assert_eq!(reasm.ingest_body(body_cell1_chunk0), Ok(None));
