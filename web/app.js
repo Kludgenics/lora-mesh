@@ -446,7 +446,7 @@
           inject_new_client: document.getElementById('chk-newclient').checked,
           inject_spammer: document.getElementById('chk-spammer').checked,
           custom_repeaters: customRepeaters,
-          duration_s: 180,
+          duration_s: parseInt(document.getElementById('sel-duration').value, 10) || 600,
           seed: 42,
         }),
       });

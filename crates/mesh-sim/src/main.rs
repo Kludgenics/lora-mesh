@@ -229,4 +229,72 @@ mod tests {
         assert!(anchor.leaf_mah_per_day * 5.0 < meshcore.leaf_mah_per_day);
         assert!(anchor.collisions < flood.collisions);
     }
+
+    #[test]
+    fn anchor_beaconed_us915_200node_300s_pdr_regression() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let opts = ScenarioOptions {
+            num_nodes: 200,
+            num_repeaters: 8,
+            duration_s: 300,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: false,
+            custom_repeaters: None,
+        };
+        let cfg = SimConfig::default();
+        let scenario = build_scenario(&terrain, &opts, None);
+        let res = run_head_to_head(&terrain, &scenario, &cfg);
+        let anchor = &res.runs[2].summary;
+        assert!(
+            anchor.delivery_ratio_pct >= 88.0,
+            "Anchor-Beaconed PDR regressed: {}",
+            anchor.delivery_ratio_pct
+        );
+        assert!(
+            anchor.rooftop_min_pct >= 70.0,
+            "Anchor-Beaconed rooftop_min_pct regressed: {}",
+            anchor.rooftop_min_pct
+        );
+        assert_eq!(anchor.legal_tx_violations, 0);
+        assert_eq!(anchor.rf_compliance_violations, 0);
+    }
+
+    #[test]
+    fn anchor_mmr_sync_out_capacity_handles_over_64_deltas() {
+        use mesh_sim::protocols::ANCHOR_MMR_CAPACITY;
+        use meshanthrope_core::reconcile::{MmrError, MmrLog, SyncItem};
+        use meshanthrope_crypto::RustCryptoProvider;
+
+        let mut mmr = MmrLog::<ANCHOR_MMR_CAPACITY>::new(1);
+        for i in 1..=200u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            mmr.append(
+                SyncItem {
+                    ts_delta_ms: i * 100,
+                    id,
+                },
+                &RustCryptoProvider,
+            );
+        }
+
+        let mut small_buf = [SyncItem::EMPTY; 64];
+        assert_eq!(
+            mmr.deltas_since(0, &mut small_buf),
+            Err(MmrError::BufferTooSmall)
+        );
+
+        let mut sized_buf = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
+        let count = mmr.deltas_since(0, &mut sized_buf).unwrap();
+        assert_eq!(count, 200);
+        assert_eq!(
+            u32::from_le_bytes(sized_buf[0].id[..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(sized_buf[199].id[..4].try_into().unwrap()),
+            200
+        );
+    }
 }

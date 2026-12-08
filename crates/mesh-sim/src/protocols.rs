@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+/// Shared MMR log ring-buffer capacity for hilltop/micro-anchors and `SyncCursorReq` delta pulls.
+pub const ANCHOR_MMR_CAPACITY: usize = 512;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
@@ -295,6 +298,7 @@ enum AirAction {
         target_idx: Option<usize>,
         is_inter_anchor: bool,
         is_micro_anchor_pull: bool,
+        is_sparse_fallback: bool,
         frame_bytes: Vec<u8>,
     },
     InterAnchorNegSync {
@@ -368,6 +372,7 @@ enum DesEventKind {
         target_idx: Option<usize>,
         is_inter_anchor: bool,
         is_micro_anchor_pull: bool,
+        is_sparse_fallback: bool,
         frame_bytes: Vec<u8>,
         phy: PhyPreset,
     },
@@ -871,7 +876,7 @@ fn run_single_protocol(
     let mut meshcore_seen_polls: HashSet<(usize, usize)> = HashSet::new();
 
     // (C) Anchor-Beaconed: directly backed by `meshanthrope-core`
-    let mut anchor_mmr: HashMap<usize, MmrLog<512>> = rep_indices
+    let mut anchor_mmr: HashMap<usize, MmrLog<ANCHOR_MMR_CAPACITY>> = rep_indices
         .iter()
         .chain(ma_indices.iter())
         .map(|&r| (r, MmrLog::new(r as u32 + 1)))
@@ -2314,6 +2319,7 @@ fn run_single_protocol(
                 target_idx,
                 is_inter_anchor,
                 is_micro_anchor_pull,
+                is_sparse_fallback,
                 frame_bytes,
                 phy,
             } => {
@@ -2331,6 +2337,7 @@ fn run_single_protocol(
                         target_idx,
                         is_inter_anchor,
                         is_micro_anchor_pull,
+                        is_sparse_fallback,
                         frame_bytes,
                     },
                     "sync".to_string(),
@@ -2842,6 +2849,7 @@ fn run_single_protocol(
                                                                         target_idx: Some(up_rep),
                                                                         is_inter_anchor: false,
                                                                         is_micro_anchor_pull: false,
+                                                                        is_sparse_fallback: false,
                                                                         frame_bytes: fbuf[..flen].to_vec(),
                                                                         phy: cfg.phy,
                                                                     },
@@ -3226,8 +3234,9 @@ fn run_single_protocol(
                                     prof.anchor_always_on.bundle_burst_cap
                                 };
                                 let mut to_send: Vec<(usize, u32)> = Vec::new();
+                                let mut is_sparse_fallback = false;
                                 if let Some(mmr) = anchor_mmr.get(&repeater_idx) {
-                                    let mut sync_out = [SyncItem::EMPTY; 64];
+                                    let mut sync_out = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
                                     match mmr.deltas_since(known_seq, &mut sync_out) {
                                         Ok(cnt) => {
                                             for (offset_i, item) in
@@ -3244,6 +3253,7 @@ fn run_single_protocol(
                                             }
                                         }
                                         Err(MmrError::HistoryEvicted) => {
+                                            is_sparse_fallback = true;
                                             for (i, &e_idx) in ev_list.iter().enumerate() {
                                                 let eid = scenario.events[e_idx].event_id;
                                                 if !node_received[leaf_idx].contains(&eid) {
@@ -3255,6 +3265,7 @@ fn run_single_protocol(
                                     }
                                 }
                                 if to_send.is_empty() {
+                                    is_sparse_fallback = true;
                                     for (i, &e_idx) in ev_list.iter().enumerate() {
                                         let eid = scenario.events[e_idx].event_id;
                                         if !node_received[leaf_idx].contains(&eid) {
@@ -3298,6 +3309,7 @@ fn run_single_protocol(
                                                         target_idx: Some(leaf_idx),
                                                         is_inter_anchor: false,
                                                         is_micro_anchor_pull,
+                                                        is_sparse_fallback: false,
                                                         frame_bytes: fbuf[..flen].to_vec(),
                                                         phy: cfg.phy,
                                                     },
@@ -3380,6 +3392,7 @@ fn run_single_protocol(
                                                     target_idx: Some(leaf_idx),
                                                     is_inter_anchor: false,
                                                     is_micro_anchor_pull,
+                                                    is_sparse_fallback,
                                                     frame_bytes: fbuf[..flen].to_vec(),
                                                     phy: bundle_phy,
                                                 },
@@ -3456,6 +3469,7 @@ fn run_single_protocol(
                         target_idx,
                         is_inter_anchor,
                         is_micro_anchor_pull,
+                        is_sparse_fallback,
                         frame_bytes,
                     } => {
                         let Ok((_, body)) = decode_frame(HeaderProfile::Baseline, &frame_bytes)
@@ -3530,6 +3544,7 @@ fn run_single_protocol(
                                     // Advance cursor strictly contiguously: never skip an earlier lost batch!
                                     if batch_end_seq > 0
                                         && !is_inter_anchor
+                                        && (!is_sparse_fallback || is_target)
                                         && scenario.nodes[rx].role != NodeRole::RepeaterHilltop
                                     {
                                         let batches = completed_cursor_batches
@@ -3776,6 +3791,7 @@ fn run_single_protocol(
                                                             target_idx: Some(src_anchor),
                                                             is_inter_anchor: true,
                                                             is_micro_anchor_pull: false,
+                                                            is_sparse_fallback: false,
                                                             frame_bytes: fbuf[..flen].to_vec(),
                                                             phy: cfg.phy,
                                                         },
@@ -4174,6 +4190,7 @@ fn run_single_protocol(
                                                             target_idx: Some(src_idx),
                                                             is_inter_anchor: !dst_is_rep,
                                                             is_micro_anchor_pull: dst_is_rep,
+                                                            is_sparse_fallback: false,
                                                             frame_bytes: fbuf[..flen].to_vec(),
                                                             phy: cfg.phy,
                                                         },
