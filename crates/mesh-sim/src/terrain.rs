@@ -197,9 +197,9 @@ impl TerrainGrid {
         }
 
         let file = fs::File::open(&tile_path).ok()?;
-        let decoder = png::Decoder::new(file);
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
         let mut reader = decoder.read_info().ok()?;
-        let mut buf = vec![0; reader.output_buffer_size()];
+        let mut buf = vec![0; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut buf).ok()?;
         let tw = info.width as usize;
         let th = info.height as usize;
