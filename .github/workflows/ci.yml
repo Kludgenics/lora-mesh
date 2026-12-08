@@ -76,7 +76,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install Python 3.12
         run: |
           uv python install 3.12
@@ -238,7 +238,7 @@ jobs:
           cargo audit
       - name: Audit Quint dependencies
         run: npm audit --prefix formal/quint --audit-level=high
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Audit Python dependencies
         run: |
           uv pip compile tools/mqtt-capture/pyproject.toml --extra live --extra parquet -o "$RUNNER_TEMP/mqtt-requirements.txt"
