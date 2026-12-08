@@ -152,6 +152,7 @@ fn default_true() -> bool {
 pub struct SimConfig {
     pub region: RegionConfig,
     pub phy: PhyPreset,
+    #[serde(default)]
     pub enable_fsk_local: bool,
     #[serde(default)]
     pub enable_adaptive_phy: bool,
@@ -164,6 +165,23 @@ pub struct SimConfig {
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
+}
+
+impl SimConfig {
+    pub fn for_region(region: RegionConfig, phy: PhyPreset) -> Self {
+        let profiles = RoleTuningProfileSet::for_region(region);
+        Self {
+            region,
+            phy,
+            enable_fsk_local: false,
+            enable_adaptive_phy: region == RegionConfig::Eu868,
+            enable_uplink_ack: true,
+            enable_cell_tdma: true,
+            tdma_overlap_beacons: 2,
+            beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+            profiles,
+        }
+    }
 }
 
 impl Default for SimConfig {
@@ -242,6 +260,8 @@ pub struct ProtocolSummary {
     pub airtime_p1_ms: u64,
     pub airtime_p2_ms: u64,
     pub airtime_ctrl_ms: u64,
+    #[serde(default)]
+    pub phy_mismatch_drops: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

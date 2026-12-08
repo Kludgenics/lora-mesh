@@ -47,7 +47,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
+        no_fsk_local: bool,
+        #[arg(long, default_value_t = false)]
         adaptive_phy: bool,
+        #[arg(long, default_value_t = false)]
+        no_adaptive_phy: bool,
         #[arg(long, default_value_t = false)]
         uplink_ack: bool,
         #[arg(long, default_value_t = false)]
@@ -129,7 +133,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile_json,
             out_json,
             fsk_local,
+            no_fsk_local,
             adaptive_phy,
+            no_adaptive_phy,
             uplink_ack,
             no_uplink_ack,
             cell_tdma,
@@ -149,11 +155,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parsed_region = parse_region(&region);
             let profiles = load_profiles(profile_json.as_ref(), parsed_region)?;
             let beacon_interval_s = profiles.anchor_always_on.beacon_interval_s;
+            let (enable_fsk_local, enable_adaptive_phy) = match parsed_region {
+                RegionConfig::Us915 => (
+                    fsk_local && !no_fsk_local,
+                    adaptive_phy && !no_adaptive_phy,
+                ),
+                RegionConfig::Eu868 => (
+                    fsk_local && !no_fsk_local,
+                    adaptive_phy || (!no_adaptive_phy && !fsk_local),
+                ),
+            };
             let cfg = SimConfig {
                 region: parsed_region,
                 phy: parse_phy(&phy),
-                enable_fsk_local: fsk_local,
-                enable_adaptive_phy: adaptive_phy,
+                enable_fsk_local,
+                enable_adaptive_phy,
                 enable_uplink_ack: uplink_ack || !no_uplink_ack,
                 enable_cell_tdma: cell_tdma || !no_cell_tdma,
                 tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
@@ -336,8 +352,13 @@ mod tests {
             custom_repeaters: None,
         };
         let scenario = build_scenario(&terrain, &opts, None);
-        let base_cfg = SimConfig::default();
+        let base_cfg = SimConfig {
+            enable_fsk_local: false,
+            enable_adaptive_phy: false,
+            ..SimConfig::default()
+        };
         let adaptive_cfg = SimConfig {
+            enable_fsk_local: false,
             enable_adaptive_phy: true,
             ..SimConfig::default()
         };

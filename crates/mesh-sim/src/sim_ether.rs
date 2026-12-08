@@ -477,6 +477,7 @@ pub struct SimEther<'a> {
     total_tx_count: u64,
     collisions: u64,
     legal_tx_violations: u64,
+    phy_mismatch_drops: u64,
     airtime_p0_ms: u64,
     airtime_p1_ms: u64,
     airtime_p2_ms: u64,
@@ -644,6 +645,7 @@ impl<'a> SimEther<'a> {
             total_tx_count: 0,
             collisions: 0,
             legal_tx_violations: 0,
+            phy_mismatch_drops: 0,
             airtime_p0_ms: 0,
             airtime_p1_ms: 0,
             airtime_p2_ms: 0,
@@ -789,6 +791,24 @@ impl<'a> SimEther<'a> {
                             continue;
                         }
                         if !self.receiver_is_listening_for(rx, &tx) {
+                            if let RadioMode::RxListen {
+                                freq_hz: rx_freq,
+                                phy: rx_phy,
+                                until_ms,
+                            } = self.rx_mode[rx]
+                            {
+                                if let Some(since_ms) = self.rx_listen_since_ms[rx] {
+                                    if since_ms <= tx.start_ms
+                                        && until_ms >= tx.end_ms
+                                        && PhyPreset::from_modulation(rx_phy) != tx.phy
+                                        && (rx_freq == tx.freq_hz
+                                            || (self.cfg.region == RegionConfig::Us915
+                                                && rx_freq == 906_875_000))
+                                    {
+                                        self.phy_mismatch_drops += 1;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         let rx_busy = if self.last_tx_start_ms[rx] < tx.end_ms
@@ -1636,6 +1656,7 @@ impl<'a> SimEther<'a> {
                 airtime_p1_ms: self.airtime_p1_ms,
                 airtime_p2_ms: self.airtime_p2_ms,
                 airtime_ctrl_ms: self.airtime_ctrl_ms,
+                phy_mismatch_drops: self.phy_mismatch_drops,
             },
             ticks,
             node_freshness_s,

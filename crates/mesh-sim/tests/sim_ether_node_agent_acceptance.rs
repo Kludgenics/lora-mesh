@@ -1143,3 +1143,57 @@ fn run_head_to_head_byte_only_parity_and_us915_longfast_fail_closed() {
     assert_eq!(bad_res.runs[2].summary.legal_tx_violations, 0);
     assert!(bad_res.runs[2].summary.legal_tx_blocked > 0);
 }
+
+#[test]
+fn adaptive_phy_and_fsk_local_non_regression_matrix() {
+    let terrain = TerrainGrid::procedural_hill_country(12_000.0, 12_000.0, 48, 48);
+    let opts = ScenarioOptions {
+        num_nodes: 200,
+        num_repeaters: 8,
+        duration_s: 300,
+        seed: 42,
+        inject_new_client: false,
+        inject_spammer: false,
+        custom_repeaters: None,
+    };
+    let scenario = build_scenario(&terrain, &opts, None);
+
+    for (mode, fsk_local, adaptive_phy) in [
+        ("lora_only", false, false),
+        ("fsk_local", true, false),
+        ("adaptive_phy", false, true),
+    ] {
+        let cfg = SimConfig {
+            region: RegionConfig::Us915,
+            phy: PhyPreset::ShortFast,
+            enable_fsk_local: fsk_local,
+            enable_adaptive_phy: adaptive_phy,
+            profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
+            ..SimConfig::default()
+        };
+        let res = run_head_to_head(&terrain, &scenario, &cfg);
+        let anchor = &res.runs[2].summary;
+        assert_eq!(
+            anchor.legal_tx_violations, 0,
+            "{mode}: expected 0 legal violations"
+        );
+        if !fsk_local && !adaptive_phy {
+            assert_eq!(
+                anchor.phy_mismatch_drops, 0,
+                "lora_only must have 0 phy_mismatch_drops"
+            );
+        }
+        assert!(
+            anchor.delivery_ratio_pct >= 88.0,
+            "{mode}: PDR {:.2}% dropped below 88.0% (phy_mismatch_drops={})",
+            anchor.delivery_ratio_pct,
+            anchor.phy_mismatch_drops
+        );
+        assert!(
+            anchor.shadowed_indoor_reconstruction_pct >= 75.0,
+            "{mode}: ShInd {:.2}% collapsed below 75.0% (phy_mismatch_drops={})",
+            anchor.shadowed_indoor_reconstruction_pct,
+            anchor.phy_mismatch_drops
+        );
+    }
+}

@@ -407,7 +407,7 @@ impl AnchorAgentConfig {
             tdma_overlap_beacons: 2,
             enable_cell_tdma: true,
             enable_uplink_ack: true,
-            enable_adaptive_phy: false,
+            enable_adaptive_phy: true,
             enable_fsk_local: false,
             cursor_backoff_base_ms: 100,
             cursor_backoff_snr_scale_ms: 45,
@@ -614,11 +614,32 @@ impl ReasmSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhyLeaseToken(PhyModulation);
+
+impl PhyLeaseToken {
+    const fn base(base_phy: PhyModulation) -> Self {
+        Self(base_phy)
+    }
+
+    const fn discovery(phy: PhyModulation) -> Self {
+        Self(phy)
+    }
+
+    const fn from_peer_request(requested_phy: PhyModulation) -> Self {
+        Self(requested_phy)
+    }
+
+    const fn phy(self) -> PhyModulation {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy)]
 struct QueuedCtrlTx {
     occupied: bool,
     len: u8,
-    phy: PhyModulation,
+    phy_token: PhyLeaseToken,
     is_discovery: bool,
     is_p2: bool,
     class: TxTrafficClass,
@@ -630,7 +651,7 @@ impl QueuedCtrlTx {
     const EMPTY: Self = Self {
         occupied: false,
         len: 0,
-        phy: PhyModulation::SHORT_FAST,
+        phy_token: PhyLeaseToken::base(PhyModulation::SHORT_FAST),
         is_discovery: false,
         is_p2: false,
         class: TxTrafficClass::ControlSync,
@@ -1769,7 +1790,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     fn try_transmit_frame(
         &mut self,
         now_ms: u64,
-        phy: PhyModulation,
+        phy_token: PhyLeaseToken,
         is_discovery: bool,
         is_p2_traffic: bool,
         class: TxTrafficClass,
@@ -1777,6 +1798,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> Result<u64, ()> {
+        let phy = phy_token.phy();
         let len = frame_bytes.len();
         if len == 0 || len > MAX_INNER_MTU {
             return Err(());
@@ -1784,7 +1806,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.tx_in_flight || now_ms < self.tx_busy_until_ms {
             self.enqueue_ctrl_tx(
                 frame_bytes,
-                phy,
+                phy_token,
                 is_discovery,
                 is_p2_traffic,
                 class,
@@ -1935,7 +1957,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     fn enqueue_ctrl_tx(
         &mut self,
         frame_bytes: &[u8],
-        phy: PhyModulation,
+        phy_token: PhyLeaseToken,
         is_discovery: bool,
         is_p2: bool,
         class: TxTrafficClass,
@@ -1952,7 +1974,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.ctrl_queue[i] = QueuedCtrlTx {
                     occupied: true,
                     len: frame_bytes.len() as u8,
-                    phy,
+                    phy_token,
                     is_discovery,
                     is_p2,
                     class,
@@ -1978,7 +2000,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 let len = item.len as usize;
                 let _ = self.try_transmit_frame(
                     now_ms,
-                    item.phy,
+                    item.phy_token,
                     item.is_discovery,
                     item.is_p2,
                     item.class,
@@ -2429,7 +2451,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                self.discovery_phy(),
+                PhyLeaseToken::discovery(self.discovery_phy()),
                 true,
                 false,
                 TxTrafficClass::Discovery,
@@ -2458,10 +2480,35 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let known_seq = self.tracked_anchors[anchor_idx].leaf_cursor;
         let mmr_tip_trunc = (self.tracked_anchors[anchor_idx].last_beacon_fp & 0xFFFF) as u16;
         let snr_x4 = self.tracked_anchors[anchor_idx].last_snr_db_x4;
-        let requested_phy = if is_micro_anchor_pull {
+        let seq_diff = target_seq.saturating_sub(known_seq);
+        let unknown_diff = self.tracked_anchors[anchor_idx].last_known_head_seq <= known_seq;
+        let candidate_phy = if is_micro_anchor_pull {
             self.select_link_phy(snr_x4)
         } else {
             self.cfg.base_phy
+        };
+        let requested_phy = if !is_micro_anchor_pull || candidate_phy == self.cfg.base_phy {
+            self.cfg.base_phy
+        } else if snr_x4 < -22 {
+            // Weak shadowed indoor link: allow robustness downshift even for small diffs
+            candidate_phy
+        } else {
+            let est_bytes = if unknown_diff {
+                MAX_INNER_MTU
+            } else {
+                (seq_diff.max(1) as usize)
+                    .saturating_mul(48)
+                    .min(MAX_INNER_MTU)
+            };
+            let base_toa = phy_toa_ms_ceil(self.cfg.base_phy, est_bytes);
+            let cand_toa = phy_toa_ms_ceil(candidate_phy, est_bytes);
+            if cand_toa.saturating_mul(2) <= base_toa
+                || ((unknown_diff || seq_diff >= 3) && cand_toa < base_toa)
+            {
+                candidate_phy
+            } else {
+                self.cfg.base_phy
+            }
         };
 
         let mut flags_suite = (phy_to_code(requested_phy) & 0x07) | 0x20;
@@ -2508,7 +2555,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if let Ok(req_toa) = self.try_transmit_frame(
             now_ms,
-            self.cfg.base_phy,
+            PhyLeaseToken::base(self.cfg.base_phy),
             false,
             false,
             TxTrafficClass::ControlSync,
@@ -2538,8 +2585,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     requested_phy,
                     now_ms
                         .saturating_add(req_toa)
-                        .saturating_add(chunk_ms)
-                        .saturating_add(200),
+                        .saturating_add(chunk_ms.saturating_mul(2))
+                        .saturating_add(250),
                 ));
             }
         } else if attempt < self.cfg.uplink_retry_limit {
@@ -2884,7 +2931,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let phy = self.pending_burst.phy;
         if let Ok(toa_ms) = self.try_transmit_frame(
             now_ms,
-            phy,
+            PhyLeaseToken::from_peer_request(phy),
             false,
             false,
             TxTrafficClass::P1,
@@ -2961,12 +3008,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         }
 
-        // DTN AirtimeBucket admission & P2 deferral
-        let tx_phy = if self.cfg.enable_fsk_local && priority == Priority::P2Backfill {
-            PhyModulation::FSK_50K
-        } else {
-            self.cfg.base_phy
-        };
+        // DTN AirtimeBucket admission & P2 deferral (always on base_phy; non-base_phy requires peer lease)
+        let tx_phy = self.cfg.base_phy;
         let approx_len = (payload.len() + 42).min(MAX_INNER_MTU);
         let toa_ms = phy_toa_ms_ceil(tx_phy, approx_len);
         let effective_util =
@@ -3101,7 +3144,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if let Ok(actual_toa) = self.try_transmit_frame(
             now_ms,
-            self.cfg.base_phy,
+            PhyLeaseToken::base(self.cfg.base_phy),
             false,
             priority == Priority::P2Backfill,
             class,
@@ -3648,7 +3691,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if let Ok(bcn_toa) = self.try_transmit_frame(
             now_ms,
-            self.cfg.base_phy,
+            PhyLeaseToken::base(self.cfg.base_phy),
             false,
             false,
             TxTrafficClass::Beacon,
@@ -3799,7 +3842,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
                 let _ = self.try_transmit_frame(
                     now_ms,
-                    disc_phy,
+                    PhyLeaseToken::discovery(disc_phy),
                     true,
                     false,
                     TxTrafficClass::Discovery,
@@ -4048,7 +4091,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             };
             let _ = self.try_transmit_frame(
                 now_ms,
-                self.cfg.base_phy,
+                PhyLeaseToken::base(self.cfg.base_phy),
                 false,
                 false,
                 class,
@@ -4676,7 +4719,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                self.discovery_phy(),
+                PhyLeaseToken::discovery(self.discovery_phy()),
                 true,
                 false,
                 TxTrafficClass::Discovery,
@@ -5157,6 +5200,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             self.rx_listen_until_ms = now_ms;
                             self.maybe_enter_sleep(now_ms, out);
                         }
+                    } else if is_leaf && is_target && is_micro_pull && phy != self.cfg.base_phy {
+                        let chunk_ms = phy_toa_ms_ceil(phy, MAX_INNER_MTU).max(20) as u64;
+                        self.open_rx_listen(
+                            now_ms,
+                            self.cfg.working_freq_hz,
+                            phy,
+                            now_ms
+                                .saturating_add(chunk_ms.saturating_mul(2))
+                                .saturating_add(250),
+                            false,
+                            out,
+                        );
                     }
                 }
             }
@@ -5500,7 +5555,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                self.cfg.base_phy,
+                PhyLeaseToken::base(self.cfg.base_phy),
                 false,
                 false,
                 TxTrafficClass::ControlSync,
