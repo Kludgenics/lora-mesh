@@ -58,3 +58,18 @@ python3 formal/verify_formal_sync.py
 - [ ] **Part 1 (Human Spec):** Updated with what/how/why/system-impact, diagrams where appropriate, and links to the formal models and implementation.
 - [ ] **Part 2 (Formal Spec/Proof):** Alloy 6 (`UNSAT` checks + `SAT` witnesses), Quint (`inv_all` + ITF trace), and Kani harnesses updated and passing.
 - [ ] **Part 3 (Implementation & Tests):** Core crate (`#![no_std]`, `#![forbid(unsafe_code)]`), simulator, and tests updated with explicit cross-references to the spec and formal invariants.
+
+## Continuous integration and security
+
+The GitHub Actions workflow runs Rust formatting, Clippy and workspace tests; Python lint,
+type checks and tests; JavaScript syntax validation; Quint model checks and ITF replay;
+Alloy checks and witnesses; and all Kani harnesses. It also scans Git history for secrets,
+checks Rust, Python and Quint dependencies for known vulnerabilities, runs Semgrep and CodeQL,
+and tests the CI policy itself. Dependabot proposes updates to Cargo, npm, Python and
+GitHub Actions dependencies. The workflow runs on pushes, pull requests and weekly.
+
+Install the local hooks with `uvx pre-commit install`; use `uvx pre-commit run --all-files`
+to run them manually. Formal verification requires Java and the Alloy 6.2.0 distribution;
+set `ALLOY_JAR` to its path. Install the pinned Quint dependencies with
+`npm ci --ignore-scripts --prefix formal/quint`. The complete CI checks are listed in
+[the workflow](.github/workflows/ci.yml).

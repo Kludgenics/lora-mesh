@@ -1,0 +1,47 @@
+"""Protect the repository's verification and CI trust boundaries."""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/ci.yml"
+
+
+class CiPolicyTests(unittest.TestCase):
+    def test_required_checks_are_enforced(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        for command in (
+            "cargo fmt --all -- --check",
+            "cargo clippy --locked --workspace --all-targets -- -D warnings",
+            "cargo test --locked --workspace",
+            "formal/quint/node_modules/.bin/quint typecheck",
+            "formal/quint/node_modules/.bin/quint verify",
+            "formal/quint/node_modules/.bin/quint run",
+            "python3 formal/verify_formal_sync.py",
+            "model-checking/kani-github-action@",
+            "gitleaks\" git --redact --exit-code 1",
+            "cargo audit",
+            "pip-audit",
+            "npm audit --prefix formal/quint --audit-level=high",
+            "actionlint",
+            "semgrep@",
+            "github/codeql-action/analyze@",
+        ):
+            with self.subTest(command=command):
+                self.assertIn(command, workflow)
+        self.assertNotIn("continue-on-error:", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertIn("contents: read", workflow)
+
+    def test_third_party_actions_are_pinned_to_commits(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        actions = re.findall(r"^\s*-\s*uses:\s*(\S+)", workflow, re.MULTILINE)
+        self.assertTrue(actions)
+        for action in actions:
+            with self.subTest(action=action):
+                self.assertRegex(action, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
+
+
+if __name__ == "__main__":
+    unittest.main()

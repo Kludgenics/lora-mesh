@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /formal/quint
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /tools/mqtt-capture
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /tools/optuna
+    schedule:
+      interval: weekly

@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import random
@@ -24,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Standard Meshtastic default `AQ==` (0x01) AES-128-CTR key (Note 12 §2.1)
 DEFAULT_MESHTASTIC_KEY = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
@@ -243,6 +246,7 @@ def run_live_capture(
 
     try:
         import paho.mqtt.client as mqtt
+        from google.protobuf.message import DecodeError
         from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
     except ImportError as exc:
         raise RuntimeError(
@@ -280,7 +284,7 @@ def run_live_capture(
         env = mqtt_pb2.ServiceEnvelope()
         try:
             env.ParseFromString(msg.payload)
-        except Exception:
+        except DecodeError:
             return
         pkt = env.packet
         if pkt.id == 0:
@@ -306,10 +310,10 @@ def run_live_capture(
                 data_msg = mesh_pb2.Data()
                 try:
                     data_msg.ParseFromString(pt)
-                    decoded_data = data_msg
                     portnum_str = portnums_pb2.PortNum.Name(data_msg.portnum)
                     payload_len = len(data_msg.payload)
-                except Exception:
+                    decoded_data = data_msg
+                except (DecodeError, ValueError):
                     portnum_str = "ENCRYPTED_OPAQUE"
 
         if raw_fh is not None:
@@ -346,8 +350,8 @@ def run_live_capture(
                             "lon": pos.longitude_i * 1e-7,
                             "alt_m": pos.altitude,
                         }
-                except Exception:
-                    pass
+                except DecodeError:
+                    logger.warning("Discarding malformed position payload")
             elif decoded_data is not None and portnum_str == "NODEINFO_APP":
                 usr = mesh_pb2.User()
                 try:
@@ -359,8 +363,8 @@ def run_live_capture(
                         "hw_model": int(usr.hw_model),
                         "role": int(usr.role),
                     }
-                except Exception:
-                    pass
+                except DecodeError:
+                    logger.warning("Discarding malformed node information payload")
             raw_fh.write(json.dumps(raw_rec, separators=(",", ":")) + "\n")
 
         if dedup is not None:

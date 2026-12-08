@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test and replay conformance traces
+        run: cargo test --locked --workspace
+
+  python-and-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+      - name: Python lint
+        run: uvx ruff@0.17.6 check tools/ formal/ infra/
+      - name: Python type check
+        run: >-
+          uvx --with 'paho-mqtt>=2.0' --with 'cryptography>=42.0'
+          --with 'meshtastic>=2.3' --with 'protobuf>=4.25' --with 'pyarrow>=15.0'
+          --with 'optuna>=4.0' ty@1.3.0 check tools/mqtt-capture/mqtt_capture.py
+          tools/optuna/tune_meshanthrope.py formal/verify_formal_sync.py
+      - name: Python tests and CI policy
+        run: |
+          python -m unittest discover -s tools/mqtt-capture -p 'test_*.py'
+          python -m unittest formal/quint/test_itf_replay.py
+          python -m unittest discover -s infra/tests -p 'test_*.py'
+      - name: JavaScript syntax
+        run: node --check web/app.js
+      - name: Lint GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/ci.yml
+
+  formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install pinned Quint dependencies
+        run: npm ci --ignore-scripts --prefix formal/quint
+      - name: Typecheck Quint models
+        run: |
+          formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_reconcile.qnt
+          formal/quint/node_modules/.bin/quint typecheck formal/quint/wire_sync_flaw_proofs.qnt
+      - name: Check Quint invariant and temporal model
+        run: |
+          formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
+          formal/quint/node_modules/.bin/quint run --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
+      - name: Install Alloy 6.2.0
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/alloy.jar" https://github.com/AlloyTools/org.alloytools.alloy/releases/download/v6.2.0/org.alloytools.alloy.dist.jar
+          echo '6b8c1cb5bc93bedfc7c61435c4e1ab6e688a242dc702a394628d9a9801edb78d  '"$RUNNER_TEMP/alloy.jar" | sha256sum --check
+      - name: Check formal sync and run Alloy checks and witnesses
+        env:
+          ALLOY_JAR: ${{ runner.temp }}/alloy.jar
+        run: python3 formal/verify_formal_sync.py
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        with:
+          kani-version: '0.68.0'
+          args: -p meshanthrope-core
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Scan Git history for secrets
+        run: |
+          go install github.com/gitleaks/gitleaks/v8@v8.30.0
+          "$(go env GOPATH)/bin/gitleaks" git --redact --exit-code 1 .
+      - name: Audit Rust dependencies
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit
+      - name: Audit Quint dependencies
+        run: npm audit --prefix formal/quint --audit-level=high
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+      - name: Audit Python dependencies
+        run: |
+          uv pip compile tools/mqtt-capture/pyproject.toml --extra live --extra parquet -o "$RUNNER_TEMP/mqtt-requirements.txt"
+          uv pip compile tools/optuna/pyproject.toml -o "$RUNNER_TEMP/optuna-requirements.txt"
+          uvx pip-audit -r "$RUNNER_TEMP/mqtt-requirements.txt" -r "$RUNNER_TEMP/optuna-requirements.txt"
+      - name: Scan source with Semgrep
+        run: uvx semgrep@1.155.0 scan --config p/security-audit --config p/secrets --error .
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: github/codeql-action/init@bf58c2ac1f8060aa73f1225f461c80391348076a # v4
+        with:
+          languages: ${{ matrix.language }}
+      - uses: github/codeql-action/analyze@bf58c2ac1f8060aa73f1225f461c80391348076a # v4

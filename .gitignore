@@ -20,6 +20,7 @@ __pycache__/
 # Formal verification temp outputs
 formal/quint/node_modules/
 formal/alloy/.tmp/
+_apalache-out/
 
 # Captured live MQTT traces (large, keep out of git)
 data/traces/*.jsonl
