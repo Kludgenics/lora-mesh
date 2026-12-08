@@ -14,6 +14,15 @@ WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
 
 class CiPolicyTests(unittest.TestCase):
+    def test_new_runs_cancel_older_runs_for_same_source_branch(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-"
+            "${{ github.head_ref || github.ref_name }}",
+            workflow,
+        )
+        self.assertRegex(workflow, r"(?m)^concurrency:\n(?:  .+\n)*  cancel-in-progress: true$")
+
     def test_required_checks_are_enforced(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         for command in (
