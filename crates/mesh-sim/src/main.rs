@@ -259,4 +259,42 @@ mod tests {
         assert_eq!(anchor.legal_tx_violations, 0);
         assert_eq!(anchor.rf_compliance_violations, 0);
     }
+
+    #[test]
+    fn anchor_mmr_sync_out_capacity_handles_over_64_deltas() {
+        use mesh_sim::protocols::ANCHOR_MMR_CAPACITY;
+        use meshanthrope_core::reconcile::{MmrError, MmrLog, SyncItem};
+        use meshanthrope_crypto::RustCryptoProvider;
+
+        let mut mmr = MmrLog::<ANCHOR_MMR_CAPACITY>::new(1);
+        for i in 1..=200u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            mmr.append(
+                SyncItem {
+                    ts_delta_ms: i * 100,
+                    id,
+                },
+                &RustCryptoProvider,
+            );
+        }
+
+        let mut small_buf = [SyncItem::EMPTY; 64];
+        assert_eq!(
+            mmr.deltas_since(0, &mut small_buf),
+            Err(MmrError::BufferTooSmall)
+        );
+
+        let mut sized_buf = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
+        let count = mmr.deltas_since(0, &mut sized_buf).unwrap();
+        assert_eq!(count, 200);
+        assert_eq!(
+            u32::from_le_bytes(sized_buf[0].id[..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(sized_buf[199].id[..4].try_into().unwrap()),
+            200
+        );
+    }
 }

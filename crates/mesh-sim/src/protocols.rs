@@ -41,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+/// Shared MMR log ring-buffer capacity for hilltop/micro-anchors and `SyncCursorReq` delta pulls.
+pub const ANCHOR_MMR_CAPACITY: usize = 512;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
@@ -873,7 +876,7 @@ fn run_single_protocol(
     let mut meshcore_seen_polls: HashSet<(usize, usize)> = HashSet::new();
 
     // (C) Anchor-Beaconed: directly backed by `meshanthrope-core`
-    let mut anchor_mmr: HashMap<usize, MmrLog<512>> = rep_indices
+    let mut anchor_mmr: HashMap<usize, MmrLog<ANCHOR_MMR_CAPACITY>> = rep_indices
         .iter()
         .chain(ma_indices.iter())
         .map(|&r| (r, MmrLog::new(r as u32 + 1)))
@@ -3233,7 +3236,7 @@ fn run_single_protocol(
                                 let mut to_send: Vec<(usize, u32)> = Vec::new();
                                 let mut is_sparse_fallback = false;
                                 if let Some(mmr) = anchor_mmr.get(&repeater_idx) {
-                                    let mut sync_out = vec![SyncItem::EMPTY; 512];
+                                    let mut sync_out = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
                                     match mmr.deltas_since(known_seq, &mut sync_out) {
                                         Ok(cnt) => {
                                             for (offset_i, item) in
