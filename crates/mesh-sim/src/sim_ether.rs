@@ -1238,7 +1238,7 @@ impl<'a> SimEther<'a> {
                         {
                             self.next_seq += 1;
                             self.heap.push(EtherEvent {
-                                time_ms: start_ms.saturating_add(1),
+                                time_ms: start_ms,
                                 seq: self.next_seq,
                                 kind: EtherEventKind::CadActivity {
                                     node_idx: rx,

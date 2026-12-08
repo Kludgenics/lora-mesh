@@ -1755,8 +1755,9 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
             until_ms
         } if freq_hz == freq && p == phy && until_ms > 500
     ));
-    assert_eq!(leaf.power_state, PowerState::Active);
-    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    // MCU stays in WarmSleep while SX1262 demodulates the incoming packet.
+    assert_eq!(leaf.power_state, PowerState::WarmSleep);
+    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
 
     let (poll_at, wake_until_ms) = out
         .iter()

@@ -1888,6 +1888,23 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         is_discovery: bool,
         out: &mut dyn OutputSink,
     ) -> bool {
+        let kind = if is_discovery {
+            SleepLockKind::DiscoveryDwell
+        } else {
+            SleepLockKind::RadioRxWindow
+        };
+        self.open_rx_listen_with_lock(now_ms, freq_hz, phy, until_ms, kind, out)
+    }
+
+    fn open_rx_listen_with_lock(
+        &mut self,
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
+        until_ms: u64,
+        kind: SleepLockKind,
+        out: &mut dyn OutputSink,
+    ) -> bool {
         let target_until = until_ms.max(now_ms);
         let eff_until = match self.radio.mode {
             RadioMode::RxListen {
@@ -1906,7 +1923,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.radio.mode != next_mode && !self.publish_radio_mode(next_mode, out) {
             return false;
         }
-        let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
+        if kind != SleepLockKind::CadWorArmed {
+            let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
+        }
         if self
             .radio
             .rx_lease
@@ -1915,11 +1934,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.radio.rx_lease = None;
         }
 
-        let kind = if is_discovery {
-            SleepLockKind::DiscoveryDwell
-        } else {
-            SleepLockKind::RadioRxWindow
-        };
         let dur_ms = eff_until
             .saturating_sub(now_ms)
             .max(1)
@@ -2011,7 +2025,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80)
         };
         let until_ms = now_ms.saturating_add(window_ms);
-        if self.open_rx_listen(now_ms, freq_hz, phy, until_ms, false, out) {
+        if self.open_rx_listen_with_lock(
+            now_ms,
+            freq_hz,
+            phy,
+            until_ms,
+            SleepLockKind::CadWorArmed,
+            out,
+        ) {
             self.radio.last_cad_wake_ms = Some(now_ms);
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: until_ms,
