@@ -269,6 +269,123 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.pump_burst_frame(now_ms, out)
     }
 
+    fn pack_burst_items(&self, header_word: u32, eids: &[u32]) -> ([u8; 384], usize) {
+        let mut payload = [0u8; 384];
+        let mut plen = 7usize;
+        payload[0..4].copy_from_slice(&header_word.to_le_bytes());
+        payload[4..6].copy_from_slice(&(eids.len() as u16).to_le_bytes());
+        payload[6] = 9;
+        let mut i = 0;
+        while i < eids.len() {
+            let meta = self.lookup_item_meta(eids[i]);
+            payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
+            payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
+            payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+            payload[plen + 12] = meta.priority_flags;
+            plen += 13;
+            i += 1;
+        }
+        (payload, plen)
+    }
+
+    fn collect_cursor_reply_eids(
+        &self,
+        base: u32,
+        take_cap: usize,
+        mut is_sparse_fallback: bool,
+    ) -> Result<([u32; 24], usize, u32, bool), ()> {
+        let mut sync_buf = [SyncItem::EMPTY; 24];
+        let mut eids = [0u32; 24];
+        let mut seqs = [0u32; 24];
+        let mut collected = 0usize;
+        let mut total_avail = 0usize;
+
+        if !is_sparse_fallback {
+            match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
+                Ok(cnt) => {
+                    total_avail = cnt;
+                    let mut i = 0;
+                    while i < cnt {
+                        let item_seq = base.wrapping_add(i as u32 + 1);
+                        let eid = u32::from_le_bytes([
+                            sync_buf[i].id[0],
+                            sync_buf[i].id[1],
+                            sync_buf[i].id[2],
+                            sync_buf[i].id[3],
+                        ]);
+                        let meta = self.lookup_item_meta(eid);
+                        if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
+                            eids[collected] = eid;
+                            seqs[collected] = item_seq;
+                            collected += 1;
+                        } else if collected == 0 && i + 1 == cnt {
+                            seqs[0] = item_seq;
+                        }
+                        i += 1;
+                    }
+                }
+                Err(MmrError::HistoryEvicted) => {
+                    is_sparse_fallback = true;
+                }
+                Err(MmrError::BufferTooSmall) => {
+                    let mmr_len = self.mmr.len();
+                    let total_app = self.mmr.total_appends();
+                    let oldest_idx = total_app.saturating_sub(mmr_len as u64);
+                    let head_seq = self.mmr.head_seq;
+                    let mut k = 0usize;
+                    while k < mmr_len && W > 0 {
+                        let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
+                        let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
+                        let rel = item_seq.wrapping_sub(base);
+                        if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied {
+                            total_avail += 1;
+                            if collected < take_cap
+                                && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                            {
+                                eids[collected] = self.item_meta[slot].event_id;
+                                seqs[collected] = item_seq;
+                                collected += 1;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                Err(_) => return Err(()),
+            }
+        }
+
+        if is_sparse_fallback {
+            let mut m = 0;
+            while m < W && collected < take_cap {
+                if self.item_meta[m].occupied
+                    && (self.item_meta[m].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                {
+                    eids[collected] = self.item_meta[m].event_id;
+                    seqs[collected] = base.wrapping_add(collected as u32 + 1);
+                    collected += 1;
+                }
+                m += 1;
+            }
+            total_avail = collected;
+        }
+
+        if collected == 0 && self.mmr.head_seq <= base {
+            return Err(());
+        }
+
+        let batch_end_seq = if collected > 0 {
+            let last_s = seqs[collected - 1];
+            if total_avail < take_cap && self.mmr.head_seq > last_s {
+                self.mmr.head_seq
+            } else {
+                last_s.max(base)
+            }
+        } else {
+            self.mmr.head_seq
+        };
+        Ok((eids, collected, batch_end_seq, is_sparse_fallback))
+    }
+
     fn prepare_next_burst_chunk(&mut self) -> bool {
         let Some(burst) = self.radio.pending_burst else {
             return false;
@@ -284,22 +401,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
                 let take = (total - pos_usize).min(max_per);
                 let is_final: u32 = if pos_usize + take >= total { 1 } else { 0 };
-                let mut payload = [0u8; 384];
-                let mut plen = 7usize;
-                payload[0..4].copy_from_slice(&is_final.to_le_bytes());
-                payload[4..6].copy_from_slice(&(take as u16).to_le_bytes());
-                payload[6] = 9;
-                let mut i = 0;
-                while i < take {
-                    let eid = eids[pos_usize + i];
-                    let meta = self.lookup_item_meta(eid);
-                    payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-                    payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
-                    payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-                    payload[plen + 12] = meta.priority_flags;
-                    plen += 13;
-                    i += 1;
-                }
+                let (payload, plen) =
+                    self.pack_burst_items(is_final, &eids[pos_usize..pos_usize + take]);
                 let chunk = self.build_prepared_chunk(0, take as u8, payload, plen, is_final == 1);
                 if let Some(active) = &mut self.radio.pending_burst {
                     if let BurstProgress::NegentropyPush { pos: ref mut p, .. } = active.progress {
@@ -312,7 +415,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             BurstProgress::CursorReply {
                 cur_base_seq: base,
                 remaining_cap,
-                mut is_sparse_fallback,
+                is_sparse_fallback,
                 ..
             } => {
                 if remaining_cap == 0 {
@@ -320,120 +423,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     return false;
                 }
                 let take_cap = max_per.min(remaining_cap as usize);
-                let mut sync_buf = [SyncItem::EMPTY; 24];
-                let mut eids = [0u32; 24];
-                let mut seqs = [0u32; 24];
-                let mut collected = 0usize;
-                let mut total_avail = 0usize;
-
-                if !is_sparse_fallback {
-                    match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
-                        Ok(cnt) => {
-                            total_avail = cnt;
-                            let mut i = 0;
-                            while i < cnt {
-                                let item_seq = base.wrapping_add(i as u32 + 1);
-                                let eid = u32::from_le_bytes([
-                                    sync_buf[i].id[0],
-                                    sync_buf[i].id[1],
-                                    sync_buf[i].id[2],
-                                    sync_buf[i].id[3],
-                                ]);
-                                let meta = self.lookup_item_meta(eid);
-                                if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
-                                    eids[collected] = eid;
-                                    seqs[collected] = item_seq;
-                                    collected += 1;
-                                } else if collected == 0 && i + 1 == cnt {
-                                    seqs[0] = item_seq;
-                                }
-                                i += 1;
-                            }
-                        }
-                        Err(MmrError::HistoryEvicted) => {
-                            is_sparse_fallback = true;
-                        }
-                        Err(MmrError::BufferTooSmall) => {
-                            let mmr_len = self.mmr.len();
-                            let total_app = self.mmr.total_appends();
-                            let oldest_idx = total_app.saturating_sub(mmr_len as u64);
-                            let head_seq = self.mmr.head_seq;
-                            let mut k = 0usize;
-                            while k < mmr_len && W > 0 {
-                                let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
-                                let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
-                                let rel = item_seq.wrapping_sub(base);
-                                if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied
-                                {
-                                    total_avail += 1;
-                                    if collected < take_cap
-                                        && (self.item_meta[slot].priority_flags
-                                            & ITEM_FLAG_SUPERSEDED)
-                                            == 0
-                                    {
-                                        eids[collected] = self.item_meta[slot].event_id;
-                                        seqs[collected] = item_seq;
-                                        collected += 1;
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                        Err(_) => {
-                            self.radio.pending_burst = None;
-                            return false;
-                        }
-                    }
-                }
-
-                if is_sparse_fallback {
-                    let mut m = 0;
-                    while m < W && collected < take_cap {
-                        if self.item_meta[m].occupied
-                            && (self.item_meta[m].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
-                        {
-                            eids[collected] = self.item_meta[m].event_id;
-                            seqs[collected] = base.wrapping_add(collected as u32 + 1);
-                            collected += 1;
-                        }
-                        m += 1;
-                    }
-                    total_avail = collected;
-                }
-
-                if collected == 0 && self.mmr.head_seq <= base {
+                let Ok((eids, collected, batch_end_seq, next_sf)) =
+                    self.collect_cursor_reply_eids(base, take_cap, is_sparse_fallback)
+                else {
                     self.radio.pending_burst = None;
                     return false;
-                }
-
-                let batch_end_seq = if collected > 0 {
-                    let last_s = seqs[collected - 1];
-                    if total_avail < take_cap && self.mmr.head_seq > last_s {
-                        self.mmr.head_seq
-                    } else {
-                        last_s.max(base)
-                    }
-                } else {
-                    self.mmr.head_seq
                 };
                 let at_head = batch_end_seq >= self.mmr.head_seq;
-
-                let mut payload = [0u8; 384];
-                let mut plen = 7usize;
-                payload[0..4].copy_from_slice(&batch_end_seq.to_le_bytes());
-                payload[4..6].copy_from_slice(&(collected as u16).to_le_bytes());
-                payload[6] = 9;
-                let mut i = 0;
-                while i < collected {
-                    let meta = self.lookup_item_meta(eids[i]);
-                    payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-                    payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
-                    payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-                    payload[plen + 12] = meta.priority_flags;
-                    plen += 13;
-                    i += 1;
-                }
-
+                let (payload, plen) = self.pack_burst_items(batch_end_seq, &eids[..collected]);
                 let next_cap = if at_head || collected == 0 {
                     0
                 } else {
@@ -451,7 +448,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     {
                         *b = batch_end_seq;
                         *c = next_cap;
-                        *sf = is_sparse_fallback;
+                        *sf = next_sf;
                     }
                     active.chunk = Some(chunk);
                 }

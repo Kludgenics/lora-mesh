@@ -941,6 +941,23 @@ enum RxPurpose {
     PostBeaconSnoop,
 }
 
+#[derive(Clone, Copy)]
+enum CadWakeCooldown {
+    Ready,
+    CoolingDown { last_wake_ms: u64 },
+}
+
+impl CadWakeCooldown {
+    const fn can_wake(self, now_ms: u64, cooldown_ms: u64) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::CoolingDown { last_wake_ms } => {
+                now_ms.saturating_sub(last_wake_ms) >= cooldown_ms
+            }
+        }
+    }
+}
+
 struct VolatileRadioState {
     mode: RadioMode,
     tx: TxSession,
@@ -951,7 +968,7 @@ struct VolatileRadioState {
     pending_burst: Option<ActiveBurst>,
     pending_coalesce: Option<(u32, u32)>,
     post_beacon: Option<PostBeaconState>,
-    last_cad_wake_ms: Option<u64>,
+    cad_cooldown: CadWakeCooldown,
     sleep_locks: SleepLockTable<8>,
 }
 
@@ -967,7 +984,7 @@ impl VolatileRadioState {
             pending_burst: None,
             pending_coalesce: None,
             post_beacon: None,
-            last_cad_wake_ms: None,
+            cad_cooldown: CadWakeCooldown::Ready,
             sleep_locks: SleepLockTable::new(),
         }
     }
@@ -2012,10 +2029,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         phy: PhyModulation,
         out: &mut dyn OutputSink,
     ) {
-        if self
+        if !self
             .radio
-            .last_cad_wake_ms
-            .is_some_and(|prev| now_ms.saturating_sub(prev) < self.cfg.cad_wake_cooldown_ms)
+            .cad_cooldown
+            .can_wake(now_ms, self.cfg.cad_wake_cooldown_ms)
         {
             return;
         }
@@ -2034,7 +2051,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             SleepLockKind::CadWorArmed,
             out,
         ) {
-            self.radio.last_cad_wake_ms = Some(now_ms);
+            self.radio.cad_cooldown = CadWakeCooldown::CoolingDown {
+                last_wake_ms: now_ms,
+            };
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: until_ms,
                 timer_id: TimerId::CadPoll {
