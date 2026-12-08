@@ -71,6 +71,8 @@ impl AnchorBeaconedSimAgent {
             node_uid: nd.node_uid,
             node_idx: nd.id as u16,
             role,
+            board: nd.board.to_core(),
+            power_source: AnchorAgentConfig::default_power_for_role(role),
             is_spammer,
             join_time_ms: nd.join_time_ms,
             region: cfg.region.to_sim_regime(),

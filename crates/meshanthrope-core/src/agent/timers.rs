@@ -376,7 +376,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn on_discovery_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if !self.is_always_on() {
+        if !self.is_infra_role() {
             return;
         }
         let interval_ms = if self.cfg.role == NodeRoleKind::MicroAnchor {

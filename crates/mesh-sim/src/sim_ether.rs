@@ -384,6 +384,11 @@ enum EtherEventKind {
         flash_dst: Option<usize>,
         flash_radius_m: f32,
     },
+    CadActivity {
+        node_idx: usize,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+    },
 }
 
 impl PartialEq for EtherEvent {
@@ -758,6 +763,27 @@ impl<'a> SimEther<'a> {
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
                     self.agents[node_idx].step(NodeInput::Timer { now_ms, timer_id }, &mut wrapper);
+                    sink = wrapper.0;
+                    self.process_outputs(node_idx, now_ms, &sink);
+                    sink.clear();
+                    self.out_buf.0 = sink;
+                }
+                EtherEventKind::CadActivity {
+                    node_idx,
+                    freq_hz,
+                    phy,
+                } => {
+                    let mut sink = std::mem::take(&mut self.out_buf.0);
+                    sink.clear();
+                    let mut wrapper = VecOutputSink(sink);
+                    self.agents[node_idx].step(
+                        NodeInput::CadActivity {
+                            now_ms,
+                            freq_hz,
+                            phy,
+                        },
+                        &mut wrapper,
+                    );
                     sink = wrapper.0;
                     self.process_outputs(node_idx, now_ms, &sink);
                     sink.clear();
@@ -1204,6 +1230,24 @@ impl<'a> SimEther<'a> {
                     };
 
                     self.next_tx_id += 1;
+                    let tx_mod = phy_preset.to_modulation();
+                    for &rx in &self.rf.audible[node_idx] {
+                        if self.scenario.nodes[rx].join_time_ms <= start_ms
+                            && self.rx_mode[rx] == RadioMode::Cad
+                            && self.tx_busy_until_ms[rx] <= start_ms
+                        {
+                            self.next_seq += 1;
+                            self.heap.push(EtherEvent {
+                                time_ms: start_ms.saturating_add(1),
+                                seq: self.next_seq,
+                                kind: EtherEventKind::CadActivity {
+                                    node_idx: rx,
+                                    freq_hz: grant.freq_hz,
+                                    phy: tx_mod,
+                                },
+                            });
+                        }
+                    }
                     let tx = AirTransmission {
                         tx_id: self.next_tx_id,
                         src_idx: node_idx,

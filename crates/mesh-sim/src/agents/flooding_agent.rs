@@ -289,7 +289,7 @@ impl NodeAgent for ManagedFloodingAgent {
                     }
                 }
             }
-            NodeInput::Timer { .. } => {}
+            NodeInput::Timer { .. } | NodeInput::CadActivity { .. } => {}
             NodeInput::TxDone { tx_id, .. } => {
                 if self.active_tx != Some(tx_id) {
                     return;

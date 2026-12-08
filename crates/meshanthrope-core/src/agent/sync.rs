@@ -649,7 +649,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let Some((min_seq, first_leaf_uid)) = self.radio.pending_coalesce.take() else {
             return;
         };
-        if !self.is_always_on() {
+        if !self.is_infra_role() {
             return;
         }
         let head = self.mmr.head_seq;

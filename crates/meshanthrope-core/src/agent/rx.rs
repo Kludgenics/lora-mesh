@@ -47,7 +47,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if bytes.is_empty() || bytes.len() > MAX_INNER_MTU {
             return;
         }
-        let allow_neg_sync = self.is_always_on() || self.cfg.role == NodeRoleKind::MobileFerry;
+        let allow_neg_sync = self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry;
         let rx_toa_ms = phy_toa_ms_ceil(phy, bytes.len()) as u64;
         self.record_airtime_for_util(now_ms, rx_toa_ms);
 
@@ -349,7 +349,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         now_ms: u64,
         out: &mut dyn OutputSink,
     ) {
-        if self.is_always_on() {
+        if self.is_infra_role() {
             return;
         }
         if self.scheduled_beacon_wake_ms > now_ms {
@@ -443,7 +443,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.tracked_anchors[a_idx].next_beacon_at_ms = now_ms.saturating_add(phase_ms);
             }
         }
-        if self.is_always_on() {
+        if self.is_infra_role() {
             return;
         }
         if !is_ma && self.best_anchor_cell_id.is_none() {
@@ -513,7 +513,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        if !self.is_always_on() || body.len() < 60 {
+        if !self.is_infra_role() || body.len() < 60 {
             return;
         }
         let target_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
@@ -597,7 +597,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        if self.is_always_on() || body.len() < 24 {
+        if self.is_infra_role() || body.len() < 24 {
             return;
         }
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
@@ -710,7 +710,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        if !self.is_always_on() {
+        if !self.is_infra_role() {
             return;
         }
         let Ok(req) = SyncCursorReq::decode_body(body) else {
@@ -828,7 +828,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        let always_on = self.is_always_on();
+        let always_on = self.is_infra_role();
         let is_hilltop = self.cfg.role == NodeRoleKind::HilltopAnchor;
         let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;
         let is_leaf = self.cfg.role == NodeRoleKind::BatteryLeaf;
@@ -1211,7 +1211,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        if !self.is_always_on() && self.cfg.role != NodeRoleKind::MobileFerry {
+        if !self.is_infra_role() && self.cfg.role != NodeRoleKind::MobileFerry {
             return;
         }
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {

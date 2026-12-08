@@ -1204,3 +1204,145 @@ fn anchor_radio_feature_non_regression_matrix() {
         );
     }
 }
+
+#[test]
+fn sim_ether_wakes_s3_cad_node_on_activity() {
+    use meshanthrope_core::agent::{
+        AgentStats, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, PowerSource, TxId,
+        TxTelemetry,
+    };
+    use meshanthrope_core::boards::BoardTarget;
+    use meshanthrope_core::reconcile::NodeRoleKind;
+    use meshanthrope_crypto::RustCryptoProvider;
+
+    let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 32, 32);
+    let phy = PhyPreset::EuDefFast;
+    let scenario = make_single_tx_scenario(2, 24, 500, 24);
+    let cfg = SimConfig {
+        region: RegionConfig::Eu868,
+        phy,
+        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
+        ..SimConfig::default()
+    };
+    let freq = cfg.region.default_freq_hz();
+    let phy_mod = phy.to_modulation();
+
+    struct TwoTxAgent {
+        freq_hz: u32,
+        phy: PhyModulation,
+        sent_second: bool,
+    }
+
+    impl NodeAgent for TwoTxAgent {
+        fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
+            match input {
+                NodeInput::AppTx { .. } => {
+                    let mut bytes = [0u8; 237];
+                    bytes[..24].fill(0x11);
+                    let _ = out.push(NodeOutput::RadioTx {
+                        tx_id: TxId::from_sequence(1),
+                        freq_hz: self.freq_hz,
+                        phy: self.phy,
+                        bytes,
+                        len: 24,
+                    });
+                }
+                NodeInput::TxDone { now_ms, .. } if !self.sent_second => {
+                    self.sent_second = true;
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms + 20,
+                        timer_id: TimerId::Custom { tag: 1, arg: 0 },
+                    });
+                }
+                NodeInput::Timer {
+                    timer_id: TimerId::Custom { tag: 1, .. },
+                    ..
+                } => {
+                    let mut bytes = [0u8; 237];
+                    bytes[..24].fill(0x22);
+                    let _ = out.push(NodeOutput::RadioTx {
+                        tx_id: TxId::from_sequence(2),
+                        freq_hz: self.freq_hz,
+                        phy: self.phy,
+                        bytes,
+                        len: 24,
+                    });
+                }
+                _ => {}
+            }
+        }
+        fn last_tx_telemetry(&self) -> Option<TxTelemetry> {
+            None
+        }
+        fn telemetry_stats(&self) -> AgentStats {
+            AgentStats::default()
+        }
+    }
+
+    impl SimProtocolAgent for TwoTxAgent {
+        fn bootstrap(&mut self, _now_ms: u64, out: &mut dyn OutputSink) {
+            let _ = out.push(NodeOutput::SetRadioMode(RadioMode::Sleep));
+        }
+    }
+
+    struct CadReceiverWrapper {
+        inner: Box<AnchorBeaconedAgent<16, RustCryptoProvider>>,
+        rx_count: Arc<Mutex<usize>>,
+    }
+
+    impl NodeAgent for CadReceiverWrapper {
+        fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
+            if matches!(input, NodeInput::RadioRx { .. }) {
+                *self.rx_count.lock().unwrap() += 1;
+            }
+            self.inner.step(input, out);
+        }
+        fn last_tx_telemetry(&self) -> Option<TxTelemetry> {
+            self.inner.last_tx_telemetry()
+        }
+        fn telemetry_stats(&self) -> AgentStats {
+            self.inner.telemetry_stats()
+        }
+    }
+
+    impl SimProtocolAgent for CadReceiverWrapper {
+        fn bootstrap(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+            self.inner.bootstrap(now_ms, out);
+        }
+    }
+
+    let rx_count = Arc::new(Mutex::new(0usize));
+    let mut s3_cfg = AnchorAgentConfig::default_eu868(200, 1, NodeRoleKind::BatteryLeaf);
+    s3_cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    s3_cfg.power_source = PowerSource::Battery;
+    s3_cfg.join_time_ms = 5_000;
+    let s3_agent = Box::new(AnchorBeaconedAgent::<16, _>::new(
+        s3_cfg,
+        RustCryptoProvider,
+    ));
+
+    let agents: Vec<Box<dyn SimProtocolAgent>> = vec![
+        Box::new(TwoTxAgent {
+            freq_hz: freq,
+            phy: phy_mod,
+            sent_second: false,
+        }),
+        Box::new(CadReceiverWrapper {
+            inner: s3_agent,
+            rx_count: Arc::clone(&rx_count),
+        }),
+    ];
+
+    let sim = SimEther::run_agents(
+        ProtocolKind::AnchorBeaconed,
+        &terrain,
+        &scenario,
+        &cfg,
+        agents,
+    );
+    assert_eq!(sim.summary.legal_tx_violations, 0);
+    assert!(
+        *rx_count.lock().unwrap() >= 1,
+        "expected S3 CAD node to wake on activity and receive follow-up frame"
+    );
+}

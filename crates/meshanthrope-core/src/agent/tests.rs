@@ -1717,3 +1717,119 @@ fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
         .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
     assert_eq!(anchor.stats.legal_tx_blocked, blocked_before + 1);
 }
+
+#[test]
+fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
+    let mut cfg = AnchorAgentConfig::default_us915(77, 2, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.power_source = PowerSource::Battery;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    leaf.bootstrap(0, &mut out);
+    assert_eq!(leaf.radio.mode, RadioMode::Cad);
+    assert_eq!(leaf.power_state, PowerState::WarmSleep);
+    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert!(out
+        .iter()
+        .any(|e| matches!(e, NodeOutput::SetRadioMode(RadioMode::Cad))));
+
+    // Wake on RF activity -> transitions from Cad to bounded RxListen and schedules CadPoll.
+    out.clear();
+    let freq = cfg.working_freq_hz;
+    let phy = cfg.base_phy;
+    leaf.step(
+        NodeInput::CadActivity {
+            now_ms: 500,
+            freq_hz: freq,
+            phy,
+        },
+        &mut out,
+    );
+    assert!(matches!(
+        leaf.radio.mode,
+        RadioMode::RxListen {
+            freq_hz,
+            phy: p,
+            until_ms
+        } if freq_hz == freq && p == phy && until_ms > 500
+    ));
+    assert_eq!(leaf.power_state, PowerState::Active);
+    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+
+    let poll_at = out
+        .iter()
+        .find_map(|e| match *e {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::CadPoll,
+            } => Some(at_ms),
+            _ => None,
+        })
+        .expect("CadPoll timer scheduled");
+
+    // Stale CadActivity while already in RxListen is ignored.
+    out.clear();
+    leaf.step(
+        NodeInput::CadActivity {
+            now_ms: 510,
+            freq_hz: freq,
+            phy,
+        },
+        &mut out,
+    );
+    assert!(out.is_empty());
+
+    // After the wake window expires, CadPoll re-arms RadioMode::Cad.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: poll_at,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.radio.mode, RadioMode::Cad);
+    assert_eq!(leaf.power_state, PowerState::WarmSleep);
+    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+}
+
+#[test]
+fn battery_powered_micro_anchor_behaves_like_battery_node() {
+    let mut cfg = AnchorAgentConfig::default_us915(88, 3, NodeRoleKind::MicroAnchor);
+    cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.power_source = PowerSource::Battery;
+    let mut micro = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    micro.bootstrap(0, &mut out);
+    assert!(!micro.is_always_on());
+    assert!(micro.is_infra_role());
+    assert_eq!(micro.radio.mode, RadioMode::Cad);
+    assert_eq!(micro.power_state, PowerState::WarmSleep);
+    assert!(micro.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+}
+
+#[test]
+fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
+    let mut cfg = AnchorAgentConfig::default_us915(89, 4, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.power_source = PowerSource::Battery;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut full = AgentOutputBuf::<0>::new();
+
+    leaf.bootstrap(0, &mut full);
+    assert_ne!(leaf.radio.mode, RadioMode::Cad);
+    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 1,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.radio.mode, RadioMode::Cad);
+    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+}
