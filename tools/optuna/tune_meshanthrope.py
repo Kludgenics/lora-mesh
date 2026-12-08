@@ -31,18 +31,18 @@ def build_profile_from_trial(trial: Any, region: str) -> dict[str, Any]:
     # Ensure 8 cells * 31 ms / beacon_interval_s < 0.5% -> beacon_interval_s >= 50 s
     beacon_interval_s = trial.suggest_int("beacon_interval_s", 50, 90, step=5)
     if region == "eu868":
-        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 14, 34, step=2)
+        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 14, 36, step=2)
     else:
-        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 6, 20, step=2)
+        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 6, 28, step=2)
 
     bundle_max_items_per_frame = trial.suggest_int("bundle_max_items_per_frame", 10, 18, step=2)
-    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 32, 64, step=8)
+    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 24, 64, step=8)
     disc_dwell_ms = trial.suggest_int("disc_dwell_ms", 600, 1200, step=100)
     p2_suppress_util_pct = trial.suggest_int("p2_suppress_util_pct", 36, 40)
     neg_mode1_split_k = trial.suggest_int("neg_mode1_split_k", 2, 8)
 
-    upstream_sync_interval_s = trial.suggest_int("upstream_sync_interval_s", 8, 22, step=2)
-    pull_backoff_ms = trial.suggest_int("pull_backoff_ms", 100, 300, step=20)
+    upstream_sync_interval_s = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
+    pull_backoff_ms = trial.suggest_int("pull_backoff_ms", 100, 400, step=20)
     max_bundle_burst = trial.suggest_int("max_bundle_burst", 24, 56, step=8)
 
     wor_cad_interval_ms = trial.suggest_int("wor_cad_interval_ms", 1500, 4000, step=500)
@@ -128,8 +128,53 @@ def run_mesh_sim(
         raise RuntimeError("anchor_beaconed summary missing from mesh-sim output")
 
 
-def score_summary(summary: dict[str, Any], region: str) -> float:
-    """Scalarized multi-criteria objective honoring regulatory, airtime, fairness, and catchup gates."""
+def baseline_params_for_region(region: str) -> dict[str, Any]:
+    """Known-good baseline hyperparameters to warm-start TPE instead of blind random search."""
+    if region == "eu868":
+        return {
+            "beacon_interval_s": 65,
+            "inter_anchor_sync_interval_s": 30,
+            "bundle_max_items_per_frame": 12,
+            "bundle_burst_cap": 40,
+            "disc_dwell_ms": 1100,
+            "p2_suppress_util_pct": 40,
+            "neg_mode1_split_k": 6,
+            "upstream_sync_interval_s": 20,
+            "pull_backoff_ms": 140,
+            "max_bundle_burst": 56,
+            "wor_cad_interval_ms": 3500,
+            "cursor_backoff_base_ms": 40,
+            "cursor_backoff_snr_scale_ms": 50,
+            "anchor_hyst_db": 2.5,
+            "uplink_retry_limit": 2,
+            "p2_defer_backoff_ms": 1500,
+            "direct_p2p_snr_margin_db": 6.0,
+        }
+    return {
+        "beacon_interval_s": 55,
+        "inter_anchor_sync_interval_s": 8,
+        "bundle_max_items_per_frame": 12,
+        "bundle_burst_cap": 48,
+        "disc_dwell_ms": 600,
+        "p2_suppress_util_pct": 37,
+        "neg_mode1_split_k": 4,
+        "upstream_sync_interval_s": 10,
+        "pull_backoff_ms": 300,
+        "max_bundle_burst": 24,
+        "wor_cad_interval_ms": 3000,
+        "cursor_backoff_base_ms": 80,
+        "cursor_backoff_snr_scale_ms": 20,
+        "anchor_hyst_db": 4.5,
+        "uplink_retry_limit": 2,
+        "p2_defer_backoff_ms": 2000,
+        "direct_p2p_snr_margin_db": 7.0,
+    }
+
+
+def score_summary(
+    summary: dict[str, Any], region: str, inject_spammer: bool = True
+) -> float:
+    """Scalarized multi-criteria objective honoring regulatory, airtime, fairness, util, and catchup gates."""
     legal_v = int(summary["legal_tx_violations"]) + int(summary["rf_compliance_violations"])
     beacon_pct = float(summary["beacon_airtime_pct"])
     if legal_v > 0 or beacon_pct >= 0.5:
@@ -140,18 +185,21 @@ def score_summary(summary: dict[str, Any], region: str) -> float:
     sh_ind = float(summary["shadowed_indoor_reconstruction_pct"])
     pdr = float(summary["delivery_ratio_pct"])
     p0_pdr = float(summary["p0_pdr_pct"])
+    util_pct = float(summary["channel_util_pct"])
     ttc95_s = float(summary["time_to_convergence_p95_ms"]) / 1000.0
     leaf_mah = float(summary["leaf_mah_per_day"])
     phy_drops_k = float(summary.get("phy_mismatch_drops", 0)) / 1000.0
     catchup_ms = summary.get("new_client_catchup_ms")
 
-    # Enforce per-region rooftop_min_pct fairness floor so Optuna cannot starve one rooftop node.
-    roof_min_floor = 70.0 if region == "us915" else 50.0
-    if roof_min < roof_min_floor:
-        return -100_000.0 - 1_000.0 * (roof_min_floor - roof_min)
+    # Enforce hard clean US915 acceptance floor; use smooth hinges elsewhere so TPE keeps gradient.
+    if region == "us915" and not inject_spammer and roof_min < 70.0:
+        return -10_000.0 - 200.0 * (70.0 - roof_min)
 
+    roof_min_target = 60.0 if region == "us915" else 50.0
+    roof_min_hinge = 8.0 * max(0.0, roof_min_target - roof_min)
+    util_excess_penalty = 0.4 * max(0.0, util_pct - 150.0)
     catchup_penalty = (
-        0.2 * (float(catchup_ms) / 1000.0) if catchup_ms is not None else 5_000.0
+        0.2 * (float(catchup_ms) / 1000.0) if catchup_ms is not None else 500.0
     )
 
     return (
@@ -160,8 +208,10 @@ def score_summary(summary: dict[str, Any], region: str) -> float:
         + 1.2 * sh_ind
         + 1.2 * roof_min
         + 1.0 * p0_pdr
+        - roof_min_hinge
+        - util_excess_penalty
         - 0.08 * ttc95_s
-        - 0.65 * leaf_mah
+        - 1.5 * leaf_mah
         - 0.5 * phy_drops_k
         - catchup_penalty
     )
@@ -179,6 +229,7 @@ def tune_region(
     """Run an Optuna TPE study for one regulatory region and return best profile + summary."""
     sampler = optuna.samplers.TPESampler(seed=seed)
     study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.enqueue_trial(baseline_params_for_region(region))
 
     best_cache: dict[str, Any] = {}
 
@@ -191,14 +242,14 @@ def tune_region(
             bin_path, region, phy, duration_s, seed, profile, None, inject_spammer=True
         )
         scores = [
-            score_summary(s_clean, region),
-            score_summary(s_spam, region),
+            score_summary(s_clean, region, inject_spammer=False),
+            score_summary(s_spam, region, inject_spammer=True),
         ]
         if trace_path is not None and trace_path.exists():
             s_tr = run_mesh_sim(
                 bin_path, region, phy, duration_s, seed, profile, trace_path, inject_spammer=True
             )
-            scores.append(score_summary(s_tr, region))
+            scores.append(score_summary(s_tr, region, inject_spammer=True))
 
         # Weight worst-case scenario heavily so a profile cannot pass one mode while collapsing in another.
         score = 0.4 * min(scores) + 0.6 * (sum(scores) / len(scores))
