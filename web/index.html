@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoRa Mesh Reconciliation — Terrain-Aware RF Simulator</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>LoRa Anchor-Beaconed Mesh Simulator</h1>
+      <span id="terrain-badge" class="badge">Austin / Hill Country DEM</span>
+    </div>
+    <div class="controls-inline">
+      <label>Region
+        <select id="sel-region">
+          <option value="us915" selected>US915 (FCC §15.247)</option>
+          <option value="eu868">EU868 (ETSI h1.7 10%)</option>
+        </select>
+      </label>
+      <label>PHY
+        <select id="sel-phy">
+          <option value="short_fast" selected>ShortFast (SF7/250)</option>
+          <option value="short_turbo">ShortTurbo (SF7/500)</option>
+          <option value="sf8_250">SF8 / 250 kHz</option>
+          <option value="eu_def_fast">EU Fast (SF7/125)</option>
+          <option value="long_fast">LongFast (SF11/250)</option>
+        </select>
+      </label>
+      <label class="chk"><input type="checkbox" id="chk-fsk" /> FSK Local Offload</label>
+      <label class="chk"><input type="checkbox" id="chk-newclient" checked /> New Client</label>
+      <label class="chk"><input type="checkbox" id="chk-spammer" /> Inject Spammer</label>
+      <button id="btn-run" class="btn-primary">Run 200-Node Sim</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="map-panel">
+      <div class="map-toolbar">
+        <div class="proto-tabs">
+          <button class="tab active" data-proto="2">Anchor-Beaconed</button>
+          <button class="tab" data-proto="1">MeshCore</button>
+          <button class="tab" data-proto="0">Managed Flooding</button>
+        </div>
+        <div class="map-modes">
+          <button id="btn-mode-heatmap" class="mode-btn active" title="Click any user to see Fresh/Stale/Unreconstructed data heatmap">User Heatmap</button>
+          <button id="btn-mode-inspect" class="mode-btn" title="Click two nodes to inspect terrain & Fresnel profile">Inspect Link</button>
+          <button id="btn-mode-move" class="mode-btn" title="Click a repeater then click a new hilltop">Move Repeater</button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="terrain-canvas" width="760" height="760"></canvas>
+        <div class="map-legend">
+          <div class="leg-title">Austin Civic Nodes</div>
+          <div class="leg-item"><span class="leg-dot rep"></span>Hilltop / Bldg Repeater</div>
+          <div class="leg-item"><span class="leg-dia roof"></span>Rooftop On-House</div>
+          <div class="leg-item"><span class="leg-dot hand"></span>Outdoor Handheld</div>
+          <div class="leg-item"><span class="leg-sq indoor"></span>In-House Indoor</div>
+          <div class="leg-item"><span class="leg-dot car"></span>Roadway Vehicle</div>
+          <div class="leg-item"><span class="leg-dot newc"></span>New Client (t=72s)</div>
+          <div class="leg-item"><span class="leg-dot spam"></span>Spammer</div>
+          <div class="leg-title" style="margin-top:6px;">RF Rings</div>
+          <div class="leg-item"><span class="leg-ring beacon"></span>Beacon</div>
+          <div class="leg-item"><span class="leg-ring sync"></span>Unicast Sync / P1</div>
+          <div class="leg-item"><span class="leg-ring flood"></span>Flood Relay</div>
+          <div class="leg-item"><span class="leg-ring col"></span>Collision / P0 SOS</div>
+          <div class="leg-title" style="margin-top:6px;">User Heatmap</div>
+          <div class="leg-item"><span class="leg-dot hm-fresh"></span>Fresh (≤15s lag)</div>
+          <div class="leg-item"><span class="leg-dot hm-aging"></span>Aging (16–60s)</div>
+          <div class="leg-item"><span class="leg-dot hm-stale"></span>Stale (&gt;60s lag)</div>
+          <div class="leg-item"><span class="leg-dot hm-miss"></span>Unreconstructed</div>
+        </div>
+        <div id="map-hint" class="map-hint">Click any user node to see its Fresh / Stale / Unreconstructed data heatmap</div>
+      </div>
+
+      <div class="playback-bar">
+        <button id="btn-play">Pause</button>
+        <input id="scrubber" type="range" min="0" max="179" value="0" />
+        <span id="time-label">t = 0s / 180s</span>
+        <select id="sel-speed">
+          <option value="1">1×</option>
+          <option value="2" selected>2×</option>
+          <option value="5">5×</option>
+          <option value="10">10×</option>
+        </select>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="card">
+        <h2>3-Protocol Head-to-Head Metrics</h2>
+        <table class="metrics-table" id="metrics-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Flooding</th>
+              <th>MeshCore</th>
+              <th class="hl">Anchor</th>
+            </tr>
+          </thead>
+          <tbody id="metrics-tbody">
+            <tr><td colspan="4" class="muted">Running initial 200-node simulation...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Live Telemetry (<span id="active-proto-name">Anchor-Beaconed</span>)</h2>
+        <div class="live-grid">
+          <div class="kpi"><span class="k">Channel Util</span><span class="v" id="kpi-util">0.0%</span></div>
+          <div class="kpi"><span class="k">Delivery Ratio</span><span class="v" id="kpi-pdr">0.0%</span></div>
+          <div class="kpi"><span class="k">Collisions</span><span class="v" id="kpi-col">0</span></div>
+          <div class="kpi"><span class="k">New Client Sync</span><span class="v" id="kpi-nc">0.0%</span></div>
+        </div>
+        <div class="bar-label">Airtime Breakdown (P0 SOS / P1 Tactical / P2 Bulk / Ctrl)</div>
+        <div class="stacked-bar">
+          <div id="bar-p0" class="seg p0" style="width:10%"></div>
+          <div id="bar-p1" class="seg p1" style="width:45%"></div>
+          <div id="bar-p2" class="seg p2" style="width:20%"></div>
+          <div id="bar-ctrl" class="seg ctrl" style="width:25%"></div>
+        </div>
+        <div class="legend-row">
+          <span><i class="sw p0"></i>P0 SOS</span>
+          <span><i class="sw p1"></i>P1 Tactical/Sync</span>
+          <span><i class="sw p2"></i>P2 Bulk</span>
+          <span><i class="sw ctrl"></i>Beacon/Ctrl</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>User Data Freshness Heatmap</h2>
+        <div id="heatmap-stats" class="fresnel-stats">Click any node in <b>User Heatmap</b> mode to inspect what that user has reconstructed vs. stale/missing data.</div>
+      </div>
+
+      <div class="card">
+        <h2>Elevation &amp; First Fresnel Profile</h2>
+        <canvas id="fresnel-canvas" width="420" height="175"></canvas>
+        <div id="fresnel-stats" class="fresnel-stats">Select two nodes on the terrain map to inspect knife-edge diffraction &amp; asymmetric SNR.</div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

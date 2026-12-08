@@ -1,0 +1,29 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! Meshanthrope Pure `#![no_std]` Core Protocol, Identity, Power & Regulatory Compliance Crate.
+//!
+//! Zero `std`, zero `alloc`, and `#![forbid(unsafe_code)]`. Single source of truth shared between
+//! embedded MCU firmware (`nRF52840`, `ESP32-S3`) and `mesh-sim`.
+//!
+//! Spec: `docs/README.md`, `docs/07-sram-budgets-and-memory-safety.md`
+//! Formal: `formal/alloy/*.als`, `formal/quint/lora_reconcile.qnt`, `kani_proofs.rs`
+
+pub mod boards;
+pub mod codec;
+pub mod conformance;
+pub mod crypto;
+pub mod discovery;
+pub mod dtn;
+pub mod identity;
+pub mod mailbox;
+pub mod persistence;
+pub mod power;
+pub mod reconcile;
+pub mod regulatory;
+pub mod sram;
+pub mod toa;
+pub mod ulp;
+
+#[cfg(kani)]
+mod kani_proofs;

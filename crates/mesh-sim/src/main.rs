@@ -1,0 +1,232 @@
+//! CLI entry point for Meshanthrope terrain-aware discrete-event LoRa RF simulator.
+//!
+//! Spec: `docs/10-prior-art-simulation-and-optuna.md` §1.4 & §4
+//! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
+
+use clap::{Parser, Subcommand};
+use mesh_sim::protocols::{run_head_to_head, RoleTuningProfileSet, SimConfig};
+use mesh_sim::radio::{PhyPreset, RegionConfig};
+use mesh_sim::server;
+use mesh_sim::terrain::TerrainGrid;
+use mesh_sim::workload::{build_scenario, ScenarioOptions};
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "mesh-sim",
+    about = "Terrain-Aware Discrete-Event LoRa RF Simulator & Interactive Web Visualizer"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a 200-node 3-protocol head-to-head benchmark and print / export JSON summary.
+    Benchmark {
+        #[arg(long, default_value = "us915")]
+        region: String,
+        #[arg(long, default_value = "short_fast")]
+        phy: String,
+        #[arg(long, default_value_t = 300)]
+        duration_s: u64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long)]
+        fetch_dem: bool,
+        #[arg(long)]
+        inject_spammer: bool,
+        #[arg(long)]
+        profile_json: Option<PathBuf>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    /// Serve the interactive 2D terrain & RF web visualizer.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        #[arg(long, default_value = "web")]
+        web_dir: PathBuf,
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long)]
+        fetch_dem: bool,
+    },
+}
+
+#[derive(Deserialize)]
+struct RegionalBestProfiles {
+    us915: Option<RoleTuningProfileSet>,
+    eu868: Option<RoleTuningProfileSet>,
+}
+
+fn load_profiles(
+    path: Option<&PathBuf>,
+    region: RegionConfig,
+) -> Result<RoleTuningProfileSet, Box<dyn std::error::Error>> {
+    let Some(p) = path else {
+        return Ok(RoleTuningProfileSet::for_region(region));
+    };
+    let raw = std::fs::read_to_string(p)?;
+    if let Ok(direct) = serde_json::from_str::<RoleTuningProfileSet>(&raw) {
+        return Ok(direct);
+    }
+    let reg_map = serde_json::from_str::<RegionalBestProfiles>(&raw)?;
+    let chosen = match region {
+        RegionConfig::Us915 => reg_map.us915,
+        RegionConfig::Eu868 => reg_map.eu868,
+    };
+    Ok(chosen.unwrap_or_else(|| RoleTuningProfileSet::for_region(region)))
+}
+
+fn parse_region(s: &str) -> RegionConfig {
+    match s.to_lowercase().as_str() {
+        "eu868" | "eu" => RegionConfig::Eu868,
+        _ => RegionConfig::Us915,
+    }
+}
+
+fn parse_phy(s: &str) -> PhyPreset {
+    match s.to_lowercase().as_str() {
+        "short_turbo" => PhyPreset::ShortTurbo,
+        "sf8_250" => PhyPreset::Sf8_250,
+        "eu_def_fast" => PhyPreset::EuDefFast,
+        "long_fast" => PhyPreset::LongFast,
+        "fsk_50k" => PhyPreset::Fsk50k,
+        _ => PhyPreset::ShortFast,
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Benchmark {
+            region,
+            phy,
+            duration_s,
+            seed,
+            trace,
+            fetch_dem,
+            inject_spammer,
+            profile_json,
+            out_json,
+        } => {
+            let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
+            let opts = ScenarioOptions {
+                num_nodes: 200,
+                num_repeaters: 8,
+                duration_s,
+                seed,
+                inject_new_client: true,
+                inject_spammer,
+                custom_repeaters: None,
+            };
+            let parsed_region = parse_region(&region);
+            let profiles = load_profiles(profile_json.as_ref(), parsed_region)?;
+            let beacon_interval_s = profiles.anchor_always_on.beacon_interval_s;
+            let cfg = SimConfig {
+                region: parsed_region,
+                phy: parse_phy(&phy),
+                enable_fsk_local: false,
+                beacon_interval_s,
+                profiles,
+            };
+            let scenario = build_scenario(&terrain, &opts, trace.as_deref());
+            let result = run_head_to_head(&terrain, &scenario, &cfg);
+
+            println!(
+                "=== LoRa Mesh 3-Protocol Head-to-Head Benchmark (200 nodes, {}s, {:?}, {:?}, terrain={:?}) ===",
+                duration_s, cfg.region, cfg.phy, terrain.source
+            );
+            println!(
+                "{:<30} | {:>6} | {:>6} | {:>16} | {:>7} | {:>8} | {:>8} | {:>8} | {:>9} | {:>6}",
+                "Protocol",
+                "Util%",
+                "PDR%",
+                "Roof%(min-max)",
+                "ShInd%",
+                "TTC50ms",
+                "TTC95ms",
+                "CU95",
+                "LeafmAh/d",
+                "LegalV"
+            );
+            println!("{}", "-".repeat(134));
+            for run in &result.runs {
+                let s = &run.summary;
+                let cu95 = s
+                    .new_client_catchup_95_ms
+                    .map(|v| format!("{:.1}s", v as f64 / 1000.0))
+                    .unwrap_or_else(|| "N/A".to_string());
+                let roof_str = format!(
+                    "{:5.1}%({:2.0}-{:2.0})",
+                    s.rooftop_reconstruction_pct, s.rooftop_min_pct, s.rooftop_max_pct
+                );
+                println!(
+                    "{:<30} | {:>5.2}% | {:>5.1}% | {:>16} | {:>6.1}% | {:>8} | {:>8} | {:>8} | {:>9.2} | {:>6}",
+                    s.label,
+                    s.channel_util_pct,
+                    s.delivery_ratio_pct,
+                    roof_str,
+                    s.shadowed_indoor_reconstruction_pct,
+                    s.time_to_convergence_p50_ms,
+                    s.time_to_convergence_p95_ms,
+                    cu95,
+                    s.leaf_mah_per_day,
+                    s.legal_tx_violations
+                );
+            }
+
+            if let Some(out) = out_json {
+                let json = serde_json::to_string_pretty(&result)?;
+                std::fs::write(&out, json)?;
+                println!("Wrote full playback & summary JSON to {}", out.display());
+            }
+        }
+        Commands::Serve {
+            bind,
+            web_dir,
+            trace,
+            fetch_dem,
+        } => {
+            let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
+            server::serve_web(&bind, terrain, trace, web_dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_to_head_benchmark_runs_and_anchor_zero_legal_violations() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let opts = ScenarioOptions {
+            num_nodes: 60,
+            num_repeaters: 6,
+            duration_s: 120,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: true,
+            custom_repeaters: None,
+        };
+        let cfg = SimConfig::default();
+        let scenario = build_scenario(&terrain, &opts, None);
+        let res = run_head_to_head(&terrain, &scenario, &cfg);
+        assert_eq!(res.runs.len(), 3);
+        let flood = &res.runs[0].summary;
+        let meshcore = &res.runs[1].summary;
+        let anchor = &res.runs[2].summary;
+        assert_eq!(anchor.legal_tx_violations, 0);
+        assert_eq!(anchor.rf_compliance_violations, 0);
+        assert!(anchor.beacon_airtime_pct < 0.5);
+        assert!(anchor.leaf_mah_per_day * 5.0 < meshcore.leaf_mah_per_day);
+        assert!(anchor.collisions < flood.collisions);
+    }
+}

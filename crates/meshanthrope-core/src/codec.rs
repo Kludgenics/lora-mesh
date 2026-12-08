@@ -1,0 +1,1066 @@
+//! Pure `#![no_std]` `237 B` LoRa MTU wire codec for Meshanthrope Anchor-Beaconed Mesh.
+//!
+//! Supports `21 B / 33 B / 41 B` inner headers, `16 / 24 / 32 B` native L2 beacons,
+//! `31 B` `SYNC_CURSOR_REQ`, `DATA_BUNDLE` multi-frame chunking, `Negentropy-LoRa (0x61)`,
+//! `DISCOVERY_ADVERT`, and `TransportAdapter` underlay MTU bounds.
+//!
+//! Spec: `docs/01-architecture-and-reconciliation.md` §1.1, `docs/13-compatibility-and-border-gateways.md` §1.2
+//! Formal: `kani_proofs.rs` (`proof_frame_codec_237b_roundtrip_no_panic`,
+//!                           `proof_beacon_codec_roundtrip_no_panic`,
+//!                           `proof_databundle_chunk_reassembly_237b_bounds`)
+
+pub const MAX_LORA_PAYLOAD_BYTES: usize = 237;
+pub const MAX_INNER_MTU: usize = MAX_LORA_PAYLOAD_BYTES;
+pub const HDR_BASELINE_LEN: usize = 21;
+pub const HDR_FULL_AEAD_LEN: usize = 33;
+pub const HDR_SCOPED_AEAD_LEN: usize = 41;
+pub const BEACON_MIN_LEN: usize = 16;
+pub const BEACON_STD_LEN: usize = 24;
+pub const BEACON_EXT_LEN: usize = 32;
+pub const SYNC_CURSOR_REQ_LEN: usize = 31;
+pub const NEGENTROPY_VERSION: u8 = 0x61;
+
+pub const DATA_BUNDLE_HDR_LEN: usize = 10;
+pub const CHUNK_HDR_LEN: usize = 4;
+pub const FLAG_CHUNKED: u8 = 0x01;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeaderProfile {
+    /// 21 B: 13 B base + 4 B nonce_trunc + 4 B mic_trunc -> 216 B payload
+    Baseline = 0,
+    /// 33 B: 13 B base + 4 B nonce_trunc + 16 B tag -> 204 B payload
+    FullAead = 1,
+    /// 41 B: 13 B base + 4 B scope_id + 8 B nonce + 16 B tag -> 196 B payload
+    ScopedAead = 2,
+}
+
+impl HeaderProfile {
+    pub const fn header_len(self) -> usize {
+        match self {
+            Self::Baseline => HDR_BASELINE_LEN,
+            Self::FullAead => HDR_FULL_AEAD_LEN,
+            Self::ScopedAead => HDR_SCOPED_AEAD_LEN,
+        }
+    }
+
+    pub const fn max_payload(self) -> usize {
+        MAX_INNER_MTU - self.header_len()
+    }
+}
+
+/// Transport underlay adapter enforcing exact per-underlay MTU ceilings (`docs/13` §1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransportAdapter {
+    /// Native Meshanthrope L2 framing (237 B inner MTU)
+    NativeLora = 0,
+    /// Meshtastic opaque secondary PSK relay (237 B inner MTU)
+    MeshtasticOpaquePsk = 1,
+    /// Meshtastic AQ== outer wrapper + PRIVATE_APP portnum (227 B inner MTU)
+    MeshtasticPrivateApp = 2,
+    /// MeshCore PAYLOAD_TYPE_RAW_CUSTOM (0x0F) tunnel (164 B inner MTU)
+    MeshCoreRawCustom = 3,
+}
+
+impl TransportAdapter {
+    pub const fn max_inner_mtu(self) -> usize {
+        match self {
+            Self::NativeLora | Self::MeshtasticOpaquePsk => 237,
+            Self::MeshtasticPrivateApp => 227,
+            Self::MeshCoreRawCustom => 164,
+        }
+    }
+
+    pub const fn allows_p2_bulk(self) -> bool {
+        matches!(self, Self::NativeLora)
+    }
+
+    pub const fn max_payload(self, profile: HeaderProfile) -> usize {
+        self.max_inner_mtu().saturating_sub(profile.header_len())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MsgType {
+    Beacon = 0x01,
+    SyncCursorReq = 0x02,
+    DataBundle = 0x03,
+    NegSyncFrame = 0x04,
+    DiscoveryAdvert = 0x05,
+    MailboxIndex = 0x06,
+    DirectP2p = 0x07,
+    JoinReq = 0x08,
+    JoinAck = 0x09,
+    ConfigEpoch = 0x0A,
+    PhyLease = 0x0B,
+    OwnerControl = 0x0C,
+    KemHandshake = 0x0D,
+}
+
+impl MsgType {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::Beacon),
+            0x02 => Some(Self::SyncCursorReq),
+            0x03 => Some(Self::DataBundle),
+            0x04 => Some(Self::NegSyncFrame),
+            0x05 => Some(Self::DiscoveryAdvert),
+            0x06 => Some(Self::MailboxIndex),
+            0x07 => Some(Self::DirectP2p),
+            0x08 => Some(Self::JoinReq),
+            0x09 => Some(Self::JoinAck),
+            0x0A => Some(Self::ConfigEpoch),
+            0x0B => Some(Self::PhyLease),
+            0x0C => Some(Self::OwnerControl),
+            0x0D => Some(Self::KemHandshake),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub msg_type: u8,
+    pub proto_ver: u8,
+    pub src_node: u32,
+    pub dst_node: u32,
+    pub epoch: u16,
+    pub flags_suite: u8,
+    pub scope_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodecError {
+    TruncatedInput,
+    PayloadExceedsMtu,
+    InvalidProfile,
+    InvalidBeaconLen,
+    InvalidVersion,
+    NonMonotonicRange,
+    InvalidNegMode,
+    BufferTooSmall,
+    InvalidChunkIndex,
+    ChunkBundleMismatch,
+    DuplicateOrTooManyChunks,
+}
+
+/// Deterministic header-binding digest for `encode_frame` so header bytes `13..hlen`
+/// are never left as an unauthenticated all-zero placeholder.
+fn compute_header_binding_bytes(
+    profile: HeaderProfile,
+    hdr: &FrameHeader,
+    payload: &[u8],
+) -> [u8; 28] {
+    let mut s0: u64 = 0xCBF2_9CE4_8422_2325 ^ (profile as u64);
+    let mut s1: u64 = 0x9E37_79B9_7F4A_7C15 ^ (hdr.src_node as u64);
+    let mut header13 = [0u8; 17];
+    header13[0] = hdr.msg_type;
+    header13[1] = hdr.proto_ver;
+    header13[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
+    header13[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
+    header13[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
+    header13[12] = hdr.flags_suite;
+    let sid = hdr.scope_id.unwrap_or(0);
+    header13[13..17].copy_from_slice(&sid.to_le_bytes());
+
+    let mut i = 0;
+    while i < 17 {
+        s0 = (s0 ^ (header13[i] as u64)).wrapping_mul(0x100_0000_01B3);
+        s1 = s1
+            .rotate_left(7)
+            .wrapping_add(header13[i] as u64)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < payload.len() && j < MAX_INNER_MTU {
+        s0 = (s0 ^ (payload[j] as u64)).wrapping_mul(0x100_0000_01B3);
+        s1 = s1
+            .rotate_right(5)
+            .wrapping_add(payload[j] as u64)
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
+        j += 1;
+    }
+
+    let mut out = [0u8; 28];
+    let b0 = s0.to_le_bytes();
+    let b1 = s1.to_le_bytes();
+    let b2 = (s0 ^ s1.rotate_left(19)).to_le_bytes();
+    let b3 = (s0.wrapping_add(s1)).to_le_bytes();
+    out[0..8].copy_from_slice(&b0);
+    out[8..16].copy_from_slice(&b1);
+    out[16..24].copy_from_slice(&b2);
+    out[24..28].copy_from_slice(&b3[0..4]);
+    out
+}
+
+/// Encode an inner Anchor protocol frame into a fixed `237 B` MTU buffer.
+/// For authenticated AEAD framing with explicit `RebootNonceGuard` + `25 B` AAD, use
+/// `crypto::seal_frame_header` / `crypto::open_frame_header`.
+pub fn encode_frame(
+    profile: HeaderProfile,
+    hdr: &FrameHeader,
+    payload: &[u8],
+    out: &mut [u8; MAX_INNER_MTU],
+) -> Result<usize, CodecError> {
+    let hlen = profile.header_len();
+    if payload.len() > MAX_INNER_MTU - hlen {
+        return Err(CodecError::PayloadExceedsMtu);
+    }
+    out[0] = hdr.msg_type;
+    out[1] = hdr.proto_ver;
+    out[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
+    out[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
+    out[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
+    out[12] = hdr.flags_suite;
+
+    let binding = compute_header_binding_bytes(profile, hdr, payload);
+    match profile {
+        HeaderProfile::Baseline => {
+            // 4 B derived nonce_trunc + 4 B mic_trunc
+            out[13..21].copy_from_slice(&binding[0..8]);
+        }
+        HeaderProfile::FullAead => {
+            // 4 B derived nonce_trunc + 16 B tag
+            out[13..33].copy_from_slice(&binding[0..20]);
+        }
+        HeaderProfile::ScopedAead => {
+            let sid = hdr.scope_id.unwrap_or(0);
+            out[13..17].copy_from_slice(&sid.to_le_bytes());
+            // 8 B nonce + 16 B tag
+            out[17..41].copy_from_slice(&binding[0..24]);
+        }
+    }
+
+    let total = hlen + payload.len();
+    out[hlen..total].copy_from_slice(payload);
+    Ok(total)
+}
+
+/// Decode an inner Anchor protocol frame from a byte slice (zero-panic, `<= 237 B`).
+pub fn decode_frame(
+    profile: HeaderProfile,
+    buf: &[u8],
+) -> Result<(FrameHeader, &[u8]), CodecError> {
+    let hlen = profile.header_len();
+    if buf.len() < hlen || buf.len() > MAX_INNER_MTU {
+        return Err(CodecError::TruncatedInput);
+    }
+    let scope_id = if matches!(profile, HeaderProfile::ScopedAead) {
+        Some(u32::from_le_bytes([buf[13], buf[14], buf[15], buf[16]]))
+    } else {
+        None
+    };
+    let hdr = FrameHeader {
+        msg_type: buf[0],
+        proto_ver: buf[1],
+        src_node: u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
+        dst_node: u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]),
+        epoch: u16::from_le_bytes([buf[10], buf[11]]),
+        flags_suite: buf[12],
+        scope_id,
+    };
+    Ok((hdr, &buf[hlen..]))
+}
+
+/// `DATA_BUNDLE` (`MsgType = 0x03`) 10 B metadata header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataBundleHeader {
+    pub cell_id: u32,
+    pub base_seq: u32,
+    pub count: u8,
+    pub flags: u8,
+}
+
+impl DataBundleHeader {
+    pub fn encode(&self, out: &mut [u8; DATA_BUNDLE_HDR_LEN]) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.base_seq.to_le_bytes());
+        out[8] = self.count;
+        out[9] = self.flags;
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < DATA_BUNDLE_HDR_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            base_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            count: buf[8],
+            flags: buf[9],
+        })
+    }
+}
+
+/// Optional 4 B chunking header appended right after `DataBundleHeader` when `flags & FLAG_CHUNKED != 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkHeader {
+    pub bundle_id: u16,
+    pub chunk_idx: u8,
+    pub total_chunks: u8,
+}
+
+impl ChunkHeader {
+    pub fn encode(&self, out: &mut [u8; CHUNK_HDR_LEN]) {
+        out[0..2].copy_from_slice(&self.bundle_id.to_le_bytes());
+        out[2] = self.chunk_idx;
+        out[3] = self.total_chunks;
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < CHUNK_HDR_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            bundle_id: u16::from_le_bytes([buf[0], buf[1]]),
+            chunk_idx: buf[2],
+            total_chunks: buf[3],
+        })
+    }
+}
+
+/// Bounded `#![no_std]` multi-frame `DATA_BUNDLE` chunker enforcing `<= 237 B` (or adapter MTU).
+#[derive(Clone, Copy, Debug)]
+pub struct DataBundleChunker<'a> {
+    pub profile: HeaderProfile,
+    pub adapter: TransportAdapter,
+    pub cell_id: u32,
+    pub base_seq: u32,
+    pub bundle_id: u16,
+    pub data: &'a [u8],
+    total_chunks: u8,
+    chunk_payload_cap: usize,
+    next_idx: u8,
+}
+
+impl<'a> DataBundleChunker<'a> {
+    pub fn new(
+        profile: HeaderProfile,
+        adapter: TransportAdapter,
+        cell_id: u32,
+        base_seq: u32,
+        bundle_id: u16,
+        data: &'a [u8],
+    ) -> Result<Self, CodecError> {
+        let overhead = DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN;
+        let max_body = adapter.max_payload(profile);
+        if max_body <= overhead {
+            return Err(CodecError::BufferTooSmall);
+        }
+        let chunk_payload_cap = max_body - overhead;
+        let total = if data.is_empty() {
+            1
+        } else {
+            data.len().div_ceil(chunk_payload_cap)
+        };
+        if total > u8::MAX as usize {
+            return Err(CodecError::DuplicateOrTooManyChunks);
+        }
+        Ok(Self {
+            profile,
+            adapter,
+            cell_id,
+            base_seq,
+            bundle_id,
+            data,
+            total_chunks: total as u8,
+            chunk_payload_cap,
+            next_idx: 0,
+        })
+    }
+
+    pub const fn total_chunks(&self) -> u8 {
+        self.total_chunks
+    }
+
+    pub const fn remaining_chunks(&self) -> u8 {
+        self.total_chunks.saturating_sub(self.next_idx)
+    }
+
+    /// Encode the next `<= 237 B` `DataBundle` frame into `out`, returning `Ok(Some(frame_len))` or `Ok(None)` when finished.
+    pub fn next_frame(
+        &mut self,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        scope_id: Option<u32>,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<Option<usize>, CodecError> {
+        if self.next_idx >= self.total_chunks {
+            return Ok(None);
+        }
+        let idx = self.next_idx as usize;
+        let start = idx.saturating_mul(self.chunk_payload_cap);
+        let end = start
+            .saturating_add(self.chunk_payload_cap)
+            .min(self.data.len());
+        let slice = if start <= self.data.len() {
+            &self.data[start..end]
+        } else {
+            &[]
+        };
+
+        let mut body = [0u8; MAX_INNER_MTU];
+        let bh = DataBundleHeader {
+            cell_id: self.cell_id,
+            base_seq: self.base_seq,
+            count: 1,
+            flags: FLAG_CHUNKED,
+        };
+        let mut bh_bytes = [0u8; DATA_BUNDLE_HDR_LEN];
+        bh.encode(&mut bh_bytes);
+        body[0..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
+
+        let ch = ChunkHeader {
+            bundle_id: self.bundle_id,
+            chunk_idx: self.next_idx,
+            total_chunks: self.total_chunks,
+        };
+        let mut ch_bytes = [0u8; CHUNK_HDR_LEN];
+        ch.encode(&mut ch_bytes);
+        body[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_bytes);
+
+        let body_len = DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + slice.len();
+        if body_len > self.adapter.max_payload(self.profile) {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
+        body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..body_len].copy_from_slice(slice);
+
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id,
+        };
+        let written = encode_frame(self.profile, &hdr, &body[..body_len], out)?;
+        if written > self.adapter.max_inner_mtu() {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
+        self.next_idx = self.next_idx.saturating_add(1);
+        Ok(Some(written))
+    }
+}
+
+/// Zero-panic, zero-heap multi-frame `DATA_BUNDLE` reassembler with bitmask tracking.
+pub struct DataBundleReassembler<const MAX_BUF: usize, const MAX_CHUNKS: usize> {
+    bundle_id: u16,
+    total_chunks: u8,
+    chunk_stride: usize,
+    total_len: usize,
+    last_chunk_len: usize,
+    last_chunk_stashed: bool,
+    received_mask: [u64; 4], // Supports up to 256 chunks
+    received_count: u8,
+    active: bool,
+    buf: [u8; MAX_BUF],
+}
+
+impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BUF, MAX_CHUNKS> {
+    pub const fn new() -> Self {
+        Self {
+            bundle_id: 0,
+            total_chunks: 0,
+            chunk_stride: 0,
+            total_len: 0,
+            last_chunk_len: 0,
+            last_chunk_stashed: false,
+            received_mask: [0u64; 4],
+            received_count: 0,
+            active: false,
+            buf: [0u8; MAX_BUF],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.bundle_id = 0;
+        self.total_chunks = 0;
+        self.chunk_stride = 0;
+        self.total_len = 0;
+        self.last_chunk_len = 0;
+        self.last_chunk_stashed = false;
+        self.received_mask = [0u64; 4];
+        self.received_count = 0;
+        self.active = false;
+    }
+
+    fn is_received(&self, idx: u8) -> bool {
+        let word = (idx as usize) / 64;
+        let bit = (idx as usize) % 64;
+        if word >= 4 {
+            return false;
+        }
+        (self.received_mask[word] & (1u64 << bit)) != 0
+    }
+
+    fn mark_received(&mut self, idx: u8) {
+        let word = (idx as usize) / 64;
+        let bit = (idx as usize) % 64;
+        if word < 4 {
+            self.received_mask[word] |= 1u64 << bit;
+        }
+    }
+
+    /// Ingest a decoded `DataBundle` frame body (`DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + payload`).
+    /// Returns `Ok(Some(reassembled_len))` when all chunks `0..total_chunks` have been received.
+    pub fn ingest_body(&mut self, body: &[u8]) -> Result<Option<usize>, CodecError> {
+        let bh = DataBundleHeader::decode(body)?;
+        if (bh.flags & FLAG_CHUNKED) == 0 {
+            let payload = &body[DATA_BUNDLE_HDR_LEN..];
+            if payload.len() > MAX_BUF {
+                return Err(CodecError::BufferTooSmall);
+            }
+            self.buf[..payload.len()].copy_from_slice(payload);
+            self.total_len = payload.len();
+            self.active = false;
+            return Ok(Some(payload.len()));
+        }
+
+        if body.len() < DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let ch = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..])?;
+        if ch.total_chunks == 0
+            || ch.chunk_idx >= ch.total_chunks
+            || (ch.total_chunks as usize) > MAX_CHUNKS
+            || MAX_CHUNKS > 256
+        {
+            return Err(CodecError::InvalidChunkIndex);
+        }
+        let payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+
+        if !self.active || self.bundle_id != ch.bundle_id {
+            self.reset();
+            self.active = true;
+            self.bundle_id = ch.bundle_id;
+            self.total_chunks = ch.total_chunks;
+        } else if self.total_chunks != ch.total_chunks {
+            return Err(CodecError::ChunkBundleMismatch);
+        }
+
+        if self.is_received(ch.chunk_idx) {
+            return if self.received_count == self.total_chunks {
+                Ok(Some(self.total_len))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let is_last = ch.chunk_idx + 1 == ch.total_chunks;
+        if ch.total_chunks == 1 {
+            if payload.len() > MAX_BUF {
+                return Err(CodecError::BufferTooSmall);
+            }
+            self.buf[..payload.len()].copy_from_slice(payload);
+            self.chunk_stride = payload.len();
+            self.total_len = payload.len();
+            self.mark_received(ch.chunk_idx);
+            self.received_count = 1;
+            return Ok(Some(self.total_len));
+        }
+
+        if is_last && self.chunk_stride == 0 {
+            if payload.len() > MAX_BUF {
+                return Err(CodecError::BufferTooSmall);
+            }
+            let stash_start = MAX_BUF - payload.len();
+            self.buf[stash_start..MAX_BUF].copy_from_slice(payload);
+            self.last_chunk_len = payload.len();
+            self.last_chunk_stashed = true;
+            self.mark_received(ch.chunk_idx);
+            self.received_count = self.received_count.saturating_add(1);
+            return Ok(None);
+        }
+
+        // Compute candidate stride without mutating state until all bounds pass
+        let next_stride = if !is_last {
+            if self.chunk_stride == 0 {
+                if payload.is_empty() {
+                    return Err(CodecError::TruncatedInput);
+                }
+                payload.len()
+            } else if payload.len() != self.chunk_stride {
+                return Err(CodecError::ChunkBundleMismatch);
+            } else {
+                self.chunk_stride
+            }
+        } else {
+            if payload.len() > self.chunk_stride {
+                return Err(CodecError::ChunkBundleMismatch);
+            }
+            self.chunk_stride
+        };
+
+        let offset = (ch.chunk_idx as usize).saturating_mul(next_stride);
+        let end = offset
+            .checked_add(payload.len())
+            .ok_or(CodecError::BufferTooSmall)?;
+        if end > MAX_BUF {
+            return Err(CodecError::BufferTooSmall);
+        }
+
+        let stash_start = MAX_BUF.saturating_sub(self.last_chunk_len);
+        if self.last_chunk_stashed {
+            if self.last_chunk_len > next_stride {
+                return Err(CodecError::ChunkBundleMismatch);
+            }
+            let last_off = ((self.total_chunks as usize) - 1).saturating_mul(next_stride);
+            let last_end = last_off
+                .checked_add(self.last_chunk_len)
+                .ok_or(CodecError::BufferTooSmall)?;
+            if last_end > MAX_BUF {
+                return Err(CodecError::BufferTooSmall);
+            }
+            self.chunk_stride = next_stride;
+            if last_off != stash_start {
+                self.buf.copy_within(stash_start..MAX_BUF, last_off);
+            }
+            self.last_chunk_stashed = false;
+            if last_end > self.total_len {
+                self.total_len = last_end;
+            }
+        } else {
+            self.chunk_stride = next_stride;
+        }
+
+        self.buf[offset..end].copy_from_slice(payload);
+        self.mark_received(ch.chunk_idx);
+        self.received_count = self.received_count.saturating_add(1);
+        if end > self.total_len {
+            self.total_len = end;
+        }
+
+        if self.received_count == self.total_chunks {
+            Ok(Some(self.total_len))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn reassembled_bytes(&self) -> &[u8] {
+        &self.buf[..self.total_len.min(MAX_BUF)]
+    }
+}
+
+impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> Default
+    for DataBundleReassembler<MAX_BUF, MAX_CHUNKS>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compact L2 native Anchor Beacon (`16 B` Minimal / `24 B` Standard / `32 B` Extended).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeaconFrame {
+    pub ver_flags: u8,
+    pub cell_id: u32,
+    pub beacon_seq: u16,
+    pub epoch: u16,
+    pub util_pct: u8,
+    pub active_cnt: u16,
+    pub cell_state_fp: u64,
+    pub mac_trunc: u32,
+    /// Optional 8 B inline 64-bit `recipient_hint` Bloom filter or extended state fp (`32 B` variant).
+    pub ext_mailbox_bloom: Option<u64>,
+}
+
+impl BeaconFrame {
+    /// Encode as `24 B` Standard Beacon or `32 B` Extended Beacon (if `ext_mailbox_bloom.is_some()`).
+    pub fn encode(&self, out: &mut [u8; BEACON_EXT_LEN]) -> usize {
+        out[0] = self.ver_flags;
+        out[1..5].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[5..7].copy_from_slice(&self.beacon_seq.to_le_bytes());
+        out[7..9].copy_from_slice(&self.epoch.to_le_bytes());
+        out[9] = self.util_pct;
+        out[10..12].copy_from_slice(&self.active_cnt.to_le_bytes());
+        out[12..20].copy_from_slice(&self.cell_state_fp.to_le_bytes());
+        out[20..24].copy_from_slice(&self.mac_trunc.to_le_bytes());
+        if let Some(bloom) = self.ext_mailbox_bloom {
+            out[24..32].copy_from_slice(&bloom.to_le_bytes());
+            BEACON_EXT_LEN
+        } else {
+            BEACON_STD_LEN
+        }
+    }
+
+    /// Encode as `16 B` Minimal Beacon (discovery / marginal links).
+    pub fn encode_minimal(&self, out: &mut [u8; BEACON_MIN_LEN]) -> usize {
+        out[0] = self.ver_flags;
+        out[1..5].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[5..7].copy_from_slice(&self.beacon_seq.to_le_bytes());
+        out[7] = self.util_pct;
+        out[8..16].copy_from_slice(&self.cell_state_fp.to_le_bytes());
+        BEACON_MIN_LEN
+    }
+
+    /// Decode a `16 B`, `24 B`, or `32 B` beacon.
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        match buf.len() {
+            BEACON_MIN_LEN => Ok(Self {
+                ver_flags: buf[0],
+                cell_id: u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]),
+                beacon_seq: u16::from_le_bytes([buf[5], buf[6]]),
+                epoch: 0,
+                util_pct: buf[7],
+                active_cnt: 0,
+                cell_state_fp: u64::from_le_bytes([
+                    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                ]),
+                mac_trunc: 0,
+                ext_mailbox_bloom: None,
+            }),
+            BEACON_STD_LEN | BEACON_EXT_LEN => {
+                let ext_mailbox_bloom = if buf.len() == BEACON_EXT_LEN {
+                    Some(u64::from_le_bytes([
+                        buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+                    ]))
+                } else {
+                    None
+                };
+                Ok(Self {
+                    ver_flags: buf[0],
+                    cell_id: u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]),
+                    beacon_seq: u16::from_le_bytes([buf[5], buf[6]]),
+                    epoch: u16::from_le_bytes([buf[7], buf[8]]),
+                    util_pct: buf[9],
+                    active_cnt: u16::from_le_bytes([buf[10], buf[11]]),
+                    cell_state_fp: u64::from_le_bytes([
+                        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+                    ]),
+                    mac_trunc: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+                    ext_mailbox_bloom,
+                })
+            }
+            _ => Err(CodecError::InvalidBeaconLen),
+        }
+    }
+}
+
+/// Stage 1 `SYNC_CURSOR_REQ` body (`10 B` body + `21 B` baseline header = `31 B` total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncCursorReq {
+    pub cell_id: u32,
+    pub last_seq: u32,
+    pub mmr_tip_trunc: u16,
+}
+
+impl SyncCursorReq {
+    pub const BODY_LEN: usize = 10;
+
+    pub fn encode_body(&self, out: &mut [u8; Self::BODY_LEN]) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+    }
+
+    pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() != Self::BODY_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            last_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            mmr_tip_trunc: u16::from_le_bytes([buf[8], buf[9]]),
+        })
+    }
+
+    /// Encode full `31 B` baseline `SYNC_CURSOR_REQ` frame.
+    pub fn encode_full(
+        &self,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_LEN];
+        self.encode_body(&mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+}
+
+/// Compact unkeyed regional `DISCOVERY_ADVERT` body (`18 B` body).
+/// For the full `90 B` Ed25519-signed advert, see `discovery::SignedDiscoveryAdvert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryAdvert {
+    pub cell_id: u32,
+    pub working_freq_khz: u32,
+    pub phy_profile_id: u8,
+    pub pow_difficulty: u8,
+    pub slot_offset_ms: u16,
+    pub beacon_interval_s: u16,
+    pub active_epoch: u16,
+    pub pending_epoch: u16,
+}
+
+impl DiscoveryAdvert {
+    pub const BODY_LEN: usize = 18;
+
+    pub fn encode_body(&self, out: &mut [u8; Self::BODY_LEN]) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.working_freq_khz.to_le_bytes());
+        out[8] = self.phy_profile_id;
+        out[9] = self.pow_difficulty;
+        out[10..12].copy_from_slice(&self.slot_offset_ms.to_le_bytes());
+        out[12..14].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
+        out[14..16].copy_from_slice(&self.active_epoch.to_le_bytes());
+        out[16..18].copy_from_slice(&self.pending_epoch.to_le_bytes());
+    }
+
+    pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() != Self::BODY_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            working_freq_khz: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            phy_profile_id: buf[8],
+            pow_difficulty: buf[9],
+            slot_offset_ms: u16::from_le_bytes([buf[10], buf[11]]),
+            beacon_interval_s: u16::from_le_bytes([buf[12], buf[13]]),
+            active_epoch: u16::from_le_bytes([buf[14], buf[15]]),
+            pending_epoch: u16::from_le_bytes([buf[16], buf[17]]),
+        })
+    }
+}
+
+/// Encode an unsigned LEB128 varint (at most 4 bytes for values `<= 2^28 - 1`).
+pub fn encode_varint_u32(mut v: u32, out: &mut [u8]) -> Result<usize, CodecError> {
+    let mut idx = 0;
+    loop {
+        if idx >= out.len() {
+            return Err(CodecError::BufferTooSmall);
+        }
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out[idx] = byte;
+            return Ok(idx + 1);
+        } else {
+            out[idx] = byte | 0x80;
+            idx += 1;
+        }
+    }
+}
+
+/// Decode an unsigned LEB128 varint (bounded to `<= 4` bytes, zero panic).
+pub fn decode_varint_u32(buf: &[u8]) -> Result<(u32, usize), CodecError> {
+    let mut val: u32 = 0;
+    let mut shift: u32 = 0;
+    let mut i = 0;
+    while i < buf.len() && i < 4 {
+        let b = buf[i];
+        val |= ((b & 0x7F) as u32) << shift;
+        i += 1;
+        if (b & 0x80) == 0 {
+            return Ok((val, i));
+        }
+        shift += 7;
+    }
+    Err(CodecError::TruncatedInput)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beacon_roundtrip_all_variants() {
+        let b = BeaconFrame {
+            ver_flags: 0x12,
+            cell_id: 0xAABB_CCDD,
+            beacon_seq: 42,
+            epoch: 3,
+            util_pct: 17,
+            active_cnt: 35,
+            cell_state_fp: 0x0123_4567_89AB_CDEF,
+            mac_trunc: 0xCAFE_BABE,
+            ext_mailbox_bloom: None,
+        };
+        let mut buf32 = [0u8; BEACON_EXT_LEN];
+        let n = b.encode(&mut buf32);
+        assert_eq!(n, BEACON_STD_LEN);
+        assert_eq!(BeaconFrame::decode(&buf32[..n]).unwrap(), b);
+
+        let b_ext = BeaconFrame {
+            ext_mailbox_bloom: Some(0xF00D_FACE_1234_5678),
+            ..b
+        };
+        let n_ext = b_ext.encode(&mut buf32);
+        assert_eq!(n_ext, BEACON_EXT_LEN);
+        assert_eq!(BeaconFrame::decode(&buf32[..n_ext]).unwrap(), b_ext);
+
+        let mut buf16 = [0u8; BEACON_MIN_LEN];
+        let n_min = b.encode_minimal(&mut buf16);
+        assert_eq!(n_min, BEACON_MIN_LEN);
+        let dec_min = BeaconFrame::decode(&buf16[..n_min]).unwrap();
+        assert_eq!(dec_min.cell_id, b.cell_id);
+        assert_eq!(dec_min.cell_state_fp, b.cell_state_fp);
+    }
+
+    #[test]
+    fn sync_cursor_req_is_31_bytes() {
+        let req = SyncCursorReq {
+            cell_id: 7,
+            last_seq: 1024,
+            mmr_tip_trunc: 0xBEEF,
+        };
+        let mut out = [0u8; MAX_INNER_MTU];
+        let written = req.encode_full(101, 7, 1, 0x01, &mut out).unwrap();
+        assert_eq!(written, SYNC_CURSOR_REQ_LEN);
+        let (hdr, body) = decode_frame(HeaderProfile::Baseline, &out[..written]).unwrap();
+        assert_eq!(hdr.msg_type, MsgType::SyncCursorReq as u8);
+        assert_eq!(SyncCursorReq::decode_body(body).unwrap(), req);
+    }
+
+    #[test]
+    fn discovery_advert_roundtrip() {
+        let adv = DiscoveryAdvert {
+            cell_id: 3,
+            working_freq_khz: 906_875,
+            phy_profile_id: 1,
+            pow_difficulty: 12,
+            slot_offset_ms: 4500,
+            beacon_interval_s: 60,
+            active_epoch: 5,
+            pending_epoch: 6,
+        };
+        let mut body = [0u8; DiscoveryAdvert::BODY_LEN];
+        adv.encode_body(&mut body);
+        assert_eq!(DiscoveryAdvert::decode_body(&body).unwrap(), adv);
+    }
+
+    #[test]
+    fn data_bundle_chunk_and_reassemble_out_of_order() {
+        let mut payload = [0u8; 500];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+        let mut chunker = DataBundleChunker::new(
+            HeaderProfile::ScopedAead,
+            TransportAdapter::NativeLora,
+            9,
+            100,
+            77,
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(chunker.total_chunks(), 3);
+
+        let mut frames = [[0u8; MAX_INNER_MTU]; 3];
+        let mut lens = [0usize; 3];
+        for i in 0..3 {
+            lens[i] = chunker
+                .next_frame(11, 22, 1, 0x01, Some(5), &mut frames[i])
+                .unwrap()
+                .unwrap();
+            assert!(lens[i] <= MAX_INNER_MTU);
+        }
+        assert!(chunker
+            .next_frame(11, 22, 1, 0x01, Some(5), &mut frames[0])
+            .unwrap()
+            .is_none());
+
+        let mut reasm = DataBundleReassembler::<600, 16>::new();
+        // Deliver out of order: chunk 2, 0, 1
+        for idx in [2usize, 0, 1] {
+            let (_hdr, body) =
+                decode_frame(HeaderProfile::ScopedAead, &frames[idx][..lens[idx]]).unwrap();
+            let res = reasm.ingest_body(body).unwrap();
+            if idx == 1 {
+                assert_eq!(res, Some(500));
+            } else {
+                assert_eq!(res, None);
+            }
+        }
+        assert_eq!(reasm.reassembled_bytes(), &payload[..]);
+    }
+
+    #[test]
+    fn data_bundle_reassembler_rejects_oversized_last_chunk_and_preserves_state() {
+        let mut reasm = DataBundleReassembler::<24, 4>::new();
+        let mut body0 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 10];
+        let bh = DataBundleHeader {
+            cell_id: 1,
+            base_seq: 1,
+            count: 1,
+            flags: FLAG_CHUNKED,
+        };
+        let mut bh_b = [0u8; DATA_BUNDLE_HDR_LEN];
+        bh.encode(&mut bh_b);
+        body0[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+
+        // Chunk 0 of 2 with stride 10 -> OK
+        let mut ch0 = [0u8; CHUNK_HDR_LEN];
+        ChunkHeader {
+            bundle_id: 5,
+            chunk_idx: 0,
+            total_chunks: 2,
+        }
+        .encode(&mut ch0);
+        body0[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch0);
+        assert_eq!(reasm.ingest_body(&body0), Ok(None));
+
+        // Oversized last chunk (len 12 > stride 10) -> ChunkBundleMismatch
+        let mut body1_bad = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 12];
+        body1_bad[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        let mut ch1 = [0u8; CHUNK_HDR_LEN];
+        ChunkHeader {
+            bundle_id: 5,
+            chunk_idx: 1,
+            total_chunks: 2,
+        }
+        .encode(&mut ch1);
+        body1_bad[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch1);
+        assert_eq!(
+            reasm.ingest_body(&body1_bad),
+            Err(CodecError::ChunkBundleMismatch)
+        );
+
+        // Out-of-order stash BufferTooSmall before stride mutation preserves chunk_stride == 0
+        let mut reasm2 = DataBundleReassembler::<16, 4>::new();
+        let mut stash_last = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 10];
+        stash_last[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        stash_last[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch1);
+        assert_eq!(reasm2.ingest_body(&stash_last), Ok(None));
+
+        let mut chunk0_too_big = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 10];
+        chunk0_too_big[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        chunk0_too_big[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN]
+            .copy_from_slice(&ch0);
+        assert_eq!(
+            reasm2.ingest_body(&chunk0_too_big),
+            Err(CodecError::BufferTooSmall)
+        );
+        assert_eq!(reasm2.chunk_stride, 0);
+        assert!(reasm2.last_chunk_stashed);
+    }
+
+    #[test]
+    fn transport_adapter_mtu_and_p2_rules() {
+        assert_eq!(TransportAdapter::NativeLora.max_inner_mtu(), 237);
+        assert_eq!(TransportAdapter::MeshtasticOpaquePsk.max_inner_mtu(), 237);
+        assert_eq!(TransportAdapter::MeshtasticPrivateApp.max_inner_mtu(), 227);
+        assert_eq!(TransportAdapter::MeshCoreRawCustom.max_inner_mtu(), 164);
+        assert!(TransportAdapter::NativeLora.allows_p2_bulk());
+        assert!(!TransportAdapter::MeshtasticOpaquePsk.allows_p2_bulk());
+        assert!(!TransportAdapter::MeshtasticPrivateApp.allows_p2_bulk());
+        assert!(!TransportAdapter::MeshCoreRawCustom.allows_p2_bulk());
+    }
+}

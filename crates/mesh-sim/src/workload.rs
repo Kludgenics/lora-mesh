@@ -1,0 +1,705 @@
+//! Realistic 200-Node Austin Civic LoRa Mesh Scenario Generator & MQTT JSONL Trace Loader.
+//! Models real Austin Westlake / Mount Bonnell / Loop 360 / MoPac / RM 2222 geography:
+//!   - Hilltop / Building-Top Repeaters (elevated masts, +5 dBi omni)
+//!   - Rooftop On-House Nodes (8-11 m roof height, +3 dBi omni; eligible `MicroAnchor` 1-hop proxies)
+//!   - Outdoor Clear-Air Handhelds (1.5 m, -1.5 dBi body-attenuated stubby)
+//!   - Indoor In-House Devices (2 m, -11..-14 dBi effective w/ wall penetration loss + indoor QRM,
+//!     including permanently shadowed indoor leaves served via 1-hop `MicroAnchor` proxies)
+//!   - Mobile Vehicles following real Austin roadways at realistic speeds (40-58 mph)
+//!
+//! Spec: `docs/01-architecture-and-reconciliation.md`, `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md`,
+//!       `docs/10-prior-art-simulation-and-optuna.md`
+//! Formal: `formal/alloy/lora_topology_and_bridge.als` (`witness_micro_anchor_shadowed_leaf`,
+//!         `NoMicroAnchorChaining`, `OpaqueMicroAnchorIsolation`)
+
+use crate::terrain::TerrainGrid;
+use meshanthrope_core::boards::BoardTarget;
+use meshanthrope_core::dtn::Priority;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+// Exact geographic bounds of cached AWS Terrarium tile z=12, x=935, y=1685 (West/Central Austin)
+const TILE_LAT_S: f64 = 30.297_018;
+const TILE_LAT_N: f64 = 30.372_875;
+const TILE_LON_W: f64 = -97.822_266;
+const TILE_LON_E: f64 = -97.734_375;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    RepeaterHilltop,
+    RooftopNode,
+    HandheldOutdoor,
+    IndoorNode,
+    MobileVehicle,
+    NewClient,
+    Spammer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SimBoardTarget {
+    #[default]
+    XiaoNrf52840Sx1262,
+    XiaoEsp32S3WioSx1262,
+    HeltecV3,
+    Rak4631WisBlock,
+    LilyGoTBeam,
+    LilyGoTEcho,
+}
+
+impl SimBoardTarget {
+    pub fn to_core(self) -> BoardTarget {
+        match self {
+            Self::XiaoNrf52840Sx1262 => BoardTarget::XiaoNrf52840Sx1262,
+            Self::XiaoEsp32S3WioSx1262 => BoardTarget::XiaoEsp32S3WioSx1262,
+            Self::HeltecV3 => BoardTarget::HeltecV3,
+            Self::Rak4631WisBlock => BoardTarget::Rak4631WisBlock,
+            Self::LilyGoTBeam => BoardTarget::LilyGoTBeam,
+            Self::LilyGoTEcho => BoardTarget::LilyGoTEcho,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Waypoint {
+    pub time_ms: u64,
+    pub x_m: f64,
+    pub y_m: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Roadway {
+    pub name: String,
+    pub points_m: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimNode {
+    pub id: usize,
+    pub node_uid: u32,
+    pub label: String,
+    pub role: NodeRole,
+    #[serde(default)]
+    pub is_micro_anchor: bool,
+    #[serde(default)]
+    pub board: SimBoardTarget,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub elev_m: f64,
+    pub mast_m: f64,
+    pub tx_power_dbm: i32,
+    pub antenna_gain_dbi: f64,
+    pub noise_floor_offset_db: f64,
+    pub join_time_ms: u64,
+    pub waypoints: Vec<Waypoint>,
+}
+
+impl SimNode {
+    /// Interpolated position at time `t_ms` (loops smoothly along roadway if waypoints exist).
+    pub fn pos_at(&self, t_ms: u64) -> (f64, f64) {
+        if self.waypoints.len() < 2 {
+            return (self.x_m, self.y_m);
+        }
+        let total_dur = self.waypoints.last().unwrap().time_ms.max(1);
+        let t_mod = t_ms % total_dur;
+        for w in self.waypoints.windows(2) {
+            if t_mod >= w[0].time_ms && t_mod <= w[1].time_ms {
+                let span = (w[1].time_ms - w[0].time_ms).max(1) as f64;
+                let f = (t_mod - w[0].time_ms) as f64 / span;
+                return (
+                    w[0].x_m + (w[1].x_m - w[0].x_m) * f,
+                    w[0].y_m + (w[1].y_m - w[0].y_m) * f,
+                );
+            }
+        }
+        let last = self.waypoints.last().unwrap();
+        (last.x_m, last.y_m)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPriority {
+    P0,
+    P1,
+    P2,
+}
+
+impl AppPriority {
+    pub fn to_core(self) -> Priority {
+        match self {
+            Self::P0 => Priority::P0Sos,
+            Self::P1 => Priority::P1Standard,
+            Self::P2 => Priority::P2Backfill,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppEvent {
+    pub event_id: u32,
+    pub tx_time_ms: u64,
+    pub origin_idx: usize,
+    pub dest_idx: Option<usize>,
+    pub priority: AppPriority,
+    pub portnum: String,
+    pub payload_bytes: usize,
+    pub is_pli: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub duration_ms: u64,
+    pub nodes: Vec<SimNode>,
+    pub events: Vec<AppEvent>,
+    pub roadways: Vec<Roadway>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenarioOptions {
+    pub num_nodes: usize,
+    pub num_repeaters: usize,
+    pub duration_s: u64,
+    pub seed: u64,
+    pub inject_new_client: bool,
+    pub inject_spammer: bool,
+    pub custom_repeaters: Option<Vec<(f64, f64)>>,
+}
+
+impl Default for ScenarioOptions {
+    fn default() -> Self {
+        Self {
+            num_nodes: 200,
+            num_repeaters: 6,
+            duration_s: 180,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: false,
+            custom_repeaters: None,
+        }
+    }
+}
+
+/// Convert geographic `(lat, lon)` inside the Austin DEM tile into local `(x_m, y_m)`.
+fn austin_latlon_to_xy(lat: f64, lon: f64, terrain: &TerrainGrid) -> (f64, f64) {
+    let xn = ((lon - TILE_LON_W) / (TILE_LON_E - TILE_LON_W)).clamp(0.02, 0.98);
+    // Row 0 is North (top of map), Row max is South (bottom of map)
+    let yn = ((TILE_LAT_N - lat) / (TILE_LAT_N - TILE_LAT_S)).clamp(0.02, 0.98);
+    (xn * terrain.width_m, yn * terrain.height_m)
+}
+
+/// Real Austin roadways inside tile z=12, x=935, y=1685.
+pub fn austin_roadways(terrain: &TerrainGrid) -> Vec<Roadway> {
+    let specs: &[(&str, &[(f64, f64)])] = &[
+        (
+            "Loop 360 (Capital of TX)",
+            &[
+                (30.2990, -97.8065),
+                (30.3140, -97.8095),
+                (30.3310, -97.8075),
+                (30.3502, -97.7985), // Pennybacker Bridge
+                (30.3620, -97.7920),
+                (30.3715, -97.7850),
+            ],
+        ),
+        (
+            "MoPac (Loop 1)",
+            &[
+                (30.2985, -97.7685),
+                (30.3150, -97.7615),
+                (30.3320, -97.7560),
+                (30.3520, -97.7505),
+                (30.3715, -97.7455),
+            ],
+        ),
+        (
+            "RM 2222 / Allandale",
+            &[
+                (30.3710, -97.8190),
+                (30.3635, -97.8080),
+                (30.3560, -97.7960),
+                (30.3470, -97.7790),
+                (30.3385, -97.7555),
+                (30.3340, -97.7365),
+            ],
+        ),
+        (
+            "US-183 (Research Blvd)",
+            &[
+                (30.3720, -97.7845),
+                (30.3650, -97.7680),
+                (30.3560, -97.7520),
+                (30.3440, -97.7360),
+            ],
+        ),
+    ];
+
+    specs
+        .iter()
+        .map(|(name, pts)| Roadway {
+            name: (*name).to_string(),
+            points_m: pts
+                .iter()
+                .map(|&(lat, lon)| austin_latlon_to_xy(lat, lon, terrain))
+                .collect(),
+        })
+        .collect()
+}
+
+fn build_vehicle_waypoints(road: &[(f64, f64)], speed_mps: f64, reverse: bool) -> Vec<Waypoint> {
+    let mut pts: Vec<(f64, f64)> = road.to_vec();
+    if reverse {
+        pts.reverse();
+    }
+    let mut loop_pts = pts.clone();
+    for p in pts.iter().rev().skip(1) {
+        loop_pts.push(*p);
+    }
+    let mut wps = Vec::with_capacity(loop_pts.len());
+    let mut t_ms = 0u64;
+    for (i, &(x, y)) in loop_pts.iter().enumerate() {
+        if i > 0 {
+            let (px, py) = loop_pts[i - 1];
+            let dist = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+            t_ms += ((dist / speed_mps) * 1000.0).round() as u64;
+        }
+        wps.push(Waypoint {
+            time_ms: t_ms,
+            x_m: x,
+            y_m: y,
+        });
+    }
+    wps
+}
+
+/// Canonical JSONL record format produced by `tools/mqtt-capture/` (Note 12).
+#[derive(Debug, Deserialize)]
+struct MqttTraceRecord {
+    tx_time_ms: u64,
+    origin_node: u32,
+    dest_node: u32,
+    priority: String,
+    portnum: String,
+    app_payload_bytes: usize,
+}
+
+pub fn build_scenario(
+    terrain: &TerrainGrid,
+    opts: &ScenarioOptions,
+    trace_jsonl_path: Option<&Path>,
+) -> Scenario {
+    let mut rng = StdRng::seed_from_u64(opts.seed);
+    let duration_ms = opts.duration_s * 1000;
+    let num_repeaters = opts.num_repeaters.clamp(2, 12);
+    let total_nodes = opts.num_nodes.clamp(20, 250);
+    let roadways = austin_roadways(terrain);
+
+    let mut nodes = Vec::with_capacity(total_nodes);
+
+    // 1. Hilltop & Building-Top Repeaters
+    let rep_sites = if let Some(custom) = &opts.custom_repeaters {
+        custom
+            .iter()
+            .map(|&(x, y)| (x, y, terrain.elevation_at(x, y)))
+            .collect::<Vec<_>>()
+    } else {
+        terrain.find_hilltops(num_repeaters, terrain.width_m * 0.24)
+    };
+
+    let rep_names = [
+        "R0 Mt Bonnell",
+        "R1 Cat Mtn",
+        "R2 Westlake Ridge",
+        "R3 Arboretum Twr",
+        "R4 Bull Creek",
+        "R5 Northland Bldg",
+        "R6 Shoal Creek",
+        "R7 Great Hills",
+    ];
+    for (i, &(x, y, elev)) in rep_sites.iter().enumerate() {
+        let label = rep_names
+            .get(i)
+            .map(|s| (*s).to_string())
+            .unwrap_or_else(|| format!("R{i} Hilltop"));
+        nodes.push(SimNode {
+            id: i,
+            node_uid: 0xA000_0000 + i as u32,
+            label,
+            role: NodeRole::RepeaterHilltop,
+            is_micro_anchor: false,
+            board: if i % 2 == 0 {
+                SimBoardTarget::XiaoEsp32S3WioSx1262
+            } else {
+                SimBoardTarget::Rak4631WisBlock
+            },
+            x_m: x,
+            y_m: y,
+            elev_m: elev,
+            mast_m: if i % 2 == 0 { 22.0 } else { 32.0 },
+            tx_power_dbm: 22,
+            antenna_gain_dbi: 5.0,
+            noise_floor_offset_db: 0.5,
+            join_time_ms: 0,
+            waypoints: vec![],
+        });
+    }
+
+    let rep_count = nodes.len();
+
+    // 2. Mobile Vehicles following real Austin roadways
+    let vehicle_specs: &[(&str, usize, f64, bool)] = &[
+        ("Car-360N", 0, 23.0, false),
+        ("Car-MoPac", 1, 26.0, true),
+        ("Car-2222", 2, 18.0, false),
+        ("Car-183", 3, 25.0, true),
+    ];
+    for (v_idx, &(label, road_i, speed_mps, rev)) in vehicle_specs.iter().enumerate() {
+        if nodes.len() >= total_nodes {
+            break;
+        }
+        let id = nodes.len();
+        let wps = build_vehicle_waypoints(&roadways[road_i].points_m, speed_mps, rev);
+        let (x0, y0) = (wps[0].x_m, wps[0].y_m);
+        nodes.push(SimNode {
+            id,
+            node_uid: 0x3000_0000 + v_idx as u32,
+            label: label.to_string(),
+            role: NodeRole::MobileVehicle,
+            is_micro_anchor: false,
+            board: SimBoardTarget::LilyGoTBeam,
+            x_m: x0,
+            y_m: y0,
+            elev_m: terrain.elevation_at(x0, y0),
+            mast_m: 1.8,
+            tx_power_dbm: 20,
+            antenna_gain_dbi: 1.5,
+            noise_floor_offset_db: 2.5,
+            join_time_ms: 0,
+            waypoints: wps,
+        });
+    }
+
+    // 3. Optional Newly Arriving Client (joins at 40% of sim)
+    if opts.inject_new_client && nodes.len() < total_nodes {
+        let id = nodes.len();
+        let (x, y) = austin_latlon_to_xy(30.335, -97.765, terrain);
+        nodes.push(SimNode {
+            id,
+            node_uid: 0x7000_0001,
+            label: "NewClient-0".to_string(),
+            role: NodeRole::NewClient,
+            is_micro_anchor: false,
+            board: SimBoardTarget::XiaoNrf52840Sx1262,
+            x_m: x,
+            y_m: y,
+            elev_m: terrain.elevation_at(x, y),
+            mast_m: 1.5,
+            tx_power_dbm: 20,
+            antenna_gain_dbi: -1.5,
+            noise_floor_offset_db: 3.0,
+            join_time_ms: (duration_ms * 2) / 5,
+            waypoints: vec![],
+        });
+    }
+
+    // 4. Optional Sybil / RF Spammer
+    if opts.inject_spammer && nodes.len() < total_nodes {
+        let id = nodes.len();
+        let (x, y) = austin_latlon_to_xy(30.342, -97.752, terrain);
+        nodes.push(SimNode {
+            id,
+            node_uid: 0xDEAD_BEEF,
+            label: "Spammer-0".to_string(),
+            role: NodeRole::Spammer,
+            is_micro_anchor: false,
+            board: SimBoardTarget::HeltecV3,
+            x_m: x,
+            y_m: y,
+            elev_m: terrain.elevation_at(x, y),
+            mast_m: 3.0,
+            tx_power_dbm: 22,
+            antenna_gain_dbi: 2.0,
+            noise_floor_offset_db: 2.0,
+            join_time_ms: duration_ms / 5,
+            waypoints: vec![],
+        });
+    }
+
+    // 5. Realistic static Austin civic mesh mix:
+    //    - 25% Rooftop On-House nodes (half mains-powered `MicroAnchor` 1-hop proxies, half battery)
+    //    - 30% Outdoor Clear-Air Handhelds
+    //    - 45% Indoor In-House devices (with ~25% of indoor devices near rooftop anchors in
+    //          shadowed canyon/building pockets where 1-hop MicroAnchor proxy rescues them)
+    let mut rooftop_coords: Vec<(f64, f64)> = Vec::new();
+    let mut rooftop_idx = 0usize;
+    let mut indoor_idx = 0usize;
+    while nodes.len() < total_nodes {
+        let id = nodes.len();
+        let roll: f64 = rng.gen();
+        if roll < 0.25 {
+            let x = rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
+            let y = rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
+            let is_ma = rooftop_idx.is_multiple_of(2);
+            let board = if is_ma {
+                if rooftop_idx.is_multiple_of(4) {
+                    SimBoardTarget::XiaoEsp32S3WioSx1262
+                } else {
+                    SimBoardTarget::HeltecV3
+                }
+            } else {
+                SimBoardTarget::XiaoNrf52840Sx1262
+            };
+            rooftop_idx += 1;
+            rooftop_coords.push((x, y));
+            nodes.push(SimNode {
+                id,
+                node_uid: 0x1000_0000 + id as u32,
+                label: if is_ma {
+                    format!("Roof-MA-{id}")
+                } else {
+                    format!("Roof-{id}")
+                },
+                role: NodeRole::RooftopNode,
+                is_micro_anchor: is_ma,
+                board,
+                x_m: x,
+                y_m: y,
+                elev_m: terrain.elevation_at(x, y),
+                mast_m: rng.gen_range(7.0..11.0),
+                tx_power_dbm: 21,
+                antenna_gain_dbi: rng.gen_range(2.5..4.0),
+                noise_floor_offset_db: rng.gen_range(1.0..3.0),
+                join_time_ms: 0,
+                waypoints: vec![],
+            });
+        } else if roll < 0.55 {
+            let x = rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
+            let y = rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
+            let board = match id % 3 {
+                0 => SimBoardTarget::XiaoNrf52840Sx1262,
+                1 => SimBoardTarget::LilyGoTEcho,
+                _ => SimBoardTarget::Rak4631WisBlock,
+            };
+            nodes.push(SimNode {
+                id,
+                node_uid: 0x1000_0000 + id as u32,
+                label: format!("Handheld-{id}"),
+                role: NodeRole::HandheldOutdoor,
+                is_micro_anchor: false,
+                board,
+                x_m: x,
+                y_m: y,
+                elev_m: terrain.elevation_at(x, y),
+                mast_m: 1.5,
+                tx_power_dbm: 20,
+                antenna_gain_dbi: rng.gen_range(-2.5..0.0),
+                noise_floor_offset_db: rng.gen_range(1.5..4.0),
+                join_time_ms: 0,
+                waypoints: vec![],
+            });
+        } else {
+            // Place ~30% of indoor devices near a neighbor rooftop micro-anchor with deeper indoor wall attenuation
+            let (x, y, gain_dbi, nf_off) =
+                if !rooftop_coords.is_empty() && indoor_idx.is_multiple_of(3) {
+                    let (rx, ry) = rooftop_coords[indoor_idx % rooftop_coords.len()];
+                    let dx = rng.gen_range(-320.0..320.0);
+                    let dy = rng.gen_range(-320.0..320.0);
+                    (
+                        (rx + dx).clamp(terrain.width_m * 0.04, terrain.width_m * 0.96),
+                        (ry + dy).clamp(terrain.height_m * 0.04, terrain.height_m * 0.96),
+                        rng.gen_range(-16.0..-12.0),
+                        rng.gen_range(6.5..10.5),
+                    )
+                } else {
+                    (
+                        rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95),
+                        rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95),
+                        rng.gen_range(-13.0..-9.0),
+                        rng.gen_range(5.0..9.0),
+                    )
+                };
+            indoor_idx += 1;
+            let board = if indoor_idx.is_multiple_of(2) {
+                SimBoardTarget::XiaoNrf52840Sx1262
+            } else {
+                SimBoardTarget::Rak4631WisBlock
+            };
+            nodes.push(SimNode {
+                id,
+                node_uid: 0x1000_0000 + id as u32,
+                label: format!("Indoor-{id}"),
+                role: NodeRole::IndoorNode,
+                is_micro_anchor: false,
+                board,
+                x_m: x,
+                y_m: y,
+                elev_m: terrain.elevation_at(x, y),
+                mast_m: rng.gen_range(1.5..4.0),
+                tx_power_dbm: 20,
+                antenna_gain_dbi: gain_dbi,
+                noise_floor_offset_db: nf_off,
+                join_time_ms: 0,
+                waypoints: vec![],
+            });
+        }
+    }
+
+    // Build realistic Austin community LoRa mesh traffic (or replay MQTT JSONL trace if provided)
+    let mut events = Vec::new();
+    if let Some(path) = trace_jsonl_path {
+        if let Ok(file) = File::open(path) {
+            let reader = BufReader::new(file);
+            let mut base_ts: Option<u64> = None;
+            let mut eid = 1u32;
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(rec) = serde_json::from_str::<MqttTraceRecord>(&line) {
+                    let t0 = *base_ts.get_or_insert(rec.tx_time_ms);
+                    let rel_ms = rec.tx_time_ms.saturating_sub(t0);
+                    if rel_ms >= duration_ms {
+                        continue;
+                    }
+                    let origin_idx =
+                        rep_count + (rec.origin_node as usize % (nodes.len() - rep_count));
+                    let dest_idx = if rec.dest_node == u32::MAX {
+                        None
+                    } else {
+                        Some(rep_count + (rec.dest_node as usize % (nodes.len() - rep_count)))
+                    };
+                    let priority = match rec.priority.as_str() {
+                        "P0" => AppPriority::P0,
+                        "P1" => AppPriority::P1,
+                        _ => AppPriority::P2,
+                    };
+                    let is_pli = rec.portnum == "POSITION_APP";
+                    events.push(AppEvent {
+                        event_id: eid,
+                        tx_time_ms: rel_ms,
+                        origin_idx,
+                        dest_idx,
+                        priority,
+                        portnum: rec.portnum,
+                        payload_bytes: rec.app_payload_bytes.clamp(16, 196),
+                        is_pli,
+                    });
+                    eid += 1;
+                }
+            }
+        }
+    }
+
+    if events.is_empty() {
+        let mut eid = 1u32;
+        let num_app_events = ((opts.duration_s as f64) * 0.75) as usize;
+        let mobile_ids: Vec<usize> = nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::MobileVehicle)
+            .map(|n| n.id)
+            .collect();
+
+        for _ in 0..num_app_events {
+            let t_ms = rng.gen_range(2_000..duration_ms.saturating_sub(5_000).max(3_000));
+            let roll: f64 = rng.gen();
+            let (origin_idx, dest_idx, priority, portnum, payload_bytes, is_pli) = if roll < 0.03 {
+                let o = rng.gen_range(rep_count..nodes.len());
+                (o, None, AppPriority::P0, "SOS_ALERT".to_string(), 64, false)
+            } else if roll < 0.38 {
+                let o = rng.gen_range(rep_count..nodes.len());
+                let d = if rng.gen_bool(0.45) {
+                    let mut cand = rng.gen_range(rep_count..nodes.len());
+                    if cand == o {
+                        cand = (cand + 1) % nodes.len();
+                    }
+                    Some(cand)
+                } else {
+                    None
+                };
+                (
+                    o,
+                    d,
+                    AppPriority::P1,
+                    "TEXT_MESSAGE_APP".to_string(),
+                    rng.gen_range(28..120),
+                    false,
+                )
+            } else if roll < 0.60 {
+                let o = if !mobile_ids.is_empty() && rng.gen_bool(0.45) {
+                    mobile_ids[rng.gen_range(0..mobile_ids.len())]
+                } else {
+                    rng.gen_range(rep_count..nodes.len())
+                };
+                (
+                    o,
+                    None,
+                    AppPriority::P1,
+                    "POSITION_APP".to_string(),
+                    rng.gen_range(28..52),
+                    true,
+                )
+            } else {
+                let o = rng.gen_range(rep_count..nodes.len());
+                (
+                    o,
+                    None,
+                    AppPriority::P2,
+                    if rng.gen_bool(0.65) {
+                        "TELEMETRY_APP".to_string()
+                    } else {
+                        "NODEINFO_APP".to_string()
+                    },
+                    rng.gen_range(38..86),
+                    false,
+                )
+            };
+
+            if matches!(
+                nodes[origin_idx].role,
+                NodeRole::Spammer | NodeRole::NewClient
+            ) {
+                continue;
+            }
+
+            events.push(AppEvent {
+                event_id: eid,
+                tx_time_ms: t_ms,
+                origin_idx,
+                dest_idx,
+                priority,
+                portnum,
+                payload_bytes,
+                is_pli,
+            });
+            eid += 1;
+        }
+
+        if let Some(spammer) = nodes.iter().find(|n| n.role == NodeRole::Spammer) {
+            let mut t = spammer.join_time_ms;
+            while t < duration_ms.saturating_sub(5_000) {
+                events.push(AppEvent {
+                    event_id: eid,
+                    tx_time_ms: t,
+                    origin_idx: spammer.id,
+                    dest_idx: None,
+                    priority: AppPriority::P2,
+                    portnum: "SPAM_FLOOD".to_string(),
+                    payload_bytes: 180,
+                    is_pli: false,
+                });
+                eid += 1;
+                t += 1_500;
+            }
+        }
+    }
+
+    events.sort_by_key(|e| (e.tx_time_ms, e.event_id));
+    Scenario {
+        duration_ms,
+        nodes,
+        events,
+        roadways,
+    }
+}

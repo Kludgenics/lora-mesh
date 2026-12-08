@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Cross-tool formal verification sync gate (`AGENTS.md` §3.4, Stage 3).
+
+Mechanically enforces:
+1. Constant parity across `crates/meshanthrope-core` (Rust), `formal/quint/lora_reconcile.qnt`,
+   and pre-scaled units in `formal/alloy/lora_regulatory_policy.als`.
+2. Enum variant parity across `meshanthrope-core` (`EuSubBand`, `UsMode`, `Priority`,
+   `HeaderProfile`, `CipherSuite`, `RendezvousPhase`, `PowerState`, `SleepLockKind`, `ScopeTag`)
+   and Quint (`Priority`, `RendezvousPhase`, `PowerState`, `SleepLockKind`, `ScopeTag`).
+3. Minimum Kani proof harness floor (`>= 18` harnesses in `crates/meshanthrope-core/src/kani_proofs.rs`).
+4. Every `val inv_*` invariant in `lora_reconcile.qnt` is included in `inv_all`,
+   and temporal liveness properties (`temporal prop_*`) are present.
+5. Strict zero-wildcard ITF trace `vars` header, `test_itf_replay.py`, and Rust
+   `quint_itf_conformance.rs` (`EXPECTED_QUINT_VARS` + all 20 `ActionEvent` tags, zero `_ =>` wildcards).
+6. Live Alloy 6.2.0 execution verifying every `check` is UNSAT and every `run` witness is SAT.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CORE_DIR = ROOT / "crates" / "meshanthrope-core" / "src"
+CORE_CARGO_TOML = ROOT / "crates" / "meshanthrope-core" / "Cargo.toml"
+RUST_ITF_CONFORMANCE = ROOT / "crates" / "meshanthrope-core" / "tests" / "quint_itf_conformance.rs"
+QUINT_FILE = ROOT / "formal" / "quint" / "lora_reconcile.qnt"
+ITF_TRACE = ROOT / "formal" / "quint" / "traces" / "lora_reconcile.itf.json"
+ITF_REPLAY_PY = ROOT / "formal" / "quint" / "test_itf_replay.py"
+ALLOY_TOPO = ROOT / "formal" / "alloy" / "lora_topology_and_bridge.als"
+ALLOY_REG = ROOT / "formal" / "alloy" / "lora_regulatory_policy.als"
+
+EXPECTED_CONSTANTS: dict[str, int] = {
+    "MAX_INNER_MTU": 237,
+    "MAX_US_FHSS_DWELL_MS": 400,
+    "US_FHSS_NUM_CHANNELS": 50,
+    "MAX_BEACON_AIRTIME_PERMILLE": 5,
+    "P2_UTIL_SUPPRESS_PCT": 40,
+    "DC_RESERVE_PCT": 30,
+    "PER_PUBKEY_QUOTA": 4,
+    "P0_PER_PUBKEY_QUOTA": 2,
+}
+
+EXPECTED_QUINT_VARS = {
+    "clockS",
+    "region",
+    "nodes",
+    "canHear",
+    "ferryAtCell",
+    "quorumStoppedGenerating",
+    "globalCommittedEvents",
+    "eventScopes",
+    "mqttBridgedEvents",
+    "totalMeshBeaconMsPerMin",
+    "lastAction",
+}
+
+EXPECTED_ACTION_TAGS = {
+    "ActInit",
+    "ActOriginateEvent",
+    "ActSyncViaNegentropy",
+    "ActMicroAnchorPull",
+    "ActMoveFerry",
+    "ActTransmitQueuedFrame",
+    "ActAdvanceCrystalDrift",
+    "ActRecoverOnDiscovery",
+    "ActPrepareConfigEpoch",
+    "ActCommitConfigEpoch",
+    "ActRollbackConfigEpoch",
+    "ActAcquireSleepLock",
+    "ActReleaseSleepLock",
+    "ActAdvanceSleepTimers",
+    "ActEnterDeepSleep",
+    "ActWakeFromDeepSleep",
+    "ActExpireWarmState",
+    "ActExecOwnerControl",
+    "ActBridgeToMqtt",
+    "ActStopGenerating",
+}
+
+EXPECTED_QUINT_ENUMS: dict[str, list[str]] = {
+    "Priority": ["P0_SOS", "P1_DeltaOrCoT", "P2_TelemetryOrBackfill"],
+    "RendezvousPhase": ["UnkeyedDiscovery", "LocalWorkingSlot", "SyncLostFallback"],
+    "PowerState": ["PowerDown", "DeepSleep", "WarmSleep", "Active"],
+    "SleepLockKind": [
+        "RadioTxActive",
+        "RadioRxWindow",
+        "DiscoveryDwell",
+        "CryptoHandshake",
+        "SramSessionRetention",
+        "CadWorArmed",
+        "PeripheralDisplayOrBle",
+    ],
+    "ScopeTag": ["LocalOnly", "CellCluster", "GlobalBackhaul"],
+}
+
+REQUIRED_TOPO_COMMANDS = (
+    "check NoRfMqttEchoLoops",
+    "check LocalScopeNeverCrossesMqtt",
+    "check OpaqueRepeaterIsolation",
+    "check SubsettedKeyScopeIsolation",
+    "check DeviceIdDistinctFromOwnerId",
+    "check SpoofedOwnerOrUnboundDeviceNeverControls",
+    "check MultiOwnerThresholdEnforced",
+    "check RevokedOwnerOrStaleEpochRejected",
+    "check DiscoveryAndWorkingChannelSeparated",
+    "check SleepLockPreventsLowerPowerState",
+    "check BidirectionalAnchorReachability",
+    "check NoExternalBridgeEchoLoops",
+    "check NoMicroAnchorChaining",
+    "check OpaqueMicroAnchorIsolation",
+    "run witness_bridged_mesh",
+    "run witness_multi_device_and_shared_owner",
+    "run witness_sleep_lock_and_discovery_handoff",
+    "run witness_asymmetric_alligator_via_ferry",
+    "run witness_border_bridge_compat",
+    "run witness_micro_anchor_shadowed_leaf",
+)
+
+REQUIRED_REG_COMMANDS = (
+    "check Eu868H17RejectsShortTurbo",
+    "check Us915RejectsSingleChLongFast",
+    "check Eu868TightSubBandsRejectSf11_125",
+    "check Fsk300kRejectedInEuH17",
+    "run witness_eu868_h17_shortfast",
+    "run witness_us915_compliant_pair",
+    "run witness_ext1_fsk_and_2g4",
+)
+
+MIN_KANI_HARNESSES = 18
+
+
+def read_all_core_rs() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(CORE_DIR.glob("*.rs")))
+
+
+def check_constants(rust_src: str, quint_src: str, alloy_reg_src: str) -> list[str]:
+    errs: list[str] = []
+    for name, expected in EXPECTED_CONSTANTS.items():
+        r_m = re.search(rf"pub\s+const\s+{name}\s*:\s*\w+\s*=\s*([0-9_]+|MAX_LORA_PAYLOAD_BYTES)\s*;", rust_src)
+        if not r_m:
+            errs.append(f"Rust constant missing: {name}")
+        else:
+            raw = r_m.group(1)
+            val = 237 if raw == "MAX_LORA_PAYLOAD_BYTES" else int(raw.replace("_", ""))
+            if val != expected:
+                errs.append(f"Rust {name}={val} != expected {expected}")
+
+        q_m = re.search(rf"(?:pure\s+val|const)\s+{name}\s*:\s*int\s*=\s*(\d+)", quint_src)
+        if not q_m:
+            errs.append(f"Quint constant missing: {name}")
+        elif int(q_m.group(1)) != expected:
+            errs.append(f"Quint {name}={q_m.group(1)} != expected {expected}")
+
+    # Pre-scaled Alloy regulatory constants (10 ms units for dwell, exact channel floors)
+    if "US_FHSS_50CH.fhssMinCh = 50" not in alloy_reg_src or "US_FHSS_50CH.maxDwell10ms = 40" not in alloy_reg_src:
+        errs.append("Alloy US_FHSS_50CH pre-scaled constants drifted from Rust (50 ch, 40*10ms = 400ms)")
+    if "US_FHSS_25CH.fhssMinCh = 25" not in alloy_reg_src or "US_FHSS_25CH.maxDwell10ms = 40" not in alloy_reg_src:
+        errs.append("Alloy US_FHSS_25CH pre-scaled constants drifted from Rust (25 ch, 40*10ms = 400ms)")
+
+    return errs
+
+
+def check_enums(rust_src: str, quint_src: str) -> list[str]:
+    errs: list[str] = []
+    required = {
+        "EuSubBand": ["H1_3", "H1_4", "H1_5", "H1_6", "H1_7"],
+        "UsMode": ["Fhss50Ch", "Fhss25Ch", "Dts500k"],
+        "Priority": ["P0Sos", "P1Standard", "P2Backfill"],
+        "HeaderProfile": ["Baseline", "FullAead", "ScopedAead"],
+        "CipherSuite": [
+            "X25519ChaCha20Poly1305",
+            "X25519Aes256Gcm",
+            "LegacyPskAesCtrHmac",
+            "HybridX25519MlKem768",
+        ],
+        "RendezvousPhase": ["UnkeyedDiscovery", "LocalWorkingSlot", "SyncLostFallback"],
+        "PowerState": ["PowerDown", "DeepSleep", "WarmSleep", "Active"],
+        "SleepLockKind": [
+            "RadioTxActive",
+            "RadioRxWindow",
+            "DiscoveryDwell",
+            "CryptoHandshake",
+            "SramSessionRetention",
+            "CadWorArmed",
+            "PeripheralDisplayOrBle",
+        ],
+        "ScopeTag": ["LocalOnly", "CellCluster", "GlobalBackhaul"],
+    }
+    for enum_name, variants in required.items():
+        m = re.search(rf"pub\s+enum\s+{enum_name}\s*\{{([^}}]+)\}}", rust_src, re.DOTALL)
+        if not m:
+            errs.append(f"Missing Rust enum {enum_name}")
+            continue
+        body = m.group(1)
+        for v in variants:
+            if not re.search(rf"\b{v}\b", body):
+                errs.append(f"Missing variant {enum_name}::{v}")
+
+    for q_enum, variants in EXPECTED_QUINT_ENUMS.items():
+        m = re.search(rf"type\s+{q_enum}\s*=\s*(.*?)(?:\n\s*\n|\n\s*type\b|\Z)", quint_src, re.DOTALL)
+        if not m:
+            errs.append(f"Missing Quint enum {q_enum}")
+            continue
+        body = m.group(1)
+        for v in variants:
+            if not re.search(rf"\b{v}\b", body):
+                errs.append(f"Missing Quint variant {q_enum}::{v}")
+        # Enforce 1-to-1 Rust <-> Quint variant cardinality parity
+        rust_variants = required[q_enum]
+        if len(rust_variants) != len(variants):
+            errs.append(
+                f"Rust<->Quint cardinality mismatch for {q_enum}: "
+                f"Rust={len(rust_variants)} vs Quint={len(variants)}"
+            )
+    return errs
+
+
+def check_kani_floor() -> list[str]:
+    kani_file = CORE_DIR / "kani_proofs.rs"
+    if not kani_file.exists():
+        return ["Missing crates/meshanthrope-core/src/kani_proofs.rs"]
+    src = kani_file.read_text(encoding="utf-8")
+    if "#[ignore]" in src:
+        return ["Forbidden #[ignore] found in kani_proofs.rs"]
+    harnesses = re.findall(r"#\[kani::proof\]", src)
+    if len(harnesses) < MIN_KANI_HARNESSES:
+        return [f"Kani harness count {len(harnesses)} < floor {MIN_KANI_HARNESSES}"]
+    return []
+
+
+def check_quint_invariants(quint_src: str) -> list[str]:
+    errs: list[str] = []
+    invs = re.findall(r"\bval\s+(inv_\w+)\s*=", quint_src)
+    state_invs = [i for i in invs if i != "inv_all"]
+    if not state_invs:
+        return ["No `val inv_*` invariants found in Quint spec"]
+    m_all = re.search(r"\bval\s+inv_all\s*=\s*and\(([^)]+)\)", quint_src, re.DOTALL)
+    if not m_all:
+        return ["Missing `val inv_all = and(...)` in Quint spec"]
+    inv_all_body = m_all.group(1)
+    for inv in state_invs:
+        if not re.search(rf"\b{inv}\b", inv_all_body):
+            errs.append(f"Quint invariant `{inv}` is NOT included in `inv_all`")
+
+    for prop in ("prop_eventual_convergence", "prop_rendezvous_no_deadlock"):
+        if not re.search(rf"\btemporal\s+{prop}\s*=", quint_src):
+            errs.append(f"Missing Quint temporal property `{prop}`")
+    return errs
+
+
+def check_itf_trace() -> list[str]:
+    if not ITF_TRACE.exists():
+        return [f"Missing ITF trace {ITF_TRACE} (generate with quint run --out-itf=...)"]
+    data = json.loads(ITF_TRACE.read_text(encoding="utf-8"))
+    vars_hdr = set(data.get("vars", []))
+    if vars_hdr != EXPECTED_QUINT_VARS:
+        return [f"ITF vars header mismatch: got {sorted(vars_hdr)}, expected {sorted(EXPECTED_QUINT_VARS)}"]
+    states = data.get("states", [])
+    if len(states) < 2:
+        return ["ITF trace must contain at least 2 states"]
+    for idx, st in enumerate(states):
+        st_vars = set(st.keys()) - {"#meta"}
+        if st_vars != EXPECTED_QUINT_VARS:
+            return [f"ITF state {idx} vars mismatch: got {sorted(st_vars)}, expected {sorted(EXPECTED_QUINT_VARS)}"]
+
+    if not ITF_REPLAY_PY.exists():
+        return [f"Missing ITF replay test {ITF_REPLAY_PY}"]
+    replay_src = ITF_REPLAY_PY.read_text(encoding="utf-8")
+    for var in EXPECTED_QUINT_VARS:
+        if f'"{var}"' not in replay_src:
+            return [f"test_itf_replay.py missing expected Quint var `{var}`"]
+    return []
+
+
+def check_rust_itf_conformance(rust_src: str, quint_src: str) -> list[str]:
+    errs: list[str] = []
+
+    # Pure #![no_std] zero-alloc guard: [dependencies] in meshanthrope-core/Cargo.toml must stay empty
+    cargo_src = CORE_CARGO_TOML.read_text(encoding="utf-8")
+    deps_m = re.search(r"^\[dependencies\]\s*\n(.*?)(?=^\[|\Z)", cargo_src, re.MULTILINE | re.DOTALL)
+    if not deps_m:
+        errs.append("meshanthrope-core/Cargo.toml missing [dependencies] section")
+    else:
+        non_comment_deps = [
+            ln.strip()
+            for ln in deps_m.group(1).splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if non_comment_deps:
+            errs.append(
+                f"meshanthrope-core [dependencies] must remain empty for #![no_std]/zero-alloc; found {non_comment_deps}"
+            )
+
+    # Verify Quint ActionEvent and Rust ConformanceAction match EXPECTED_ACTION_TAGS (20 variants)
+    act_q_m = re.search(r"type\s+ActionEvent\s*=\s*(.*?)(?:\n\s*\n|\n\s*type\b|\Z)", quint_src, re.DOTALL)
+    if not act_q_m:
+        errs.append("Missing Quint `type ActionEvent` in lora_reconcile.qnt")
+    else:
+        q_tags = set(re.findall(r"\|\s*(Act[A-Za-z0-9_]+)\b", act_q_m.group(1)))
+        if q_tags != EXPECTED_ACTION_TAGS:
+            errs.append(
+                f"Quint ActionEvent tags drifted: got {sorted(q_tags)}, expected {sorted(EXPECTED_ACTION_TAGS)}"
+            )
+
+    act_r_m = re.search(r"pub\s+enum\s+ConformanceAction\s*\{(.*?)\n\}", rust_src, re.DOTALL)
+    if not act_r_m:
+        errs.append("Missing Rust `pub enum ConformanceAction` in conformance.rs")
+    else:
+        r_tags = set(re.findall(r"^\s*(Act[A-Za-z0-9_]+)\b", act_r_m.group(1), re.MULTILINE))
+        if r_tags != EXPECTED_ACTION_TAGS:
+            errs.append(
+                f"Rust ConformanceAction variants drifted: got {sorted(r_tags)}, expected {sorted(EXPECTED_ACTION_TAGS)}"
+            )
+
+    if not RUST_ITF_CONFORMANCE.exists():
+        errs.append(f"Missing Rust ITF conformance test {RUST_ITF_CONFORMANCE}")
+        return errs
+
+    rs_src = RUST_ITF_CONFORMANCE.read_text(encoding="utf-8")
+    if "#[ignore]" in rs_src:
+        errs.append("Forbidden #[ignore] found in quint_itf_conformance.rs")
+    if "_ =>" in rs_src:
+        errs.append("Forbidden wildcard fallback `_ =>` found in quint_itf_conformance.rs")
+
+    for var in EXPECTED_QUINT_VARS:
+        if f'"{var}"' not in rs_src:
+            errs.append(f"quint_itf_conformance.rs missing expected Quint var `{var}`")
+
+    decode_m = re.search(r"fn\s+decode_last_action\b(.*?)(?:\nfn\s|\Z)", rs_src, re.DOTALL)
+    if not decode_m:
+        errs.append("quint_itf_conformance.rs missing `fn decode_last_action`")
+    else:
+        decode_body = decode_m.group(1)
+        if "_ =>" in decode_body:
+            errs.append("Wildcard `_ =>` found inside `decode_last_action` in quint_itf_conformance.rs")
+        for tag in EXPECTED_ACTION_TAGS:
+            if f'"{tag}"' not in decode_body:
+                errs.append(f"quint_itf_conformance.rs `decode_last_action` missing ActionEvent tag `{tag}`")
+
+    return errs
+
+
+def find_alloy_jar() -> Path | None:
+    env_jar = os.environ.get("ALLOY_JAR")
+    if env_jar and Path(env_jar).exists():
+        return Path(env_jar)
+    candidates = [
+        Path.home() / ".cache/tool-cache/winery-pos-ci/alloy/6.2.0/org.alloytools.alloy.dist.jar",
+        Path("/usr/local/share/alloy/org.alloytools.alloy.dist.jar"),
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
+    errs: list[str] = []
+    for cmd in REQUIRED_TOPO_COMMANDS:
+        if cmd not in topo_src:
+            errs.append(f"{ALLOY_TOPO.name} missing required command `{cmd}`")
+    for cmd in REQUIRED_REG_COMMANDS:
+        if cmd not in reg_src:
+            errs.append(f"{ALLOY_REG.name} missing required command `{cmd}`")
+    if errs:
+        return errs
+
+    jar = find_alloy_jar()
+    java = shutil.which("java")
+    if jar is None or java is None:
+        return [f"Alloy 6.2.0 jar ({jar}) or java ({java}) not available"]
+
+    for als in [ALLOY_TOPO, ALLOY_REG]:
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run(
+                [java, "-jar", str(jar), "exec", "-q", "-f", "-o", td, str(als)],
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errs.append(f"Alloy exec failed on {als.name}: {(proc.stdout + proc.stderr).strip()}")
+                continue
+            receipt_path = Path(td) / "receipt.json"
+            if not receipt_path.exists():
+                errs.append(f"Alloy receipt.json missing for {als.name}")
+                continue
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            commands = receipt.get("commands", {})
+            if not commands:
+                errs.append(f"Alloy receipt has zero commands for {als.name}")
+                continue
+            for name, info in commands.items():
+                kind = info.get("type")
+                has_sol = bool(info.get("solution"))
+                if kind == "check" and has_sol:
+                    errs.append(f"Alloy check `{name}` in {als.name} returned SAT (counterexample found!)")
+                if kind == "run" and not has_sol:
+                    errs.append(f"Alloy witness `{name}` in {als.name} returned UNSAT (vacuous model!)")
+    return errs
+
+
+def main() -> int:
+    rust_src = read_all_core_rs()
+    quint_src = QUINT_FILE.read_text(encoding="utf-8")
+    topo_src = ALLOY_TOPO.read_text(encoding="utf-8")
+    reg_src = ALLOY_REG.read_text(encoding="utf-8")
+
+    errors: list[str] = []
+    errors.extend(check_constants(rust_src, quint_src, reg_src))
+    errors.extend(check_enums(rust_src, quint_src))
+    errors.extend(check_kani_floor())
+    errors.extend(check_quint_invariants(quint_src))
+    errors.extend(check_itf_trace())
+    errors.extend(check_rust_itf_conformance(rust_src, quint_src))
+    errors.extend(check_alloy_models(topo_src, reg_src))
+
+    if errors:
+        print("FORMAL SYNC FAILED:")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+
+    print("FORMAL SYNC PASSED: Rust/Kani <-> Quint/ITF <-> Alloy 6.2.0 parity verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

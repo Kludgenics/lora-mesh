@@ -1,0 +1,12 @@
+[project]
+name = "meshanthrope-optuna"
+version = "0.1.0"
+description = "Optuna role-aware hyperparameter tuning for Meshanthrope LoRa mesh profiles"
+requires-python = ">=3.11"
+dependencies = [
+    "optuna>=4.0",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

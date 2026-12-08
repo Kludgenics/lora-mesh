@@ -9,6 +9,13 @@ __pycache__/
 .venv/
 .ruff_cache/
 .pytest_cache/
+*.log
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
 
 # Formal verification temp outputs
 formal/quint/node_modules/

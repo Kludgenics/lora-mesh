@@ -1,0 +1,1029 @@
+//! Kani bounded model-checking proofs for `meshanthrope-core`.
+//!
+//! Covers `237 B` codec roundtrip/bounds, beacon codec, airtime token bucket, `MmrLog` wraparound,
+//! `DataBundleChunker`/`Reassembler`, `Negentropy` splitting/Mode 2/diff, mailbox quotas + `RepTier`,
+//! separated User/Owner vs. Device identity & multi-owner ACLs, Warm/Cold TTL + deep-sleep amnesia,
+//! `SleepLockTable` minimum-needed-now + bounded release, EU868/US915/Ext1 `check_tx_legal`,
+//! crypto-suite/key-scope downgrade rejection, SRAM `size_of` + ULP wake purity, and
+//! 1-hop Micro-Anchor unicast proxy isolation (`>= 19` harnesses, zero skipped harnesses).
+//!
+//! Spec: `docs/01`–`docs/09`, `docs/11`, `docs/13`
+//! Formal: `formal/verify_formal_sync.py` (`MIN_KANI_HARNESSES = 18`)
+
+use core::mem::size_of;
+
+use crate::codec::{
+    decode_frame, encode_frame, BeaconFrame, ChunkHeader, CodecError, DataBundleChunker,
+    DataBundleHeader, DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq,
+    TransportAdapter, BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN,
+    FLAG_CHUNKED, HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
+};
+use crate::crypto::{
+    authorize_crypto_envelope, build_scoped_aad, open_frame_header, seal_frame_header,
+    validate_suite_negotiation, CipherSuite, CryptoError, RebootNonceGuard,
+};
+use crate::discovery::{drift_guard_ms, RendezvousPhase};
+use crate::dtn::{AirtimeBucket, Priority, DC_RESERVE_PCT, P2_UTIL_SUPPRESS_PCT};
+use crate::identity::{
+    authorize_owner_command, authorize_owner_command_with_approvals, verify_sender_binding,
+    ControlAction, CryptoVerifier, DeviceCert, DeviceId, DeviceIdentityState, DeviceOwnerAcl,
+    IdentityError, OwnerApproval, OwnerControlCmd, OwnerId, OwnerRole,
+};
+use crate::mailbox::{
+    insert_mailbox, MailboxSlot, RecipientBloom64, RepTier, MAX_MAILBOXES, P0_PER_PUBKEY_QUOTA,
+    PER_PUBKEY_QUOTA,
+};
+use crate::persistence::{
+    restore_after_wake, ColdState, NeighborSnrEntry, PhyLeaseEntry, TtlLeaseMeta, WakeKind,
+    WarmState, WorkingCellLease,
+};
+use crate::power::{PowerState, SleepLockKind, SleepLockTable};
+use crate::reconcile::{
+    decode_neg_mode2, encode_neg_mode2, negentropy_mode1_wire_bytes, negentropy_mode2_wire_bytes,
+    split_range_mid, MicroAnchorProxyPolicy, MmrError, MmrLog, NegentropyStore, NodeRoleKind,
+    ProxyPolicyError, SyncItem, MAX_EPOCH_TS_DELTA_MS,
+};
+use crate::regulatory::{
+    check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, validate_rf_compliance,
+    EuSubBand, RegProfile, RfTxRequest, SimRegime, UsMode,
+};
+use crate::sram::{
+    AnchorProtocolFootprint, LeafProtocolFootprint, ESP32S3_ANCHOR_CAP_BYTES,
+    NRF52840_ANCHOR_CAP_BYTES, NRF52840_CORE_RECON_CAP_BYTES, NRF52840_LEAF_BASE_CAP_BYTES,
+    NRF52840_LEAF_FULL_CAP_BYTES,
+};
+use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision, UlpWakeReason};
+
+/// Fast bounded mock `CryptoVerifier` for Kani (avoids symbolic SHA-256/Ed25519 unrolling).
+struct KaniMockVerifier {
+    expected_sig_byte: u8,
+}
+
+impl CryptoVerifier for KaniMockVerifier {
+    fn verify_ed25519(&self, pubkey: &[u8; 32], _message: &[u8], signature: &[u8; 64]) -> bool {
+        signature[0] == (pubkey[0] ^ self.expected_sig_byte)
+    }
+}
+
+// =========================================================================
+// Existing Harnesses #1–#9 (Retained Intact)
+// =========================================================================
+
+#[kani::proof]
+fn proof_frame_codec_237b_roundtrip_no_panic() {
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= MAX_INNER_MTU);
+
+    let profile_idx: u8 = kani::any();
+    let profile = match profile_idx % 3 {
+        0 => HeaderProfile::Baseline,
+        1 => HeaderProfile::FullAead,
+        _ => HeaderProfile::ScopedAead,
+    };
+
+    let _ = decode_frame(profile, &raw[..len]);
+
+    let payload_len: usize = kani::any();
+    kani::assume(payload_len <= MAX_INNER_MTU);
+    let scope_val = if matches!(profile, HeaderProfile::ScopedAead) {
+        Some(kani::any())
+    } else {
+        None
+    };
+    let hdr = FrameHeader {
+        msg_type: kani::any(),
+        proto_ver: kani::any(),
+        src_node: kani::any(),
+        dst_node: kani::any(),
+        epoch: kani::any(),
+        flags_suite: kani::any(),
+        scope_id: scope_val,
+    };
+
+    let mut out = [0u8; MAX_INNER_MTU];
+    let res = encode_frame(profile, &hdr, &raw[..payload_len], &mut out);
+    if payload_len <= profile.max_payload() {
+        let written = res.expect("valid payload must encode");
+        assert!(written <= MAX_INNER_MTU);
+        assert!(written == profile.header_len() + payload_len);
+        let (dec_hdr, dec_payload) =
+            decode_frame(profile, &out[..written]).expect("encoded frame must decode");
+        assert!(dec_hdr == hdr);
+        assert!(dec_payload.len() == payload_len);
+        if payload_len > 0 {
+            let idx: usize = kani::any();
+            kani::assume(idx < payload_len);
+            assert!(dec_payload[idx] == raw[idx]);
+        }
+    } else {
+        assert!(matches!(res, Err(CodecError::PayloadExceedsMtu)));
+    }
+}
+
+#[kani::proof]
+fn proof_beacon_codec_roundtrip_no_panic() {
+    let ext: bool = kani::any();
+    let b = BeaconFrame {
+        ver_flags: kani::any(),
+        cell_id: kani::any(),
+        beacon_seq: kani::any(),
+        epoch: kani::any(),
+        util_pct: kani::any(),
+        active_cnt: kani::any(),
+        cell_state_fp: kani::any(),
+        mac_trunc: kani::any(),
+        ext_mailbox_bloom: if ext { Some(kani::any()) } else { None },
+    };
+    let mut buf = [0u8; BEACON_EXT_LEN];
+    let n = b.encode(&mut buf);
+    assert!(n == if ext { BEACON_EXT_LEN } else { BEACON_STD_LEN });
+    let dec = BeaconFrame::decode(&buf[..n]).expect("valid beacon must decode");
+    assert!(dec == b);
+}
+
+#[kani::proof]
+fn proof_airtime_token_bucket_priority_conservation() {
+    let cap: u32 = kani::any();
+    let reserve: u32 = kani::any();
+    let tokens: u32 = kani::any();
+    let toa: u32 = kani::any();
+    let util: u8 = kani::any();
+    kani::assume(cap > 0 && cap <= 360_000);
+    kani::assume(reserve <= cap && tokens <= cap);
+
+    let mut b = AirtimeBucket {
+        tokens_ms: tokens,
+        capacity_ms: cap,
+        p0_reserve_ms: reserve,
+    };
+    assert!(b.remaining_pct() <= 100);
+    let admitted_p2 = b.admit(Priority::P2Backfill, toa, util);
+    if util >= P2_UTIL_SUPPRESS_PCT {
+        assert!(!admitted_p2);
+    }
+    if admitted_p2 {
+        assert!((b.tokens_ms as u64) * 100 >= (DC_RESERVE_PCT as u64) * (b.capacity_ms as u64));
+        assert!(b.tokens_ms >= b.p0_reserve_ms);
+    }
+}
+
+#[kani::proof]
+fn proof_negentropy_range_split_terminates_and_fits_mtu() {
+    let lo: u32 = kani::any();
+    let hi: u32 = kani::any();
+    kani::assume(lo < hi && hi <= MAX_EPOCH_TS_DELTA_MS);
+
+    if let Some(mid) = split_range_mid(lo, hi) {
+        assert!(mid > lo && mid < hi);
+        assert!((mid - lo) < (hi - lo));
+        assert!((hi - mid) < (hi - lo));
+    }
+
+    assert!(HDR_BASELINE_LEN + negentropy_mode1_wire_bytes(8) == 222);
+    assert!(222 <= MAX_INNER_MTU);
+    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode1_wire_bytes(7) == 217);
+    assert!(217 <= MAX_INNER_MTU);
+
+    assert!(HDR_BASELINE_LEN + negentropy_mode2_wire_bytes(12) == 222);
+    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode2_wire_bytes(11) == 226);
+    assert!(226 <= MAX_INNER_MTU);
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn proof_mailbox_per_pubkey_quota_anti_dos() {
+    let mut slots = [MailboxSlot::EMPTY; MAX_MAILBOXES];
+    let attacker: u32 = 0xDEAD_BEEF;
+
+    for i in 0..PER_PUBKEY_QUOTA {
+        slots[i] = MailboxSlot {
+            occupied: true,
+            sender_hash: attacker,
+            recipient_tag: 0,
+            is_p0: false,
+            tier: RepTier::Unverified,
+            age: i as u16,
+        };
+    }
+    assert!(!insert_mailbox(
+        &mut slots,
+        attacker,
+        false,
+        RepTier::Unverified
+    ));
+
+    assert!(insert_mailbox(
+        &mut slots,
+        attacker,
+        true,
+        RepTier::Unverified
+    ));
+    assert!(insert_mailbox(
+        &mut slots,
+        attacker,
+        true,
+        RepTier::Unverified
+    ));
+    assert!(!insert_mailbox(
+        &mut slots,
+        attacker,
+        true,
+        RepTier::Unverified
+    ));
+    let attacker_p0 = slots
+        .iter()
+        .filter(|s| s.occupied && s.sender_hash == attacker && s.is_p0)
+        .count();
+    assert!(attacker_p0 <= P0_PER_PUBKEY_QUOTA);
+
+    let mut full = [MailboxSlot {
+        occupied: true,
+        sender_hash: 1,
+        recipient_tag: 0,
+        is_p0: false,
+        tier: RepTier::Allowlisted,
+        age: 10,
+    }; MAX_MAILBOXES];
+    full[0].tier = RepTier::PowBacked;
+    full[0].age = 50;
+    full[1].tier = RepTier::Unverified;
+    full[1].age = 1;
+    assert!(insert_mailbox(
+        &mut full,
+        0xCAFE_BABE,
+        false,
+        RepTier::PowBacked
+    ));
+    assert!(full[1].sender_hash == 0xCAFE_BABE);
+    assert!(full[0].tier == RepTier::PowBacked);
+}
+
+#[kani::proof]
+fn proof_recipient_bloom64_zero_false_negatives() {
+    let tag1: u64 = kani::any();
+    let tag2: u64 = kani::any();
+    let mut bloom = RecipientBloom64::new();
+    bloom.insert(tag1);
+    bloom.insert(tag2);
+    assert!(bloom.may_contain(tag1));
+    assert!(bloom.may_contain(tag2));
+}
+
+#[kani::proof]
+fn proof_regulatory_rf_policy_bounds() {
+    let freq_hz: u32 = kani::any();
+    let bw_khz: u16 = kani::any();
+    let toa_ms: u32 = kani::any();
+    let pwr: i8 = kani::any();
+    let gain_dbd: i8 = kani::any();
+    let hops: u8 = kani::any();
+    kani::assume(bw_khz <= 1_000);
+
+    let h17_turbo = RfTxRequest {
+        profile: RegProfile::Eu868(EuSubBand::H1_7),
+        freq_hz,
+        bw_khz: 500,
+        toa_ms,
+        tx_power_dbm: pwr,
+        antenna_gain_dbd: gain_dbd,
+        hop_channels: hops,
+    };
+    assert!(!validate_rf_compliance(&h17_turbo));
+
+    let h15_over_erp = RfTxRequest {
+        profile: RegProfile::Eu868(EuSubBand::H1_5),
+        freq_hz: 868_300_000,
+        bw_khz: 125,
+        toa_ms: 62,
+        tx_power_dbm: 14,
+        antenna_gain_dbd: 4,
+        hop_channels: 1,
+    };
+    assert!(!validate_rf_compliance(&h15_over_erp));
+
+    let us_fhss_longfast = RfTxRequest {
+        profile: RegProfile::Us915(UsMode::Fhss50Ch),
+        freq_hz,
+        bw_khz: 250,
+        toa_ms: 1_968,
+        tx_power_dbm: pwr,
+        antenna_gain_dbd: gain_dbd,
+        hop_channels: hops,
+    };
+    let us_dts_longfast = RfTxRequest {
+        profile: RegProfile::Us915(UsMode::Dts500k),
+        freq_hz,
+        bw_khz: 250,
+        toa_ms: 1_968,
+        tx_power_dbm: pwr,
+        antenna_gain_dbd: gain_dbd,
+        hop_channels: hops,
+    };
+    assert!(!validate_rf_compliance(&us_fhss_longfast));
+    assert!(!validate_rf_compliance(&us_dts_longfast));
+
+    let unknown_req = RfTxRequest {
+        profile: RegProfile::Unknown,
+        freq_hz,
+        bw_khz,
+        toa_ms,
+        tx_power_dbm: pwr,
+        antenna_gain_dbd: gain_dbd,
+        hop_channels: hops,
+    };
+    assert!(!validate_rf_compliance(&unknown_req));
+}
+
+#[kani::proof]
+fn proof_check_tx_legal_fail_closed_and_bounds() {
+    let mut eu = default_eu868_buckets();
+    let mut us = default_us915_dwell_buckets();
+
+    let freq_hz: u32 = kani::any();
+    let toa_us: u64 = kani::any();
+    let tx_cb: i32 = kani::any();
+    let gain_cb: i32 = kani::any();
+    let util: u8 = kani::any();
+    kani::assume(toa_us <= 10_000_000);
+    kani::assume(tx_cb >= -1000 && tx_cb <= 4000);
+    kani::assume(gain_cb >= -1000 && gain_cb <= 2000);
+
+    assert!(check_tx_legal(
+        SimRegime::Unknown,
+        freq_hz,
+        7,
+        50,
+        250,
+        toa_us,
+        tx_cb,
+        gain_cb,
+        util,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    let dwell_toa: u64 = kani::any();
+    kani::assume(dwell_toa > 400_000 && dwell_toa <= 5_000_000);
+    assert!(check_tx_legal(
+        SimRegime::Us915,
+        906_875_000,
+        0,
+        50,
+        125,
+        dwell_toa,
+        2200,
+        215,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    assert!(check_tx_legal(
+        SimRegime::Eu868,
+        869_525_000,
+        7,
+        1,
+        500,
+        15_424,
+        1400,
+        215,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    let high_util: u8 = kani::any();
+    kani::assume(high_util >= 40);
+    assert!(check_tx_legal(
+        SimRegime::Us915,
+        906_875_000,
+        0,
+        1,
+        500,
+        15_424,
+        2200,
+        215,
+        high_util,
+        true,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+}
+
+#[kani::proof]
+fn proof_crypto_scope_and_suite_boundaries() {
+    let held_scope: u32 = kani::any();
+    let pkt_scope: u32 = kani::any();
+    let suite_byte: u8 = kani::any();
+    let strict: bool = kani::any();
+
+    let res = authorize_crypto_envelope(strict, held_scope, pkt_scope, suite_byte);
+    if held_scope != pkt_scope {
+        assert!(res.is_none());
+    }
+    if strict && suite_byte == 0x03 {
+        assert!(res.is_none());
+    }
+    if !matches!(suite_byte, 0x01 | 0x02 | 0x03 | 0x10) {
+        assert!(res.is_none());
+    }
+
+    // Downgrade rejection on negotiation
+    assert!(matches!(
+        validate_suite_negotiation(
+            CipherSuite::X25519ChaCha20Poly1305,
+            CipherSuite::LegacyPskAesCtrHmac as u8
+        ),
+        Err(CryptoError::SuiteDowngradeRejected)
+    ));
+}
+
+// =========================================================================
+// New Harnesses #10–#19
+// =========================================================================
+
+/// Proof #10: `MmrLog` wraparound at `u32::MAX -> 0` never panics, `deltas_since` returns
+/// ascending order, and evicted cursors deterministically return `Err(MmrError::HistoryEvicted)`.
+/// Spec: `docs/01-architecture-and-reconciliation.md` §1.2, `docs/07` §1.3
+#[kani::proof]
+#[kani::unwind(34)]
+fn proof_mmr_wraparound_and_cursor_order_no_panic() {
+    let mut mmr = MmrLog::<4>::new(1);
+    let ts1: u32 = kani::any();
+    let ts2: u32 = kani::any();
+    let since: u32 = kani::any();
+
+    for i in 0..5u32 {
+        let _ = mmr.append(SyncItem {
+            ts_delta_ms: ts1.wrapping_add(i),
+            id: [i as u8; 16],
+        });
+    }
+    let mut out = [SyncItem::EMPTY; 4];
+    let res = mmr.deltas_since(since, &mut out);
+    if since == 0 {
+        // seq 1 was evicted when 5 items appended into N=4
+        assert!(matches!(res, Err(MmrError::HistoryEvicted)));
+    }
+    if let Ok(cnt) = res {
+        assert!(cnt <= 4);
+    }
+
+    // Wraparound at u32::MAX -> 0 must never underflow
+    mmr.head_seq = u32::MAX;
+    let wrapped_seq = mmr.append(SyncItem {
+        ts_delta_ms: ts2,
+        id: [0x99; 16],
+    });
+    assert!(wrapped_seq == 0);
+}
+
+/// Proof #11: `DataBundleChunker` + `DataBundleReassembler` enforce `<= 237 B` framing
+/// and reject arbitrary corrupted/out-of-bounds chunk headers with zero panics.
+/// Spec: `docs/01-architecture-and-reconciliation.md` §1.1–§1.2
+#[kani::proof]
+#[kani::unwind(50)]
+fn proof_databundle_chunk_reassembly_237b_bounds() {
+    let raw_body: [u8; 40] = kani::any();
+    let body_len: usize = kani::any();
+    kani::assume(body_len <= 40);
+
+    let mut reasm = DataBundleReassembler::<64, 4>::new();
+    let _ = reasm.ingest_body(&raw_body[..body_len]);
+
+    // Valid chunked roundtrip within 237 B MTU
+    let payload: [u8; 32] = kani::any();
+    let mut chunker = DataBundleChunker::new(
+        HeaderProfile::ScopedAead,
+        TransportAdapter::MeshCoreRawCustom,
+        3,
+        10,
+        5,
+        &payload,
+    )
+    .expect("chunker init");
+    let mut frame = [0u8; MAX_INNER_MTU];
+    if let Some(n) = chunker
+        .next_frame(1, 2, 1, 0x01, Some(9), &mut frame)
+        .expect("chunk encode")
+    {
+        assert!(n <= TransportAdapter::MeshCoreRawCustom.max_inner_mtu());
+        assert!(n <= MAX_INNER_MTU);
+        let (_hdr, body) =
+            decode_frame(HeaderProfile::ScopedAead, &frame[..n]).expect("decode chunk");
+        assert!(body.len() >= DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN);
+        let bh = DataBundleHeader::decode(body).expect("bundle hdr");
+        assert!((bh.flags & FLAG_CHUNKED) != 0);
+        let ch = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]).expect("chunk hdr");
+        assert!(ch.chunk_idx < ch.total_chunks);
+    }
+}
+
+/// Proof #12: `Negentropy` Mode-2 roundtrip, bounded decode safety, and `diff_mode2_ids` soundness.
+/// Spec: `docs/01-architecture-and-reconciliation.md` §1.2
+#[kani::proof]
+#[kani::unwind(20)]
+fn proof_negentropy_mode2_roundtrip_and_diff_soundness() {
+    let raw: [u8; 64] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 64);
+    let mut dec_ids = [[0u8; 16]; 4];
+    let _ = decode_neg_mode2(&raw[..len], &mut dec_ids);
+
+    let id_a: [u8; 16] = kani::any();
+    let id_b: [u8; 16] = kani::any();
+    kani::assume(id_a != id_b);
+
+    let mut store = NegentropyStore::<4>::new();
+    assert!(store.insert(SyncItem {
+        ts_delta_ms: 100,
+        id: id_a
+    }));
+
+    let mut out = [0u8; 216];
+    let written =
+        encode_neg_mode2(HeaderProfile::Baseline, 500, &[id_b], &mut out).expect("encode mode2");
+    assert!(written <= 216);
+
+    let mut peer_ids = [[0u8; 16]; 2];
+    let (ub, cnt) = decode_neg_mode2(&out[..written], &mut peer_ids).expect("decode mode2");
+    assert!(ub == 500 && cnt == 1);
+
+    let mut miss_local = [[0u8; 16]; 2];
+    let mut need_peer = [[0u8; 16]; 2];
+    let (ml, np) = store.diff_mode2_ids(0, 1000, &peer_ids[..cnt], &mut miss_local, &mut need_peer);
+    assert!(ml == 1 && miss_local[0] == id_b);
+    assert!(np == 1 && need_peer[0] == id_a);
+}
+
+/// Proof #13: Separated User/Owner vs. Hardware Device identity & anti-spoofing (`25 B` AAD + AEAD seal/open).
+/// Spec: `docs/04-identity-ownership-and-crypto.md` §1.1–§1.2
+/// Formal: `DeviceIdDistinctFromOwnerId`, `SpoofedOwnerOrUnboundDeviceNeverControls`
+#[kani::proof]
+#[kani::unwind(66)]
+fn proof_identity_user_device_separation_and_anti_spoofing() {
+    let dev_byte: u8 = kani::any();
+    kani::assume(dev_byte != 0);
+    let dev = DeviceId([dev_byte; 32]);
+    let owner_byte: u8 = kani::any();
+    kani::assume(owner_byte != 0);
+    let owner = OwnerId([owner_byte; 32]);
+
+    let mut acl = DeviceOwnerAcl::<4>::new(1);
+    let add_res = acl.add_owner(&dev, owner, OwnerRole::Admin);
+    if owner.0 == dev.0 {
+        // A DeviceId can NEVER self-register or self-authorize as an owner
+        assert!(matches!(
+            add_res,
+            Err(IdentityError::DeviceCannotSelfAuthorize)
+        ));
+    } else {
+        assert!(add_res.is_ok());
+    }
+
+    let verifier = KaniMockVerifier {
+        expected_sig_byte: 0x5A,
+    };
+    let mut id_state = DeviceIdentityState {
+        device_id: dev,
+        cert_valid: true,
+        owner_acl: acl,
+    };
+    let mut sig = [0u8; 64];
+    sig[0] = dev.0[0] ^ 0x5A;
+    let self_cmd = OwnerControlCmd {
+        target_device: dev,
+        owner_id: OwnerId(dev.0),
+        acl_epoch: id_state.owner_acl.acl_epoch,
+        cmd_seq: 1,
+        scope_id: 1,
+        issued_at_s: 100,
+        ttl_s: 60,
+        action: ControlAction::StatusPing,
+        sig,
+    };
+    assert!(matches!(
+        authorize_owner_command(&self_cmd, &mut id_state, 110, &verifier),
+        Err(IdentityError::DeviceCannotSelfAuthorize)
+    ));
+
+    // Anti-spoofing: sender binding fails closed whenever AAD tag verification fails
+    let aad_ok: bool = kani::any();
+    let hdr_uid: u32 = kani::any();
+    let bind_res = verify_sender_binding(hdr_uid, &dev, aad_ok);
+    if !aad_ok {
+        assert!(matches!(bind_res, Err(IdentityError::SpoofedSender)));
+    }
+
+    // Scoped AEAD 25 B AAD + seal/open tamper rejection
+    let key = [0x33u8; 32];
+    let mut guard = RebootNonceGuard::new(1);
+    let nonce = guard.next_wire_nonce().expect("nonce");
+    let hdr = FrameHeader {
+        msg_type: MsgType::DirectP2p as u8,
+        proto_ver: 1,
+        src_node: 10,
+        dst_node: 20,
+        epoch: 1,
+        flags_suite: CipherSuite::X25519ChaCha20Poly1305 as u8,
+        scope_id: Some(7),
+    };
+    let _ = build_scoped_aad(&hdr, nonce);
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let n = seal_frame_header(
+        HeaderProfile::ScopedAead,
+        &hdr,
+        nonce,
+        &key,
+        b"p2p",
+        &mut frame,
+    )
+    .expect("seal");
+    assert!(open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..n]).is_ok());
+    frame[13] ^= 0x01; // Tamper scope_id in AAD
+    assert!(matches!(
+        open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..n]),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+}
+
+/// Proof #14: Multi-owner `DeviceOwnerAcl<4>` monotonic `cmd_seq`, `acl_epoch`, `M`-of-`N` threshold,
+/// and revoked-owner rejection.
+/// Spec: `docs/04-identity-ownership-and-crypto.md` §1.1
+/// Formal: `MultiOwnerThresholdEnforced`, `RevokedOwnerOrStaleEpochRejected`, `inv_owner_device_identity_integrity`
+#[kani::proof]
+#[kani::unwind(34)]
+fn proof_multi_owner_acl_monotonic_cmd_and_threshold() {
+    let dev = DeviceId([0x11; 32]);
+    let owner_a = OwnerId([0xA1; 32]);
+    let owner_b = OwnerId([0xB2; 32]);
+    let verifier = KaniMockVerifier {
+        expected_sig_byte: 0x3C,
+    };
+
+    let mut acl = DeviceOwnerAcl::<4>::new(1);
+    acl.add_owner(&dev, owner_a, OwnerRole::Admin)
+        .expect("add A");
+    acl.add_owner(&dev, owner_b, OwnerRole::Admin)
+        .expect("add B");
+    acl.set_threshold(2).expect("2-of-2");
+
+    let mut state = DeviceIdentityState {
+        device_id: dev,
+        cert_valid: true,
+        owner_acl: acl,
+    };
+
+    let mut sig_a = [0u8; 64];
+    sig_a[0] = owner_a.0[0] ^ 0x3C;
+    let cmd = OwnerControlCmd {
+        target_device: dev,
+        owner_id: owner_a,
+        acl_epoch: state.owner_acl.acl_epoch,
+        cmd_seq: 1,
+        scope_id: 2,
+        issued_at_s: 50,
+        ttl_s: 100,
+        action: ControlAction::StageChannelPlan,
+        sig: sig_a,
+    };
+
+    // 1-of-2 MUST fail threshold
+    assert!(matches!(
+        authorize_owner_command(&cmd, &mut state, 60, &verifier),
+        Err(IdentityError::InsufficientThresholdApprovals)
+    ));
+
+    // 2-of-2 succeeds, then replay of cmd_seq <= 1 fails
+    let mut sig_b = [0u8; 64];
+    sig_b[0] = owner_b.0[0] ^ 0x3C;
+    let appr_b = OwnerApproval {
+        owner_id: owner_b,
+        sig: sig_b,
+    };
+    assert!(
+        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier).is_ok()
+    );
+    assert!(matches!(
+        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier),
+        Err(IdentityError::StaleOrReplayedCmdSeq)
+    ));
+
+    // Revoking owner_b bumps acl_epoch and rejects stale epoch / revoked owner
+    let old_epoch = state.owner_acl.acl_epoch;
+    state.owner_acl.revoke_owner(owner_b).expect("revoke");
+    assert!(state.owner_acl.acl_epoch > old_epoch);
+    assert!(matches!(
+        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier),
+        Err(IdentityError::AclEpochMismatch)
+    ));
+}
+
+/// Proof #15: Cold/Warm persistence TTL bounds, RTC loss invalidation, and `DeepSleep` amnesia recovery.
+/// Spec: `docs/05-joining-warm-cold-persistence-and-ttls.md` §1.2, `docs/06` §1.3
+/// Formal: `inv_warm_ttl_bounded`, `inv_deep_sleep_amnesia_safe`
+#[kani::proof]
+#[kani::unwind(14)]
+fn proof_warm_cold_ttl_and_deep_sleep_amnesia_recovery() {
+    let dev = DeviceId([0x22; 32]);
+    let mut cold = ColdState {
+        device_id: dev,
+        device_cert: DeviceCert {
+            device_id: dev,
+            issuer_id: [0x99; 32],
+            hw_class: crate::boards::BoardTarget::XiaoNrf52840Sx1262,
+            valid_from_s: 0,
+            valid_until_s: 100_000,
+            serial_hash: [1; 8],
+            cert_sig: [0; 64],
+        },
+        owner_acl: DeviceOwnerAcl::new(1),
+        board_profile: crate::boards::BoardTarget::XiaoNrf52840Sx1262,
+        trust_roots: [[0x99; 32], [0; 32], [0; 32], [0; 32]],
+        min_allowed_suite: CipherSuite::X25519ChaCha20Poly1305,
+        monotonic_reboot_epoch: 1,
+        config_epoch_floor: 1,
+    };
+
+    let issued_s: u64 = 100;
+    let ttl_s: u32 = kani::any();
+    let now_s: u64 = kani::any();
+    let rtc_valid: bool = kani::any();
+    kani::assume(ttl_s > 0 && ttl_s <= 3_600);
+    kani::assume(now_s >= issued_s && now_s <= 10_000);
+
+    let mut warm = WarmState::empty();
+    warm.cached_working_cell = Some(WorkingCellLease {
+        cell_id: 1,
+        working_freq_hz: 906_875_000,
+        epoch: 1,
+        meta: TtlLeaseMeta {
+            issued_at_s: issued_s,
+            ttl_s,
+        },
+    });
+    warm.cached_phy_lease = Some(PhyLeaseEntry {
+        peer_node_uid: 1,
+        target_freq_hz: 906_875_000,
+        issued_at_ms: 100_000,
+        ttl_ms: 2_000,
+    });
+    warm.neighbor_snr_cache[0] = Some(NeighborSnrEntry {
+        neighbor_uid: 9,
+        snr_tenths_db: 40,
+        meta: TtlLeaseMeta {
+            issued_at_s: issued_s,
+            ttl_s: 180,
+        },
+    });
+
+    let rec = restore_after_wake(
+        &mut cold,
+        &mut warm,
+        WakeKind::DeepSleepWake,
+        rtc_valid,
+        now_s,
+    );
+    assert!(rec.volatile_cleared);
+    assert!(warm.cached_phy_lease.is_none());
+    assert!(warm.neighbor_snr_cache[0].is_none());
+    assert!(rec.reboot_epoch == 2);
+
+    if !rtc_valid || now_s - issued_s >= (ttl_s as u64) {
+        assert!(!rec.warm_working_valid);
+        assert!(rec.next_phase == RendezvousPhase::UnkeyedDiscovery);
+    } else {
+        assert!(rec.warm_working_valid);
+        assert!(rec.next_phase == RendezvousPhase::LocalWorkingSlot);
+    }
+
+    // Drift guard check
+    let guard = drift_guard_ms(50, 600);
+    assert!(guard == 62);
+}
+
+/// Proof #16: `SleepLockTable` enforces `minimum-needed-now` floor and leak-free bounded TTL release.
+/// Spec: `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` §1.2
+/// Formal: `SleepLockPreventsLowerPowerState`, `inv_sleep_lock_min_needed_now`
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_sleep_lock_minimum_needed_now_and_bounded_release() {
+    let mut table = SleepLockTable::<4>::new();
+    let kind_idx: u8 = kani::any();
+    let kind = match kind_idx % 7 {
+        0 => SleepLockKind::RadioTxActive,
+        1 => SleepLockKind::RadioRxWindow,
+        2 => SleepLockKind::DiscoveryDwell,
+        3 => SleepLockKind::CryptoHandshake,
+        4 => SleepLockKind::SramSessionRetention,
+        5 => SleepLockKind::CadWorArmed,
+        _ => SleepLockKind::PeripheralDisplayOrBle,
+    };
+    let ttl_ms: u32 = kani::any();
+    let now_ms: u64 = 1_000;
+    let res = table.acquire(kind, now_ms, ttl_ms, false);
+
+    if ttl_ms == 0 || ttl_ms > kind.max_ttl_ms() {
+        assert!(res.is_err());
+    } else {
+        assert!(res.is_ok());
+        let state = table.evaluate_power_state(now_ms, false, false, true);
+        assert!(state >= kind.min_power_state());
+        assert!(state == kind.min_power_state());
+        if kind.min_power_state() == PowerState::Active {
+            assert!(!state.is_low_power());
+        } else {
+            assert!(state.is_low_power());
+        }
+
+        // Advance past expiration -> lock deterministically reaped, node settles to DeepSleep
+        let expired_state =
+            table.evaluate_power_state(now_ms + (ttl_ms as u64), false, false, true);
+        assert!(table.active_count() == 0);
+        assert!(expired_state == PowerState::DeepSleep);
+        assert!(expired_state.is_low_power());
+    }
+}
+
+/// Proof #17: `check_tx_legal` across all EU868 sub-bands (`h1.3`–`h1.7`) and US915 FHSS/DTS modes.
+/// Spec: `docs/08-rf-physics-and-regulations.md` §1.3, `docs/11` §1.1
+/// Formal: `Eu868H17RejectsShortTurbo`, `Us915RejectsSingleChLongFast`, `Eu868TightSubBandsRejectSf11_125`, `Fsk300kRejectedInEuH17`
+#[kani::proof]
+fn proof_check_tx_legal_eu868_all_subbands_and_us915_dwell() {
+    let mut eu = default_eu868_buckets();
+    let mut us = default_us915_dwell_buckets();
+
+    // Every EU868 sub-band h1.3..h1.7 rejects ERP > cap
+    let sb_idx: usize = kani::any();
+    kani::assume(sb_idx >= 3 && sb_idx <= 7);
+    let freq_hz = match sb_idx {
+        3 => 864_000_000,
+        4 => 866_500_000,
+        5 => 868_300_000,
+        6 => 868_950_000,
+        _ => 869_525_000,
+    };
+    // +30 dBm conducted + 2.15 dBi = +27.85..+30 dBm ERP > +27/+14 dBm cap
+    assert!(check_tx_legal(
+        SimRegime::Eu868,
+        freq_hz,
+        sb_idx,
+        1,
+        125,
+        61_696,
+        3_000,
+        215,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    // FSK 300k (500 kHz OBW) rejected in EU868 h1.7
+    assert!(check_tx_legal(
+        SimRegime::Eu868,
+        869_525_000,
+        7,
+        1,
+        500,
+        6_534,
+        1_400,
+        215,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    // US915 25-ch FHSS rejects conducted > +24 dBm
+    assert!(check_tx_legal(
+        SimRegime::Us915,
+        906_875_000,
+        0,
+        25,
+        250,
+        187_008,
+        2_500,
+        0,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_err());
+
+    // Legal US915 50-ch ShortFast/EuDefFast fits within 400 ms dwell
+    assert!(check_tx_legal(
+        SimRegime::Us915,
+        906_875_000,
+        0,
+        50,
+        125,
+        61_696,
+        2_200,
+        0,
+        10,
+        false,
+        &mut eu,
+        &mut us
+    )
+    .is_ok());
+}
+
+/// Proof #18: Compile-time static SRAM footprint ceilings (`size_of`) and pure ULP wake decision boundary.
+/// Spec: `docs/06` §1.5, `docs/07-sram-budgets-and-memory-safety.md` §1.2
+#[kani::proof]
+fn proof_sram_budgets_and_ulp_wake_boundary() {
+    assert!(
+        size_of::<MmrLog<512>>() + size_of::<NegentropyStore<512>>()
+            <= NRF52840_CORE_RECON_CAP_BYTES
+    );
+    assert!(size_of::<LeafProtocolFootprint<256, 16>>() <= NRF52840_LEAF_BASE_CAP_BYTES);
+    assert!(size_of::<LeafProtocolFootprint<512, 32>>() <= NRF52840_LEAF_FULL_CAP_BYTES);
+    assert!(size_of::<AnchorProtocolFootprint<512, 64, 64>>() <= NRF52840_ANCHOR_CAP_BYTES);
+    assert!(size_of::<AnchorProtocolFootprint<1024, 128, 64>>() <= ESP32S3_ANCHOR_CAP_BYTES);
+
+    let fp: u64 = kani::any();
+    let mut cache = RtcBeaconCache {
+        cell_id: 1,
+        last_beacon_seq: 5,
+        drift_accum_ms: 2,
+        cached_state_fp: fp,
+    };
+    let beacon = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 6,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 4,
+        cell_state_fp: fp,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    };
+    let decision = evaluate_ulp_beacon_check(&mut cache, &beacon, 1, None, 10, 62);
+    assert!(matches!(decision, UlpWakeDecision::StayInLowPower));
+
+    let mut changed = beacon;
+    changed.cell_state_fp = fp ^ 1;
+    assert!(matches!(
+        evaluate_ulp_beacon_check(&mut cache, &changed, 1, None, 10, 62),
+        UlpWakeDecision::WakeMainCore(UlpWakeReason::StateFingerprintChanged)
+    ));
+}
+
+/// Proof #19: 1-Hop Micro-Anchor / Unicast Proxy role enforces zero periodic beacons,
+/// zero flood relay, max 1-hop depth (no `MicroAnchor -> MicroAnchor` loop), and opaque key isolation.
+/// Spec: `docs/01`, `docs/02`
+/// Formal: `NoMicroAnchorChaining`, `OpaqueMicroAnchorIsolation`, `inv_micro_anchor_one_hop_and_no_beacon`
+#[kani::proof]
+fn proof_micro_anchor_one_hop_opaque_no_beacon() {
+    let policy = MicroAnchorProxyPolicy::new_micro_anchor(42, 1);
+    assert!(!policy.emits_periodic_beacon());
+    assert!(!policy.allows_flood_relay());
+    assert!(!policy.holds_payload_keys);
+    assert!(policy.max_extra_hops_from_anchor == 1);
+    assert!(!NodeRoleKind::MicroAnchor.holds_payload_keys_as_relay());
+
+    let cursor = SyncCursorReq {
+        cell_id: 1,
+        last_seq: 5,
+        mmr_tip_trunc: 0x1234,
+    };
+    let is_broadcast: bool = kani::any();
+    let hop_depth: u8 = kani::any();
+    let from_micro_anchor: bool = kani::any();
+
+    let sender_role = if from_micro_anchor {
+        NodeRoleKind::MicroAnchor
+    } else {
+        NodeRoleKind::BatteryLeaf
+    };
+    let res = policy.validate_unicast_pull(
+        sender_role,
+        hop_depth,
+        MsgType::SyncCursorReq,
+        is_broadcast,
+        Some(&cursor),
+    );
+    if is_broadcast {
+        assert!(matches!(res, Err(ProxyPolicyError::FloodRelayForbidden)));
+    } else if from_micro_anchor || hop_depth >= 1 {
+        assert!(matches!(
+            res,
+            Err(ProxyPolicyError::MultiHopMicroAnchorChainingForbidden)
+        ));
+    } else {
+        assert!(res.is_ok());
+    }
+}

@@ -1,0 +1,17 @@
+[project]
+name = "lora-mesh-mqtt-capture"
+version = "0.1.0"
+description = "Meshtastic MQTT ServiceEnvelope trace capture, multi-gateway deduplicator, and PII anonymizer"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+live = [
+    "paho-mqtt>=2.0",
+    "cryptography>=42.0",
+    "meshtastic>=2.3",
+    "protobuf>=4.25",
+]
+parquet = [
+    "pyarrow>=15.0",
+]

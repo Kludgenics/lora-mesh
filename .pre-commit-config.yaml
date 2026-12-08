@@ -1,0 +1,42 @@
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: cargo fmt --all -- --check
+        language: system
+        pass_filenames: false
+        types: [rust]
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+        types: [rust]
+
+      - id: ruff-check
+        name: ruff lint & format check
+        entry: uvx ruff check tools/ formal/
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: ty-check
+        name: ty type check
+        entry: uvx ty check tools/mqtt-capture/mqtt_capture.py tools/optuna/tune_meshanthrope.py formal/verify_formal_sync.py
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: shellcheck
+        name: shellcheck
+        entry: shellcheck
+        language: system
+        types: [shell]
+
+      - id: formal-sync
+        name: formal verification sync gate
+        entry: python3 formal/verify_formal_sync.py
+        language: system
+        pass_filenames: false
