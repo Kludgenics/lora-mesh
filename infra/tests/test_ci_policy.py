@@ -80,12 +80,13 @@ class CiPolicyTests(unittest.TestCase):
         for name in ("rust", "kani", "security"):
             self.assertIn("mlugg/setup-zig@", jobs[name])
             self.assertIn("bash infra/scripts/ensure-xz.sh", jobs[name])
-            self.assertIn('echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"', jobs[name])
+            self.assertIn("bash infra/scripts/configure-cc.sh", jobs[name])
         for name in ("formal", "alloy"):
             self.assertIn("actions/setup-java@", jobs[name])
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
         self.assertIn("-p meshanthrope-core -j 4", jobs["kani"])
+        self.assertIn("uvx --python 3.12 semgrep@", jobs["security"])
         self.assertIn("--apalache-config=formal/quint/apalache-ci.json", jobs["formal"])
         config = json.loads((ROOT / "formal/quint/apalache-ci.json").read_text(encoding="utf-8"))
         self.assertEqual(config["checker"]["tuning"]["z3.smt.threads"], "16")
@@ -125,6 +126,32 @@ class CiPolicyTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["cc", "-target", "x86_64-linux-gnu", "-c", "a.c"])
+
+    def test_native_compiler_is_preferred_and_missing_compiler_gets_zig(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("mkdir", "ln"):
+                (bin_dir / name).symlink_to(shutil.which(name))
+            path_file = root / "github-path"
+            path_file.touch()
+            env = {
+                **os.environ,
+                "PATH": str(bin_dir),
+                "RUNNER_TEMP": temp,
+                "GITHUB_PATH": str(path_file),
+                "GITHUB_WORKSPACE": str(ROOT),
+            }
+            script = ["/bin/bash", str(ROOT / "infra/scripts/configure-cc.sh")]
+            native_cc = bin_dir / "cc"
+            native_cc.touch(mode=0o755)
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text(), "")
+            native_cc.unlink()
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text().strip(), str(root / "cc-bin"))
+            self.assertEqual((root / "cc-bin/cc").resolve(), ROOT / "infra/scripts/zig-cc.py")
 
 
 if __name__ == "__main__":

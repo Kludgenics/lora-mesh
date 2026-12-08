@@ -1,6 +1,5 @@
 """Proof routing must fail open and retain every affected verification."""
 
-import io
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -32,13 +31,18 @@ class ProofChangesTests(unittest.TestCase):
         self.assertEqual(proof_changes.classify(paths), {"kani": True, "quint": False, "alloy": True})
 
     def test_base_must_have_successful_ci(self) -> None:
-        success = b'{"workflow_runs":[{"head_sha":"abc","event":"push","conclusion":"success"}]}'
-        with patch.object(proof_changes.urllib.request, "urlopen", return_value=io.BytesIO(success)):
-            self.assertTrue(proof_changes.base_has_successful_ci("abc", "org/repo", "token", "https://api.github.com"))
-            self.assertFalse(proof_changes.base_has_successful_ci("other", "org/repo", "token", "https://api.github.com"))
-        with patch.object(proof_changes.urllib.request, "urlopen", side_effect=OSError("unavailable")):
-            self.assertFalse(proof_changes.base_has_successful_ci("abc", "org/repo", "token", "https://api.github.com"))
-        self.assertFalse(proof_changes.base_has_successful_ci("abc", "org/repo", "", "https://api.github.com"))
+        base = "a" * 40
+        success = f'{{"workflow_runs":[{{"head_sha":"{base}","event":"push","conclusion":"success"}}]}}'.encode()
+        response = subprocess.CompletedProcess([], 0, stdout=success.decode())
+        with patch.object(proof_changes.subprocess, "run", return_value=response) as run:
+            self.assertTrue(proof_changes.base_has_successful_ci(base, "org/repo", "token", "https://api.github.com"))
+            self.assertNotIn("token", " ".join(run.call_args.args[0]))
+            self.assertIn("Authorization: Bearer token", run.call_args.kwargs["input"])
+        with patch.object(proof_changes.subprocess, "run", side_effect=OSError("unavailable")):
+            self.assertFalse(proof_changes.base_has_successful_ci(base, "org/repo", "token", "https://api.github.com"))
+        self.assertFalse(proof_changes.base_has_successful_ci(base, "org/repo", "", "https://api.github.com"))
+        self.assertFalse(proof_changes.base_has_successful_ci(base, "org/repo", "token", "file:///tmp"))
+        self.assertFalse(proof_changes.base_has_successful_ci(base, "org/repo/../../", "token", "https://api.github.com"))
 
     def test_docs_skip_only_after_a_successful_base_run(self) -> None:
         with patch.object(proof_changes, "changed_paths", return_value=["docs/readme.md"]):
