@@ -81,6 +81,38 @@ pub enum PhyPreset {
 }
 
 impl PhyPreset {
+    pub fn from_modulation(m: PhyModulation) -> Self {
+        match m {
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw500,
+                ..
+            } => Self::ShortTurbo,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::ShortFast,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf8,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::Sf8_250,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw125,
+                ..
+            } => Self::EuDefFast,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf11,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::LongFast,
+            PhyModulation::Fsk { .. } => Self::Fsk50k,
+            _ => Self::ShortFast,
+        }
+    }
+
     pub fn to_modulation(self) -> PhyModulation {
         match self {
             Self::ShortFast => PhyModulation::SHORT_FAST,
@@ -769,6 +801,84 @@ impl NodeRadioState {
         }
     }
 
+    /// Strictly enforce `check_tx_legal` at the exact physical `freq_hz` requested by a `NodeAgent`,
+    /// failing closed if `freq_hz` is out-of-band (`subband_or_ch_for_freq == None`) or
+    /// US915 FHSS channel count is insufficient (`Us915FhssInsufficientChannels`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_tx_at_freq(
+        &mut self,
+        now_ms: u64,
+        region: RegionConfig,
+        freq_hz: u32,
+        phy: PhyPreset,
+        payload_bytes: usize,
+        tx_power_dbm: i32,
+        antenna_gain_dbi: f64,
+        channel_util_pct: u8,
+        is_p2_traffic: bool,
+    ) -> Result<TxGrant, TxLegalError> {
+        self.advance_buckets(now_ms);
+        let toa_us = phy.toa_us(payload_bytes);
+        let num_fhss = phy.legal_fhss_channels(region);
+        let sim_regime = region.to_sim_regime();
+        let bw_khz = phy.bw_khz();
+        let subband_or_ch = match meshanthrope_core::regulatory::subband_or_ch_for_freq(
+            sim_regime,
+            bw_khz as u32,
+            num_fhss as u8,
+            freq_hz,
+        ) {
+            Some(idx) => idx,
+            None => {
+                self.legal_tx_blocked += 1;
+                if matches!(region, RegionConfig::Us915)
+                    && bw_khz < 500
+                    && num_fhss < meshanthrope_core::regulatory::US_FHSS_25CH_MIN
+                    && meshanthrope_core::regulatory::is_freq_in_regional_band(
+                        sim_regime,
+                        bw_khz as u32,
+                        freq_hz,
+                    )
+                {
+                    return Err(TxLegalError::Us915FhssInsufficientChannels);
+                }
+                return Err(TxLegalError::OutOfBandFrequency);
+            }
+        };
+
+        let tx_cb = tx_power_dbm * 100;
+        let gain_cb = (antenna_gain_dbi * 100.0).round() as i32;
+
+        let res = check_tx_legal(
+            sim_regime,
+            freq_hz,
+            subband_or_ch,
+            num_fhss,
+            bw_khz,
+            toa_us,
+            tx_cb,
+            gain_cb,
+            channel_util_pct,
+            is_p2_traffic,
+            &mut self.eu_buckets,
+            &mut self.us_dwell_buckets,
+        );
+        match res {
+            Ok(()) => {
+                self.legal_tx_allowed += 1;
+                Ok(TxGrant {
+                    toa_us,
+                    freq_hz,
+                    subband_or_ch,
+                })
+            }
+            Err(e) => {
+                self.legal_tx_blocked += 1;
+                Err(e)
+            }
+        }
+    }
+
     /// Estimate daily battery consumption in `mAh/day` using the concrete `BoardProfile`
     /// (`XiaoNrf52840Sx1262`, `XiaoEsp32S3WioSx1262`, `HeltecV3`, `Rak4631WisBlock`,
     /// `LilyGoTBeam`, `LilyGoTEcho`) and tracked `PowerState` / CAD / TX / RX durations.
@@ -844,6 +954,7 @@ impl Default for NodeRadioState {
 /// Evaluate whether `rx_idx` successfully decodes `target` given all concurrent `active`
 /// airframes, half-duplex deafness, demod SNR threshold, preamble-aware variable SNR-margin
 /// capture, Croce et al. inter-SF rejection, and length-dependent BER/PER (`docs/08` §1.1).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_reception(
     target: &AirTransmission,
     rx_idx: usize,
@@ -851,14 +962,22 @@ pub fn evaluate_reception(
     rssi_matrix: &[Vec<f32>],
     snr_matrix: &[Vec<f32>],
     active: &[AirTransmission],
+    rx_tuned_phy: PhyPreset,
+    base_phy: PhyPreset,
 ) -> Result<f32, &'static str> {
     // Half-duplex TX/RX deafness: blind while transmitting
     if rx_tx_busy_until_ms > target.start_ms {
         return Err("half_duplex_deaf");
     }
+    // Single-radio PHY tuning check: receiver only hears frames matching its active PHY
+    if target.phy != rx_tuned_phy {
+        return Err("phy_mismatch");
+    }
 
     let rssi_sig = rssi_matrix[target.src_idx][rx_idx] as f64;
-    let snr_sig = snr_matrix[target.src_idx][rx_idx] as f64;
+    // Adjust precomputed `base_phy` SNR for `target.phy`'s actual thermal noise floor bandwidth
+    let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
+    let snr_sig = (snr_matrix[target.src_idx][rx_idx] as f64) - bw_delta_db;
     let demod_floor = target.phy.demod_snr_db();
 
     if snr_sig < demod_floor {
@@ -922,6 +1041,196 @@ pub fn evaluate_reception(
     }
 
     // Length-dependent BER/PER check deterministically seeded per (tx_id, rx_idx)
+    let p_loss = packet_error_probability(target.phy, snr_margin, target.payload_bytes);
+    if p_loss > 0.0 && deterministic_per_draw(target.tx_id, rx_idx) < p_loss {
+        return Err("marginal_ber_loss");
+    }
+
+    Ok(snr_sig as f32)
+}
+
+/// Flattened-matrix variant of `evaluate_reception` using `rssi_flat[src * n_nodes + rx]`
+/// and `snr_flat[src * n_nodes + rx]` with exact IEEE 754 evaluation-order parity.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_reception_flat(
+    target: &AirTransmission,
+    rx_idx: usize,
+    rx_tx_busy_until_ms: u64,
+    n_nodes: usize,
+    rssi_flat: &[f32],
+    snr_flat: &[f32],
+    active: &[AirTransmission],
+    rx_tuned_phy: PhyPreset,
+    base_phy: PhyPreset,
+) -> Result<f32, &'static str> {
+    // Half-duplex TX/RX deafness: blind while transmitting
+    if rx_tx_busy_until_ms > target.start_ms {
+        return Err("half_duplex_deaf");
+    }
+    // Single-radio PHY tuning check: receiver only hears frames matching its active PHY
+    if target.phy != rx_tuned_phy {
+        return Err("phy_mismatch");
+    }
+
+    let rssi_sig = rssi_flat[target.src_idx * n_nodes + rx_idx] as f64;
+    // Adjust precomputed `base_phy` SNR for `target.phy`'s actual thermal noise floor bandwidth
+    let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
+    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) - bw_delta_db;
+    let demod_floor = target.phy.demod_snr_db();
+
+    if snr_sig < demod_floor {
+        return Err("below_sensitivity");
+    }
+
+    let snr_margin = snr_sig - demod_floor;
+    let pre_end_ms = target.start_ms as f64 + target.phy.preamble_ms();
+
+    // Check overlapping transmissions on same frequency for collisions / preamble-aware capture
+    let target_sf = target.phy.sf_u8().unwrap_or(7);
+    let mut preamble_co_sf_mw = 0.0f64;
+    let mut payload_co_sf_mw = 0.0f64;
+    let mut inter_sf_fail = false;
+
+    for other in active {
+        if other.tx_id == target.tx_id || other.src_idx == rx_idx {
+            continue;
+        }
+        if other.freq_hz != target.freq_hz {
+            continue;
+        }
+        if other.start_ms < target.end_ms && other.end_ms > target.start_ms {
+            let rssi_int = rssi_flat[other.src_idx * n_nodes + rx_idx] as f64;
+            let other_sf = other.phy.sf_u8().unwrap_or(7);
+            if other_sf == target_sf {
+                let int_mw = 10.0_f64.powf(rssi_int / 10.0);
+                // Overlap during 8-symbol preamble requires stricter 6.0 dB capture
+                if (other.start_ms as f64) < pre_end_ms
+                    && (other.end_ms as f64) > (target.start_ms as f64)
+                {
+                    preamble_co_sf_mw += int_mw;
+                } else {
+                    payload_co_sf_mw += int_mw;
+                }
+            } else {
+                let sir = rssi_sig - rssi_int;
+                if sir < required_sir_db(target_sf, other_sf) {
+                    inter_sf_fail = true;
+                }
+            }
+        }
+    }
+
+    if inter_sf_fail {
+        return Err("inter_sf_collision");
+    }
+
+    // Variable SNR-margin capture after preamble lock: scales from 6.0 dB down to 3.0 dB
+    let payload_req_sir = (6.0 - 0.15 * snr_margin.clamp(0.0, 20.0)).max(3.0);
+    if preamble_co_sf_mw > 0.0 {
+        let total_pre_dbm = 10.0 * (preamble_co_sf_mw + payload_co_sf_mw).log10();
+        if (rssi_sig - total_pre_dbm) < 6.0 {
+            return Err("co_sf_collision");
+        }
+    } else if payload_co_sf_mw > 0.0 {
+        let total_pay_dbm = 10.0 * payload_co_sf_mw.log10();
+        if (rssi_sig - total_pay_dbm) < payload_req_sir {
+            return Err("co_sf_collision");
+        }
+    }
+
+    // Length-dependent BER/PER check deterministically seeded per (tx_id, rx_idx)
+    let p_loss = packet_error_probability(target.phy, snr_margin, target.payload_bytes);
+    if p_loss > 0.0 && deterministic_per_draw(target.tx_id, rx_idx) < p_loss {
+        return Err("marginal_ber_loss");
+    }
+
+    Ok(snr_sig as f32)
+}
+
+/// Variant of `evaluate_reception_flat` using precomputed linear interference power (`rssi_mw_flat`)
+/// so the hot collision loop avoids per-interferer `10.0_f64.powf(...)` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_reception_flat_mw(
+    target: &AirTransmission,
+    rx_idx: usize,
+    rx_tx_busy_until_ms: u64,
+    n_nodes: usize,
+    rssi_flat: &[f32],
+    rssi_mw_flat: &[f64],
+    snr_flat: &[f32],
+    active: &[AirTransmission],
+    rx_tuned_phy: PhyPreset,
+    base_phy: PhyPreset,
+) -> Result<f32, &'static str> {
+    if rx_tx_busy_until_ms > target.start_ms {
+        return Err("half_duplex_deaf");
+    }
+    if target.phy != rx_tuned_phy {
+        return Err("phy_mismatch");
+    }
+
+    let rssi_sig = rssi_flat[target.src_idx * n_nodes + rx_idx] as f64;
+    let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
+    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) - bw_delta_db;
+    let demod_floor = target.phy.demod_snr_db();
+
+    if snr_sig < demod_floor {
+        return Err("below_sensitivity");
+    }
+
+    let snr_margin = snr_sig - demod_floor;
+    let pre_end_ms = target.start_ms as f64 + target.phy.preamble_ms();
+
+    let target_sf = target.phy.sf_u8().unwrap_or(7);
+    let mut preamble_co_sf_mw = 0.0f64;
+    let mut payload_co_sf_mw = 0.0f64;
+    let mut inter_sf_fail = false;
+
+    for other in active {
+        if other.tx_id == target.tx_id || other.src_idx == rx_idx {
+            continue;
+        }
+        if other.freq_hz != target.freq_hz {
+            continue;
+        }
+        if other.start_ms < target.end_ms && other.end_ms > target.start_ms {
+            let other_sf = other.phy.sf_u8().unwrap_or(7);
+            let idx = other.src_idx * n_nodes + rx_idx;
+            if other_sf == target_sf {
+                let int_mw = rssi_mw_flat[idx];
+                if (other.start_ms as f64) < pre_end_ms
+                    && (other.end_ms as f64) > (target.start_ms as f64)
+                {
+                    preamble_co_sf_mw += int_mw;
+                } else {
+                    payload_co_sf_mw += int_mw;
+                }
+            } else {
+                let sir = rssi_sig - (rssi_flat[idx] as f64);
+                if sir < required_sir_db(target_sf, other_sf) {
+                    inter_sf_fail = true;
+                }
+            }
+        }
+    }
+
+    if inter_sf_fail {
+        return Err("inter_sf_collision");
+    }
+
+    let payload_req_sir = (6.0 - 0.15 * snr_margin.clamp(0.0, 20.0)).max(3.0);
+    if preamble_co_sf_mw > 0.0 {
+        let total_pre_dbm = 10.0 * (preamble_co_sf_mw + payload_co_sf_mw).log10();
+        if (rssi_sig - total_pre_dbm) < 6.0 {
+            return Err("co_sf_collision");
+        }
+    } else if payload_co_sf_mw > 0.0 {
+        let total_pay_dbm = 10.0 * payload_co_sf_mw.log10();
+        if (rssi_sig - total_pay_dbm) < payload_req_sir {
+            return Err("co_sf_collision");
+        }
+    }
+
     let p_loss = packet_error_probability(target.phy, snr_margin, target.payload_bytes);
     if p_loss > 0.0 && deterministic_per_draw(target.tx_id, rx_idx) < p_loss {
         return Err("marginal_ber_loss");

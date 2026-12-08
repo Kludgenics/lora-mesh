@@ -38,6 +38,10 @@ module lora_reconcile {
     | ActExecOwnerControl({ node: NodeId, owner: str, cmdSeq: int, validSig: bool })
     | ActBridgeToMqtt({ gw: NodeId, evId: int })
     | ActStopGenerating
+    | ActOverhearBundleSuppress({ leaf: NodeId, anchor: NodeId, overheardSeq: int })
+    | ActAlligatorTimeoutFailover({ node: NodeId, failedAnchor: NodeId, backupAnchor: NodeId })
+    | ActOneWayRxProgress({ leaf: NodeId, anchor: NodeId, bcastSeq: int })
+    | ActPowerDownColdBoot({ node: NodeId })
 
   type TxRecord = {
     valid: bool,
@@ -65,7 +69,15 @@ module lora_reconcile {
     warmCacheValid: bool,
     warmLeaseTtlS: int,
     rtcValid: bool,
+    rtcArmed: bool,
     volatileNeighborCacheValid: bool,
+    rebootEpoch: int,
+    uplinkOkPermille: int,
+    alligatorCooldown: int,
+    activeUpstream: NodeId,
+    leafCursor: int,
+    suppressedSyncCount: int,
+    rxProgressCount: int,
     deviceId: str,
     authorizedOwners: Set[str],
     ownerAclEpoch: int,
@@ -155,8 +167,10 @@ module lora_reconcile {
       locksMinPower(st.sleepLocks)
     } else if (st.warmCacheValid) {
       WarmSleep
-    } else {
+    } else if (st.rtcArmed) {
       DeepSleep
+    } else {
+      PowerDown
     }
 
   pure def computeCanHear(cell: NodeId): (NodeId, NodeId) -> bool =
@@ -218,12 +232,20 @@ module lora_reconcile {
       airtimeWindowMs: 0,
       channelDwellMs: Map(),
       channelUtilPct: 5,
-      powerState: if (isRep) Active else if (isMa) WarmSleep else DeepSleep,
+      powerState: if (isRep) Active else if (isMa) WarmSleep else if (n == "L4") PowerDown else DeepSleep,
       sleepLocks: Map(),
       warmCacheValid: isRep or isMa,
       warmLeaseTtlS: if (isRep or isMa) MAX_WARM_TTL_S else 0,
       rtcValid: isRep or isMa,
+      rtcArmed: if (n == "L4") false else true,
       volatileNeighborCacheValid: isRep or isMa,
+      rebootEpoch: 1,
+      uplinkOkPermille: 750,
+      alligatorCooldown: 0,
+      activeUpstream: if (isMa) "R2" else "R1",
+      leafCursor: 0,
+      suppressedSyncCount: 0,
+      rxProgressCount: 0,
       deviceId: devIdFor(n),
       authorizedOwners: if (n == "L2") ALL_OWNERS else Set("owner_alice"),
       ownerAclEpoch: 1,
@@ -434,9 +456,12 @@ module lora_reconcile {
       driftAccumMs: 0,
       activePlanEpoch: repEpoch,
       rtcValid: true,
+      rtcArmed: true,
       warmCacheValid: true,
       warmLeaseTtlS: MAX_WARM_TTL_S,
-      volatileNeighborCacheValid: true
+      volatileNeighborCacheValid: true,
+      uplinkOkPermille: 750,
+      alligatorCooldown: 0
     }
     all {
       not(st.isRepeater),
@@ -610,7 +635,7 @@ module lora_reconcile {
     all {
       not(st.isRepeater),
       st.sleepLocks.keys().size() == 0,
-      st.powerState != DeepSleep,
+      st.powerState != DeepSleep and st.powerState != PowerDown,
       nodes' = nodes.set(n, {
         ...st,
         powerState: DeepSleep,
@@ -648,13 +673,15 @@ module lora_reconcile {
       nodes' = nodes.set(n, {
         ...st,
         rtcValid: rtcOk,
+        rtcArmed: rtcOk,
         warmCacheValid: nextWarm,
         warmLeaseTtlS: if (nextWarm) nextTtl else 0,
         driftAccumMs: nextDrift,
         phase: nextPhase,
         sleepLocks: nextLocks,
         powerState: locksMinPower(nextLocks),
-        volatileNeighborCacheValid: false
+        volatileNeighborCacheValid: false,
+        rebootEpoch: st.rebootEpoch + 1
       }),
       clockS' = clockS + elapsedS,
       canHear' = canHear,
@@ -766,6 +793,130 @@ module lora_reconcile {
     lastAction' = ActStopGenerating
   }
 
+  action overhearBundleSuppress(leaf: NodeId, anchor: NodeId, overheardSeq: int): bool = {
+    val st = nodes.get(leaf)
+    val delta = nodes.get(anchor).knownItems.exclude(st.knownItems)
+    all {
+      LEAVES.contains(leaf),
+      REPEATERS.contains(anchor),
+      canHear.get((anchor, leaf)),
+      st.phase == LocalWorkingSlot,
+      st.powerState != DeepSleep and st.powerState != PowerDown,
+      overheardSeq >= 1 and overheardSeq <= 4,
+      overheardSeq > st.leafCursor,
+      nodes' = nodes.set(leaf, {
+        ...st,
+        leafCursor: overheardSeq,
+        suppressedSyncCount: st.suppressedSyncCount + 1,
+        knownItems: st.knownItems.union(delta)
+      }),
+      clockS' = clockS + 1,
+      canHear' = canHear,
+      region' = region,
+      ferryAtCell' = ferryAtCell,
+      quorumStoppedGenerating' = quorumStoppedGenerating,
+      globalCommittedEvents' = globalCommittedEvents,
+      eventScopes' = eventScopes,
+      mqttBridgedEvents' = mqttBridgedEvents,
+      totalMeshBeaconMsPerMin' = totalMeshBeaconMsPerMin,
+      lastAction' = ActOverhearBundleSuppress({ leaf: leaf, anchor: anchor, overheardSeq: overheardSeq })
+    }
+  }
+
+  action alligatorTimeoutFailover(n: NodeId, failedAnchor: NodeId, backupAnchor: NodeId): bool = {
+    val st = nodes.get(n)
+    val nextEwma = if (st.uplinkOkPermille / 2 < 50) 50 else st.uplinkOkPermille / 2
+    val tripped = nextEwma < 350
+    val nextCooldown = if (tripped) clockS + 30 else st.alligatorCooldown
+    val nextUp = if (tripped) backupAnchor else st.activeUpstream
+    all {
+      LEAVES.contains(n),
+      REPEATERS.contains(failedAnchor),
+      REPEATERS.contains(backupAnchor),
+      failedAnchor != backupAnchor,
+      st.activeUpstream == failedAnchor,
+      canHear.get((backupAnchor, n)),
+      st.powerState != DeepSleep and st.powerState != PowerDown,
+      nodes' = nodes.set(n, {
+        ...st,
+        uplinkOkPermille: nextEwma,
+        alligatorCooldown: nextCooldown,
+        activeUpstream: nextUp
+      }),
+      clockS' = clockS + 1,
+      canHear' = canHear,
+      region' = region,
+      ferryAtCell' = ferryAtCell,
+      quorumStoppedGenerating' = quorumStoppedGenerating,
+      globalCommittedEvents' = globalCommittedEvents,
+      eventScopes' = eventScopes,
+      mqttBridgedEvents' = mqttBridgedEvents,
+      totalMeshBeaconMsPerMin' = totalMeshBeaconMsPerMin,
+      lastAction' = ActAlligatorTimeoutFailover({ node: n, failedAnchor: failedAnchor, backupAnchor: backupAnchor })
+    }
+  }
+
+  action oneWayRxProgress(leaf: NodeId, anchor: NodeId, bcastSeq: int): bool = {
+    val st = nodes.get(leaf)
+    val delta = nodes.get(anchor).knownItems.exclude(st.knownItems)
+    all {
+      LEAVES.contains(leaf),
+      REPEATERS.contains(anchor),
+      canHear.get((anchor, leaf)),
+      st.powerState != DeepSleep and st.powerState != PowerDown,
+      bcastSeq >= 1 and bcastSeq <= 4,
+      bcastSeq > st.leafCursor,
+      nodes' = nodes.set(leaf, {
+        ...st,
+        leafCursor: bcastSeq,
+        rxProgressCount: st.rxProgressCount + 1,
+        knownItems: st.knownItems.union(delta)
+      }),
+      clockS' = clockS + 1,
+      canHear' = canHear,
+      region' = region,
+      ferryAtCell' = ferryAtCell,
+      quorumStoppedGenerating' = quorumStoppedGenerating,
+      globalCommittedEvents' = globalCommittedEvents,
+      eventScopes' = eventScopes,
+      mqttBridgedEvents' = mqttBridgedEvents,
+      totalMeshBeaconMsPerMin' = totalMeshBeaconMsPerMin,
+      lastAction' = ActOneWayRxProgress({ leaf: leaf, anchor: anchor, bcastSeq: bcastSeq })
+    }
+  }
+
+  action wakeFromPowerDown(n: NodeId): bool = {
+    val st = nodes.get(n)
+    val nextLocks = st.sleepLocks.put(DiscoveryDwell, 1000)
+    all {
+      not(st.isRepeater),
+      st.powerState == PowerDown,
+      nodes' = nodes.set(n, {
+        ...st,
+        powerState: locksMinPower(nextLocks),
+        sleepLocks: nextLocks,
+        warmCacheValid: false,
+        warmLeaseTtlS: 0,
+        rtcValid: false,
+        rtcArmed: false,
+        driftAccumMs: 0,
+        phase: UnkeyedDiscovery,
+        volatileNeighborCacheValid: false,
+        rebootEpoch: st.rebootEpoch + 1
+      }),
+      clockS' = clockS + 1,
+      canHear' = canHear,
+      region' = region,
+      ferryAtCell' = ferryAtCell,
+      quorumStoppedGenerating' = quorumStoppedGenerating,
+      globalCommittedEvents' = globalCommittedEvents,
+      eventScopes' = eventScopes,
+      mqttBridgedEvents' = mqttBridgedEvents,
+      totalMeshBeaconMsPerMin' = totalMeshBeaconMsPerMin,
+      lastAction' = ActPowerDownColdBoot({ node: n })
+    }
+  }
+
   action step = any {
     all {
       nondet src = oneOf(LEAVES.union(FERRIES))
@@ -851,6 +1002,28 @@ module lora_reconcile {
       bridgeToMqtt(gw, evId),
     },
     stopGenerating,
+    all {
+      nondet leaf = oneOf(LEAVES)
+      nondet anchor = oneOf(REPEATERS)
+      nondet overheardSeq = oneOf(1.to(4))
+      overhearBundleSuppress(leaf, anchor, overheardSeq),
+    },
+    all {
+      nondet n = oneOf(LEAVES)
+      nondet failedAnchor = oneOf(REPEATERS)
+      nondet backupAnchor = oneOf(REPEATERS)
+      alligatorTimeoutFailover(n, failedAnchor, backupAnchor),
+    },
+    all {
+      nondet leaf = oneOf(LEAVES)
+      nondet anchor = oneOf(REPEATERS)
+      nondet bcastSeq = oneOf(1.to(4))
+      oneWayRxProgress(leaf, anchor, bcastSeq),
+    },
+    all {
+      nondet n = oneOf(LEAVES.union(FERRIES).union(MICRO_ANCHORS))
+      wakeFromPowerDown(n),
+    },
   }
 
   // =========================
@@ -953,6 +1126,74 @@ module lora_reconcile {
       | _ => true
     })
 
+  val inv_sibling_overhearing_suppression =
+    ALL_NODES.forall(n =>
+      val st = nodes.get(n)
+      st.leafCursor >= 0 and
+      st.suppressedSyncCount >= 0 and
+      (st.suppressedSyncCount > 0 implies st.leafCursor > 0)
+    ) and
+    (match lastAction {
+      | ActOverhearBundleSuppress(a) =>
+          LEAVES.contains(a.leaf) and
+          nodes.get(a.leaf).leafCursor >= a.overheardSeq and
+          nodes.get(a.leaf).suppressedSyncCount >= 1
+      | _ => true
+    })
+
+  val inv_alligator_failover_safe =
+    ALL_NODES.forall(n =>
+      val st = nodes.get(n)
+      st.uplinkOkPermille >= 50 and
+      st.uplinkOkPermille <= 1000 and
+      st.alligatorCooldown >= 0 and
+      ((st.alligatorCooldown > clockS) implies (st.uplinkOkPermille < 350))
+    ) and
+    (match lastAction {
+      | ActAlligatorTimeoutFailover(a) =>
+          nodes.get(a.node).uplinkOkPermille < 750 and
+          ((nodes.get(a.node).uplinkOkPermille < 350) implies (
+            nodes.get(a.node).alligatorCooldown > clockS and
+            nodes.get(a.node).activeUpstream == a.backupAnchor and
+            a.backupAnchor != a.failedAnchor
+          ))
+      | _ => true
+    })
+
+  val inv_one_way_rx_progress_safe =
+    ALL_NODES.forall(n =>
+      val st = nodes.get(n)
+      st.rxProgressCount >= 0 and
+      (st.rxProgressCount > 0 implies st.leafCursor > 0)
+    ) and
+    (match lastAction {
+      | ActOneWayRxProgress(a) =>
+          LEAVES.contains(a.leaf) and
+          REPEATERS.contains(a.anchor) and
+          canHear.get((a.anchor, a.leaf)) and
+          nodes.get(a.leaf).leafCursor >= a.bcastSeq
+      | _ => true
+    })
+
+  val inv_powerdown_cold_boot_amnesia =
+    ALL_NODES.forall(n =>
+      nodes.get(n).rebootEpoch >= 1
+    ) and
+    (match lastAction {
+      | ActPowerDownColdBoot(a) =>
+          val st = nodes.get(a.node)
+          st.powerState == Active and
+          st.sleepLocks.keys().contains(DiscoveryDwell) and
+          not(st.warmCacheValid) and
+          st.warmLeaseTtlS == 0 and
+          not(st.rtcValid) and
+          st.driftAccumMs == 0 and
+          st.phase == UnkeyedDiscovery and
+          not(st.volatileNeighborCacheValid) and
+          st.rebootEpoch >= 2
+      | _ => true
+    })
+
   val inv_all = and(
     inv_no_broadcast_storm,
     inv_beacon_airtime_under_half_pct,
@@ -963,7 +1204,11 @@ module lora_reconcile {
     inv_warm_ttl_bounded,
     inv_owner_device_identity_integrity,
     inv_ferry_and_scope_isolation,
-    inv_micro_anchor_one_hop_and_no_beacon
+    inv_micro_anchor_one_hop_and_no_beacon,
+    inv_sibling_overhearing_suppression,
+    inv_alligator_failover_safe,
+    inv_one_way_rx_progress_safe,
+    inv_powerdown_cold_boot_amnesia
   )
 
   // =========================

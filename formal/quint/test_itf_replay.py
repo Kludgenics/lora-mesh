@@ -42,6 +42,10 @@ EXPECTED_ACTION_TAGS = {
     "ActExecOwnerControl",
     "ActBridgeToMqtt",
     "ActStopGenerating",
+    "ActOverhearBundleSuppress",
+    "ActAlligatorTimeoutFailover",
+    "ActOneWayRxProgress",
+    "ActPowerDownColdBoot",
 }
 
 POWER_RANK = {
@@ -138,6 +142,14 @@ def validate_last_action(act: object, idx: int) -> str:
         assert isinstance(val, dict) and {"node", "owner", "cmdSeq", "validSig"} <= set(val.keys())
     elif tag == "ActBridgeToMqtt":
         assert isinstance(val, dict) and {"gw", "evId"} <= set(val.keys())
+    elif tag == "ActOverhearBundleSuppress":
+        assert isinstance(val, dict) and {"leaf", "anchor", "overheardSeq"} <= set(val.keys())
+    elif tag == "ActAlligatorTimeoutFailover":
+        assert isinstance(val, dict) and {"node", "failedAnchor", "backupAnchor"} <= set(val.keys())
+    elif tag == "ActOneWayRxProgress":
+        assert isinstance(val, dict) and {"leaf", "anchor", "bcastSeq"} <= set(val.keys())
+    elif tag == "ActPowerDownColdBoot":
+        assert isinstance(val, dict) and "node" in val
     else:
         raise AssertionError(f"Unhandled action tag {tag!r}")
     return tag
@@ -237,6 +249,33 @@ class TestItfConformanceReplay(unittest.TestCase):
                     self.assertFalse(warm_valid)
                     self.assertEqual(warm_ttl_s, 0)
                     self.assertNotEqual(phase, "LocalWorkingSlot")
+
+                # New M2 invariants: overhearing suppression, alligator failover, one-way RX progress, cold boot
+                clock_s = unwrap_int(st["clockS"])
+                reboot_epoch = unwrap_int(nst["rebootEpoch"])
+                self.assertGreaterEqual(reboot_epoch, 1)
+                uplink_ok = unwrap_int(nst["uplinkOkPermille"])
+                self.assertGreaterEqual(uplink_ok, 50)
+                self.assertLessEqual(uplink_ok, 1000)
+                alligator_cd = unwrap_int(nst["alligatorCooldown"])
+                self.assertGreaterEqual(alligator_cd, 0)
+                if alligator_cd > clock_s:
+                    self.assertLess(uplink_ok, 350)
+                leaf_cursor = unwrap_int(nst["leafCursor"])
+                supp_cnt = unwrap_int(nst["suppressedSyncCount"])
+                rx_prog_cnt = unwrap_int(nst["rxProgressCount"])
+                self.assertGreaterEqual(leaf_cursor, 0)
+                if supp_cnt > 0 or rx_prog_cnt > 0:
+                    self.assertGreater(leaf_cursor, 0)
+
+                if st["lastAction"]["tag"] == "ActPowerDownColdBoot" and st["lastAction"]["value"]["node"] == node_id:
+                    self.assertEqual(pwr, "Active")
+                    self.assertIn("DiscoveryDwell", locks)
+                    self.assertFalse(warm_valid)
+                    self.assertFalse(rtc_valid)
+                    self.assertEqual(unwrap_int(nst["driftAccumMs"]), 0)
+                    self.assertEqual(phase, "UnkeyedDiscovery")
+                    self.assertGreaterEqual(reboot_epoch, 2)
 
                 # Separated identity & opaque-repeater checks
                 dev_id = nst["deviceId"]

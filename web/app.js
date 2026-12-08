@@ -443,6 +443,7 @@
           region: document.getElementById('sel-region').value,
           phy: document.getElementById('sel-phy').value,
           enable_fsk_local: document.getElementById('chk-fsk').checked,
+          enable_adaptive_phy: document.getElementById('chk-adaptive-phy').checked,
           inject_new_client: document.getElementById('chk-newclient').checked,
           inject_spammer: document.getElementById('chk-spammer').checked,
           custom_repeaters: customRepeaters,

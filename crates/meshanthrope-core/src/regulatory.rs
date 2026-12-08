@@ -375,3 +375,218 @@ pub const fn default_eu868_buckets() -> [AirtimeTokenBucket; 8] {
 pub const fn default_us915_dwell_buckets() -> [AirtimeTokenBucket; 50] {
     [AirtimeTokenBucket::new(20_000, MAX_US_FHSS_DWELL_US); 50]
 }
+
+/// Legal FHSS channel count for a given regional regime and `PhyModulation`.
+pub const fn legal_fhss_channels_for_phy(regime: SimRegime, phy: crate::toa::PhyModulation) -> u8 {
+    match regime {
+        SimRegime::Eu868 | SimRegime::Unknown => 1,
+        SimRegime::Us915 => match phy {
+            crate::toa::PhyModulation::Lora { sf, bw, .. } => match bw {
+                crate::toa::BandwidthKhz::Bw500 => 1, // 500 kHz DTS
+                crate::toa::BandwidthKhz::Bw125 => match sf {
+                    crate::toa::SpreadingFactor::Sf11 | crate::toa::SpreadingFactor::Sf12 => 1,
+                    _ => 50,
+                },
+                crate::toa::BandwidthKhz::Bw250 => match sf {
+                    crate::toa::SpreadingFactor::Sf11 | crate::toa::SpreadingFactor::Sf12 => 1,
+                    _ => 25,
+                },
+            },
+            crate::toa::PhyModulation::Fsk { bitrate_bps } => {
+                if bitrate_bps <= 50_000 {
+                    50
+                } else {
+                    1
+                }
+            }
+        },
+    }
+}
+
+/// Deterministic physical channel selection shared between `AnchorBeaconedAgent` and `mesh-sim`.
+pub const fn select_tx_channel(
+    regime: SimRegime,
+    is_discovery: bool,
+    bw_khz: u32,
+    num_fhss_channels: u8,
+    fhss_hop_cursor: usize,
+) -> (usize, u32) {
+    match regime {
+        SimRegime::Unknown => (0, 0),
+        SimRegime::Eu868 => {
+            if is_discovery {
+                (5, 868_100_000) // h1.5 1% discovery channel
+            } else {
+                (7, 869_525_000) // h1.7 10% working channel
+            }
+        }
+        SimRegime::Us915 => {
+            if bw_khz >= 500 || num_fhss_channels < 25 {
+                (0, 906_875_000)
+            } else if num_fhss_channels >= 50 && bw_khz < 250 {
+                let ch = fhss_hop_cursor % 50;
+                (ch, 902_300_000 + (ch as u32) * 200_000)
+            } else {
+                let ch = fhss_hop_cursor % 25;
+                (ch, 902_500_000 + (ch as u32) * 500_000)
+            }
+        }
+    }
+}
+
+/// Check whether `freq_hz` lies within the overall regional ISM band (including half-BW guard).
+pub const fn is_freq_in_regional_band(regime: SimRegime, bw_khz: u32, freq_hz: u32) -> bool {
+    if bw_khz == 0 || bw_khz > 1_000 {
+        return false;
+    }
+    let half_bw_hz = bw_khz.saturating_mul(500);
+    match regime {
+        SimRegime::Unknown => false,
+        SimRegime::Eu868 => {
+            let in_h13 = freq_hz >= 863_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 865_000_000u32.saturating_sub(half_bw_hz);
+            let in_h14 = freq_hz >= 865_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 868_000_000u32.saturating_sub(half_bw_hz);
+            let in_h15 = freq_hz >= 868_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 868_600_000u32.saturating_sub(half_bw_hz);
+            let in_h16 = freq_hz >= 868_700_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 869_200_000u32.saturating_sub(half_bw_hz);
+            let in_h17 = freq_hz >= 869_400_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 869_650_000u32.saturating_sub(half_bw_hz);
+            in_h13 || in_h14 || in_h15 || in_h16 || in_h17
+        }
+        SimRegime::Us915 => {
+            freq_hz >= 902_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 928_000_000u32.saturating_sub(half_bw_hz)
+        }
+    }
+}
+
+/// Deterministic physical frequency -> EU868 sub-band (`3..=7`) or US915 hop index (`0..50` / `0..25`),
+/// returning `None` if off-grid, out-of-band, or `SimRegime::Unknown`.
+pub const fn subband_or_ch_for_freq(
+    regime: SimRegime,
+    bw_khz: u32,
+    num_fhss_channels: u8,
+    freq_hz: u32,
+) -> Option<usize> {
+    if bw_khz == 0 || bw_khz > 1_000 {
+        return None;
+    }
+    let half_bw_hz = bw_khz.saturating_mul(500);
+    match regime {
+        SimRegime::Unknown => None,
+        SimRegime::Eu868 => {
+            if freq_hz >= 863_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 865_000_000u32.saturating_sub(half_bw_hz)
+            {
+                Some(3)
+            } else if freq_hz >= 865_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 868_000_000u32.saturating_sub(half_bw_hz)
+            {
+                Some(4)
+            } else if freq_hz >= 868_000_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 868_600_000u32.saturating_sub(half_bw_hz)
+            {
+                Some(5)
+            } else if freq_hz >= 868_700_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 869_200_000u32.saturating_sub(half_bw_hz)
+            {
+                Some(6)
+            } else if freq_hz >= 869_400_000u32.saturating_add(half_bw_hz)
+                && freq_hz <= 869_650_000u32.saturating_sub(half_bw_hz)
+            {
+                Some(7)
+            } else {
+                None
+            }
+        }
+        SimRegime::Us915 => {
+            if freq_hz < 902_000_000u32.saturating_add(half_bw_hz)
+                || freq_hz > 928_000_000u32.saturating_sub(half_bw_hz)
+            {
+                return None;
+            }
+            if bw_khz >= 500 {
+                return Some(0);
+            }
+            if num_fhss_channels >= 50 && bw_khz < 250 {
+                if freq_hz >= 902_300_000 && (freq_hz - 902_300_000).is_multiple_of(200_000) {
+                    let ch = ((freq_hz - 902_300_000) / 200_000) as usize;
+                    if ch < 50 {
+                        return Some(ch);
+                    }
+                }
+                None
+            } else if num_fhss_channels >= 25 && bw_khz <= 500 {
+                if freq_hz >= 902_500_000 && (freq_hz - 902_500_000).is_multiple_of(500_000) {
+                    let ch = ((freq_hz - 902_500_000) / 500_000) as usize;
+                    if ch < 25 {
+                        return Some(ch);
+                    }
+                }
+                None
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_tx_channel_and_subband_roundtrip() {
+        assert_eq!(
+            select_tx_channel(SimRegime::Eu868, true, 125, 1, 0),
+            (5, 868_100_000)
+        );
+        assert_eq!(
+            select_tx_channel(SimRegime::Eu868, false, 250, 1, 0),
+            (7, 869_525_000)
+        );
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Eu868, 125, 1, 868_100_000),
+            Some(5)
+        );
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Eu868, 250, 1, 869_525_000),
+            Some(7)
+        );
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Eu868, 250, 1, 906_875_000),
+            None
+        );
+
+        for c in 0..25usize {
+            let (idx, freq) = select_tx_channel(SimRegime::Us915, false, 250, 25, c);
+            assert_eq!(idx, c);
+            assert_eq!(
+                subband_or_ch_for_freq(SimRegime::Us915, 250, 25, freq),
+                Some(c)
+            );
+        }
+        for c in 0..50usize {
+            let (idx, freq) = select_tx_channel(SimRegime::Us915, false, 125, 50, c);
+            assert_eq!(idx, c);
+            assert_eq!(
+                subband_or_ch_for_freq(SimRegime::Us915, 125, 50, freq),
+                Some(c)
+            );
+        }
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Us915, 250, 1, 906_875_000),
+            None
+        );
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Us915, 500, 1, 906_875_000),
+            Some(0)
+        );
+        assert_eq!(
+            subband_or_ch_for_freq(SimRegime::Unknown, 250, 25, 902_500_000),
+            None
+        );
+    }
+}

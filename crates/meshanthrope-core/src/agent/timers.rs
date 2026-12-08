@@ -1,0 +1,474 @@
+use super::*;
+
+impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+    pub(super) fn handle_timer(
+        &mut self,
+        now_ms: u64,
+        timer_id: TimerId,
+        out: &mut dyn OutputSink,
+    ) {
+        match timer_id {
+            TimerId::BeaconTick => self.on_beacon_tick(now_ms, out),
+            TimerId::PostBeaconBroadcast => self.on_post_beacon_broadcast(now_ms, out),
+            TimerId::FlushCoalescedSync => self.on_flush_coalesced_sync(now_ms, out),
+            TimerId::DiscoveryBeaconTick => self.on_discovery_beacon_tick(now_ms, out),
+            TimerId::DiscoveryScan => {
+                if !self.is_always_on()
+                    && self.rendezvous.phase != RendezvousPhase::LocalWorkingSlot
+                {
+                    self.start_discovery_scan(now_ms, out);
+                }
+            }
+            TimerId::LeafCursorSync { peer_idx, attempt } => {
+                let target_cid = peer_idx as u32;
+                if let Some(a_idx) = self.find_anchor_idx(target_cid) {
+                    let known = self.tracked_anchors[a_idx].leaf_cursor;
+                    let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
+                    // Sibling DataBundle overhearing suppression!
+                    if known >= target && target > 0 {
+                        return;
+                    }
+                    self.send_sync_cursor_req(now_ms, a_idx, target, attempt, false, out);
+                }
+            }
+            TimerId::CursorSyncTimeout { peer_idx, attempt } => {
+                let target_cid = peer_idx as u32;
+                if let Some(a_idx) = self.find_anchor_idx(target_cid) {
+                    if self.tracked_anchors[a_idx]
+                        .pending_cursor_req_sent_ms
+                        .is_none()
+                    {
+                        return;
+                    }
+                    self.tracked_anchors[a_idx].pending_cursor_req_sent_ms = None;
+                    let is_ma = self.tracked_anchors[a_idx].is_micro_anchor;
+                    let known = self.tracked_anchors[a_idx].leaf_cursor;
+                    let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
+                    let seen_head = self.tracked_anchors[a_idx].last_known_head_seq;
+                    if is_ma && seen_head <= known && known > 0 {
+                        return;
+                    }
+                    self.penalize_uplink_ewma(target_cid, now_ms, true);
+                    if !is_ma
+                        && !self.is_always_on()
+                        && known < target
+                        && attempt < self.cfg.uplink_retry_limit
+                    {
+                        let next_attempt = attempt.saturating_add(1);
+                        self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
+                        let r_backoff = 900
+                            + (((self.cfg.node_idx as u64)
+                                .wrapping_mul(173)
+                                .wrapping_add(now_ms))
+                                % 1_600);
+                        let latest_target = if seen_head > 0 { seen_head } else { target };
+                        self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(r_backoff),
+                            timer_id: TimerId::LeafCursorSync {
+                                peer_idx,
+                                attempt: next_attempt,
+                            },
+                        });
+                    }
+                }
+            }
+            TimerId::MicroAnchorPull {
+                peer_idx,
+                attempt,
+                periodic,
+            } => {
+                let ma_cid = peer_idx as u32;
+                if self.best_micro_cell_id != Some(ma_cid) {
+                    return;
+                }
+                if periodic {
+                    let ma_ms =
+                        (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(25_000);
+                    if self.cfg.sim_duration_ms == 0
+                        || now_ms.saturating_add(ma_ms) < self.cfg.sim_duration_ms
+                    {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(ma_ms),
+                            timer_id: TimerId::MicroAnchorPull {
+                                peer_idx,
+                                attempt: 0,
+                                periodic: true,
+                            },
+                        });
+                    }
+                }
+                let has_healthy_hilltop = self.best_anchor_cell_id.is_some_and(|cid| {
+                    self.find_anchor_idx(cid).is_some_and(|idx| {
+                        self.tracked_anchors[idx].uplink_ewma_permille >= 450
+                            && self.tracked_anchors[idx].alligator_cooldown_until_ms <= now_ms
+                    })
+                });
+                if has_healthy_hilltop {
+                    return;
+                }
+                if let Some(a_idx) = self.find_anchor_idx(ma_cid) {
+                    let target = self.tracked_anchors[a_idx]
+                        .last_known_head_seq
+                        .max(self.tracked_anchors[a_idx].leaf_cursor.saturating_add(1));
+                    self.send_sync_cursor_req(now_ms, a_idx, target, attempt, true, out);
+                }
+            }
+            TimerId::MicroAnchorUpstreamSync => {
+                if self.cfg.role != NodeRoleKind::MicroAnchor {
+                    return;
+                }
+                let Some(up_cid) = self.micro_upstream_cell_id else {
+                    return;
+                };
+                if let Some(a_idx) = self.find_anchor_idx(up_cid) {
+                    let known = self.tracked_anchors[a_idx].leaf_cursor;
+                    let head = self.tracked_anchors[a_idx].last_known_head_seq;
+                    if head > known {
+                        self.send_sync_cursor_req(now_ms, a_idx, head, 0, false, out);
+                    }
+                }
+            }
+            TimerId::InterAnchorSync => self.on_inter_anchor_sync(now_ms, out),
+            TimerId::FerrySync => self.on_ferry_sync(now_ms, out),
+            TimerId::AppOriginRetry { event_id, attempt } => {
+                if let Some(up) = self.take_pending_uplink(event_id) {
+                    if up.acked {
+                        return;
+                    }
+                    let mut p = [0u8; 64];
+                    let plen = (up.payload_len as usize).min(64);
+                    p[..plen].copy_from_slice(&up.payload[..plen]);
+                    self.handle_app_tx(
+                        now_ms,
+                        event_id,
+                        up.priority,
+                        up.dst_uid,
+                        &p[..plen],
+                        attempt,
+                        out,
+                    );
+                }
+            }
+            TimerId::UplinkAckCheck { event_id, attempt } => {
+                if now_ms >= self.radio.rx_until_ms() {
+                    let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                    self.maybe_enter_sleep(now_ms, out);
+                }
+                let Some(up) = self.take_pending_uplink(event_id) else {
+                    return;
+                };
+                if up.acked {
+                    return;
+                }
+                if let Some(cid) = self.best_anchor_cell_id {
+                    self.penalize_uplink_ewma(cid, now_ms, false);
+                }
+                if attempt < self.cfg.uplink_retry_limit {
+                    let next_attempt = attempt.saturating_add(1);
+                    let backoff =
+                        350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
+                    self.store_pending_uplink(
+                        event_id,
+                        up.priority,
+                        up.dst_uid,
+                        false,
+                        next_attempt,
+                        up.is_pli,
+                        &up.payload[..(up.payload_len as usize).min(64)],
+                    );
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(backoff),
+                        timer_id: TimerId::AppOriginRetry {
+                            event_id,
+                            attempt: next_attempt,
+                        },
+                    });
+                }
+            }
+            TimerId::P2pFallbackCheck { event_id } => {
+                let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                let Some(up) = self.take_pending_uplink(event_id) else {
+                    self.maybe_enter_sleep(now_ms, out);
+                    return;
+                };
+                if up.acked {
+                    self.maybe_enter_sleep(now_ms, out);
+                    return;
+                }
+                // 1-attempt fallback to anchor (send without DirectP2p)
+                self.mark_uplink_acked(event_id); // prevent further P2P retries
+                let plen = (up.payload_len as usize).min(64);
+                let mut p = [0u8; 64];
+                p[..plen].copy_from_slice(&up.payload[..plen]);
+                self.handle_app_tx(
+                    now_ms,
+                    event_id,
+                    up.priority,
+                    None,
+                    &p[..plen],
+                    self.cfg.uplink_retry_limit,
+                    out,
+                );
+            }
+            TimerId::DtnDrain => {
+                if let Some(item) = self
+                    .dtn_queue
+                    .pop_admitted(&mut self.dtn_bucket, self.util_pct)
+                {
+                    let mut found: Option<PendingUplink> = None;
+                    let mut i = 0;
+                    while i < self.deferred_items.len() {
+                        if self.deferred_items[i].occupied
+                            && self.deferred_items[i].event_id == item.event_id
+                        {
+                            found = Some(self.deferred_items[i]);
+                            self.deferred_items[i].occupied = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if let Some(def) = found {
+                        let plen = (def.payload_len as usize).min(64);
+                        self.handle_app_tx(
+                            now_ms,
+                            def.event_id,
+                            def.priority,
+                            def.dst_uid,
+                            &def.payload[..plen],
+                            0,
+                            out,
+                        );
+                    }
+                } else if !self.dtn_queue.is_empty()
+                    && (self.cfg.sim_duration_ms == 0
+                        || now_ms.saturating_add(self.cfg.p2_defer_backoff_ms)
+                            < self.cfg.sim_duration_ms)
+                {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(self.cfg.p2_defer_backoff_ms),
+                        timer_id: TimerId::DtnDrain,
+                    });
+                }
+            }
+            TimerId::SleepLockReap => {
+                self.maybe_enter_sleep(now_ms, out);
+            }
+            TimerId::CadPoll => {
+                self.maybe_enter_sleep(now_ms, out);
+            }
+            TimerId::Custom { tag, .. } => {
+                if tag == TIMER_TAG_BURST_PUMP {
+                    self.pump_burst_frame(now_ms, out);
+                } else if tag == TIMER_TAG_CTRL_PUMP {
+                    self.pump_queues(now_ms, out);
+                } else if tag == TIMER_TAG_END_DISC_WINDOW {
+                    self.maybe_enter_sleep(now_ms, out);
+                }
+            }
+        }
+    }
+
+    fn on_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if self.cfg.role == NodeRoleKind::BatteryLeaf {
+            self.last_bcn_wake_ms = now_ms;
+            self.scheduled_beacon_wake_ms = 0;
+            // Slotted wake window around expected anchor beacon
+            let elapsed_s = (now_ms.saturating_sub(self.last_sync_ms) / 1_000) as u32;
+            if self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
+                && elapsed_s > 0
+                && self.advance_crystal_drift_ms(now_ms, elapsed_s, out)
+            {
+                return;
+            }
+            let guard = self.rendezvous.max_guard_ms as u64;
+            let bcn_toa = phy_toa_ms_ceil(self.cfg.base_phy, BEACON_EXT_LEN) as u64;
+            let win = bcn_toa.saturating_add(guard * 2).saturating_add(120);
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(win),
+                false,
+                out,
+            );
+            self.schedule_next_slotted_beacon_wake(now_ms, out);
+            return;
+        }
+
+        // MicroAnchor NEVER emits beacons!
+        if self.cfg.role != NodeRoleKind::HilltopAnchor {
+            return;
+        }
+
+        // Schedule next periodic BeaconTick
+        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+        self.next_beacon_at_ms = now_ms.saturating_add(interval_ms);
+        if self.cfg.sim_duration_ms == 0
+            || now_ms.saturating_add(interval_ms) < self.cfg.sim_duration_ms
+        {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(interval_ms),
+                timer_id: TimerId::BeaconTick,
+            });
+        }
+
+        if self.cfg.max_beacons_in_sim > 0 && self.beacons_emitted >= self.cfg.max_beacons_in_sim {
+            return;
+        }
+
+        let head_seq = self.mmr.head_seq;
+        let allow_overlap = match self.cfg.region {
+            SimRegime::Us915 => true,
+            SimRegime::Eu868 => self.util_pct < 25,
+            SimRegime::Unknown => false,
+        };
+        let overlap_idx = if allow_overlap {
+            (self.cfg.tdma_overlap_beacons.clamp(1, 3) - 1) as usize
+        } else {
+            0
+        };
+        let latest_bcast = self.bcast_hist[0];
+        let raw_base = self.bcast_hist[overlap_idx];
+        let bcast_base_seq = if self.cfg.enable_cell_tdma
+            && (head_seq > latest_bcast || (allow_overlap && latest_bcast > raw_base))
+        {
+            Some(raw_base.max(head_seq.saturating_sub(self.cfg.bundle_burst_cap as u32)))
+        } else {
+            None
+        };
+
+        let ver_flags = if bcast_base_seq.is_some() {
+            0x10 | FLAG_BEACON_POST_BCAST
+        } else {
+            0x10
+        };
+        let beacon = BeaconFrame {
+            ver_flags,
+            cell_id: self.cell_id.0,
+            beacon_seq: self.next_beacon_seq,
+            epoch: self.active_epoch,
+            util_pct: self.util_pct,
+            active_cnt: (head_seq & 0xFFFF) as u16,
+            cell_state_fp: self.mmr.state_fp,
+            mac_trunc: 0xA5A5_5A5A,
+            ext_mailbox_bloom: if self.mailbox_bloom.0 != 0 {
+                Some(self.mailbox_bloom.0)
+            } else {
+                None
+            },
+        };
+        let mut bbuf = [0u8; BEACON_EXT_LEN];
+        let blen = beacon.encode(&mut bbuf);
+
+        if let Ok(bcn_toa) = self.try_transmit_frame(
+            now_ms,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            TxTrafficClass::Beacon,
+            None,
+            &bbuf[..blen],
+            out,
+        ) {
+            self.beacons_emitted = self.beacons_emitted.saturating_add(1);
+            self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
+            if let Some(base_seq) = bcast_base_seq {
+                self.radio.pending_burst.cur_base_seq = base_seq;
+                self.radio.pending_burst.target_end_seq = head_seq;
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(bcn_toa).saturating_add(80),
+                    timer_id: TimerId::PostBeaconBroadcast,
+                });
+            }
+        }
+    }
+
+    fn on_discovery_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if !self.is_always_on() {
+            return;
+        }
+        let interval_ms = if self.cfg.role == NodeRoleKind::MicroAnchor {
+            12_000
+        } else {
+            self.cfg.beacon_interval_s.clamp(30, 600) * 1_000
+        };
+        if self.cfg.sim_duration_ms == 0
+            || now_ms.saturating_add(interval_ms) < self.cfg.sim_duration_ms
+        {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(interval_ms),
+                timer_id: TimerId::DiscoveryBeaconTick,
+            });
+        }
+
+        // Single-radio EU868 discovery time-sharing on h1.5 (868.1 MHz)
+        let disc_phy = self.discovery_phy();
+        if self.cfg.region == SimRegime::Eu868 {
+            let dwell = self.cfg.disc_dwell_ms.clamp(200, 2_000) as u64;
+            let until_ms = now_ms.saturating_add(dwell);
+            self.radio.discovery_until_ms = Some(until_ms);
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.discovery_freq_hz,
+                disc_phy,
+                until_ms,
+                true,
+                out,
+            );
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: until_ms,
+                timer_id: TimerId::Custom {
+                    tag: TIMER_TAG_END_DISC_WINDOW,
+                    arg: 0,
+                },
+            });
+        }
+
+        // Only HilltopAnchor emits periodic DiscoveryAdvert; MicroAnchor listens for JoinReq
+        if self.cfg.role == NodeRoleKind::HilltopAnchor {
+            let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+            let ms_until_bcn = if self.next_beacon_at_ms > now_ms {
+                self.next_beacon_at_ms - now_ms
+            } else {
+                bcn_interval_ms
+            };
+            let adv = SignedDiscoveryAdvert {
+                repeater_id: self.cell_id.0,
+                working_freq_hz: self.cfg.working_freq_hz,
+                working_phy: phy_to_code(self.cfg.base_phy) as u16,
+                tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
+                frame_len_ms: bcn_interval_ms.min(u16::MAX as u64) as u16,
+                epoch: self.active_epoch,
+                pow_bits: required_pow_bits(self.util_pct),
+                epoch_challenge: [1, 2, 3],
+                cap_bitmap: 0x01,
+                ed25519_sig: [0x5A; 64],
+            };
+            let mut body = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
+            adv.encode(&mut body);
+            let hdr = FrameHeader {
+                msg_type: MsgType::DiscoveryAdvert as u8,
+                proto_ver: 1,
+                src_node: self.cfg.node_uid,
+                dst_node: u32::MAX,
+                epoch: self.active_epoch,
+                flags_suite: 0x01,
+                scope_id: None,
+            };
+            let mut frame = [0u8; MAX_INNER_MTU];
+            if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
+                let _ = self.try_transmit_frame(
+                    now_ms,
+                    PhyLeaseToken::Discovery,
+                    true,
+                    false,
+                    TxTrafficClass::Discovery,
+                    None,
+                    &frame[..len],
+                    out,
+                );
+            }
+        }
+    }
+}

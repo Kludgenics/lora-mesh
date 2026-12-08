@@ -373,6 +373,36 @@ fn decode_last_action(act: &Value, step_idx: usize) -> ConformanceAction {
             assert_unit_tup(val, tag, step_idx);
             ConformanceAction::ActStopGenerating
         }
+        "ActOverhearBundleSuppress" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActOverhearBundleSuppress {
+                leaf: decode_node_idx(unwrap_str(&rec["leaf"])),
+                anchor: decode_node_idx(unwrap_str(&rec["anchor"])),
+                overheard_seq: unwrap_u32(&rec["overheardSeq"]),
+            }
+        }
+        "ActAlligatorTimeoutFailover" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActAlligatorTimeoutFailover {
+                node: decode_node_idx(unwrap_str(&rec["node"])),
+                failed_anchor: decode_repeater_cell_idx(unwrap_str(&rec["failedAnchor"])),
+                backup_anchor: decode_repeater_cell_idx(unwrap_str(&rec["backupAnchor"])),
+            }
+        }
+        "ActOneWayRxProgress" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActOneWayRxProgress {
+                leaf: decode_node_idx(unwrap_str(&rec["leaf"])),
+                anchor: decode_node_idx(unwrap_str(&rec["anchor"])),
+                bcast_seq: unwrap_u32(&rec["bcastSeq"]),
+            }
+        }
+        "ActPowerDownColdBoot" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActPowerDownColdBoot {
+                node: decode_node_idx(unwrap_str(&rec["node"])),
+            }
+        }
         unknown_tag => panic!("step {step_idx}: unhandled Quint lastAction tag `{unknown_tag}`"),
     }
 }
@@ -405,6 +435,7 @@ impl SimNodeConformanceHarness {
         // Battery leaves + Ferry (2..=6) start DeepSleep + rtc_valid=false.
         for (i, r) in radios.iter_mut().enumerate() {
             r.rtc_valid = cluster.nodes[i].rtc_valid;
+            r.rtc_armed = cluster.nodes[i].rtc_armed;
             r.power_state = cluster.nodes[i].power_state;
         }
         let colds = std::array::from_fn(|i| cluster.nodes[i].cold);
@@ -475,11 +506,13 @@ impl SimNodeConformanceHarness {
                 for i in 0..ALL_NODE_IDS.len() {
                     self.node_now_ms[i] = self.node_now_ms[i].saturating_add(delta_ms as u64);
                     let is_rep = self.cluster.nodes[i].is_repeater;
-                    self.radios[i].advance_sleep_timers_at_s(
-                        self.node_now_ms[i],
-                        self.node_now_s[i],
-                        is_rep,
-                    );
+                    if !is_rep && self.radios[i].sleep_locks.active_count() > 0 {
+                        self.radios[i].advance_sleep_timers_at_s(
+                            self.node_now_ms[i],
+                            self.node_now_s[i],
+                            is_rep,
+                        );
+                    }
                 }
             }
             ConformanceAction::ActAdvanceCrystalDrift {
@@ -504,6 +537,7 @@ impl SimNodeConformanceHarness {
                 let is_rep = self.cluster.nodes[node].is_repeater;
                 let r = &mut self.radios[node];
                 r.rtc_valid = true;
+                r.rtc_armed = true;
                 r.rendezvous.record_beacon_lock(1, rep_epoch);
                 r.warm.cached_working_cell = Some(WorkingCellLease {
                     cell_id: 1,
@@ -525,6 +559,7 @@ impl SimNodeConformanceHarness {
                 let is_rep = self.cluster.nodes[node].is_repeater;
                 let r = &mut self.radios[node];
                 r.rtc_valid = rtc_valid;
+                r.rtc_armed = rtc_valid;
                 r.rendezvous.advance_crystal_drift(elapsed_s, 50);
                 r.wake_from_sleep_at_s(
                     &mut self.colds[node],
@@ -564,6 +599,26 @@ impl SimNodeConformanceHarness {
                 );
                 apply_deep_sleep_amnesia(&mut self.radios[node].warm);
             }
+            ConformanceAction::ActPowerDownColdBoot { node } => {
+                let is_rep = self.cluster.nodes[node].is_repeater;
+                let r = &mut self.radios[node];
+                assert_eq!(r.power_state, PowerState::PowerDown);
+                r.rtc_valid = false;
+                r.rtc_armed = false;
+                r.rendezvous.force_discovery_reset();
+                r.wake_from_sleep_at_s(
+                    &mut self.colds[node],
+                    self.node_now_ms[node],
+                    self.node_now_s[node],
+                    is_rep,
+                );
+                r.acquire_lock(
+                    SleepLockKind::DiscoveryDwell,
+                    self.node_now_ms[node],
+                    1_000,
+                    is_rep,
+                );
+            }
             ConformanceAction::ActOriginateEvent { .. }
             | ConformanceAction::ActSyncViaNegentropy { .. }
             | ConformanceAction::ActMicroAnchorPull { .. }
@@ -573,7 +628,10 @@ impl SimNodeConformanceHarness {
             | ConformanceAction::ActRollbackConfigEpoch
             | ConformanceAction::ActExecOwnerControl { .. }
             | ConformanceAction::ActBridgeToMqtt { .. }
-            | ConformanceAction::ActStopGenerating => {}
+            | ConformanceAction::ActStopGenerating
+            | ConformanceAction::ActOverhearBundleSuppress { .. }
+            | ConformanceAction::ActAlligatorTimeoutFailover { .. }
+            | ConformanceAction::ActOneWayRxProgress { .. } => {}
         }
     }
 }
@@ -766,7 +824,7 @@ fn quint_sim_itf_conformance_replay_zero_wildcards() {
 
     assert_eq!(
         seen_actions.len(),
-        20,
-        "expected all 20 ActionEvent tags in ITF trace, got {seen_actions:?}"
+        24,
+        "expected all 24 ActionEvent tags in ITF trace, got {seen_actions:?}"
     );
 }

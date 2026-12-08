@@ -9,16 +9,26 @@
 
 use core::mem::size_of;
 
+use crate::agent::AnchorBeaconedAgent;
 #[cfg(feature = "ext3")]
 use crate::crypto::KemHandshakeBuffer;
 use crate::discovery::{ConfigEpochFsm, JoinAdmissionTable, RendezvousState};
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue};
+use crate::identity::CryptoHash;
 use crate::mailbox::MailboxSlot;
 use crate::persistence::{ColdState, WarmState};
 use crate::power::SleepLockTable;
 use crate::reconcile::{MmrLog, NegentropyStore};
 #[cfg(feature = "ext1")]
 use crate::regulatory::PhyLeaseState;
+
+struct SramHashStub;
+
+impl CryptoHash for SramHashStub {
+    fn sha256(&self, _data: &[u8]) -> [u8; 32] {
+        [0u8; 32]
+    }
+}
 
 pub const NRF52840_LEAF_BASE_CAP_BYTES: usize = 16_384; // 16 KB (--no-default-features, W=256, M=16)
 pub const NRF52840_CORE_RECON_CAP_BYTES: usize = 24_576; // 24 KB (MmrLog<512> + NegentropyStore<512>)
@@ -70,6 +80,8 @@ const _: () =
     assert!(size_of::<AnchorProtocolFootprint<512, 64, 64>>() <= NRF52840_ANCHOR_CAP_BYTES);
 const _: () =
     assert!(size_of::<AnchorProtocolFootprint<1024, 128, 64>>() <= ESP32S3_ANCHOR_CAP_BYTES);
+const _: () =
+    assert!(size_of::<AnchorBeaconedAgent<16, SramHashStub>>() <= NRF52840_LEAF_BASE_CAP_BYTES);
 
 #[cfg(test)]
 mod tests {
@@ -85,5 +97,6 @@ mod tests {
         assert!(size_of::<LeafProtocolFootprint<512, 32>>() <= NRF52840_LEAF_FULL_CAP_BYTES);
         assert!(size_of::<AnchorProtocolFootprint<512, 64, 64>>() <= NRF52840_ANCHOR_CAP_BYTES);
         assert!(size_of::<AnchorProtocolFootprint<1024, 128, 64>>() <= ESP32S3_ANCHOR_CAP_BYTES);
+        assert!(size_of::<AnchorBeaconedAgent<16, SramHashStub>>() <= NRF52840_LEAF_BASE_CAP_BYTES);
     }
 }

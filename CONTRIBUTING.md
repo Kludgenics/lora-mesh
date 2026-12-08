@@ -34,6 +34,7 @@ Before implementing the runtime behavior, specify and verify the mathematical in
 Implement the feature in the `#![no_std]`, `#![forbid(unsafe_code)]` core crate (`crates/meshanthrope-core`, crate `meshanthrope_core`) and wire it directly into `crates/mesh-sim` (zero duplication between firmware core and simulator):
 - **Explicit Cross-References:** Implementation modules, doc comments, and unit/conformance tests **must** reference the corresponding specification note/section and formal invariants they satisfy (e.g., `// Spec: Note 07 §4, Quint inv_no_broadcast_storm, Kani proof_airtime_token_bucket_priority_conservation`).
 - **Tests & Conformance Replay:** Include deterministic unit tests, simulator integration/benchmark tests, and strict zero-wildcard Quint ITF conformance replay checks.
+- **Type-Safe State & Silent-Drop Prevention:** Per [AGENTS.md](./AGENTS.md), encode protocol, radio/PHY, lease, sleep-lock, and permission invariants using typed capability tokens (e.g., `PhyLeaseToken`) and explicit FSM enums so illegal states are unrepresentable at compile time, surface silent physical drops in `SimEther`, and cover every optional protocol/PHY flag with multi-mode regression tests.
 
 ---
 
@@ -72,7 +73,7 @@ Actions logs and artifacts for 14 days; the workflow does not upload build artif
 Proof jobs can be skipped when their inputs are unchanged and the comparison commit
 has a successful CI run. Missing history or API errors run every proof, as do scheduled
 and manually dispatched runs.
-Kani runs four harnesses concurrently on the 16 GiB x64 runner; Alloy runs up to eight
+Kani runs two harnesses concurrently on the 16 GiB x64 runner; Alloy runs up to eight
 checks and witnesses concurrently on the 20-core ARM runner. Quint configures Z3 for
 16 threads and runs verification and simulation as separate jobs.
 

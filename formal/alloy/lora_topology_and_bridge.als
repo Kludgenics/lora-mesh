@@ -57,6 +57,9 @@ sig RepeaterCell extends Node {
 
 sig MicroAnchor extends Node {
   upstreamCell         : one RepeaterCell,
+  upstreamBefore       : one RepeaterCell,
+  upstreamAfter        : one RepeaterCell,
+  alligatorFailed      : one Bool,
   emitsBeacons         : one Bool,
   isAuthorizedEndpoint : one Bool
 }
@@ -197,7 +200,13 @@ fact TopologyConstraints {
   -- MicroAnchor invariants: zero beacons emitted, 1-hop RF link to upstreamCell, no MicroAnchor chaining
   all m: MicroAnchor |
     m.emitsBeacons = False and
-    (m.upstreamCell in m.rfHeardBy or m in m.upstreamCell.rfHeardBy)
+    (m.upstreamCell in m.rfHeardBy or m in m.upstreamCell.rfHeardBy) and
+    (m.alligatorFailed = False implies (m.upstreamBefore = m.upstreamCell and m.upstreamAfter = m.upstreamCell)) and
+    (m.alligatorFailed = True implies (
+      m.upstreamBefore != m.upstreamAfter and
+      m.upstreamAfter = m.upstreamCell and
+      (m.upstreamAfter in m.rfHeardBy or m in m.upstreamAfter.rfHeardBy)
+    ))
 
   -- Bounded cell count representing 6..12 anchor repeaters
   #RepeaterCell >= 2
@@ -454,6 +463,31 @@ assert OpaqueMicroAnchorIsolation {
 }
 check OpaqueMicroAnchorIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
 
+-- ASSERTION 15: Dynamic MicroAnchor Re-Parenting Under Alligator Failure Remains Loop-Free & 1-Hop
+assert NoLoopUnderDynamicMicroAnchorReparenting {
+  all m: MicroAnchor | m.alligatorFailed = True implies (
+    m.emitsBeacons = False and
+    (no s: ForwardStep | s.from in MicroAnchor and s.to in MicroAnchor) and
+    (all p: Packet | no n: Node | n in n.^(fwdRel[p])) and
+    (all p: Packet, m1, m2: MicroAnchor | m2 not in m1.^(fwdRel[p])) and
+    (all s: ForwardStep |
+      (s.from = m implies (s.via = RF_AIR and s.to in (LeafNode + m.upstreamAfter))) and
+      (s.to   = m implies (s.via = RF_AIR and s.from in (LeafNode + m.upstreamAfter))))
+  )
+}
+check NoLoopUnderDynamicMicroAnchorReparenting for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+
+-- ASSERTION 16: Dynamic MicroAnchor Re-Parenting Preserves Opaque Cryptographic Isolation
+assert DynamicReparentPreservesOpaqueIsolation {
+  all m: MicroAnchor, p: Packet |
+    (m.alligatorFailed = True and m.isAuthorizedEndpoint = False) implies (
+      no m.keysHeld and
+      not canDecrypt[m, p] and
+      (all s: ForwardStep | (s.from = m or s.to = m) implies not canDecrypt[m, s.pkt])
+    )
+}
+check DynamicReparentPreservesOpaqueIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+
 -- =========================
 -- 7. NON-VACUITY WITNESSES (ALL MUST BE SAT)
 -- =========================
@@ -548,3 +582,22 @@ pred witness_micro_anchor_shadowed_leaf {
     AllLeavesCanReachACell
 }
 run witness_micro_anchor_shadowed_leaf for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 5 Int
+
+-- Witness 7: Dynamic MicroAnchor re-parenting from alligator-failed r1 to healthy r2
+pred witness_dynamic_micro_anchor_reparenting {
+  #RepeaterCell >= 2
+  #MicroAnchor = 1
+  some disj r1, r2: RepeaterCell, m: MicroAnchor, l: LeafNode, p: Packet, s1, s2: ForwardStep |
+    m.alligatorFailed = True and
+    m.upstreamBefore = r1 and
+    m.upstreamAfter = r2 and
+    l.homeCell = r2 and
+    m.emitsBeacons = False and
+    m.isAuthorizedEndpoint = False and
+    (all rc: RepeaterCell | rc not in l.rfHeardBy and l not in rc.rfHeardBy) and
+    s1.pkt = p and s1.from = l and s1.to = m and s1.via = RF_AIR and
+    s2.pkt = p and s2.from = m and s2.to = r2 and s2.via = RF_AIR and
+    not canDecrypt[m, p] and
+    AllLeavesCanReachACell
+}
+run witness_dynamic_micro_anchor_reparenting for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 5 Int

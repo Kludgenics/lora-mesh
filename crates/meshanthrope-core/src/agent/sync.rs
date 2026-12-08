@@ -1,0 +1,987 @@
+use super::*;
+
+impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+    pub(super) fn record_item_in_mmr(
+        &mut self,
+        event_id: u32,
+        origin_uid: u32,
+        ts_delta_ms: u32,
+        priority: Priority,
+        is_pli: bool,
+    ) -> u32 {
+        // Check if already present in MMR/Negentropy
+        let mut id16 = [0u8; 16];
+        id16[0..4].copy_from_slice(&event_id.to_le_bytes());
+        id16[4..8].copy_from_slice(&origin_uid.to_le_bytes());
+        if self.neg.contains_id(&id16) {
+            return self.mmr.head_seq;
+        }
+
+        // Latest-wins PLI replacement
+        if is_pli {
+            let mut prev_old_eid = None;
+            let mut p_idx = 0;
+            while p_idx < self.latest_pli_by_origin.len() {
+                if self.latest_pli_by_origin[p_idx].0 == origin_uid {
+                    prev_old_eid = Some(self.latest_pli_by_origin[p_idx].1);
+                    self.latest_pli_by_origin[p_idx].1 = event_id;
+                    break;
+                }
+                if self.latest_pli_by_origin[p_idx].0 == 0 {
+                    self.latest_pli_by_origin[p_idx] = (origin_uid, event_id);
+                    break;
+                }
+                p_idx += 1;
+            }
+            if let Some(old_eid) = prev_old_eid {
+                let mut m = 0;
+                while m < W {
+                    if self.item_meta[m].occupied && self.item_meta[m].event_id == old_eid {
+                        self.item_meta[m].priority_flags |= ITEM_FLAG_SUPERSEDED;
+                    }
+                    m += 1;
+                }
+            }
+        }
+
+        let item = SyncItem {
+            ts_delta_ms: ts_delta_ms.min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1)),
+            id: id16,
+        };
+        let slot = if W > 0 {
+            (self.mmr.total_appends() as usize) % W
+        } else {
+            0
+        };
+        let seq = self.mmr.append(item, &self.crypto);
+        self.neg.insert(item);
+        if W > 0 {
+            let mut pf = priority_to_u8(priority);
+            if is_pli {
+                pf |= ITEM_FLAG_IS_PLI;
+            }
+            self.item_meta[slot] = CompactItemMeta {
+                event_id,
+                origin_uid,
+                ts_delta_ms: item.ts_delta_ms,
+                priority_flags: pf,
+                occupied: true,
+            };
+        }
+        seq
+    }
+
+    fn lookup_item_meta(&self, event_id: u32) -> CompactItemMeta {
+        let mut i = 0;
+        while i < W {
+            if self.item_meta[i].occupied && self.item_meta[i].event_id == event_id {
+                return self.item_meta[i];
+            }
+            i += 1;
+        }
+        CompactItemMeta {
+            event_id,
+            origin_uid: self.cfg.node_uid,
+            ts_delta_ms: (self.now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1)),
+            priority_flags: priority_to_u8(Priority::P1Standard),
+            occupied: true,
+        }
+    }
+
+    pub(super) fn send_sync_cursor_req(
+        &mut self,
+        now_ms: u64,
+        anchor_idx: usize,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+        out: &mut dyn OutputSink,
+    ) {
+        let peer_uid = self.tracked_anchors[anchor_idx].peer_uid;
+        let peer_cell_id = self.tracked_anchors[anchor_idx].cell_id;
+        let known_seq = self.tracked_anchors[anchor_idx].leaf_cursor;
+        let mmr_tip_trunc = (self.tracked_anchors[anchor_idx].last_beacon_fp & 0xFFFF) as u16;
+        let snr_x4 = self.tracked_anchors[anchor_idx].last_snr_db_x4;
+        let seq_diff = target_seq.saturating_sub(known_seq);
+        let unknown_diff = self.tracked_anchors[anchor_idx].last_known_head_seq <= known_seq;
+        let candidate_phy = if is_micro_anchor_pull {
+            self.select_link_phy(snr_x4)
+        } else {
+            self.cfg.base_phy
+        };
+        let requested_phy = if !is_micro_anchor_pull || candidate_phy == self.cfg.base_phy {
+            self.cfg.base_phy
+        } else if snr_x4 < SnrQuarterDb(-22) {
+            // Weak shadowed indoor link: allow robustness downshift even for small diffs
+            candidate_phy
+        } else {
+            let est_bytes = if unknown_diff {
+                MAX_INNER_MTU
+            } else {
+                (seq_diff.max(1) as usize)
+                    .saturating_mul(48)
+                    .min(MAX_INNER_MTU)
+            };
+            let base_toa = phy_toa_ms_ceil(self.cfg.base_phy, est_bytes);
+            let cand_toa = phy_toa_ms_ceil(candidate_phy, est_bytes);
+            if cand_toa.saturating_mul(2) <= base_toa
+                || ((unknown_diff || seq_diff >= 3) && cand_toa < base_toa)
+            {
+                candidate_phy
+            } else {
+                self.cfg.base_phy
+            }
+        };
+
+        let mut flags_suite = (phy_to_code(requested_phy) & 0x07) | 0x20;
+        if is_micro_anchor_pull {
+            flags_suite |= FLAG_SYNC_MICRO_ANCHOR_PULL;
+        }
+        if self.cfg.role == NodeRoleKind::MicroAnchor {
+            flags_suite |= FLAG_SYNC_SENDER_MICRO_ANCHOR;
+        }
+
+        let req = SyncCursorReq {
+            cell_id: peer_cell_id,
+            last_seq: known_seq,
+            mmr_tip_trunc,
+        };
+        let mut req_buf = [0u8; MAX_INNER_MTU];
+        let Ok(req_len) = req.encode_full(
+            self.cfg.node_uid,
+            peer_uid,
+            self.active_epoch,
+            flags_suite,
+            &mut req_buf,
+        ) else {
+            return;
+        };
+
+        if !self.is_always_on() {
+            let rx_win_ms: u64 = if is_micro_anchor_pull {
+                550
+            } else if self.cfg.enable_cell_tdma {
+                2_000
+            } else {
+                1_500
+            };
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(rx_win_ms),
+                false,
+                out,
+            );
+        }
+
+        let phy_token = if requested_phy == self.cfg.base_phy {
+            PhyLeaseToken::Base
+        } else {
+            PhyLeaseToken::Pull {
+                peer: NodeUid(peer_uid),
+                reply_phy: requested_phy,
+            }
+        };
+        if self
+            .try_transmit_frame(
+                now_ms,
+                phy_token,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(peer_uid),
+                &req_buf[..req_len],
+                out,
+            )
+            .is_ok()
+        {
+            self.tracked_anchors[anchor_idx].pending_cursor_req_sent_ms = Some(now_ms);
+            self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
+            let timeout_ms = if is_micro_anchor_pull {
+                1_200
+            } else if self.cfg.enable_cell_tdma {
+                1_800
+            } else {
+                1_200
+            };
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(timeout_ms),
+                timer_id: TimerId::CursorSyncTimeout {
+                    peer_idx: peer_cell_id as u16,
+                    attempt,
+                },
+            });
+        } else if attempt < self.cfg.uplink_retry_limit {
+            let retry_timer = if is_micro_anchor_pull {
+                TimerId::MicroAnchorPull {
+                    peer_idx: peer_cell_id as u16,
+                    attempt: attempt + 1,
+                    periodic: false,
+                }
+            } else {
+                TimerId::LeafCursorSync {
+                    peer_idx: peer_cell_id as u16,
+                    attempt: attempt + 1,
+                }
+            };
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(800),
+                timer_id: retry_timer,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_bundle_burst(
+        &mut self,
+        now_ms: u64,
+        base_seq: u32,
+        end_seq: u32,
+        burst_cap: usize,
+        dst_uid: u32,
+        phy_token: PhyLeaseToken,
+        is_micro_anchor_pull: bool,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        let mut test_items = [SyncItem::EMPTY; 1];
+        let is_sparse_fallback = matches!(
+            self.mmr.deltas_since(base_seq, &mut test_items),
+            Err(MmrError::HistoryEvicted)
+        );
+        self.radio.pending_burst = PendingBurst {
+            active: true,
+            is_neg_push: false,
+            is_inter_anchor: false,
+            is_micro_anchor_pull,
+            is_sparse_fallback,
+            dst_uid,
+            phy_token,
+            cur_base_seq: base_seq,
+            target_end_seq: end_seq.max(self.mmr.head_seq),
+            remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
+            at_head: false,
+            chunk_active: false,
+            ..PendingBurst::EMPTY
+        };
+        self.pump_burst_frame(now_ms, out)
+    }
+
+    fn prepare_next_burst_chunk(&mut self) -> bool {
+        if !self.radio.pending_burst.active {
+            return false;
+        }
+        if self.radio.pending_burst.is_neg_push {
+            let pos = self.radio.pending_burst.neg_push_pos as usize;
+            let total = self.radio.pending_burst.neg_push_count as usize;
+            if pos >= total {
+                self.radio.pending_burst.active = false;
+                return false;
+            }
+            let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
+            let take = (total - pos).min(max_per);
+            let is_final: u32 = if pos + take >= total { 1 } else { 0 };
+            let mut plen = 7usize;
+            self.radio.pending_burst.chunk_payload[0..4].copy_from_slice(&is_final.to_le_bytes());
+            self.radio.pending_burst.chunk_payload[4..6]
+                .copy_from_slice(&(take as u16).to_le_bytes());
+            self.radio.pending_burst.chunk_payload[6] = 9;
+            let mut i = 0;
+            while i < take {
+                let eid = self.radio.pending_burst.neg_push_eids[pos + i];
+                let meta = self.lookup_item_meta(eid);
+                self.radio.pending_burst.chunk_payload[plen..plen + 4]
+                    .copy_from_slice(&meta.event_id.to_le_bytes());
+                self.radio.pending_burst.chunk_payload[plen + 4..plen + 8]
+                    .copy_from_slice(&meta.origin_uid.to_le_bytes());
+                self.radio.pending_burst.chunk_payload[plen + 8..plen + 12]
+                    .copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+                self.radio.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
+                plen += 13;
+                i += 1;
+            }
+            self.radio.pending_burst.neg_push_pos = (pos + take) as u8;
+            self.setup_chunker_buffer(0, take as u8, plen, is_final == 1);
+            return true;
+        }
+
+        if self.radio.pending_burst.remaining_cap == 0 {
+            self.radio.pending_burst.active = false;
+            return false;
+        }
+        let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
+        let take_cap = max_per.min(self.radio.pending_burst.remaining_cap as usize);
+        let mut sync_buf = [SyncItem::EMPTY; 24];
+        let base = self.radio.pending_burst.cur_base_seq;
+
+        let mut eids = [0u32; 24];
+        let mut seqs = [0u32; 24];
+        let mut collected = 0usize;
+        let mut total_avail = 0usize;
+
+        // Gather up to take_cap items from MMR
+        if !self.radio.pending_burst.is_sparse_fallback {
+            match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
+                Ok(cnt) => {
+                    total_avail = cnt;
+                    let mut i = 0;
+                    while i < cnt {
+                        let item_seq = base.wrapping_add(i as u32 + 1);
+                        let eid = u32::from_le_bytes([
+                            sync_buf[i].id[0],
+                            sync_buf[i].id[1],
+                            sync_buf[i].id[2],
+                            sync_buf[i].id[3],
+                        ]);
+                        let meta = self.lookup_item_meta(eid);
+                        if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
+                            eids[collected] = eid;
+                            seqs[collected] = item_seq;
+                            collected += 1;
+                        } else if collected == 0 && i + 1 == cnt {
+                            seqs[0] = item_seq;
+                        }
+                        i += 1;
+                    }
+                }
+                Err(MmrError::HistoryEvicted) => {
+                    self.radio.pending_burst.is_sparse_fallback = true;
+                }
+                Err(MmrError::BufferTooSmall) => {
+                    let mmr_len = self.mmr.len();
+                    let total_app = self.mmr.total_appends();
+                    let oldest_idx = total_app.saturating_sub(mmr_len as u64);
+                    let head_seq = self.mmr.head_seq;
+                    let mut k = 0usize;
+                    while k < mmr_len && W > 0 {
+                        let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
+                        let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
+                        let rel = item_seq.wrapping_sub(base);
+                        if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied {
+                            total_avail += 1;
+                            if collected < take_cap
+                                && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                            {
+                                eids[collected] = self.item_meta[slot].event_id;
+                                seqs[collected] = item_seq;
+                                collected += 1;
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                Err(_) => {
+                    self.radio.pending_burst.active = false;
+                    return false;
+                }
+            }
+        }
+
+        if self.radio.pending_burst.is_sparse_fallback {
+            let mut m = 0;
+            while m < W && collected < take_cap {
+                if self.item_meta[m].occupied
+                    && (self.item_meta[m].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                {
+                    eids[collected] = self.item_meta[m].event_id;
+                    seqs[collected] = base.wrapping_add(collected as u32 + 1);
+                    collected += 1;
+                }
+                m += 1;
+            }
+            total_avail = collected;
+        }
+
+        if collected == 0 && self.mmr.head_seq <= base {
+            self.radio.pending_burst.active = false;
+            return false;
+        }
+
+        let batch_end_seq = if collected > 0 {
+            let last_s = seqs[collected - 1];
+            if total_avail < take_cap && self.mmr.head_seq > last_s {
+                self.mmr.head_seq
+            } else {
+                last_s.max(base)
+            }
+        } else {
+            self.mmr.head_seq
+        };
+        let at_head = batch_end_seq >= self.mmr.head_seq;
+
+        let mut plen = 7usize;
+        self.radio.pending_burst.chunk_payload[0..4].copy_from_slice(&batch_end_seq.to_le_bytes());
+        self.radio.pending_burst.chunk_payload[4..6]
+            .copy_from_slice(&(collected as u16).to_le_bytes());
+        self.radio.pending_burst.chunk_payload[6] = 9;
+        let mut i = 0;
+        while i < collected {
+            let meta = self.lookup_item_meta(eids[i]);
+            self.radio.pending_burst.chunk_payload[plen..plen + 4]
+                .copy_from_slice(&meta.event_id.to_le_bytes());
+            self.radio.pending_burst.chunk_payload[plen + 4..plen + 8]
+                .copy_from_slice(&meta.origin_uid.to_le_bytes());
+            self.radio.pending_burst.chunk_payload[plen + 8..plen + 12]
+                .copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+            self.radio.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
+            plen += 13;
+            i += 1;
+        }
+
+        self.radio.pending_burst.cur_base_seq = batch_end_seq;
+        self.radio.pending_burst.remaining_cap = self
+            .radio
+            .pending_burst
+            .remaining_cap
+            .saturating_sub(collected as u16);
+        if at_head || collected == 0 {
+            self.radio.pending_burst.remaining_cap = 0;
+        }
+        self.setup_chunker_buffer(base, collected as u8, plen, at_head);
+        true
+    }
+
+    fn setup_chunker_buffer(
+        &mut self,
+        base_seq: u32,
+        item_count: u8,
+        payload_len: usize,
+        at_head: bool,
+    ) {
+        let bid = self.next_bundle_id;
+        self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
+        let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+        let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
+        let stride = max_body - overhead;
+        let total = if payload_len == 0 {
+            1
+        } else {
+            payload_len.div_ceil(stride).min(u8::MAX as usize)
+        };
+        self.radio.pending_burst.chunk_active = true;
+        self.radio.pending_burst.chunk_bundle_id = bid;
+        self.radio.pending_burst.chunk_base_seq = base_seq;
+        self.radio.pending_burst.chunk_item_count = item_count;
+        self.radio.pending_burst.chunk_idx = 0;
+        self.radio.pending_burst.chunk_total = total as u8;
+        self.radio.pending_burst.chunk_stride = stride;
+        self.radio.pending_burst.chunk_payload_len = payload_len;
+        self.radio.pending_burst.at_head = at_head;
+    }
+
+    pub(super) fn pump_burst_frame(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
+        if !self.radio.pending_burst.active {
+            return false;
+        }
+        if matches!(self.radio.pending_burst.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(now_ms))
+        {
+            self.radio.pending_burst.active = false;
+            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
+            return false;
+        }
+        if !self.radio.pending_burst.chunk_active && !self.prepare_next_burst_chunk() {
+            return false;
+        }
+        if !self.radio.pending_burst.chunk_active {
+            return false;
+        }
+        let idx = self.radio.pending_burst.chunk_idx as usize;
+        let stride = self.radio.pending_burst.chunk_stride;
+        let plen = self.radio.pending_burst.chunk_payload_len;
+        let start = idx.saturating_mul(stride);
+        let end = start.saturating_add(stride).min(plen);
+        let slice = if start <= plen {
+            &self.radio.pending_burst.chunk_payload[start..end]
+        } else {
+            &[]
+        };
+
+        let mut body = [0u8; MAX_INNER_MTU];
+        let bh = DataBundleHeader {
+            cell_id: self.cell_id.0,
+            base_seq: self.radio.pending_burst.chunk_base_seq,
+            count: self.radio.pending_burst.chunk_item_count,
+            flags: crate::codec::FLAG_CHUNKED,
+        };
+        let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
+        bh.encode(&mut bh_bytes);
+        body[0..crate::codec::DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
+
+        let ch = crate::codec::ChunkHeader {
+            bundle_id: self.radio.pending_burst.chunk_bundle_id,
+            chunk_idx: self.radio.pending_burst.chunk_idx,
+            total_chunks: self.radio.pending_burst.chunk_total,
+        };
+        let mut ch_bytes = [0u8; crate::codec::CHUNK_HDR_LEN];
+        ch.encode(&mut ch_bytes);
+        body[crate::codec::DATA_BUNDLE_HDR_LEN
+            ..crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN]
+            .copy_from_slice(&ch_bytes);
+
+        let body_len =
+            crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN + slice.len();
+        body[crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN..body_len]
+            .copy_from_slice(slice);
+
+        let mut flags_suite = 0x01u8;
+        if self.radio.pending_burst.is_micro_anchor_pull {
+            flags_suite |= FLAG_BUNDLE_MICRO_ANCHOR_PULL;
+        }
+        if self.radio.pending_burst.is_inter_anchor {
+            flags_suite |= FLAG_BUNDLE_INTER_ANCHOR;
+        }
+        if self.radio.pending_burst.is_sparse_fallback {
+            flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
+        }
+        if self.radio.pending_burst.at_head
+            && self.radio.pending_burst.chunk_idx + 1 == self.radio.pending_burst.chunk_total
+        {
+            flags_suite |= FLAG_BUNDLE_AT_HEAD;
+        }
+
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: self.radio.pending_burst.dst_uid,
+            epoch: self.active_epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
+        else {
+            self.radio.pending_burst.active = false;
+            return false;
+        };
+
+        let dst_opt = if self.radio.pending_burst.dst_uid == u32::MAX {
+            None
+        } else {
+            Some(self.radio.pending_burst.dst_uid)
+        };
+        let phy_token = self.radio.pending_burst.phy_token;
+        if let Ok(toa_ms) = self.try_transmit_frame(
+            now_ms,
+            phy_token,
+            false,
+            false,
+            TxTrafficClass::P1,
+            dst_opt,
+            &frame[..flen],
+            out,
+        ) {
+            if let PhyLeaseToken::Peer(lease) = &mut self.radio.pending_burst.phy_token {
+                lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
+            }
+            self.radio.pending_burst.chunk_idx =
+                self.radio.pending_burst.chunk_idx.saturating_add(1);
+            if self.radio.pending_burst.chunk_idx >= self.radio.pending_burst.chunk_total {
+                self.radio.pending_burst.chunk_active = false;
+                if self.radio.pending_burst.is_neg_push {
+                    if self.radio.pending_burst.neg_push_pos
+                        >= self.radio.pending_burst.neg_push_count
+                    {
+                        self.radio.pending_burst.active = false;
+                    }
+                } else if self.radio.pending_burst.remaining_cap == 0
+                    || self.radio.pending_burst.cur_base_seq
+                        >= self.radio.pending_burst.target_end_seq
+                {
+                    self.radio.pending_burst.active = false;
+                }
+            }
+            if self.radio.pending_burst.active {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
+                    timer_id: TimerId::Custom {
+                        tag: TIMER_TAG_BURST_PUMP,
+                        arg: 0,
+                    },
+                });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn on_post_beacon_broadcast(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if self.cfg.role != NodeRoleKind::HilltopAnchor {
+            return;
+        }
+        let base_seq = self.radio.pending_burst.cur_base_seq;
+        let end_seq = self.mmr.head_seq;
+        if end_seq <= base_seq {
+            let new_head = self.bcast_hist[0].max(end_seq);
+            self.bcast_hist.rotate_right(1);
+            self.bcast_hist[0] = new_head;
+            return;
+        }
+        let started = self.start_bundle_burst(
+            now_ms,
+            base_seq,
+            end_seq,
+            self.cfg.bundle_burst_cap,
+            u32::MAX,
+            PhyLeaseToken::Base,
+            false,
+            out,
+        );
+        let new_head = if started {
+            self.bcast_hist[0].max(end_seq)
+        } else {
+            self.bcast_hist[0]
+        };
+        self.bcast_hist.rotate_right(1);
+        self.bcast_hist[0] = new_head;
+    }
+
+    pub(super) fn on_flush_coalesced_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        let Some((min_seq, first_leaf_uid)) = self.radio.pending_coalesce.take() else {
+            return;
+        };
+        if !self.is_always_on() {
+            return;
+        }
+        let head = self.mmr.head_seq;
+        if head <= min_seq {
+            return;
+        }
+        let _ = self.start_bundle_burst(
+            now_ms.saturating_add(6),
+            min_seq,
+            head,
+            self.cfg.bundle_burst_cap,
+            first_leaf_uid,
+            PhyLeaseToken::Base,
+            false,
+            out,
+        );
+    }
+
+    pub(super) fn on_inter_anchor_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if self.cfg.role != NodeRoleKind::HilltopAnchor {
+            return;
+        }
+        let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
+        if self.cfg.sim_duration_ms == 0
+            || now_ms.saturating_add(inter_ms) < self.cfg.sim_duration_ms
+        {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(inter_ms),
+                timer_id: TimerId::InterAnchorSync,
+            });
+        }
+        if self.neg.is_empty() {
+            return;
+        }
+
+        let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
+        // Find next audible hilltop neighbor whose peer_neg_fp != full_fp
+        let mut target_idx: Option<usize> = None;
+        let start = self.inter_anchor_rr % MAX_NEIGHBORS;
+        let mut off = 0usize;
+        while off < MAX_NEIGHBORS {
+            let idx = (start + off) % MAX_NEIGHBORS;
+            let nb = &self.neighbors[idx];
+            if nb.occupied
+                && nb.is_hilltop
+                && now_ms.saturating_sub(nb.last_heard_ms) <= 240_000
+                && nb.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
+                && nb.peer_neg_fp != full_fp
+            {
+                target_idx = Some(idx);
+                self.inter_anchor_rr = (idx + 1) % MAX_NEIGHBORS;
+                break;
+            }
+            off += 1;
+        }
+        let Some(t_idx) = target_idx else {
+            return;
+        };
+        let target_uid = self.neighbors[t_idx].uid;
+        let peer_fp = self.neighbors[t_idx].peer_neg_fp;
+        let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
+        self.send_neg_sync_frame(
+            now_ms, 0, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
+        );
+        self.last_inter_anchor_sync_ms = now_ms;
+    }
+
+    pub(super) fn on_ferry_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if self.cfg.role != NodeRoleKind::MobileFerry {
+            return;
+        }
+        let interval = self.cfg.ferry_sync_interval_ms.max(5_000);
+        if self.cfg.sim_duration_ms == 0
+            || now_ms.saturating_add(interval) < self.cfg.sim_duration_ms
+        {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(interval),
+                timer_id: TimerId::FerrySync,
+            });
+        }
+        let mut best: Option<(u32, i16)> = None;
+        let mut i = 0;
+        while i < MAX_TRACKED_ANCHORS {
+            let a = &self.tracked_anchors[i];
+            if a.occupied
+                && !a.is_micro_anchor
+                && now_ms.saturating_sub(a.last_heard_ms) <= 60_000
+                && a.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
+                && best.is_none_or(|(_, bs)| a.last_snr_db_x4.0 > bs)
+            {
+                best = Some((a.peer_uid, a.last_snr_db_x4.0));
+            }
+            i += 1;
+        }
+        let Some((dst_uid, _)) = best else {
+            return;
+        };
+        let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
+        let mut sentinel_fp = [0xFFu8; 16];
+        if self.neg.fingerprint_range(0, hi_ts, &self.crypto) == sentinel_fp {
+            sentinel_fp[0] ^= 0x01;
+        }
+        self.open_rx_listen(
+            now_ms,
+            self.cfg.working_freq_hz,
+            self.cfg.base_phy,
+            now_ms.saturating_add(1_500),
+            false,
+            out,
+        );
+        self.send_neg_sync_frame(
+            now_ms,
+            0,
+            hi_ts,
+            &sentinel_fp,
+            0,
+            dst_uid,
+            false,
+            true,
+            self.neg.is_empty(),
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_neg_sync_frame(
+        &mut self,
+        now_ms: u64,
+        lo_ts: u32,
+        hi_ts: u32,
+        peer_fp: &[u8; 16],
+        depth: u8,
+        dst_uid: u32,
+        is_inter_anchor: bool,
+        is_ferry: bool,
+        force_mode2_if_small: bool,
+        out: &mut dyn OutputSink,
+    ) {
+        let hi_clamped = hi_ts.clamp(lo_ts.saturating_add(1), MAX_EPOCH_TS_DELTA_MS);
+        let mut neg_buf = [0u8; MAX_INNER_MTU];
+        let neg_len = if force_mode2_if_small {
+            let mut ids = [[0u8; 16]; 12];
+            let mut cnt = 0usize;
+            let items = self.neg.as_slice();
+            let mut i = 0;
+            while i < items.len() {
+                if items[i].ts_delta_ms >= lo_ts && items[i].ts_delta_ms < hi_clamped {
+                    if cnt < max_mode2_ids(HeaderProfile::Baseline) {
+                        ids[cnt] = items[i].id;
+                        cnt += 1;
+                    } else {
+                        cnt = usize::MAX;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if cnt <= max_mode2_ids(HeaderProfile::Baseline) {
+                let Ok(n) = encode_neg_mode2(
+                    HeaderProfile::Baseline,
+                    hi_clamped as u64,
+                    &ids[..cnt],
+                    &mut neg_buf,
+                ) else {
+                    return;
+                };
+                n
+            } else {
+                let Some(n) = self.encode_neg_mode1_bounded(lo_ts, hi_clamped, &mut neg_buf) else {
+                    return;
+                };
+                n
+            }
+        } else {
+            let local_fp = self.neg.fingerprint_range(lo_ts, hi_clamped, &self.crypto);
+            if local_fp == *peer_fp {
+                return;
+            }
+            let items = self.neg.as_slice();
+            let mut in_range = 0usize;
+            let mut i = 0;
+            while i < items.len() {
+                if items[i].ts_delta_ms >= lo_ts && items[i].ts_delta_ms < hi_clamped {
+                    in_range += 1;
+                }
+                i += 1;
+            }
+            if in_range <= max_mode2_ids(HeaderProfile::Baseline) {
+                let mut ids = [[0u8; 16]; 12];
+                let mut c = 0usize;
+                let mut j = 0;
+                while j < items.len() && c < 12 {
+                    if items[j].ts_delta_ms >= lo_ts && items[j].ts_delta_ms < hi_clamped {
+                        ids[c] = items[j].id;
+                        c += 1;
+                    }
+                    j += 1;
+                }
+                let Ok(n) = encode_neg_mode2(
+                    HeaderProfile::Baseline,
+                    hi_clamped as u64,
+                    &ids[..c],
+                    &mut neg_buf,
+                ) else {
+                    return;
+                };
+                n
+            } else {
+                let Some(n) = self.encode_neg_mode1_bounded(lo_ts, hi_clamped, &mut neg_buf) else {
+                    return;
+                };
+                n
+            }
+        };
+
+        if 6 + neg_len > HeaderProfile::Baseline.max_payload() {
+            return;
+        }
+        let mut body = [0u8; 216];
+        body[0..4].copy_from_slice(&lo_ts.to_le_bytes());
+        body[4] = depth;
+        body[5] = 0; // req_phy_hint
+        body[6..6 + neg_len].copy_from_slice(&neg_buf[..neg_len]);
+
+        let mut flags_suite = 0x01u8;
+        if is_inter_anchor {
+            flags_suite |= FLAG_NEG_INTER_ANCHOR;
+        }
+        if is_ferry {
+            flags_suite |= FLAG_NEG_FERRY;
+        }
+
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(
+            HeaderProfile::Baseline,
+            &hdr,
+            &body[..6 + neg_len],
+            &mut frame,
+        ) {
+            let class = if is_ferry {
+                TxTrafficClass::Ferry
+            } else {
+                TxTrafficClass::ControlSync
+            };
+            let _ = self.try_transmit_frame(
+                now_ms,
+                PhyLeaseToken::Base,
+                false,
+                false,
+                class,
+                Some(dst_uid),
+                &frame[..len],
+                out,
+            );
+        }
+    }
+
+    fn encode_neg_mode1_bounded(
+        &self,
+        lo_ts: u32,
+        hi_ts: u32,
+        out_buf: &mut [u8; MAX_INNER_MTU],
+    ) -> Option<usize> {
+        let span = hi_ts.saturating_sub(lo_ts);
+        let max_k = if lo_ts > 0 { 6 } else { 7 };
+        let k = self
+            .cfg
+            .neg_mode1_split_k
+            .clamp(2, max_k)
+            .min(span as usize);
+        if k >= 2 && span >= k as u32 {
+            let mut ranges = [NegRangeFp::ZERO; 7];
+            let mut prev_t = lo_ts;
+            let mut i = 1usize;
+            while i <= k {
+                let up_t = if i == k {
+                    hi_ts
+                } else {
+                    let cand = lo_ts + ((span as u64 * i as u64) / (k as u64)) as u32;
+                    cand.max(prev_t + 1).min(hi_ts - (k - i) as u32)
+                };
+                ranges[i - 1] = NegRangeFp {
+                    upper_ts_delta_ms: up_t,
+                    id_prefix: [0; 4],
+                    fingerprint: self.neg.fingerprint_range_bound(
+                        prev_t,
+                        [0; 4],
+                        up_t,
+                        [0; 4],
+                        &self.crypto,
+                    ),
+                };
+                prev_t = up_t;
+                i += 1;
+            }
+            encode_neg_mode1_with_skip(
+                HeaderProfile::Baseline,
+                lo_ts,
+                [0; 4],
+                &ranges[..k],
+                out_buf,
+            )
+            .ok()
+        } else {
+            let mid_p = [0x80, 0x00, 0x00, 0x00];
+            let ranges = [
+                NegRangeFp {
+                    upper_ts_delta_ms: lo_ts,
+                    id_prefix: mid_p,
+                    fingerprint: self.neg.fingerprint_range_bound(
+                        lo_ts,
+                        [0; 4],
+                        lo_ts,
+                        mid_p,
+                        &self.crypto,
+                    ),
+                },
+                NegRangeFp {
+                    upper_ts_delta_ms: hi_ts,
+                    id_prefix: [0; 4],
+                    fingerprint: self.neg.fingerprint_range_bound(
+                        lo_ts,
+                        mid_p,
+                        hi_ts,
+                        [0; 4],
+                        &self.crypto,
+                    ),
+                },
+            ];
+            encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_buf)
+                .ok()
+        }
+    }
+}

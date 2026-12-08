@@ -12,6 +12,10 @@
 
 use core::mem::size_of;
 
+use crate::agent::{
+    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
+    RadioMode, TimerId,
+};
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, ChunkHeader, CodecError, DataBundleChunker,
     DataBundleHeader, DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq,
@@ -52,6 +56,7 @@ use crate::sram::{
     NRF52840_ANCHOR_CAP_BYTES, NRF52840_CORE_RECON_CAP_BYTES, NRF52840_LEAF_BASE_CAP_BYTES,
     NRF52840_LEAF_FULL_CAP_BYTES,
 };
+use crate::toa::PhyModulation;
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision, UlpWakeReason};
 
 /// Fast bounded mock `CryptoVerifier` for Kani (avoids symbolic SHA-256/Ed25519 unrolling).
@@ -1167,5 +1172,782 @@ fn proof_micro_anchor_one_hop_opaque_no_beacon() {
         ));
     } else {
         assert!(res.is_ok());
+    }
+}
+
+// =========================================================================
+// New NodeAgent::step Harnesses (#21–#25)
+// =========================================================================
+
+fn kani_make_agent(is_anchor: bool, region: SimRegime) -> AnchorBeaconedAgent<8, KaniMockHash> {
+    let role = if is_anchor {
+        NodeRoleKind::HilltopAnchor
+    } else {
+        NodeRoleKind::BatteryLeaf
+    };
+    let mut cfg = match region {
+        SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
+        _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
+    };
+    cfg.region = region;
+    AnchorBeaconedAgent::new(cfg, KaniMockHash)
+}
+
+fn assert_out_237b(out: &AgentOutputBuf<8>) {
+    let slice = out.as_slice();
+    let out_len = out.len();
+    let mut idx = 0usize;
+    while idx < 8 {
+        if idx < out_len {
+            if let Some(NodeOutput::RadioTx { len, bytes, .. }) = &slice[idx] {
+                assert!(*len > 0 && *len <= MAX_INNER_MTU);
+                let _ = bytes[*len - 1];
+            }
+        }
+        idx += 1;
+    }
+}
+
+/// Proof #21a-1: `AnchorBeaconedAgent::step(Timer)` (working timers) obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
+#[kani::proof]
+#[kani::unwind(65)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_timer_working() {
+    let is_anchor: bool = kani::any();
+    let use_eu: bool = kani::any();
+    let t_sel: u8 = kani::any();
+    let now_ms: u64 = 2_000;
+    let timer_id = match t_sel % 4 {
+        0 => TimerId::BeaconTick,
+        1 => TimerId::DiscoveryScan,
+        2 => TimerId::DtnDrain,
+        _ => TimerId::SleepLockReap,
+    };
+
+    macro_rules! run_timer {
+        ($role:expr, $region:expr) => {{
+            let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+                match $region {
+                    SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, $role),
+                    _ => AnchorAgentConfig::default_us915(0x2001, 1, $role),
+                },
+                KaniMockHash,
+            );
+            let mut out = AgentOutputBuf::<8>::new();
+            agent.step(NodeInput::Timer { now_ms, timer_id }, &mut out);
+            assert_out_237b(&out);
+        }};
+    }
+
+    if is_anchor {
+        if use_eu {
+            run_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
+        } else {
+            run_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+        }
+    } else if use_eu {
+        run_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    } else {
+        run_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    }
+}
+
+/// Proof #21a-2: `AnchorBeaconedAgent::step(DiscoveryBeaconTick)` (`90 B` `SignedDiscoveryAdvert`)
+/// obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
+#[kani::proof]
+#[kani::unwind(96)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_timer_discovery() {
+    let is_anchor: bool = kani::any();
+    let use_eu: bool = kani::any();
+    let now_ms: u64 = 2_000;
+
+    macro_rules! run_disc_timer {
+        ($role:expr, $region:expr) => {{
+            let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+                match $region {
+                    SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, $role),
+                    _ => AnchorAgentConfig::default_us915(0x2001, 1, $role),
+                },
+                KaniMockHash,
+            );
+            let mut out = AgentOutputBuf::<8>::new();
+            agent.step(
+                NodeInput::Timer {
+                    now_ms,
+                    timer_id: TimerId::DiscoveryBeaconTick,
+                },
+                &mut out,
+            );
+            assert_out_237b(&out);
+        }};
+    }
+
+    if is_anchor {
+        if use_eu {
+            run_disc_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
+        } else {
+            run_disc_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+        }
+    } else if use_eu {
+        run_disc_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    } else {
+        run_disc_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    }
+}
+
+/// Proof #21b-1: `AnchorBeaconedAgent::step_app_tx` (backing `step(AppTx)`) on `BatteryLeaf` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_app_tx_leaf() {
+    let use_eu: bool = kani::any();
+    let payload: [u8; 2] = kani::any();
+    let plen: usize = kani::any();
+    kani::assume(plen <= 2);
+    let p_sel: u8 = kani::any();
+    let priority = match p_sel % 3 {
+        0 => Priority::P0Sos,
+        1 => Priority::P1Standard,
+        _ => Priority::P2Backfill,
+    };
+    let eid: u32 = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step_app_tx(now_ms, eid, priority, None, &payload[..plen], &mut out);
+    assert_out_237b(&out);
+}
+
+/// Proof #21b-2: `AnchorBeaconedAgent::step_app_tx` (backing `step(AppTx)`) on `HilltopAnchor` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_app_tx_anchor() {
+    let use_eu: bool = kani::any();
+    let payload: [u8; 2] = kani::any();
+    let plen: usize = kani::any();
+    kani::assume(plen <= 2);
+    let p_sel: u8 = kani::any();
+    let priority = match p_sel % 3 {
+        0 => Priority::P0Sos,
+        1 => Priority::P1Standard,
+        _ => Priority::P2Backfill,
+    };
+    let eid: u32 = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step_app_tx(now_ms, eid, priority, None, &payload[..plen], &mut out);
+    assert_out_237b(&out);
+}
+
+/// Proof #21c-1: `AnchorBeaconedAgent::step_radio_rx` (backing `step(RadioRx)`) for `BeaconFrame` on `BatteryLeaf` obeys `1 <= len <= 237 B`.
+#[kani::proof]
+#[kani::unwind(65)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_radio_rx_beacon_leaf() {
+    let use_eu: bool = kani::any();
+    let mut rx_bytes: [u8; 24] = kani::any();
+    let is_min: bool = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let freq_hz = agent.config().working_freq_hz;
+    let phy = agent.config().base_phy;
+    if is_min {
+        rx_bytes[0] = 0x10;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..16], &mut out);
+    } else {
+        rx_bytes[0] = 0x11;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..24], &mut out);
+    }
+    assert_out_237b(&out);
+}
+
+/// Proof #21c-2: `AnchorBeaconedAgent::step_radio_rx` (backing `step(RadioRx)`) for `BeaconFrame` on `HilltopAnchor` obeys `1 <= len <= 237 B`.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_radio_rx_beacon_anchor() {
+    let use_eu: bool = kani::any();
+    let mut rx_bytes: [u8; 24] = kani::any();
+    let is_min: bool = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let freq_hz = agent.config().working_freq_hz;
+    let phy = agent.config().base_phy;
+    if is_min {
+        rx_bytes[0] = 0x10;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..16], &mut out);
+    } else {
+        rx_bytes[0] = 0x11;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..24], &mut out);
+    }
+    assert_out_237b(&out);
+}
+
+/// Proof #21c-3: `AnchorBeaconedAgent::step_radio_rx` (backing `step(RadioRx)`) for non-beacon/malformed frames on `BatteryLeaf` obeys `1 <= len <= 237 B`.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_radio_rx_frame_leaf() {
+    let use_eu: bool = kani::any();
+    let mut rx_bytes: [u8; 31] = kani::any();
+    let is_short: bool = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let freq_hz = agent.config().working_freq_hz;
+    let phy = agent.config().base_phy;
+    if is_short {
+        rx_bytes[0] = 0x00;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..20], &mut out);
+    } else {
+        rx_bytes[0] = MsgType::SyncCursorReq as u8;
+        rx_bytes[1] = 1;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..31], &mut out);
+    }
+    assert_out_237b(&out);
+}
+
+/// Proof #21c-4: `AnchorBeaconedAgent::step_radio_rx` (backing `step(RadioRx)`) for non-beacon/malformed frames on `HilltopAnchor` obeys `1 <= len <= 237 B`.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_radio_rx_frame_anchor() {
+    let use_eu: bool = kani::any();
+    let mut rx_bytes: [u8; 31] = kani::any();
+    let is_short: bool = kani::any();
+    let now_ms: u64 = 2_000;
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        if use_eu {
+            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        } else {
+            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
+        },
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let freq_hz = agent.config().working_freq_hz;
+    let phy = agent.config().base_phy;
+    if is_short {
+        rx_bytes[0] = 0x00;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..20], &mut out);
+    } else {
+        rx_bytes[0] = MsgType::SyncCursorReq as u8;
+        rx_bytes[1] = 1;
+        agent.step_radio_rx(now_ms, freq_hz, phy, -80, 24, &rx_bytes[..31], &mut out);
+    }
+    assert_out_237b(&out);
+}
+
+/// Proof #21d: TxDone tolerates an idle radio and emits a bounded frame when a control TX is queued.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_node_agent_step_237b_tx_done() {
+    let role = if kani::any() {
+        NodeRoleKind::HilltopAnchor
+    } else {
+        NodeRoleKind::BatteryLeaf
+    };
+    let cfg = if kani::any() {
+        AnchorAgentConfig::default_eu868(0x2001, 1, role)
+    } else {
+        AnchorAgentConfig::default_us915(0x2001, 1, role)
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step(NodeInput::TxDone { now_ms: 2_000 }, &mut out);
+    assert_out_237b(&out);
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+
+    // A short frame is legal in both regions and makes the queue-pump check non-vacuous.
+    agent.seed_queued_tx_for_proof(16);
+    agent.step(NodeInput::TxDone { now_ms: 2_100 }, &mut out);
+    assert_out_237b(&out);
+    assert!(out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+}
+
+/// Proof #22: `AnchorBeaconedAgent::step` fails closed (`0` `RadioTx` outputs) under
+/// `SimRegime::Unknown`, out-of-band frequencies, excessive TX power, or 1-ch US915 LongFast.
+#[kani::proof]
+#[kani::unwind(38)]
+fn proof_node_agent_fail_closed_check_tx_legal() {
+    let mode: u8 = kani::any();
+    let use_beacon: bool = kani::any();
+
+    macro_rules! configure_illegal {
+        ($cfg:expr) => {
+            match mode % 5 {
+                0 => {
+                    $cfg.region = SimRegime::Unknown;
+                }
+                1 => {
+                    $cfg.region = SimRegime::Us915;
+                    $cfg.working_freq_hz = 433_920_000;
+                }
+                2 => {
+                    $cfg.region = SimRegime::Us915;
+                    $cfg.tx_power_cb = 4_000; // +40 dBm > +36 dBm EIRP limit
+                }
+                3 => {
+                    $cfg.region = SimRegime::Eu868;
+                    $cfg.working_freq_hz = 869_525_000;
+                    $cfg.base_phy = PhyModulation::SHORT_TURBO; // 500 kHz rejected in EU868 h1.7
+                }
+                _ => {
+                    $cfg.region = SimRegime::Us915;
+                    $cfg.base_phy = PhyModulation::LONG_FAST; // 1-ch FHSS rejected
+                }
+            }
+        };
+    }
+
+    let mut out = AgentOutputBuf::<8>::new();
+    if use_beacon {
+        let mut cfg = AnchorAgentConfig::default_us915(0x3001, 2, NodeRoleKind::HilltopAnchor);
+        configure_illegal!(cfg);
+        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+        agent.step(
+            NodeInput::Timer {
+                now_ms: 1_500,
+                timer_id: TimerId::BeaconTick,
+            },
+            &mut out,
+        );
+    } else {
+        let mut cfg = AnchorAgentConfig::default_us915(0x3001, 2, NodeRoleKind::BatteryLeaf);
+        configure_illegal!(cfg);
+        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+        agent.step(
+            NodeInput::AppTx {
+                now_ms: 1_000,
+                event_id: 1,
+                priority: Priority::P0Sos,
+                dst: None,
+                payload: b"",
+            },
+            &mut out,
+        );
+    }
+    let slice = out.as_slice();
+    let out_len = out.len();
+    let mut idx = 0usize;
+    while idx < 8 {
+        if idx < out_len {
+            assert!(!matches!(slice[idx], Some(NodeOutput::RadioTx { .. })));
+        }
+        idx += 1;
+    }
+}
+
+/// Proof #23: Whenever `RadioTxActive`, `RadioRxWindow`, or `DiscoveryDwell` sleep locks
+/// are held, `power_state() == PowerState::Active`, no `SetRadioMode(RadioMode::Sleep)` is
+/// emitted while a TX/RX lock remains active, and all `RxListen.until_ms >= now_ms`.
+#[kani::proof]
+#[kani::unwind(65)]
+fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
+    let mut agent = kani_make_agent(false, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<8>::new();
+
+    let s1: u8 = kani::any();
+    let s2: u8 = kani::any();
+    let t1: u64 = 1_000;
+    let dt: u64 = kani::any();
+    kani::assume(dt <= 2_000);
+    let t2 = t1 + dt;
+
+    for (step_idx, sel) in [(t1, s1), (t2, s2)] {
+        out.clear();
+        match sel % 4 {
+            0 => agent.step(
+                NodeInput::Timer {
+                    now_ms: step_idx,
+                    timer_id: TimerId::DiscoveryScan,
+                },
+                &mut out,
+            ),
+            1 => agent.step(
+                NodeInput::AppTx {
+                    now_ms: step_idx,
+                    event_id: 7,
+                    priority: Priority::P1Standard,
+                    dst: None,
+                    payload: b"",
+                },
+                &mut out,
+            ),
+            2 => agent.step(
+                NodeInput::Timer {
+                    now_ms: step_idx,
+                    timer_id: TimerId::SleepLockReap,
+                },
+                &mut out,
+            ),
+            _ => agent.step(NodeInput::TxDone { now_ms: step_idx }, &mut out),
+        }
+
+        let lock_held = agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive)
+            || agent.sleep_locks().has_lock(SleepLockKind::RadioRxWindow)
+            || agent.sleep_locks().has_lock(SleepLockKind::DiscoveryDwell);
+        let slice = out.as_slice();
+        let out_len = out.len();
+        if lock_held {
+            assert!(agent.power_state() == PowerState::Active);
+            let mut idx = 0usize;
+            while idx < 8 {
+                if idx < out_len {
+                    assert!(!matches!(
+                        slice[idx],
+                        Some(NodeOutput::SetRadioMode(RadioMode::Sleep))
+                    ));
+                }
+                idx += 1;
+            }
+        }
+        let mut idx = 0usize;
+        while idx < 8 {
+            if idx < out_len {
+                if let Some(NodeOutput::SetRadioMode(RadioMode::RxListen { until_ms, .. })) =
+                    &slice[idx]
+                {
+                    assert!(*until_ms >= step_idx);
+                }
+            }
+            idx += 1;
+        }
+    }
+}
+
+const fn kani_const_databundle_55(base_seq: u32, end_seq: u32, eid: u32, bid: u16) -> [u8; 55] {
+    let mut b = [0u8; 55];
+    let src = 0xA000u32.to_le_bytes();
+    let dst = u32::MAX.to_le_bytes();
+    let epoch = 1u16.to_le_bytes();
+    let cid = 1u32.to_le_bytes();
+    let bseq = base_seq.to_le_bytes();
+    let bid_b = bid.to_le_bytes();
+    let eseq = end_seq.to_le_bytes();
+    let cnt = 1u16.to_le_bytes();
+    let eid_b = eid.to_le_bytes();
+    let ts = 100u32.to_le_bytes();
+
+    // Baseline 21 B FrameHeader
+    b[0] = MsgType::DataBundle as u8;
+    b[1] = 1;
+    b[2] = src[0];
+    b[3] = src[1];
+    b[4] = src[2];
+    b[5] = src[3];
+    b[6] = dst[0];
+    b[7] = dst[1];
+    b[8] = dst[2];
+    b[9] = dst[3];
+    b[10] = epoch[0];
+    b[11] = epoch[1];
+    b[12] = 0x01;
+    b[13] = 0x5A;
+
+    // 10 B DataBundleHeader (FLAG_CHUNKED = 0x01)
+    b[21] = cid[0];
+    b[22] = cid[1];
+    b[23] = cid[2];
+    b[24] = cid[3];
+    b[25] = bseq[0];
+    b[26] = bseq[1];
+    b[27] = bseq[2];
+    b[28] = bseq[3];
+    b[29] = 1;
+    b[30] = 0x01;
+
+    // 4 B ChunkHeader (chunk 0 / 1)
+    b[31] = bid_b[0];
+    b[32] = bid_b[1];
+    b[33] = 0;
+    b[34] = 1;
+
+    // 20 B batch payload
+    b[35] = eseq[0];
+    b[36] = eseq[1];
+    b[37] = eseq[2];
+    b[38] = eseq[3];
+    b[39] = cnt[0];
+    b[40] = cnt[1];
+    b[41] = 9;
+    b[42] = eid_b[0];
+    b[43] = eid_b[1];
+    b[44] = eid_b[2];
+    b[45] = eid_b[3];
+    b[46] = src[0];
+    b[47] = src[1];
+    b[48] = src[2];
+    b[49] = src[3];
+    b[50] = ts[0];
+    b[51] = ts[1];
+    b[52] = ts[2];
+    b[53] = ts[3];
+    b[54] = 1;
+    b
+}
+
+/// Proof #24a: On in-order and duplicate `DataBundle` `RadioRx` deliveries,
+/// `leaf_cursor` advances monotonically and ignores duplicates without regression.
+#[kani::proof]
+#[kani::unwind(38)]
+#[kani::solver(kissat)]
+fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
+    const FA: [u8; 55] = kani_const_databundle_55(0, 1, 10, 1);
+    const FB: [u8; 55] = kani_const_databundle_55(1, 2, 11, 2);
+    let in_order: bool = kani::any();
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let before1 = agent.leaf_cursor(1);
+    agent.step_radio_rx(
+        1_000,
+        906_875_000,
+        PhyModulation::SHORT_FAST,
+        -80,
+        30,
+        &FA,
+        &mut out,
+    );
+    let after1 = agent.leaf_cursor(1);
+    assert!(after1 >= before1 && after1 == 1);
+
+    out.clear();
+    if in_order {
+        agent.step_radio_rx(
+            1_100,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            -80,
+            30,
+            &FB,
+            &mut out,
+        );
+        let after2 = agent.leaf_cursor(1);
+        assert!(after2 >= after1 && after2 == 2);
+    } else {
+        agent.step_radio_rx(
+            1_100,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            -80,
+            30,
+            &FA,
+            &mut out,
+        );
+        let after2 = agent.leaf_cursor(1);
+        assert!(after2 >= after1 && after2 == 1);
+    }
+}
+
+/// Proof #24b: On out-of-order `DataBundle` `RadioRx` deliveries, `leaf_cursor` never skips
+/// over an unreceived earlier batch `(0..=1)` and advances to `2` once the gap fills.
+#[kani::proof]
+#[kani::unwind(38)]
+#[kani::solver(kissat)]
+fn proof_node_agent_monotonic_cursor_out_of_order_no_skip() {
+    const FA: [u8; 55] = kani_const_databundle_55(0, 1, 10, 1);
+    const FB: [u8; 55] = kani_const_databundle_55(1, 2, 11, 2);
+    let fill_gap: bool = kani::any();
+
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+        AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
+        KaniMockHash,
+    );
+    let mut out = AgentOutputBuf::<8>::new();
+    let before1 = agent.leaf_cursor(1);
+    agent.step_radio_rx(
+        1_000,
+        906_875_000,
+        PhyModulation::SHORT_FAST,
+        -80,
+        30,
+        &FB,
+        &mut out,
+    );
+    let after1 = agent.leaf_cursor(1);
+    assert!(after1 >= before1 && after1 == 0);
+
+    out.clear();
+    if fill_gap {
+        agent.step_radio_rx(
+            1_100,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            -80,
+            30,
+            &FA,
+            &mut out,
+        );
+        let after2 = agent.leaf_cursor(1);
+        assert!(after2 >= after1 && after2 == 2);
+    } else {
+        agent.step_radio_rx(
+            1_100,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            -80,
+            30,
+            &FB,
+            &mut out,
+        );
+        let after2 = agent.leaf_cursor(1);
+        assert!(after2 >= after1 && after2 == 0);
+    }
+}
+
+/// Proof #25a: Repeated `UplinkAckCheck` retries strictly terminate at `uplink_retry_limit`.
+#[kani::proof]
+#[kani::unwind(38)]
+#[kani::solver(kissat)]
+fn proof_node_agent_bounded_retries() {
+    let limit: u8 = kani::any();
+    kani::assume(limit >= 1 && limit <= 3);
+    let mut cfg = AnchorAgentConfig::default_us915(0x4001, 4, NodeRoleKind::BatteryLeaf);
+    cfg.uplink_retry_limit = limit;
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+
+    agent.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 42,
+            priority: Priority::P1Standard,
+            dst: None,
+            payload: b"",
+        },
+        &mut out,
+    );
+    agent.step(NodeInput::TxDone { now_ms: 160 }, &mut out);
+
+    let mut cur_attempt = 0u8;
+    let mut t = 400u64;
+    let mut i = 0u8;
+    while i < 4 {
+        out.clear();
+        agent.step(
+            NodeInput::Timer {
+                now_ms: t,
+                timer_id: TimerId::UplinkAckCheck {
+                    event_id: 42,
+                    attempt: cur_attempt,
+                },
+            },
+            &mut out,
+        );
+        let mut next = None;
+        let slice = out.as_slice();
+        let out_len = out.len();
+        let mut idx = 0usize;
+        while idx < 8 {
+            if idx < out_len {
+                if let Some(NodeOutput::SetTimer {
+                    at_ms,
+                    timer_id: TimerId::AppOriginRetry { attempt, .. },
+                }) = &slice[idx]
+                {
+                    assert!(*attempt <= limit);
+                    next = Some((*at_ms, *attempt));
+                }
+            }
+            idx += 1;
+        }
+        match next {
+            Some((at, att)) => {
+                cur_attempt = att;
+                t = at;
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    assert!(agent.pending_retry_count() <= limit);
+}
+
+/// Proof #25b: `P2Backfill` is strictly suppressed (`0` `RadioTx` outputs) whenever
+/// `util_pct >= P2_UTIL_SUPPRESS_PCT`.
+#[kani::proof]
+#[kani::unwind(38)]
+#[kani::solver(kissat)]
+fn proof_node_agent_p2_util_suppression() {
+    let cfg = AnchorAgentConfig::default_us915(0x4001, 4, NodeRoleKind::BatteryLeaf);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+
+    let util: u8 = kani::any();
+    kani::assume(util >= P2_UTIL_SUPPRESS_PCT && util <= 100);
+    agent.set_observed_util_pct(util);
+    agent.step(
+        NodeInput::AppTx {
+            now_ms: 5_000,
+            event_id: 99,
+            priority: Priority::P2Backfill,
+            dst: None,
+            payload: b"",
+        },
+        &mut out,
+    );
+    let slice = out.as_slice();
+    let out_len = out.len();
+    let mut idx = 0usize;
+    while idx < 8 {
+        if idx < out_len {
+            assert!(!matches!(slice[idx], Some(NodeOutput::RadioTx { .. })));
+        }
+        idx += 1;
     }
 }

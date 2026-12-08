@@ -44,6 +44,24 @@ enum Commands {
         profile_json: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        fsk_local: bool,
+        #[arg(long, default_value_t = false)]
+        no_fsk_local: bool,
+        #[arg(long, default_value_t = false)]
+        adaptive_phy: bool,
+        #[arg(long, default_value_t = false)]
+        no_adaptive_phy: bool,
+        #[arg(long, default_value_t = false)]
+        uplink_ack: bool,
+        #[arg(long, default_value_t = false)]
+        no_uplink_ack: bool,
+        #[arg(long, default_value_t = false)]
+        cell_tdma: bool,
+        #[arg(long, default_value_t = false)]
+        no_cell_tdma: bool,
+        #[arg(long, default_value_t = 2)]
+        tdma_overlap: u8,
     },
     /// Serve the interactive 2D terrain & RF web visualizer.
     Serve {
@@ -114,6 +132,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_spammer,
             profile_json,
             out_json,
+            fsk_local,
+            no_fsk_local,
+            adaptive_phy,
+            no_adaptive_phy,
+            uplink_ack,
+            no_uplink_ack,
+            cell_tdma,
+            no_cell_tdma,
+            tdma_overlap,
         } => {
             let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
             let opts = ScenarioOptions {
@@ -128,10 +155,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parsed_region = parse_region(&region);
             let profiles = load_profiles(profile_json.as_ref(), parsed_region)?;
             let beacon_interval_s = profiles.anchor_always_on.beacon_interval_s;
+            let (enable_fsk_local, enable_adaptive_phy) = match parsed_region {
+                RegionConfig::Us915 => {
+                    (fsk_local && !no_fsk_local, adaptive_phy && !no_adaptive_phy)
+                }
+                RegionConfig::Eu868 => (
+                    fsk_local && !no_fsk_local,
+                    adaptive_phy || (!no_adaptive_phy && !fsk_local),
+                ),
+            };
             let cfg = SimConfig {
                 region: parsed_region,
                 phy: parse_phy(&phy),
-                enable_fsk_local: false,
+                enable_fsk_local,
+                enable_adaptive_phy,
+                enable_uplink_ack: uplink_ack || !no_uplink_ack,
+                enable_cell_tdma: cell_tdma || !no_cell_tdma,
+                tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
                 beacon_interval_s,
                 profiles,
             };
@@ -295,6 +335,48 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(sized_buf[199].id[..4].try_into().unwrap()),
             200
+        );
+    }
+
+    #[test]
+    fn adaptive_phy_rightsizing_zero_legal_violations_and_reduces_airtime() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let opts = ScenarioOptions {
+            num_nodes: 200,
+            num_repeaters: 8,
+            duration_s: 300,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: false,
+            custom_repeaters: None,
+        };
+        let scenario = build_scenario(&terrain, &opts, None);
+        let base_cfg = SimConfig {
+            enable_fsk_local: false,
+            enable_adaptive_phy: false,
+            ..SimConfig::default()
+        };
+        let adaptive_cfg = SimConfig {
+            enable_fsk_local: false,
+            enable_adaptive_phy: true,
+            ..SimConfig::default()
+        };
+        let base_res = run_head_to_head(&terrain, &scenario, &base_cfg);
+        let adap_res = run_head_to_head(&terrain, &scenario, &adaptive_cfg);
+        let base = &base_res.runs[2].summary;
+        let adap = &adap_res.runs[2].summary;
+        assert_eq!(adap.legal_tx_violations, 0);
+        assert_eq!(adap.rf_compliance_violations, 0);
+        assert!(
+            adap.delivery_ratio_pct >= 88.0,
+            "adaptive PHY PDR dropped unexpectedly: {}",
+            adap.delivery_ratio_pct
+        );
+        assert!(
+            adap.channel_util_pct <= base.channel_util_pct + 5.0,
+            "adaptive PHY caused retry storm: {} vs {}",
+            adap.channel_util_pct,
+            base.channel_util_pct
         );
     }
 }

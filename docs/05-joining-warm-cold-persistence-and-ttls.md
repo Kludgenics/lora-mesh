@@ -37,6 +37,8 @@ A roaming hiker, vehicle ferry, or freshly rebooted node must discover local rep
 > `expired = !rtc_valid || now_s.saturating_sub(entry.issued_at_s) > entry.ttl_s as u64`.
 > If `rtc_valid == false` (RTC power loss / cold boot), **all** time-bounded warm leases are immediately invalidated, `LocalWorkingSlot` is cleared, and the node deterministically starts in `UnkeyedDiscovery`.
 
+On cold boot the agent discards in-flight TX, pending and active RX PHY leases, burst and control queues, partial bundle reassembly, and pending application and cursor retries before opening a fresh discovery window. Delivered event IDs and completed reconciliation cursors remain available. The strict `node_agent.qnt` ITF replay checks the transition with outstanding retries and verifies that the cursor and delivered events survive subsequent cold boots.
+
 ---
 
 ## 2. How It Fits Together

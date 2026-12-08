@@ -108,6 +108,24 @@ pub enum ConformanceAction {
         ev_id: u32,
     },
     ActStopGenerating,
+    ActOverhearBundleSuppress {
+        leaf: usize,
+        anchor: usize,
+        overheard_seq: u32,
+    },
+    ActAlligatorTimeoutFailover {
+        node: usize,
+        failed_anchor: usize,
+        backup_anchor: usize,
+    },
+    ActOneWayRxProgress {
+        leaf: usize,
+        anchor: usize,
+        bcast_seq: u32,
+    },
+    ActPowerDownColdBoot {
+        node: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,7 +159,14 @@ pub struct MeshNodeModel {
     pub cold: ColdState,
     pub warm: WarmState,
     pub rtc_valid: bool,
+    pub rtc_armed: bool,
     pub volatile_neighbor_cache_valid: bool,
+    pub uplink_ok_permille: u16,
+    pub alligator_cooldown_s: u64,
+    pub active_upstream: usize,
+    pub leaf_cursor: u32,
+    pub suppressed_sync_count: u32,
+    pub rx_progress_count: u32,
     pub last_owner_cmd_seq: u64,
     pub held_scope_mask: u8,
     pub proxy_policy: Option<MicroAnchorProxyPolicy>,
@@ -240,6 +265,8 @@ impl MeshNodeModel {
                 PowerState::Active
             } else if is_micro_anchor {
                 PowerState::WarmSleep
+            } else if node_idx == 5 {
+                PowerState::PowerDown
             } else {
                 PowerState::DeepSleep
             },
@@ -247,7 +274,14 @@ impl MeshNodeModel {
             cold,
             warm,
             rtc_valid: is_repeater || is_micro_anchor,
+            rtc_armed: node_idx != 5,
             volatile_neighbor_cache_valid: is_repeater || is_micro_anchor,
+            uplink_ok_permille: 750,
+            alligator_cooldown_s: 0,
+            active_upstream: if is_micro_anchor { 1 } else { 0 },
+            leaf_cursor: 0,
+            suppressed_sync_count: 0,
+            rx_progress_count: 0,
             last_owner_cmd_seq: 0,
             held_scope_mask: if is_repeater || is_ferry || is_micro_anchor {
                 0
@@ -533,9 +567,12 @@ impl MeshConformanceCluster {
                     nd.rendezvous.phase = RendezvousPhase::SyncLostFallback;
                 }
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 if matches!(
                     nd.power_state,
                     PowerState::DeepSleep | PowerState::PowerDown
@@ -553,7 +590,10 @@ impl MeshConformanceCluster {
                 self.clock_s = self.clock_s.saturating_add(1);
                 let nd = &mut self.nodes[node];
                 nd.rtc_valid = true;
+                nd.rtc_armed = true;
                 nd.volatile_neighbor_cache_valid = true;
+                nd.uplink_ok_permille = 750;
+                nd.alligator_cooldown_s = 0;
                 nd.rendezvous.record_beacon_lock(1, rep_epoch);
                 nd.config_fsm.active_plan.epoch = rep_epoch;
                 nd.warm.cached_working_cell = Some(WorkingCellLease {
@@ -566,9 +606,12 @@ impl MeshConformanceCluster {
                     },
                 });
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 Ok(())
             }
             ConformanceAction::ActPrepareConfigEpoch => {
@@ -632,9 +675,12 @@ impl MeshConformanceCluster {
                     .map_err(|_| "acquire sleep lock failed")?;
                 nd.volatile_neighbor_cache_valid = true;
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 Ok(())
             }
             ConformanceAction::ActReleaseSleepLock { node, lock_kind } => {
@@ -647,9 +693,12 @@ impl MeshConformanceCluster {
                     .release(lock_kind)
                     .map_err(|_| "release sleep lock failed")?;
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 if matches!(
                     nd.power_state,
                     PowerState::DeepSleep | PowerState::PowerDown
@@ -663,19 +712,21 @@ impl MeshConformanceCluster {
                 self.clock_s = self.clock_s.saturating_add(1);
                 for nd in &mut self.nodes {
                     nd.now_ms = nd.now_ms.saturating_add(delta_ms as u64);
-                    let warm_ok = nd.warm_cache_valid();
-                    nd.power_state = nd.sleep_locks.evaluate_power_state(
-                        nd.now_ms,
-                        nd.is_repeater,
-                        warm_ok,
-                        true,
-                    );
-                    if matches!(
-                        nd.power_state,
-                        PowerState::DeepSleep | PowerState::PowerDown
-                    ) {
-                        nd.volatile_neighbor_cache_valid = false;
-                        apply_deep_sleep_amnesia(&mut nd.warm);
+                    if !nd.is_repeater && nd.sleep_locks.active_count() > 0 {
+                        let warm_ok = nd.warm_cache_valid();
+                        nd.power_state = nd.sleep_locks.evaluate_power_state(
+                            nd.now_ms,
+                            nd.is_repeater,
+                            warm_ok,
+                            nd.rtc_armed,
+                        );
+                        if matches!(
+                            nd.power_state,
+                            PowerState::DeepSleep | PowerState::PowerDown
+                        ) {
+                            nd.volatile_neighbor_cache_valid = false;
+                            apply_deep_sleep_amnesia(&mut nd.warm);
+                        }
                     }
                 }
                 Ok(())
@@ -706,6 +757,7 @@ impl MeshConformanceCluster {
                 let nd = &mut self.nodes[node];
                 nd.now_s = nd.now_s.saturating_add(elapsed_s as u64);
                 nd.rtc_valid = rtc_valid;
+                nd.rtc_armed = rtc_valid;
                 nd.rendezvous.advance_crystal_drift(elapsed_s, 50);
                 let rec = restore_after_wake(
                     &mut nd.cold,
@@ -726,9 +778,12 @@ impl MeshConformanceCluster {
                     .acquire(wake_lock, nd.now_ms, 1_000, false)
                     .map_err(|_| "wake lock acquire failed")?;
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 nd.volatile_neighbor_cache_valid = false;
                 Ok(())
             }
@@ -746,9 +801,12 @@ impl MeshConformanceCluster {
                     nd.rendezvous.phase = RendezvousPhase::UnkeyedDiscovery;
                 }
                 let warm_ok = nd.warm_cache_valid();
-                nd.power_state =
-                    nd.sleep_locks
-                        .evaluate_power_state(nd.now_ms, nd.is_repeater, warm_ok, true);
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
                 if matches!(
                     nd.power_state,
                     PowerState::DeepSleep | PowerState::PowerDown
@@ -834,6 +892,118 @@ impl MeshConformanceCluster {
             ConformanceAction::ActStopGenerating => {
                 self.stopped_generating = true;
                 self.clock_s = self.clock_s.saturating_add(1);
+                Ok(())
+            }
+            ConformanceAction::ActOverhearBundleSuppress {
+                leaf,
+                anchor,
+                overheard_seq,
+            } => {
+                if leaf >= MAX_MODEL_NODES || anchor >= MAX_MODEL_NODES {
+                    return Err("invalid node");
+                }
+                let anchor_mask = self.nodes[anchor].known_event_mask;
+                let nd = &mut self.nodes[leaf];
+                if overheard_seq <= nd.leaf_cursor {
+                    return Err("overheard_seq must advance leaf_cursor");
+                }
+                nd.leaf_cursor = overheard_seq;
+                nd.suppressed_sync_count = nd.suppressed_sync_count.saturating_add(1);
+                nd.known_event_mask |= anchor_mask;
+                let mut tmp = [SyncItem::EMPTY; 32];
+                let slice = self.nodes[anchor].neg.as_slice();
+                let n = slice.len().min(32);
+                tmp[..n].copy_from_slice(&slice[..n]);
+                let mut i = 0;
+                while i < n {
+                    self.nodes[leaf].neg.insert(tmp[i]);
+                    i += 1;
+                }
+                self.clock_s = self.clock_s.saturating_add(1);
+                Ok(())
+            }
+            ConformanceAction::ActAlligatorTimeoutFailover {
+                node,
+                failed_anchor,
+                backup_anchor,
+            } => {
+                if node >= MAX_MODEL_NODES
+                    || failed_anchor >= 2
+                    || backup_anchor >= 2
+                    || failed_anchor == backup_anchor
+                {
+                    return Err("invalid alligator failover params");
+                }
+                let cur_clock = self.clock_s;
+                let nd = &mut self.nodes[node];
+                let next_ewma = (nd.uplink_ok_permille / 2).max(50);
+                nd.uplink_ok_permille = next_ewma;
+                if next_ewma < 350 {
+                    nd.alligator_cooldown_s = cur_clock.saturating_add(30);
+                    nd.active_upstream = backup_anchor;
+                }
+                self.clock_s = cur_clock.saturating_add(1);
+                Ok(())
+            }
+            ConformanceAction::ActOneWayRxProgress {
+                leaf,
+                anchor,
+                bcast_seq,
+            } => {
+                if leaf >= MAX_MODEL_NODES || anchor >= MAX_MODEL_NODES {
+                    return Err("invalid node");
+                }
+                let anchor_mask = self.nodes[anchor].known_event_mask;
+                let nd = &mut self.nodes[leaf];
+                if bcast_seq <= nd.leaf_cursor {
+                    return Err("bcast_seq must advance leaf_cursor");
+                }
+                nd.leaf_cursor = bcast_seq;
+                nd.rx_progress_count = nd.rx_progress_count.saturating_add(1);
+                nd.known_event_mask |= anchor_mask;
+                let mut tmp = [SyncItem::EMPTY; 32];
+                let slice = self.nodes[anchor].neg.as_slice();
+                let n = slice.len().min(32);
+                tmp[..n].copy_from_slice(&slice[..n]);
+                let mut i = 0;
+                while i < n {
+                    self.nodes[leaf].neg.insert(tmp[i]);
+                    i += 1;
+                }
+                self.clock_s = self.clock_s.saturating_add(1);
+                Ok(())
+            }
+            ConformanceAction::ActPowerDownColdBoot { node } => {
+                if node >= MAX_MODEL_NODES {
+                    return Err("invalid node");
+                }
+                self.clock_s = self.clock_s.saturating_add(1);
+                let nd = &mut self.nodes[node];
+                if nd.is_repeater || nd.power_state != PowerState::PowerDown {
+                    return Err("node must be non-repeater in PowerDown");
+                }
+                let rec = restore_after_wake(
+                    &mut nd.cold,
+                    &mut nd.warm,
+                    WakeKind::PowerDownColdBoot,
+                    false,
+                    nd.now_s,
+                );
+                nd.rtc_valid = false;
+                nd.rtc_armed = false;
+                nd.rendezvous.force_discovery_reset();
+                nd.rendezvous.phase = rec.next_phase;
+                nd.sleep_locks
+                    .acquire(SleepLockKind::DiscoveryDwell, nd.now_ms, 1_000, false)
+                    .map_err(|_| "cold boot lock acquire failed")?;
+                let warm_ok = nd.warm_cache_valid();
+                nd.power_state = nd.sleep_locks.evaluate_power_state(
+                    nd.now_ms,
+                    nd.is_repeater,
+                    warm_ok,
+                    nd.rtc_armed,
+                );
+                nd.volatile_neighbor_cache_valid = false;
                 Ok(())
             }
         }

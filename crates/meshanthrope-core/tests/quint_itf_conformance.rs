@@ -363,6 +363,36 @@ fn decode_last_action(act: &Value, step_idx: usize) -> ConformanceAction {
             assert_unit_tup(val, tag, step_idx);
             ConformanceAction::ActStopGenerating
         }
+        "ActOverhearBundleSuppress" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActOverhearBundleSuppress {
+                leaf: decode_node_idx(unwrap_str(&rec["leaf"])),
+                anchor: decode_node_idx(unwrap_str(&rec["anchor"])),
+                overheard_seq: unwrap_u32(&rec["overheardSeq"]),
+            }
+        }
+        "ActAlligatorTimeoutFailover" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActAlligatorTimeoutFailover {
+                node: decode_node_idx(unwrap_str(&rec["node"])),
+                failed_anchor: decode_repeater_cell_idx(unwrap_str(&rec["failedAnchor"])),
+                backup_anchor: decode_repeater_cell_idx(unwrap_str(&rec["backupAnchor"])),
+            }
+        }
+        "ActOneWayRxProgress" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActOneWayRxProgress {
+                leaf: decode_node_idx(unwrap_str(&rec["leaf"])),
+                anchor: decode_node_idx(unwrap_str(&rec["anchor"])),
+                bcast_seq: unwrap_u32(&rec["bcastSeq"]),
+            }
+        }
+        "ActPowerDownColdBoot" => {
+            let rec = val.as_object().unwrap();
+            ConformanceAction::ActPowerDownColdBoot {
+                node: decode_node_idx(unwrap_str(&rec["node"])),
+            }
+        }
         unknown_tag => panic!("step {step_idx}: unhandled Quint lastAction tag `{unknown_tag}`"),
     }
 }
@@ -546,9 +576,49 @@ fn assert_state_matches_quint(
             "step {step_idx} {node_name}: rtcValid mismatch"
         );
         assert_eq!(
+            nd.rtc_armed,
+            unwrap_bool(&nst["rtcArmed"]),
+            "step {step_idx} {node_name}: rtcArmed mismatch"
+        );
+        assert_eq!(
             nd.volatile_neighbor_cache_valid,
             unwrap_bool(&nst["volatileNeighborCacheValid"]),
             "step {step_idx} {node_name}: volatileNeighborCacheValid mismatch"
+        );
+        assert_eq!(
+            nd.cold.monotonic_reboot_epoch,
+            unwrap_u32(&nst["rebootEpoch"]),
+            "step {step_idx} {node_name}: rebootEpoch mismatch"
+        );
+        assert_eq!(
+            nd.uplink_ok_permille,
+            u16::try_from(unwrap_int(&nst["uplinkOkPermille"])).unwrap(),
+            "step {step_idx} {node_name}: uplinkOkPermille mismatch"
+        );
+        assert_eq!(
+            nd.alligator_cooldown_s,
+            unwrap_u64(&nst["alligatorCooldown"]),
+            "step {step_idx} {node_name}: alligatorCooldown mismatch"
+        );
+        assert_eq!(
+            nd.active_upstream,
+            decode_repeater_cell_idx(unwrap_str(&nst["activeUpstream"])),
+            "step {step_idx} {node_name}: activeUpstream mismatch"
+        );
+        assert_eq!(
+            nd.leaf_cursor,
+            unwrap_u32(&nst["leafCursor"]),
+            "step {step_idx} {node_name}: leafCursor mismatch"
+        );
+        assert_eq!(
+            nd.suppressed_sync_count,
+            unwrap_u32(&nst["suppressedSyncCount"]),
+            "step {step_idx} {node_name}: suppressedSyncCount mismatch"
+        );
+        assert_eq!(
+            nd.rx_progress_count,
+            unwrap_u32(&nst["rxProgressCount"]),
+            "step {step_idx} {node_name}: rxProgressCount mismatch"
         );
         assert_eq!(
             nd.cold.owner_acl.acl_epoch,
@@ -679,7 +749,7 @@ fn quint_itf_trace_replays_step_for_step_with_zero_wildcards() {
 
     assert_eq!(
         seen_actions.len(),
-        20,
-        "expected all 20 ActionEvent tags in ITF trace, got {seen_actions:?}"
+        24,
+        "expected all 24 ActionEvent tags in ITF trace, got {seen_actions:?}"
     );
 }
