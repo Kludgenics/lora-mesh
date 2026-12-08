@@ -9,6 +9,7 @@
 //! Spec: `docs/README.md`, `docs/07-sram-budgets-and-memory-safety.md`
 //! Formal: `formal/alloy/*.als`, `formal/quint/lora_reconcile.qnt`, `kani_proofs.rs`
 
+pub mod agent;
 pub mod boards;
 pub mod codec;
 pub mod conformance;

@@ -1,0 +1,560 @@
+//! Clean byte-only MeshCore Repeater Source-Routing + Room Server Poll `NodeAgent`.
+//!
+//! - Always opens `RadioMode::RxListen` on `(working_freq_hz, base_phy)`.
+//! - Only `RepeaterHilltop` nodes flood-relay (up to 2 hops) and maintain a Room Server store.
+//! - Non-repeater leaves cache the highest-SNR / most-recent repeater UID from wire headers.
+//! - `MobileVehicle` and `NewClient` periodically transmit a `<= 237 B` `RoomPollReq`
+//!   carrying a compact seen-event bitmap so repeaters respond with `RoomPollResp`
+//!   (up to 12 unseen event IDs) strictly over pure RF wire bytes.
+
+use crate::agents::SimProtocolAgent;
+use crate::protocols::SimConfig;
+use crate::radio::RegionConfig;
+use crate::workload::{NodeRole, SimNode};
+use meshanthrope_core::agent::{
+    NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTelemetry, TxTrafficClass,
+};
+use meshanthrope_core::codec::{
+    decode_frame, encode_frame, FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU,
+};
+use meshanthrope_core::dtn::Priority;
+use meshanthrope_core::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
+use meshanthrope_core::toa::PhyModulation;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const FLAG_MC_SENDER_REPEATER: u8 = 0x20;
+const MC_SUBTYPE_DATA: u8 = 0x01;
+const MC_SUBTYPE_ROOM_POLL_REQ: u8 = 0x02;
+const MC_SUBTYPE_ROOM_POLL_RESP: u8 = 0x03;
+
+const TAG_MC_RELAY: u16 = 0x4301;
+const TAG_MC_ROOM_POLL: u16 = 0x4302;
+const TAG_MC_ROOM_RESP: u16 = 0x4303;
+
+const POLL_BITMAP_BYTES: usize = 32; // 256-bit sliding window
+
+struct QueuedMcTx {
+    bytes: [u8; MAX_INNER_MTU],
+    len: usize,
+    telemetry: TxTelemetry,
+}
+
+struct PendingMcRelay {
+    event_id: u32,
+    hops_left: u8,
+    body_len: usize,
+    prio_u8: u8,
+}
+
+struct PendingPollResp {
+    leaf_uid: u32,
+    eids: Vec<u32>,
+}
+
+pub struct MeshCoreAgent {
+    node_idx: usize,
+    node_uid: u32,
+    is_repeater: bool,
+    is_room_poller: bool,
+    join_time_ms: u64,
+    region: RegionConfig,
+    sim_regime: SimRegime,
+    base_phy: PhyModulation,
+    working_freq_hz: u32,
+    sim_duration_ms: u64,
+    fhss_hop_cursor: usize,
+    tx_in_flight: bool,
+    seen_events: HashSet<u32>,
+    contiguous_watermark: u32,
+    relayed_events: HashSet<u32>,
+    room_store: Vec<u32>,
+    repeater_snrs: HashMap<u32, (i16, u64)>,
+    cached_repeater_uid: Option<u32>,
+    pending_relays: HashMap<u32, PendingMcRelay>,
+    pending_poll_resps: VecDeque<PendingPollResp>,
+    tx_queue: VecDeque<QueuedMcTx>,
+    last_telemetry: Option<TxTelemetry>,
+}
+
+impl MeshCoreAgent {
+    pub fn for_node(nd: &SimNode, duration_ms: u64, cfg: &SimConfig) -> Self {
+        let is_repeater = nd.role == NodeRole::RepeaterHilltop;
+        let is_room_poller = matches!(nd.role, NodeRole::MobileVehicle | NodeRole::NewClient);
+        Self {
+            node_idx: nd.id,
+            node_uid: nd.node_uid,
+            is_repeater,
+            is_room_poller,
+            join_time_ms: nd.join_time_ms,
+            region: cfg.region,
+            sim_regime: cfg.region.to_sim_regime(),
+            base_phy: cfg.phy.to_modulation(),
+            working_freq_hz: cfg.region.default_freq_hz(),
+            sim_duration_ms: duration_ms,
+            fhss_hop_cursor: 0,
+            tx_in_flight: false,
+            seen_events: HashSet::new(),
+            contiguous_watermark: 1,
+            relayed_events: HashSet::new(),
+            room_store: Vec::new(),
+            repeater_snrs: HashMap::new(),
+            cached_repeater_uid: None,
+            pending_relays: HashMap::new(),
+            pending_poll_resps: VecDeque::new(),
+            tx_queue: VecDeque::new(),
+            last_telemetry: None,
+        }
+    }
+
+    fn next_tx_freq(&mut self) -> u32 {
+        let bw_khz = self.base_phy.bw_khz() as u32;
+        let num_fhss = legal_fhss_channels_for_phy(self.sim_regime, self.base_phy);
+        let (_, freq) = select_tx_channel(
+            self.sim_regime,
+            false,
+            bw_khz,
+            num_fhss,
+            self.fhss_hop_cursor,
+        );
+        if matches!(self.region, RegionConfig::Us915) && num_fhss > 1 && bw_khz < 500 {
+            self.fhss_hop_cursor = self.fhss_hop_cursor.wrapping_add(1);
+        }
+        freq
+    }
+
+    fn mark_seen(&mut self, event_id: u32) -> bool {
+        let newly = self.seen_events.insert(event_id);
+        if newly {
+            while self.seen_events.contains(&self.contiguous_watermark) {
+                self.contiguous_watermark = self.contiguous_watermark.saturating_add(1);
+            }
+            if self.is_repeater && !self.room_store.contains(&event_id) {
+                self.room_store.push(event_id);
+            }
+        }
+        newly
+    }
+
+    fn emit_or_queue_tx(
+        &mut self,
+        frame: [u8; MAX_INNER_MTU],
+        len: usize,
+        telemetry: TxTelemetry,
+        out: &mut dyn OutputSink,
+    ) {
+        if self.tx_in_flight {
+            if self.tx_queue.len() < 32 {
+                self.tx_queue.push_back(QueuedMcTx {
+                    bytes: frame,
+                    len,
+                    telemetry,
+                });
+            }
+            return;
+        }
+        let freq_hz = self.next_tx_freq();
+        self.tx_in_flight = true;
+        self.last_telemetry = Some(telemetry);
+        let _ = out.push(NodeOutput::RadioTx {
+            freq_hz,
+            phy: self.base_phy,
+            bytes: frame,
+            len,
+        });
+    }
+
+    fn flags_suite(&self) -> u8 {
+        if self.is_repeater {
+            0x01 | FLAG_MC_SENDER_REPEATER
+        } else {
+            0x01
+        }
+    }
+
+    fn encode_data_frame(
+        &self,
+        src_uid: u32,
+        dst_uid: u32,
+        event_id: u32,
+        hops_left: u8,
+        prio_u8: u8,
+        raw_payload_len: usize,
+    ) -> Option<([u8; MAX_INNER_MTU], usize)> {
+        let body_len = raw_payload_len.clamp(7, 216);
+        let mut body = [0u8; 216];
+        body[0] = MC_SUBTYPE_DATA;
+        body[1..5].copy_from_slice(&event_id.to_le_bytes());
+        body[5] = hops_left;
+        body[6] = prio_u8;
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: src_uid,
+            dst_node: dst_uid,
+            epoch: 1,
+            flags_suite: self.flags_suite(),
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let len =
+            encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame).ok()?;
+        Some((frame, len))
+    }
+
+    fn best_repeater_uid(&self, now_ms: u64) -> Option<u32> {
+        let demod_x4 = match self.base_phy {
+            PhyModulation::Lora { sf, .. } => (sf.demod_snr_tenths_db() * 4) / 10,
+            PhyModulation::Fsk { .. } => 32,
+        };
+        self.repeater_snrs
+            .iter()
+            .filter(|(_, &(snr, ts))| now_ms.saturating_sub(ts) <= 180_000 && snr >= demod_x4)
+            .max_by_key(|(_, &(snr, _))| snr)
+            .map(|(&uid, _)| uid)
+            .or(self.cached_repeater_uid)
+    }
+
+    fn priority_to_u8(p: Priority) -> u8 {
+        match p {
+            Priority::P0Sos => 0,
+            Priority::P1Standard => 1,
+            Priority::P2Backfill => 2,
+        }
+    }
+}
+
+impl NodeAgent for MeshCoreAgent {
+    fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
+        match input {
+            NodeInput::AppTx {
+                now_ms,
+                event_id,
+                priority,
+                dst,
+                payload,
+            } => {
+                if now_ms < self.join_time_ms {
+                    return;
+                }
+                self.mark_seen(event_id);
+                self.relayed_events.insert(event_id);
+                let _ = out.push(NodeOutput::AppDeliver { event_id });
+
+                let prio_u8 = Self::priority_to_u8(priority);
+                let dst_hint = self.cached_repeater_uid.or(dst);
+                let dst_uid = dst_hint.unwrap_or(u32::MAX);
+                if let Some((frame, len)) = self.encode_data_frame(
+                    self.node_uid,
+                    dst_uid,
+                    event_id,
+                    3,
+                    prio_u8,
+                    payload.len(),
+                ) {
+                    let class = match priority {
+                        Priority::P0Sos => TxTrafficClass::P0,
+                        Priority::P1Standard => TxTrafficClass::P1,
+                        Priority::P2Backfill => TxTrafficClass::P2,
+                    };
+                    self.emit_or_queue_tx(
+                        frame,
+                        len,
+                        TxTelemetry {
+                            class,
+                            dst_uid: dst_hint,
+                            is_discovery: false,
+                        },
+                        out,
+                    );
+                }
+            }
+            NodeInput::RadioRx {
+                now_ms,
+                snr_db_x4,
+                bytes,
+                ..
+            } => {
+                if now_ms < self.join_time_ms {
+                    return;
+                }
+                let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+                    return;
+                };
+                if hdr.src_node == self.node_uid || body.is_empty() {
+                    return;
+                }
+
+                let sender_is_rep = (hdr.flags_suite & FLAG_MC_SENDER_REPEATER) != 0;
+                if sender_is_rep && !self.is_repeater {
+                    self.repeater_snrs.insert(hdr.src_node, (snr_db_x4, now_ms));
+                    self.cached_repeater_uid = Some(hdr.src_node);
+                }
+
+                match body[0] {
+                    MC_SUBTYPE_DATA if body.len() >= 7 => {
+                        let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                        let hops_left = body[5];
+                        let prio_u8 = body[6];
+                        let newly = self.mark_seen(event_id);
+                        if newly {
+                            let _ = out.push(NodeOutput::AppDeliver { event_id });
+                            if self.is_repeater
+                                && hops_left > 1
+                                && self.relayed_events.insert(event_id)
+                            {
+                                let delay_ms = if hops_left >= 3 {
+                                    60 + ((self.node_idx as u64 * 37) % 180)
+                                } else {
+                                    let snr_db = (snr_db_x4 as f32) / 4.0;
+                                    let snr_norm = ((20.0 - snr_db.clamp(-20.0, 20.0)) / 40.0)
+                                        .clamp(0.05, 1.0);
+                                    (90.0 + snr_norm * 400.0) as u64
+                                };
+                                self.pending_relays.insert(
+                                    event_id,
+                                    PendingMcRelay {
+                                        event_id,
+                                        hops_left: hops_left - 1,
+                                        body_len: body.len(),
+                                        prio_u8,
+                                    },
+                                );
+                                let _ = out.push(NodeOutput::SetTimer {
+                                    at_ms: now_ms.saturating_add(delay_ms),
+                                    timer_id: TimerId::Custom {
+                                        tag: TAG_MC_RELAY,
+                                        arg: event_id as u64,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    MC_SUBTYPE_ROOM_POLL_REQ
+                        if self.is_repeater
+                            && hdr.dst_node == self.node_uid
+                            && body.len() >= 5 + POLL_BITMAP_BYTES =>
+                    {
+                        let base_eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                        let bitmap = &body[5..5 + POLL_BITMAP_BYTES];
+                        let mut missing = Vec::new();
+                        for &eid in self.room_store.iter().rev() {
+                            if eid < base_eid {
+                                continue;
+                            }
+                            let off = (eid - base_eid) as usize;
+                            let already_seen = if off < POLL_BITMAP_BYTES * 8 {
+                                (bitmap[off >> 3] & (1u8 << (off & 7))) != 0
+                            } else {
+                                false
+                            };
+                            if !already_seen {
+                                missing.push(eid);
+                                if missing.len() >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                        if !missing.is_empty() {
+                            self.pending_poll_resps.push_back(PendingPollResp {
+                                leaf_uid: hdr.src_node,
+                                eids: missing,
+                            });
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(15),
+                                timer_id: TimerId::Custom {
+                                    tag: TAG_MC_ROOM_RESP,
+                                    arg: 0,
+                                },
+                            });
+                        }
+                    }
+                    MC_SUBTYPE_ROOM_POLL_RESP
+                        if !self.is_repeater
+                            && hdr.dst_node == self.node_uid
+                            && body.len() >= 2 =>
+                    {
+                        let cnt = (body[1] as usize).min(12);
+                        for i in 0..cnt {
+                            let pos = 2 + i * 4;
+                            if pos + 4 > body.len() {
+                                break;
+                            }
+                            let eid = u32::from_le_bytes([
+                                body[pos],
+                                body[pos + 1],
+                                body[pos + 2],
+                                body[pos + 3],
+                            ]);
+                            if self.mark_seen(eid) {
+                                let _ = out.push(NodeOutput::AppDeliver { event_id: eid });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            NodeInput::Timer {
+                now_ms,
+                timer_id: TimerId::Custom { tag, arg },
+            } => match tag {
+                TAG_MC_RELAY => {
+                    let eid = arg as u32;
+                    if let Some(relay) = self.pending_relays.remove(&eid) {
+                        if let Some((frame, len)) = self.encode_data_frame(
+                            self.node_uid,
+                            u32::MAX,
+                            relay.event_id,
+                            relay.hops_left,
+                            relay.prio_u8,
+                            relay.body_len,
+                        ) {
+                            self.emit_or_queue_tx(
+                                frame,
+                                len,
+                                TxTelemetry {
+                                    class: TxTrafficClass::Flood,
+                                    dst_uid: None,
+                                    is_discovery: false,
+                                },
+                                out,
+                            );
+                        }
+                    }
+                }
+                TAG_MC_ROOM_POLL => {
+                    if let Some(rep_uid) = self.best_repeater_uid(now_ms) {
+                        let base_eid = self.contiguous_watermark;
+                        let mut body = [0u8; 5 + POLL_BITMAP_BYTES];
+                        body[0] = MC_SUBTYPE_ROOM_POLL_REQ;
+                        body[1..5].copy_from_slice(&base_eid.to_le_bytes());
+                        for &eid in &self.seen_events {
+                            if eid >= base_eid {
+                                let off = (eid - base_eid) as usize;
+                                if off < POLL_BITMAP_BYTES * 8 {
+                                    body[5 + (off >> 3)] |= 1u8 << (off & 7);
+                                }
+                            }
+                        }
+                        let hdr = FrameHeader {
+                            msg_type: MsgType::SyncCursorReq as u8,
+                            proto_ver: 1,
+                            src_node: self.node_uid,
+                            dst_node: rep_uid,
+                            epoch: 1,
+                            flags_suite: self.flags_suite(),
+                            scope_id: None,
+                        };
+                        let mut frame = [0u8; MAX_INNER_MTU];
+                        if let Ok(len) =
+                            encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame)
+                        {
+                            self.emit_or_queue_tx(
+                                frame,
+                                len,
+                                TxTelemetry {
+                                    class: TxTrafficClass::ControlSync,
+                                    dst_uid: Some(rep_uid),
+                                    is_discovery: false,
+                                },
+                                out,
+                            );
+                        }
+                    }
+                    let next_poll = now_ms.saturating_add(45_000);
+                    if next_poll < self.sim_duration_ms {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: next_poll,
+                            timer_id: TimerId::Custom {
+                                tag: TAG_MC_ROOM_POLL,
+                                arg: 0,
+                            },
+                        });
+                    }
+                }
+                TAG_MC_ROOM_RESP => {
+                    if let Some(resp) = self.pending_poll_resps.pop_front() {
+                        let cnt = resp.eids.len().min(12);
+                        let padded_len = (2 + cnt * 16).min(216).max(2 + cnt * 4);
+                        let mut body = [0u8; 216];
+                        body[0] = MC_SUBTYPE_ROOM_POLL_RESP;
+                        body[1] = cnt as u8;
+                        for (i, &eid) in resp.eids.iter().take(cnt).enumerate() {
+                            let pos = 2 + i * 4;
+                            body[pos..pos + 4].copy_from_slice(&eid.to_le_bytes());
+                        }
+                        let hdr = FrameHeader {
+                            msg_type: MsgType::DataBundle as u8,
+                            proto_ver: 1,
+                            src_node: self.node_uid,
+                            dst_node: resp.leaf_uid,
+                            epoch: 1,
+                            flags_suite: self.flags_suite(),
+                            scope_id: None,
+                        };
+                        let mut frame = [0u8; MAX_INNER_MTU];
+                        if let Ok(len) = encode_frame(
+                            HeaderProfile::Baseline,
+                            &hdr,
+                            &body[..padded_len],
+                            &mut frame,
+                        ) {
+                            self.emit_or_queue_tx(
+                                frame,
+                                len,
+                                TxTelemetry {
+                                    class: TxTrafficClass::ControlSync,
+                                    dst_uid: Some(resp.leaf_uid),
+                                    is_discovery: false,
+                                },
+                                out,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            },
+            NodeInput::Timer { .. } => {}
+            NodeInput::TxDone { .. } => {
+                self.tx_in_flight = false;
+                if let Some(q) = self.tx_queue.pop_front() {
+                    let freq_hz = self.next_tx_freq();
+                    self.tx_in_flight = true;
+                    self.last_telemetry = Some(q.telemetry);
+                    let _ = out.push(NodeOutput::RadioTx {
+                        freq_hz,
+                        phy: self.base_phy,
+                        bytes: q.bytes,
+                        len: q.len,
+                    });
+                }
+            }
+        }
+    }
+
+    fn last_tx_telemetry(&self) -> Option<TxTelemetry> {
+        self.last_telemetry
+    }
+}
+
+impl SimProtocolAgent for MeshCoreAgent {
+    fn bootstrap(&mut self, _now_ms: u64, out: &mut dyn OutputSink) {
+        let until_ms = self.sim_duration_ms.max(60_000);
+        let _ = out.push(NodeOutput::SetRadioMode(RadioMode::RxListen {
+            freq_hz: self.working_freq_hz,
+            phy: self.base_phy,
+            until_ms,
+        }));
+        if self.is_room_poller {
+            let first_poll = self.join_time_ms.saturating_add(30_000);
+            if first_poll < self.sim_duration_ms {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: first_poll,
+                    timer_id: TimerId::Custom {
+                        tag: TAG_MC_ROOM_POLL,
+                        arg: 0,
+                    },
+                });
+            }
+        }
+    }
+}

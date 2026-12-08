@@ -81,6 +81,38 @@ pub enum PhyPreset {
 }
 
 impl PhyPreset {
+    pub fn from_modulation(m: PhyModulation) -> Self {
+        match m {
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw500,
+                ..
+            } => Self::ShortTurbo,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::ShortFast,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf8,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::Sf8_250,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw125,
+                ..
+            } => Self::EuDefFast,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf11,
+                bw: BandwidthKhz::Bw250,
+                ..
+            } => Self::LongFast,
+            PhyModulation::Fsk { .. } => Self::Fsk50k,
+            _ => Self::ShortFast,
+        }
+    }
+
     pub fn to_modulation(self) -> PhyModulation {
         match self {
             Self::ShortFast => PhyModulation::SHORT_FAST,
@@ -745,6 +777,84 @@ impl NodeRadioState {
             subband_or_ch,
             num_fhss,
             phy.bw_khz(),
+            toa_us,
+            tx_cb,
+            gain_cb,
+            channel_util_pct,
+            is_p2_traffic,
+            &mut self.eu_buckets,
+            &mut self.us_dwell_buckets,
+        );
+        match res {
+            Ok(()) => {
+                self.legal_tx_allowed += 1;
+                Ok(TxGrant {
+                    toa_us,
+                    freq_hz,
+                    subband_or_ch,
+                })
+            }
+            Err(e) => {
+                self.legal_tx_blocked += 1;
+                Err(e)
+            }
+        }
+    }
+
+    /// Strictly enforce `check_tx_legal` at the exact physical `freq_hz` requested by a `NodeAgent`,
+    /// failing closed if `freq_hz` is out-of-band (`subband_or_ch_for_freq == None`) or
+    /// US915 FHSS channel count is insufficient (`Us915FhssInsufficientChannels`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_tx_at_freq(
+        &mut self,
+        now_ms: u64,
+        region: RegionConfig,
+        freq_hz: u32,
+        phy: PhyPreset,
+        payload_bytes: usize,
+        tx_power_dbm: i32,
+        antenna_gain_dbi: f64,
+        channel_util_pct: u8,
+        is_p2_traffic: bool,
+    ) -> Result<TxGrant, TxLegalError> {
+        self.advance_buckets(now_ms);
+        let toa_us = phy.toa_us(payload_bytes);
+        let num_fhss = phy.legal_fhss_channels(region);
+        let sim_regime = region.to_sim_regime();
+        let bw_khz = phy.bw_khz();
+        let subband_or_ch = match meshanthrope_core::regulatory::subband_or_ch_for_freq(
+            sim_regime,
+            bw_khz as u32,
+            num_fhss as u8,
+            freq_hz,
+        ) {
+            Some(idx) => idx,
+            None => {
+                self.legal_tx_blocked += 1;
+                if matches!(region, RegionConfig::Us915)
+                    && bw_khz < 500
+                    && num_fhss < meshanthrope_core::regulatory::US_FHSS_25CH_MIN
+                    && meshanthrope_core::regulatory::is_freq_in_regional_band(
+                        sim_regime,
+                        bw_khz as u32,
+                        freq_hz,
+                    )
+                {
+                    return Err(TxLegalError::Us915FhssInsufficientChannels);
+                }
+                return Err(TxLegalError::OutOfBandFrequency);
+            }
+        };
+
+        let tx_cb = tx_power_dbm * 100;
+        let gain_cb = (antenna_gain_dbi * 100.0).round() as i32;
+
+        let res = check_tx_legal(
+            sim_regime,
+            freq_hz,
+            subband_or_ch,
+            num_fhss,
+            bw_khz,
             toa_us,
             tx_cb,
             gain_cb,

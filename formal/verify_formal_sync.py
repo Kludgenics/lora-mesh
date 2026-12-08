@@ -31,8 +31,14 @@ ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = ROOT / "crates" / "meshanthrope-core" / "src"
 CORE_CARGO_TOML = ROOT / "crates" / "meshanthrope-core" / "Cargo.toml"
 RUST_ITF_CONFORMANCE = ROOT / "crates" / "meshanthrope-core" / "tests" / "quint_itf_conformance.rs"
+NODE_AGENT_RUST_CONFORMANCE = (
+    ROOT / "crates" / "meshanthrope-core" / "tests" / "node_agent_itf_conformance.rs"
+)
+SIM_ITF_CONFORMANCE = ROOT / "crates" / "mesh-sim" / "tests" / "quint_sim_conformance.rs"
 QUINT_FILE = ROOT / "formal" / "quint" / "lora_reconcile.qnt"
+NODE_AGENT_QUINT = ROOT / "formal" / "quint" / "node_agent.qnt"
 ITF_TRACE = ROOT / "formal" / "quint" / "traces" / "lora_reconcile.itf.json"
+NODE_AGENT_ITF = ROOT / "formal" / "quint" / "traces" / "node_agent.itf.json"
 ITF_REPLAY_PY = ROOT / "formal" / "quint" / "test_itf_replay.py"
 ALLOY_TOPO = ROOT / "formal" / "alloy" / "lora_topology_and_bridge.als"
 ALLOY_REG = ROOT / "formal" / "alloy" / "lora_regulatory_policy.als"
@@ -83,6 +89,46 @@ EXPECTED_ACTION_TAGS = {
     "ActExecOwnerControl",
     "ActBridgeToMqtt",
     "ActStopGenerating",
+    "ActOverhearBundleSuppress",
+    "ActAlligatorTimeoutFailover",
+    "ActOneWayRxProgress",
+    "ActPowerDownColdBoot",
+}
+
+EXPECTED_NODE_AGENT_VARS = {
+    "nowMs",
+    "phase",
+    "powerState",
+    "radioMode",
+    "rebootEpoch",
+    "warmValid",
+    "rtcValid",
+    "driftAccumMs",
+    "leafCursor",
+    "deliveredEvents",
+    "pendingRetryCount",
+    "alligatorCooldownUntilMs",
+    "uplinkOkPermille",
+    "bestAnchorId",
+    "lastInput",
+    "lastOutputs",
+    "lastTxLen",
+    "lastTxLegal",
+}
+
+EXPECTED_NODE_AGENT_INPUT_TAGS = {
+    "InInit",
+    "InDiscoveryScan",
+    "InTxDone",
+    "InRxBeacon",
+    "InRxDataBundle",
+    "InLeafCursorSync",
+    "InCursorSyncTimeout",
+    "InAppTx",
+    "InUplinkAckCheck",
+    "InSleepLockReap",
+    "InDriftBeaconTick",
+    "InColdBoot",
 }
 
 EXPECTED_QUINT_ENUMS: dict[str, list[str]] = {
@@ -116,12 +162,15 @@ REQUIRED_TOPO_COMMANDS = (
     "check NoExternalBridgeEchoLoops",
     "check NoMicroAnchorChaining",
     "check OpaqueMicroAnchorIsolation",
+    "check NoLoopUnderDynamicMicroAnchorReparenting",
+    "check DynamicReparentPreservesOpaqueIsolation",
     "run witness_bridged_mesh",
     "run witness_multi_device_and_shared_owner",
     "run witness_sleep_lock_and_discovery_handoff",
     "run witness_asymmetric_alligator_via_ferry",
     "run witness_border_bridge_compat",
     "run witness_micro_anchor_shadowed_leaf",
+    "run witness_dynamic_micro_anchor_reparenting",
 )
 
 REQUIRED_REG_COMMANDS = (
@@ -129,12 +178,14 @@ REQUIRED_REG_COMMANDS = (
     "check Us915RejectsSingleChLongFast",
     "check Eu868TightSubBandsRejectSf11_125",
     "check Fsk300kRejectedInEuH17",
+    "check Eu868H15DiscoveryRejectsHighErpAndWideBw",
     "run witness_eu868_h17_shortfast",
     "run witness_us915_compliant_pair",
     "run witness_ext1_fsk_and_2g4",
+    "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 18
+MIN_KANI_HARNESSES = 25
 
 
 def read_all_core_rs() -> str:
@@ -345,6 +396,90 @@ def check_rust_itf_conformance(rust_src: str, quint_src: str) -> list[str]:
             if f'"{tag}"' not in decode_body:
                 errs.append(f"quint_itf_conformance.rs `decode_last_action` missing ActionEvent tag `{tag}`")
 
+    if SIM_ITF_CONFORMANCE.exists():
+        sim_src = SIM_ITF_CONFORMANCE.read_text(encoding="utf-8")
+        if "#[ignore]" in sim_src:
+            errs.append("Forbidden #[ignore] found in quint_sim_conformance.rs")
+        if "_ =>" in sim_src:
+            errs.append("Forbidden wildcard fallback `_ =>` found in quint_sim_conformance.rs")
+        for var in EXPECTED_QUINT_VARS:
+            if f'"{var}"' not in sim_src:
+                errs.append(f"quint_sim_conformance.rs missing expected Quint var `{var}`")
+
+    return errs
+
+
+def check_node_agent_conformance() -> list[str]:
+    errs: list[str] = []
+    if not NODE_AGENT_QUINT.exists():
+        return [f"Missing Quint spec {NODE_AGENT_QUINT}"]
+    na_src = NODE_AGENT_QUINT.read_text(encoding="utf-8")
+
+    invs = re.findall(r"\bval\s+(inv_\w+)\s*=", na_src)
+    state_invs = [i for i in invs if i != "inv_all"]
+    if not state_invs:
+        errs.append("No `val inv_*` invariants found in node_agent.qnt")
+    m_all = re.search(r"\bval\s+inv_all\s*=\s*and\(([^)]+)\)", na_src, re.DOTALL)
+    if not m_all:
+        errs.append("Missing `val inv_all = and(...)` in node_agent.qnt")
+    else:
+        inv_all_body = m_all.group(1)
+        for inv in state_invs:
+            if not re.search(rf"\b{inv}\b", inv_all_body):
+                errs.append(f"node_agent.qnt invariant `{inv}` is NOT included in `inv_all`")
+
+    act_m = re.search(r"type\s+AgentInput\s*=\s*(.*?)(?:\n\s*\n|\n\s*type\b|\n\s*pure\b|\Z)", na_src, re.DOTALL)
+    if not act_m:
+        errs.append("Missing `type AgentInput` in node_agent.qnt")
+    else:
+        q_tags = set(re.findall(r"\|\s*(In[A-Za-z0-9_]+)\b", act_m.group(1)))
+        if q_tags != EXPECTED_NODE_AGENT_INPUT_TAGS:
+            errs.append(
+                f"node_agent.qnt AgentInput tags drifted: got {sorted(q_tags)}, expected {sorted(EXPECTED_NODE_AGENT_INPUT_TAGS)}"
+            )
+
+    if not NODE_AGENT_ITF.exists():
+        errs.append(f"Missing node_agent ITF trace {NODE_AGENT_ITF}")
+    else:
+        data = json.loads(NODE_AGENT_ITF.read_text(encoding="utf-8"))
+        vars_hdr = set(data.get("vars", []))
+        if vars_hdr != EXPECTED_NODE_AGENT_VARS:
+            errs.append(
+                f"node_agent ITF vars header mismatch: got {sorted(vars_hdr)}, expected {sorted(EXPECTED_NODE_AGENT_VARS)}"
+            )
+        states = data.get("states", [])
+        if len(states) < 2:
+            errs.append("node_agent ITF trace must contain at least 2 states")
+        for idx, st in enumerate(states):
+            st_vars = set(st.keys()) - {"#meta"}
+            if st_vars != EXPECTED_NODE_AGENT_VARS:
+                errs.append(
+                    f"node_agent ITF state {idx} vars mismatch: got {sorted(st_vars)}, expected {sorted(EXPECTED_NODE_AGENT_VARS)}"
+                )
+                break
+
+    if not NODE_AGENT_RUST_CONFORMANCE.exists():
+        errs.append(f"Missing Rust node_agent ITF conformance test {NODE_AGENT_RUST_CONFORMANCE}")
+        return errs
+    na_rs = NODE_AGENT_RUST_CONFORMANCE.read_text(encoding="utf-8")
+    if "#[ignore]" in na_rs:
+        errs.append("Forbidden #[ignore] found in node_agent_itf_conformance.rs")
+    if "_ =>" in na_rs:
+        errs.append("Forbidden wildcard fallback `_ =>` found in node_agent_itf_conformance.rs")
+    for var in EXPECTED_NODE_AGENT_VARS:
+        if f'"{var}"' not in na_rs:
+            errs.append(f"node_agent_itf_conformance.rs missing expected Quint var `{var}`")
+    decode_m = re.search(r"fn\s+decode_agent_input\b(.*?)(?:\nfn\s|\Z)", na_rs, re.DOTALL)
+    if not decode_m:
+        errs.append("node_agent_itf_conformance.rs missing `fn decode_agent_input`")
+    else:
+        decode_body = decode_m.group(1)
+        if "_ =>" in decode_body:
+            errs.append("Wildcard `_ =>` found inside `decode_agent_input` in node_agent_itf_conformance.rs")
+        for tag in EXPECTED_NODE_AGENT_INPUT_TAGS:
+            if f'"{tag}"' not in decode_body:
+                errs.append(f"node_agent_itf_conformance.rs `decode_agent_input` missing AgentInput tag `{tag}`")
+
     return errs
 
 
@@ -455,6 +590,7 @@ def main() -> int:
     errors.extend(check_quint_invariants(quint_src))
     errors.extend(check_itf_trace())
     errors.extend(check_rust_itf_conformance(rust_src, quint_src))
+    errors.extend(check_node_agent_conformance())
     errors.extend(check_alloy_models(topo_src, reg_src))
 
     if errors:

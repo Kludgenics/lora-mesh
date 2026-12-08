@@ -159,3 +159,20 @@ pred witness_ext1_fsk_and_2g4 {
     LegalChannelPlan[cp3] and cp3.subband = ISM_2G4_83M and cp3.phy = Lora2G4 and cp3.txPowerDbm = 20 and cp3.beaconCells = 12
 }
 run witness_ext1_fsk_and_2g4 for 3 ChannelPlan, 11 Int
+
+-- ASSERTION 9: EU868 h1.5 discovery (1% DC, +14 dBm ERP) rejects +27 dBm ERP or > 500 kHz BW
+assert Eu868H15DiscoveryRejectsHighErpAndWideBw {
+  no cp: ChannelPlan |
+    LegalChannelPlan[cp] and
+    cp.subband = EU_H1_5 and
+    (cp.txPowerDbm >= 27 or cp.phy.bw10k > 60 or cp.phy.requires2G4 = True)
+}
+check Eu868H15DiscoveryRejectsHighErpAndWideBw for 1 ChannelPlan, 11 Int
+
+-- Non-Vacuity Witness 5: Valid EU868 discovery (h1.5 <= 14 dBm) + working (h1.7 <= 27 dBm) split
+pred witness_eu868_discovery_and_working_split {
+  some cpDisc, cpWork: ChannelPlan |
+    LegalChannelPlan[cpDisc] and cpDisc.subband = EU_H1_5 and cpDisc.phy = EuDefFast and cpDisc.txPowerDbm <= 14 and cpDisc.beaconCells = 5 and
+    LegalChannelPlan[cpWork] and cpWork.subband = EU_H1_7 and cpWork.phy = ShortFast and cpWork.txPowerDbm <= 27 and cpWork.beaconCells = 10
+}
+run witness_eu868_discovery_and_working_split for 2 ChannelPlan, 11 Int
