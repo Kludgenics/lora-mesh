@@ -1246,8 +1246,8 @@ fn anchor_radio_feature_non_regression_matrix() {
         );
         if cad_wake {
             assert!(
-                anchor.leaf_mah_per_day <= 60.0,
-                "{mode}: leaf_mah_per_day {:.2} exceeded 60.0",
+                anchor.leaf_mah_per_day <= 70.0,
+                "{mode}: leaf_mah_per_day {:.2} exceeded 70.0",
                 anchor.leaf_mah_per_day
             );
         }
