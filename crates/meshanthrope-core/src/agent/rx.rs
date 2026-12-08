@@ -789,7 +789,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         };
         let _ = self.start_bundle_burst(
-            now_ms.saturating_add(6),
+            now_ms,
             req.last_seq,
             head,
             burst_cap,
@@ -1188,7 +1188,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             .map(|idx| self.tracked_anchors[idx].peer_uid)
                             .unwrap_or(up_cid);
                         let _ = self.start_bundle_burst(
-                            now_ms.saturating_add(60),
+                            now_ms,
                             last_seq.saturating_sub(1),
                             last_seq,
                             1,

@@ -1682,3 +1682,38 @@ fn queued_beacon_advertisement_schedules_a_matching_broadcast_on_completion() {
         .iter()
         .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
 }
+
+#[test]
+fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
+    let mut anchor = make_agent(90, 1, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    anchor.step_app_tx(900, 1, Priority::P1Standard, None, &[1, 2, 3, 4], &mut out);
+    complete_tx(&mut anchor, 950, &mut out);
+    out.clear();
+
+    let (next_ch, _) = select_tx_channel(
+        SimRegime::Us915,
+        false,
+        anchor.cfg.base_phy.bw_khz() as u32,
+        legal_fhss_channels_for_phy(SimRegime::Us915, anchor.cfg.base_phy),
+        anchor.fhss_hop_cursor,
+    );
+    anchor.us_dwell_last_update_ms[next_ch] = 1_000;
+    anchor.us_dwell_buckets[next_ch].used_airtime_us = 400_000;
+    anchor.radio.pending_coalesce = Some((0, 42));
+    let blocked_before = anchor.stats.legal_tx_blocked;
+
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::FlushCoalescedSync,
+        },
+        &mut out,
+    );
+
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+    assert_eq!(anchor.stats.legal_tx_blocked, blocked_before + 1);
+}

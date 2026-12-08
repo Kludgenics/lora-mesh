@@ -657,7 +657,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         }
         let _ = self.start_bundle_burst(
-            now_ms.saturating_add(6),
+            now_ms,
             min_seq,
             head,
             self.cfg.bundle_burst_cap,
