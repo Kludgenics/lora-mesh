@@ -157,13 +157,13 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
     for o in out_l.iter() {
         if let NodeOutput::SetTimer {
             at_ms,
-            timer_id: TimerId::LeafCursorSync { peer_idx, attempt },
+            timer_id: TimerId::LeafCursorSync { peer_cell, attempt },
         } = o
         {
-            sync_timer = Some((*at_ms, *peer_idx, *attempt));
+            sync_timer = Some((*at_ms, *peer_cell, *attempt));
         }
     }
-    let (sync_at, peer_idx, attempt) = sync_timer.expect("leaf must schedule LeafCursorSync");
+    let (sync_at, peer_cell, attempt) = sync_timer.expect("leaf must schedule LeafCursorSync");
 
     // Anchor emits PostBeaconBroadcast before LeafCursorSync fires
     anchor.step(NodeInput::TxDone { now_ms: 1_040 }, &mut out_a);
@@ -204,7 +204,7 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
     leaf.step(
         NodeInput::Timer {
             now_ms: sync_at,
-            timer_id: TimerId::LeafCursorSync { peer_idx, attempt },
+            timer_id: TimerId::LeafCursorSync { peer_cell, attempt },
         },
         &mut out_l,
     );
@@ -300,14 +300,14 @@ fn alligator_failover_and_one_way_rx_progress() {
 
     // Repeated CursorSyncTimeout on cell 1 drops EWMA < 350 -> alligator cooldown + failover to cell 2!
     for att in 0..=2u8 {
-        if let Some(a_idx) = leaf.find_anchor_idx(1) {
+        if let Some(a_idx) = leaf.find_anchor_idx(CellId(1)) {
             leaf.tracked_anchors[a_idx].pending_cursor_req_sent_ms = Some(2_000 + att as u64 * 100);
         }
         leaf.step(
             NodeInput::Timer {
                 now_ms: 3_000 + att as u64 * 1_000,
                 timer_id: TimerId::CursorSyncTimeout {
-                    peer_idx: 1,
+                    peer_cell: CellId(1),
                     attempt: att,
                 },
             },
@@ -712,7 +712,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         NodeInput::Timer {
             now_ms: 1_300,
             timer_id: TimerId::MicroAnchorPull {
-                peer_idx: ma.cell_id() as u16,
+                peer_cell: CellId(ma.cell_id()),
                 attempt: 0,
                 periodic: false,
             },
@@ -1257,4 +1257,159 @@ fn rejected_radio_mode_leaves_rx_state_and_locks_intact() {
         Some(&NodeOutput::SetRadioMode(RadioMode::Sleep))
     );
     assert_eq!(leaf.telemetry_stats().radio_output_rejected, 3);
+}
+
+#[test]
+fn cursor_timer_and_retry_keep_the_full_cell_id() {
+    let low_cell = 7;
+    let high_cell = 0x1_0007;
+    let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let low_idx = leaf.upsert_tracked_anchor(low_cell, 70, false).unwrap();
+    leaf.tracked_anchors[low_idx].pending_cursor_target_seq = 4;
+    leaf.tracked_anchors[low_idx].pending_cursor_req_sent_ms = Some(900);
+    let mut out = AgentOutputBuf::<16>::new();
+    let mut bytes = [0u8; BEACON_EXT_LEN];
+    let len = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: high_cell,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 0,
+        active_cnt: 4,
+        cell_state_fp: 1,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    }
+    .encode(&mut bytes);
+
+    leaf.step_radio_rx(
+        1_000,
+        leaf.cfg.working_freq_hz,
+        leaf.cfg.base_phy,
+        -80,
+        40,
+        &bytes[..len],
+        &mut out,
+    );
+    let (at_ms, timer_id) = out
+        .iter()
+        .find_map(|event| match *event {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id: timer @ TimerId::LeafCursorSync { .. },
+            } => Some((at_ms, timer)),
+            _ => None,
+        })
+        .expect("received beacon schedules a cursor pull");
+    assert_eq!(
+        timer_id,
+        TimerId::LeafCursorSync {
+            peer_cell: CellId::from_wire(high_cell),
+            attempt: 0,
+        }
+    );
+
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: at_ms,
+            timer_id,
+        },
+        &mut out,
+    );
+    let (header, request) = out
+        .iter()
+        .find_map(|event| match event {
+            NodeOutput::RadioTx { bytes, len, .. } => {
+                let (header, body) = decode_frame(HeaderProfile::Baseline, &bytes[..*len]).unwrap();
+                Some((header, SyncCursorReq::decode_body(body).unwrap()))
+            }
+            _ => None,
+        })
+        .expect("timer transmits a cursor request");
+    assert_eq!(header.dst_node, high_cell);
+    assert_eq!(request.cell_id, high_cell);
+    let timeout = out
+        .iter()
+        .find_map(|event| match *event {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    TimerId::CursorSyncTimeout {
+                        peer_cell,
+                        attempt: 0,
+                    },
+            } => {
+                assert_eq!(peer_cell, CellId::from_wire(high_cell));
+                Some(at_ms)
+            }
+            _ => None,
+        })
+        .expect("cursor request schedules its own timeout");
+
+    out.clear();
+    leaf.step(
+        NodeInput::TxDone {
+            now_ms: at_ms + 100,
+        },
+        &mut out,
+    );
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: timeout,
+            timer_id: TimerId::CursorSyncTimeout {
+                peer_cell: CellId::from_wire(high_cell),
+                attempt: 0,
+            },
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.uplink_ewma_permille(high_cell), 375);
+    assert_eq!(leaf.uplink_ewma_permille(low_cell), 750);
+    assert_eq!(
+        leaf.tracked_anchors[low_idx].pending_cursor_req_sent_ms,
+        Some(900)
+    );
+    assert!(out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::LeafCursorSync { peer_cell, attempt: 1 },
+            ..
+        } if *peer_cell == CellId::from_wire(high_cell)
+    )));
+}
+
+#[test]
+fn periodic_micro_anchor_pull_keeps_the_full_cell_id() {
+    let high_cell = 0x1_0007;
+    let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    leaf.upsert_tracked_anchor(7, 70, true).unwrap();
+    leaf.upsert_tracked_anchor(high_cell, 71, true).unwrap();
+    leaf.best_micro_cell_id = Some(high_cell);
+    let mut out = AgentOutputBuf::<16>::new();
+    let timer_id = TimerId::MicroAnchorPull {
+        peer_cell: CellId::from_wire(high_cell),
+        attempt: 0,
+        periodic: true,
+    };
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.last_tx_telemetry().and_then(|tx| tx.dst_uid), Some(71));
+    assert!(out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer { timer_id: scheduled, .. } if *scheduled == timer_id
+    )));
+    assert!(out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::CursorSyncTimeout { peer_cell, .. },
+            ..
+        } if *peer_cell == CellId::from_wire(high_cell)
+    )));
 }

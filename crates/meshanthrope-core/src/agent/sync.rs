@@ -211,20 +211,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(timeout_ms),
                 timer_id: TimerId::CursorSyncTimeout {
-                    peer_idx: peer_cell_id as u16,
+                    peer_cell: CellId(peer_cell_id),
                     attempt,
                 },
             });
         } else if attempt < self.cfg.uplink_retry_limit {
             let retry_timer = if is_micro_anchor_pull {
                 TimerId::MicroAnchorPull {
-                    peer_idx: peer_cell_id as u16,
+                    peer_cell: CellId(peer_cell_id),
                     attempt: attempt + 1,
                     periodic: false,
                 }
             } else {
                 TimerId::LeafCursorSync {
-                    peer_idx: peer_cell_id as u16,
+                    peer_cell: CellId(peer_cell_id),
                     attempt: attempt + 1,
                 }
             };
