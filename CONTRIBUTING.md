@@ -69,6 +69,9 @@ and tests the CI policy itself. Dependabot proposes updates to Cargo, npm, Pytho
 GitHub Actions dependencies. The workflow runs on pushes, pull requests and weekly.
 New CI runs cancel older runs for the same source branch. The repository retains
 Actions logs and artifacts for 14 days; the workflow does not upload build artifacts.
+Proof jobs can be skipped when their inputs are unchanged and the comparison commit
+has a successful CI run. Missing history or API errors run every proof, as do scheduled
+and manually dispatched runs.
 
 Install the local hooks with `uvx pre-commit install`; use `uvx pre-commit run --all-files`
 to run them manually. Formal verification requires Java and the Alloy 6.2.0 distribution;

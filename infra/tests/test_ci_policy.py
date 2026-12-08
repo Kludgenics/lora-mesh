@@ -65,7 +65,7 @@ class CiPolicyTests(unittest.TestCase):
             re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs_section, re.MULTILINE | re.DOTALL)
         )
         self.assertEqual(
-            set(jobs), {"rust", "python-and-web", "formal", "quint-sim", "alloy", "kani", "security", "codeql"}
+            set(jobs), {"proof-plan", "rust", "python-and-web", "formal", "quint-sim", "alloy", "kani", "security", "codeql"}
         )
         for name, job in jobs.items():
             with self.subTest(job=name):
@@ -83,6 +83,10 @@ class CiPolicyTests(unittest.TestCase):
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
         self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
+        self.assertIn("python3 infra/scripts/proof_changes.py", jobs["proof-plan"])
+        for name, output in (("formal", "quint"), ("quint-sim", "quint"), ("alloy", "alloy"), ("kani", "kani")):
+            self.assertIn("needs: proof-plan", jobs[name])
+            self.assertIn(f"if: needs.proof-plan.outputs.{output} == 'true'", jobs[name])
 
     def test_xz_bootstrap_decompresses_on_minimal_runner(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

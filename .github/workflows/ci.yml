@@ -9,12 +9,33 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
+  proof-plan:
+    runs-on:
+      group: Default
+      labels: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    outputs:
+      kani: ${{ steps.changes.outputs.kani }}
+      quint: ${{ steps.changes.outputs.quint }}
+      alloy: ${{ steps.changes.outputs.alloy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Identify proof inputs
+        id: changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROOF_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 infra/scripts/proof_changes.py
+
   rust:
     runs-on:
       group: Default
@@ -80,6 +101,8 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/ci.yml
 
   formal:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.quint == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, fast]
@@ -109,6 +132,8 @@ jobs:
         run: formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
 
   quint-sim:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.quint == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, fast]
@@ -123,6 +148,8 @@ jobs:
       - name: Simulate Quint invariant
         run: formal/quint/node_modules/.bin/quint run --backend=typescript --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
   alloy:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.alloy == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, fast]
@@ -143,6 +170,8 @@ jobs:
         run: python3 formal/verify_formal_sync.py
 
   kani:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.kani == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, X64, fast]
