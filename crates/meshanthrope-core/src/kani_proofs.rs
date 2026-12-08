@@ -1486,7 +1486,7 @@ fn proof_node_agent_step_237b_radio_rx_frame_anchor() {
 
 /// Proof #21d: `AnchorBeaconedAgent::step(TxDone)` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
 #[kani::proof]
-#[kani::unwind(24)]
+#[kani::unwind(40)]
 #[kani::solver(kissat)]
 fn proof_node_agent_step_237b_tx_done() {
     let is_anchor: bool = kani::any();
@@ -1503,7 +1503,20 @@ fn proof_node_agent_step_237b_tx_done() {
                 KaniMockHash,
             );
             let mut out = AgentOutputBuf::<8>::new();
+            agent.step_app_tx(1_000, 1, Priority::P1Standard, None, &[0], &mut out);
+            assert!(out
+                .iter()
+                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+            out.clear();
+            agent.step_app_tx(1_001, 2, Priority::P1Standard, None, &[0], &mut out);
+            assert!(!out
+                .iter()
+                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+            out.clear();
             agent.step(NodeInput::TxDone { now_ms }, &mut out);
+            assert!(out
+                .iter()
+                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
             assert_out_237b(&out);
         }};
     }

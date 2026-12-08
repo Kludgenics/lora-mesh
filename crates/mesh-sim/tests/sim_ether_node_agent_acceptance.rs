@@ -1145,7 +1145,7 @@ fn run_head_to_head_byte_only_parity_and_us915_longfast_fail_closed() {
 }
 
 #[test]
-fn adaptive_phy_and_fsk_local_non_regression_matrix() {
+fn anchor_radio_feature_non_regression_matrix() {
     let terrain = TerrainGrid::procedural_hill_country(12_000.0, 12_000.0, 48, 48);
     let opts = ScenarioOptions {
         num_nodes: 200,
@@ -1158,16 +1158,22 @@ fn adaptive_phy_and_fsk_local_non_regression_matrix() {
     };
     let scenario = build_scenario(&terrain, &opts, None);
 
-    for (mode, fsk_local, adaptive_phy) in [
-        ("lora_only", false, false),
-        ("fsk_local", true, false),
-        ("adaptive_phy", false, true),
+    // Counts include overhearers tuned to a different PHY during a unicast lease.
+    // The TDMA-off and ACK-off floors capture the respective pre-refactor baselines.
+    for (mode, fsk_local, adaptive_phy, tdma, uplink_ack, mismatch_limit, pdr_floor, shind_floor) in [
+        ("lora_only", false, false, true, true, 0, 88.0, 75.0),
+        ("no_tdma", false, false, false, true, 0, 69.5, 52.1),
+        ("no_uplink_ack", false, false, true, false, 0, 88.0, 81.2),
+        ("fsk_local", true, false, true, true, 42_000, 88.0, 75.0),
+        ("adaptive_phy", false, true, true, true, 50_000, 88.0, 75.0),
     ] {
         let cfg = SimConfig {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
             enable_fsk_local: fsk_local,
             enable_adaptive_phy: adaptive_phy,
+            enable_cell_tdma: tdma,
+            enable_uplink_ack: uplink_ack,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
             ..SimConfig::default()
         };
@@ -1177,21 +1183,20 @@ fn adaptive_phy_and_fsk_local_non_regression_matrix() {
             anchor.legal_tx_violations, 0,
             "{mode}: expected 0 legal violations"
         );
-        if !fsk_local && !adaptive_phy {
-            assert_eq!(
-                anchor.phy_mismatch_drops, 0,
-                "lora_only must have 0 phy_mismatch_drops"
-            );
-        }
         assert!(
-            anchor.delivery_ratio_pct >= 88.0,
-            "{mode}: PDR {:.2}% dropped below 88.0% (phy_mismatch_drops={})",
+            anchor.phy_mismatch_drops <= mismatch_limit,
+            "{mode}: {} PHY mismatch drops exceeds limit {mismatch_limit}",
+            anchor.phy_mismatch_drops
+        );
+        assert!(
+            anchor.delivery_ratio_pct >= pdr_floor,
+            "{mode}: PDR {:.2}% dropped below {pdr_floor}% (phy_mismatch_drops={})",
             anchor.delivery_ratio_pct,
             anchor.phy_mismatch_drops
         );
         assert!(
-            anchor.shadowed_indoor_reconstruction_pct >= 75.0,
-            "{mode}: ShInd {:.2}% collapsed below 75.0% (phy_mismatch_drops={})",
+            anchor.shadowed_indoor_reconstruction_pct >= shind_floor,
+            "{mode}: ShInd {:.2}% dropped below {shind_floor}% (phy_mismatch_drops={})",
             anchor.shadowed_indoor_reconstruction_pct,
             anchor.phy_mismatch_drops
         );

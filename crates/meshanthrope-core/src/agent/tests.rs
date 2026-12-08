@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::identity::DeterministicTestHash;
 use crate::regulatory::TxLegalError;
@@ -895,4 +894,253 @@ fn eu868_discovery_negative_power_and_high_gain_fail_closed_no_panic() {
     );
     assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
     assert!(leaf_gain.telemetry_stats().legal_tx_blocked >= 1);
+}
+
+#[test]
+fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
+    for replace_config in [false, true] {
+        let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+        // Suppress the new discovery solicitation to isolate outputs from stale work.
+        leaf.cfg.is_spammer = true;
+        let cfg = leaf.cfg;
+        let mut out = AgentOutputBuf::<16>::new();
+        leaf.radio.tx = TxSession::Sending {
+            started_at_ms: 500,
+            then_listen: Some(RxPhyLease {
+                phy: PhyModulation::FSK_50K,
+                peer: NodeUid(20),
+                until_ms: 3_090,
+            }),
+        };
+        leaf.radio.pending_burst.active = true;
+        leaf.radio.ctrl_queue[0].occupied = true;
+        assert!(leaf.dtn_queue.enqueue(Priority::P2Backfill, 30, 33, 500));
+        leaf.set_warm_working_lease(20, 0, 100);
+        let epoch = leaf.reboot_epoch();
+        let now_ms = 3_000;
+        if replace_config {
+            leaf.reset_cold_boot(cfg, DeterministicTestHash, now_ms, &mut out);
+        } else {
+            leaf.cold_boot(now_ms, &mut out);
+            assert_eq!(leaf.reboot_epoch(), epoch + 2);
+        }
+        assert!(!leaf.warm_working_valid());
+        assert!(leaf.dtn_queue.is_empty());
+        assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+        let mode = leaf.radio_mode();
+        assert!(matches!(
+            mode,
+            RadioMode::RxListen { freq_hz, until_ms, .. }
+                if freq_hz == cfg.discovery_freq_hz && until_ms > now_ms + 100
+        ));
+        assert!(out
+            .iter()
+            .any(|event| *event == NodeOutput::SetRadioMode(mode)));
+
+        out.clear();
+        leaf.step(
+            NodeInput::TxDone {
+                now_ms: now_ms + 50,
+            },
+            &mut out,
+        );
+        for tag in [
+            TIMER_TAG_CTRL_PUMP,
+            TIMER_TAG_BURST_PUMP,
+            TIMER_TAG_END_DISC_WINDOW,
+        ] {
+            leaf.step(
+                NodeInput::Timer {
+                    now_ms: now_ms + 100,
+                    timer_id: TimerId::Custom { tag, arg: 0 },
+                },
+                &mut out,
+            );
+        }
+        assert_eq!(leaf.radio_mode(), mode);
+        assert!(!out
+            .iter()
+            .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+    }
+}
+
+#[test]
+fn incomplete_bundle_extends_only_the_matching_rx_lease() {
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.cfg.enable_cell_tdma = true;
+    let mut out = AgentOutputBuf::<16>::new();
+    let phy = PhyModulation::FSK_50K;
+    let freq_hz = leaf.cfg.working_freq_hz;
+    leaf.radio.tx = TxSession::Sending {
+        started_at_ms: 1_000,
+        then_listen: Some(RxPhyLease {
+            phy,
+            peer: NodeUid(20),
+            until_ms: 1_400,
+        }),
+    };
+    leaf.step(NodeInput::TxDone { now_ms: 1_050 }, &mut out);
+    let mut body = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN + 1];
+    DataBundleHeader {
+        cell_id: 3,
+        base_seq: 0,
+        count: 1,
+        flags: crate::codec::FLAG_CHUNKED,
+    }
+    .encode(
+        (&mut body[..crate::codec::DATA_BUNDLE_HDR_LEN])
+            .try_into()
+            .unwrap(),
+    );
+    crate::codec::ChunkHeader {
+        bundle_id: 1,
+        chunk_idx: 0,
+        total_chunks: 2,
+    }
+    .encode(
+        (&mut body[crate::codec::DATA_BUNDLE_HDR_LEN..][..crate::codec::CHUNK_HDR_LEN])
+            .try_into()
+            .unwrap(),
+    );
+    let hdr = FrameHeader {
+        msg_type: MsgType::DataBundle as u8,
+        proto_ver: 1,
+        src_node: 20,
+        dst_node: 10,
+        epoch: 1,
+        flags_suite: FLAG_BUNDLE_MICRO_ANCHOR_PULL,
+        scope_id: None,
+    };
+    let mut bytes = [0; MAX_INNER_MTU];
+    let wrong_peer = FrameHeader {
+        src_node: 21,
+        ..hdr
+    };
+    let len = encode_frame(HeaderProfile::Baseline, &wrong_peer, &body, &mut bytes).unwrap();
+    leaf.step_radio_rx(1_380, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
+    assert_eq!(leaf.radio.rx_lease.unwrap().until_ms, 1_400);
+    let len = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut bytes).unwrap();
+    out.clear();
+    leaf.step_radio_rx(1_390, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
+    let renewed = leaf
+        .radio
+        .rx_lease
+        .expect("lease survives a partial bundle");
+    assert!(renewed.until_ms > 1_400);
+    assert!(
+        matches!(leaf.radio_mode(), RadioMode::RxListen { phy: PhyModulation::FSK_50K, until_ms, .. } if until_ms >= renewed.until_ms)
+    );
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::AppDeliver { .. })));
+}
+
+#[test]
+fn snr_mean_and_discovery_power_preserve_signed_extremes() {
+    assert_eq!(
+        SnrQuarterDb(i16::MIN).mean(SnrQuarterDb(i16::MIN)).0,
+        i16::MIN
+    );
+    assert_eq!(
+        SnrQuarterDb(i16::MAX).mean(SnrQuarterDb(i16::MAX)).0,
+        i16::MAX
+    );
+    assert_eq!(SnrQuarterDb(i16::MIN).mean(SnrQuarterDb(i16::MAX)).0, 0);
+    assert_eq!(
+        Centibel(-100).eu868_discovery_power(Centibel(i32::MAX)).0,
+        -100
+    );
+    assert_eq!(
+        Centibel(1_400).eu868_discovery_power(Centibel(i32::MAX)).0,
+        0
+    );
+    assert_eq!(
+        Centibel(1_400).eu868_discovery_power(Centibel(i32::MIN)).0,
+        1_400
+    );
+}
+
+#[test]
+fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.cfg.enable_fsk_local = true;
+    let idx = leaf.upsert_tracked_anchor(3, 20, true).unwrap();
+    leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.radio.tx = TxSession::Sending {
+        started_at_ms: 1_000,
+        then_listen: None,
+    };
+    leaf.send_sync_cursor_req(1_010, idx, 4, 0, true, &mut out);
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+
+    out.clear();
+    leaf.step(NodeInput::TxDone { now_ms: 1_020 }, &mut out);
+    assert!(out.iter().any(|event| matches!(
+        event,
+        NodeOutput::RadioTx {
+            phy: PhyModulation::EU_DEF_FAST,
+            ..
+        }
+    )));
+    assert!(leaf.radio.rx_lease.is_none());
+
+    leaf.step(NodeInput::TxDone { now_ms: 1_100 }, &mut out);
+    let lease = leaf
+        .radio
+        .rx_lease
+        .expect("queued request arms RX after air transmission");
+    assert_eq!(lease.peer, NodeUid(20));
+    assert_eq!(lease.phy, PhyModulation::FSK_50K);
+}
+
+#[test]
+fn alternate_phy_cursor_request_must_address_the_responder() {
+    let mut anchor = make_agent(10, 1, NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
+    anchor.record_item_in_mmr(31, 20, 1, Priority::P1Standard, false);
+    let req = SyncCursorReq {
+        cell_id: anchor.cell_id(),
+        last_seq: 0,
+        mmr_tip_trunc: 0,
+    };
+    let mut bytes = [0; MAX_INNER_MTU];
+    let flags = FLAG_SYNC_MICRO_ANCHOR_PULL | phy_to_code(PhyModulation::FSK_50K);
+    let len = req.encode_full(20, u32::MAX, 1, flags, &mut bytes).unwrap();
+    let mut out = AgentOutputBuf::<16>::new();
+    let cfg = *anchor.config();
+    anchor.step_radio_rx(
+        1_000,
+        cfg.working_freq_hz,
+        cfg.base_phy,
+        -60,
+        52,
+        &bytes[..len],
+        &mut out,
+    );
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+    assert_eq!(anchor.telemetry_stats().phy_lease_rejected, 1);
+
+    let len = req
+        .encode_full(20, cfg.node_uid, 1, flags, &mut bytes)
+        .unwrap();
+    anchor.step_radio_rx(
+        1_001,
+        cfg.working_freq_hz,
+        cfg.base_phy,
+        -60,
+        52,
+        &bytes[..len],
+        &mut out,
+    );
+    assert!(out.iter().any(|event| matches!(
+        event,
+        NodeOutput::RadioTx {
+            phy: PhyModulation::FSK_50K,
+            ..
+        }
+    )));
 }

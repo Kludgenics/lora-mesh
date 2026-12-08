@@ -265,6 +265,8 @@ pub struct AgentStats {
     pub drift_sync_losses: u64,
     pub spam_rejected: u64,
     pub legal_tx_blocked: u64,
+    pub ctrl_queue_full_drops: u64,
+    pub phy_lease_rejected: u64,
 }
 
 impl AgentStats {
@@ -275,6 +277,8 @@ impl AgentStats {
             drift_sync_losses: 0,
             spam_rejected: 0,
             legal_tx_blocked: 0,
+            ctrl_queue_full_drops: 0,
+            phy_lease_rejected: 0,
         }
     }
 }
@@ -505,7 +509,7 @@ struct TrackedAnchor {
     cell_id: u32,
     peer_uid: u32,
     is_micro_anchor: bool,
-    last_snr_db_x4: i16,
+    last_snr_db_x4: SnrQuarterDb,
     last_heard_ms: u64,
     last_beacon_seq: u16,
     last_beacon_at_ms: u64,
@@ -527,7 +531,7 @@ impl TrackedAnchor {
         cell_id: 0,
         peer_uid: 0,
         is_micro_anchor: false,
-        last_snr_db_x4: i16::MIN,
+        last_snr_db_x4: SnrQuarterDb(i16::MIN),
         last_heard_ms: 0,
         last_beacon_seq: 0,
         last_beacon_at_ms: 0,
@@ -549,7 +553,7 @@ struct NeighborEntry {
     occupied: bool,
     uid: u32,
     is_hilltop: bool,
-    last_snr_db_x4: i16,
+    last_snr_db_x4: SnrQuarterDb,
     last_heard_ms: u64,
     peer_neg_fp: [u8; 16],
 }
@@ -559,7 +563,7 @@ impl NeighborEntry {
         occupied: false,
         uid: 0,
         is_hilltop: false,
-        last_snr_db_x4: i16::MIN,
+        last_snr_db_x4: SnrQuarterDb(i16::MIN),
         last_heard_ms: 0,
         peer_neg_fp: [0u8; 16],
     };
@@ -614,24 +618,26 @@ impl ReasmSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PhyLeaseToken(PhyModulation);
+#[derive(Clone, Copy)]
+enum PhyLeaseToken {
+    Base,
+    Discovery,
+    Pull {
+        peer: NodeUid,
+        reply_phy: PhyModulation,
+    },
+    Peer(rx::PeerTxLease),
+}
 
-impl PhyLeaseToken {
-    const fn base(base_phy: PhyModulation) -> Self {
-        Self(base_phy)
-    }
+#[derive(Clone, Copy)]
+struct MtuFrame<'a>(&'a [u8]);
 
-    const fn discovery(phy: PhyModulation) -> Self {
-        Self(phy)
-    }
-
-    const fn from_peer_request(requested_phy: PhyModulation) -> Self {
-        Self(requested_phy)
-    }
-
-    const fn phy(self) -> PhyModulation {
-        self.0
+impl<'a> MtuFrame<'a> {
+    fn new(bytes: &'a [u8]) -> Result<Self, ()> {
+        if bytes.is_empty() || bytes.len() > MAX_INNER_MTU {
+            return Err(());
+        }
+        Ok(Self(bytes))
     }
 }
 
@@ -643,7 +649,7 @@ struct QueuedCtrlTx {
     is_discovery: bool,
     is_p2: bool,
     class: TxTrafficClass,
-    dst_uid: Option<u32>,
+    dst_uid: Option<NodeUid>,
     bytes: [u8; MAX_INNER_MTU],
 }
 
@@ -651,7 +657,7 @@ impl QueuedCtrlTx {
     const EMPTY: Self = Self {
         occupied: false,
         len: 0,
-        phy_token: PhyLeaseToken::base(PhyModulation::SHORT_FAST),
+        phy_token: PhyLeaseToken::Base,
         is_discovery: false,
         is_p2: false,
         class: TxTrafficClass::ControlSync,
@@ -668,7 +674,7 @@ struct PendingBurst {
     is_micro_anchor_pull: bool,
     is_sparse_fallback: bool,
     dst_uid: u32,
-    phy: PhyModulation,
+    phy_token: PhyLeaseToken,
     cur_base_seq: u32,
     target_end_seq: u32,
     remaining_cap: u16,
@@ -697,7 +703,7 @@ impl PendingBurst {
         is_micro_anchor_pull: false,
         is_sparse_fallback: false,
         dst_uid: u32::MAX,
-        phy: PhyModulation::SHORT_FAST,
+        phy_token: PhyLeaseToken::Base,
         cur_base_seq: 0,
         target_end_seq: 0,
         remaining_cap: 0,
@@ -761,6 +767,12 @@ const fn code_to_phy(code: u8, fallback: PhyModulation) -> PhyModulation {
     }
 }
 
+fn lease_window_ms(phy: PhyModulation) -> u64 {
+    u64::from(phy_toa_ms_ceil(phy, MAX_INNER_MTU).max(20))
+        .saturating_mul(2)
+        .saturating_add(250)
+}
+
 const fn demod_snr_x4(phy: PhyModulation) -> i16 {
     match phy {
         PhyModulation::Lora { sf, .. } => (sf.demod_snr_tenths_db() * 4) / 10,
@@ -822,10 +834,98 @@ fn default_cold_state(node_uid: u32, role: NodeRoleKind) -> ColdState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RxPhyLease {
+    phy: PhyModulation,
+    peer: NodeUid,
+    until_ms: u64,
+}
+
+enum TxSession {
+    Idle,
+    Sending {
+        started_at_ms: u64,
+        then_listen: Option<RxPhyLease>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RxPurpose {
+    Ordinary,
+    PostBeaconSnoop,
+}
+
+struct VolatileRadioState {
+    mode: RadioMode,
+    tx: TxSession,
+    rx_purpose: RxPurpose,
+    discovery_until_ms: Option<u64>,
+    rx_lease: Option<RxPhyLease>,
+    ctrl_queue: [QueuedCtrlTx; 4],
+    pending_burst: PendingBurst,
+    pending_coalesce: Option<(u32, u32)>,
+    sleep_locks: SleepLockTable<8>,
+}
+
+impl VolatileRadioState {
+    const fn new(mode: RadioMode) -> Self {
+        Self {
+            mode,
+            tx: TxSession::Idle,
+            rx_purpose: RxPurpose::Ordinary,
+            discovery_until_ms: None,
+            rx_lease: None,
+            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
+            pending_burst: PendingBurst::EMPTY,
+            pending_coalesce: None,
+            sleep_locks: SleepLockTable::new(),
+        }
+    }
+
+    const fn tx_active(&self) -> bool {
+        matches!(self.tx, TxSession::Sending { .. })
+    }
+
+    const fn rx_until_ms(&self) -> u64 {
+        match self.mode {
+            RadioMode::RxListen { until_ms, .. } => until_ms,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct NodeUid(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellId(u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct SnrQuarterDb(i16);
+
+impl SnrQuarterDb {
+    fn mean(self, other: Self) -> Self {
+        Self(((i32::from(self.0) + i32::from(other.0)) / 2) as i16)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Centibel(i32);
+
+impl Centibel {
+    fn eu868_discovery_power(self, antenna_gain: Self) -> Self {
+        if (1..=2_700).contains(&self.0) {
+            Self(self.0.min(1_615i32.saturating_sub(antenna_gain.0).max(0)))
+        } else {
+            self
+        }
+    }
+}
+
 pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     cfg: AnchorAgentConfig,
     crypto: H,
-    cell_id: u32,
+    cell_id: CellId,
     active_epoch: u16,
     now_ms: u64,
     eu_last_update_ms: [u64; 8],
@@ -848,20 +948,12 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     join_admission: JoinAdmissionTable<16>,
     rendezvous: RendezvousState,
     power_state: PowerState,
-    sleep_locks: SleepLockTable<8>,
     cold: ColdState,
     warm: WarmState,
     rtc_valid: bool,
     rtc_armed: bool,
     ulp_cache: RtcBeaconCache,
-    radio_mode: RadioMode,
-    tx_in_flight: bool,
-    tx_busy_until_ms: u64,
-    rx_listen_until_ms: u64,
-    in_post_beacon_snoop: bool,
-    pending_rx_phy_lease: Option<(PhyModulation, u64)>,
-    in_discovery_window: bool,
-    disc_window_until_ms: u64,
+    radio: VolatileRadioState,
     airtime_sec_buckets: [u16; 16],
     last_airtime_sec: u64,
     forced_util_pct: Option<u8>,
@@ -875,7 +967,6 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     pending_uplinks: [PendingUplink; 8],
     reassemblers: [ReasmSlot; MAX_ACTIVE_REASSEMBLERS],
     bcast_hist: [u32; 4],
-    pending_coalesce: Option<(u32, u32)>,
     beacons_emitted: u32,
     next_beacon_seq: u16,
     next_bundle_id: u16,
@@ -886,8 +977,6 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     inter_anchor_rr: usize,
     last_inter_anchor_sync_ms: u64,
     last_ma_sync_sched_ms: u64,
-    pending_burst: PendingBurst,
-    ctrl_queue: [QueuedCtrlTx; 4],
     last_telemetry: Option<TxTelemetry>,
     stats: AgentStats,
 }
@@ -917,7 +1006,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         Self {
             cfg,
             crypto,
-            cell_id: 1,
+            cell_id: CellId(1),
             active_epoch: 1,
             now_ms: 0,
             eu_last_update_ms: [0u64; 8],
@@ -940,20 +1029,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             join_admission: JoinAdmissionTable::new(),
             rendezvous: RendezvousState::new(false),
             power_state: PowerState::DeepSleep,
-            sleep_locks: SleepLockTable::new(),
             cold,
             warm: WarmState::empty(),
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
-            radio_mode: RadioMode::Sleep,
-            tx_in_flight: false,
-            tx_busy_until_ms: 0,
-            rx_listen_until_ms: 0,
-            in_post_beacon_snoop: false,
-            pending_rx_phy_lease: None,
-            in_discovery_window: false,
-            disc_window_until_ms: 0,
+            radio: VolatileRadioState::new(RadioMode::Sleep),
             airtime_sec_buckets: [0u16; 16],
             last_airtime_sec: 0,
             forced_util_pct: None,
@@ -967,7 +1048,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             pending_uplinks: [PendingUplink::EMPTY; 8],
             reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
-            pending_coalesce: None,
             beacons_emitted: 0,
             next_beacon_seq: 1,
             next_bundle_id: 1,
@@ -978,8 +1058,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             last_ma_sync_sched_ms: 0,
-            pending_burst: PendingBurst::EMPTY,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1021,7 +1099,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         Self {
             cfg,
             crypto,
-            cell_id,
+            cell_id: CellId(cell_id),
             active_epoch: 1,
             now_ms: 0,
             eu_last_update_ms: [0u64; 8],
@@ -1048,24 +1126,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } else {
                 PowerState::DeepSleep
             },
-            sleep_locks: SleepLockTable::new(),
             cold,
             warm,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
-            radio_mode,
-            tx_in_flight: false,
-            tx_busy_until_ms: 0,
-            rx_listen_until_ms: if is_always_on {
-                cfg.sim_duration_ms.max(60_000)
-            } else {
-                0
-            },
-            in_post_beacon_snoop: false,
-            pending_rx_phy_lease: None,
-            in_discovery_window: false,
-            disc_window_until_ms: 0,
+            radio: VolatileRadioState::new(radio_mode),
             airtime_sec_buckets: [0u16; 16],
             last_airtime_sec: 0,
             forced_util_pct: None,
@@ -1079,7 +1145,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             pending_uplinks: [PendingUplink::EMPTY; 8],
             reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
-            pending_coalesce: None,
             beacons_emitted: 0,
             next_beacon_seq: 1,
             next_bundle_id: 1,
@@ -1090,8 +1155,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             last_ma_sync_sched_ms: 0,
-            pending_burst: PendingBurst::EMPTY,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1133,7 +1196,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let init_hop_cursor = cfg.node_idx as usize;
         self.cfg = cfg;
         self.crypto = crypto;
-        self.cell_id = cell_id;
+        self.cell_id = CellId(cell_id);
         self.active_epoch = 1;
         self.now_ms = 0;
         self.eu_last_update_ms = [0u64; 8];
@@ -1160,24 +1223,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         } else {
             PowerState::DeepSleep
         };
-        self.sleep_locks = SleepLockTable::new();
         self.cold = cold;
         self.warm = warm;
         self.rtc_valid = true;
         self.rtc_armed = true;
         self.ulp_cache = RtcBeaconCache::EMPTY;
-        self.radio_mode = radio_mode;
-        self.tx_in_flight = false;
-        self.tx_busy_until_ms = 0;
-        self.rx_listen_until_ms = if is_always_on {
-            cfg.sim_duration_ms.max(60_000)
-        } else {
-            0
-        };
-        self.in_post_beacon_snoop = false;
-        self.pending_rx_phy_lease = None;
-        self.in_discovery_window = false;
-        self.disc_window_until_ms = 0;
+        self.radio = VolatileRadioState::new(radio_mode);
         self.airtime_sec_buckets = [0u16; 16];
         self.last_airtime_sec = 0;
         self.forced_util_pct = None;
@@ -1194,7 +1245,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.pending_uplinks = [PendingUplink::EMPTY; 8];
         self.reassemblers = [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS];
         self.bcast_hist = [0u32; 4];
-        self.pending_coalesce = None;
         self.beacons_emitted = 0;
         self.next_beacon_seq = 1;
         self.next_bundle_id = 1;
@@ -1205,8 +1255,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.inter_anchor_rr = 0;
         self.last_inter_anchor_sync_ms = 0;
         self.last_ma_sync_sched_ms = 0;
-        self.pending_burst = PendingBurst::EMPTY;
-        self.ctrl_queue = [QueuedCtrlTx::EMPTY; 4];
         self.last_telemetry = None;
         self.stats = AgentStats::default();
     }
@@ -1215,14 +1263,13 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.now_ms = now_ms;
         if self.is_always_on() {
             let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
-            self.rx_listen_until_ms = until;
-            self.radio_mode = RadioMode::RxListen {
+            self.radio.mode = RadioMode::RxListen {
                 freq_hz: self.cfg.working_freq_hz,
                 phy: self.cfg.base_phy,
                 until_ms: until,
             };
             self.power_state = PowerState::Active;
-            let _ = out.push(NodeOutput::SetRadioMode(self.radio_mode));
+            let _ = out.push(NodeOutput::SetRadioMode(self.radio.mode));
 
             if self.cfg.role == NodeRoleKind::HilltopAnchor {
                 let bcn_at = now_ms
@@ -1292,6 +1339,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     /// clears volatile `WarmState`, invalidates `rtc_valid`, forces `UnkeyedDiscovery`,
     /// bumps `cold.monotonic_reboot_epoch`, acquires `DiscoveryDwell` lock (`Active`),
     /// and opens `RxListen` on `discovery_freq_hz`.
+    /// Drops radio work before reopening discovery (design note 05, Quint `stepColdBoot`).
     pub fn cold_boot(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         self.now_ms = now_ms;
         let rec = restore_after_wake(
@@ -1310,14 +1358,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.scheduled_beacon_wake_ms = 0;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
-        self.pending_rx_phy_lease = None;
-        self.in_post_beacon_snoop = false;
-        self.tx_in_flight = false;
-        self.tx_busy_until_ms = now_ms;
-        self.ctrl_queue = [QueuedCtrlTx::EMPTY; 4];
-        self.pending_burst = PendingBurst::EMPTY;
+        self.radio = VolatileRadioState::new(RadioMode::Sleep);
+        self.pending_uplinks = [PendingUplink::EMPTY; 8];
+        self.last_telemetry = None;
+        for anchor in &mut self.tracked_anchors {
+            anchor.pending_cursor_req_sent_ms = None;
+            anchor.pending_cursor_target_seq = 0;
+            anchor.sync_retry_count = 0;
+            anchor.pending_batches = [(0, 0); 8];
+        }
+        self.dtn_queue = DtnPriorityQueue::new();
         self.deferred_items = [PendingUplink::EMPTY; 8];
-        self.pending_coalesce = None;
         let mut r = 0;
         while r < MAX_ACTIVE_REASSEMBLERS {
             self.reassemblers[r].occupied = false;
@@ -1327,7 +1378,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.reassemblers[r].reasm.reset();
             r += 1;
         }
-        self.sleep_locks = SleepLockTable::new();
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
         self.start_discovery_scan(now_ms, out);
     }
@@ -1356,7 +1406,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub const fn radio_mode(&self) -> RadioMode {
-        self.radio_mode
+        self.radio.mode
     }
 
     pub const fn reboot_epoch(&self) -> u32 {
@@ -1376,7 +1426,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub const fn cell_id(&self) -> u32 {
-        self.cell_id
+        self.cell_id.0
     }
 
     pub const fn config(&self) -> &AnchorAgentConfig {
@@ -1463,7 +1513,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub const fn sleep_locks(&self) -> &SleepLockTable<8> {
-        &self.sleep_locks
+        &self.radio.sleep_locks
     }
 
     pub const fn mmr_head_seq(&self) -> u32 {
@@ -1627,7 +1677,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.warm.reap_expired(self.rtc_valid, now_s);
         let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
         self.power_state =
-            self.sleep_locks
+            self.radio
+                .sleep_locks
                 .evaluate_power_state(now_ms, is_rep, warm_ok, self.rtc_armed);
         if matches!(
             self.power_state,
@@ -1638,9 +1689,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn has_active_tx_or_rx_lock(&self) -> bool {
-        self.sleep_locks.has_lock(SleepLockKind::RadioTxActive)
-            || self.sleep_locks.has_lock(SleepLockKind::RadioRxWindow)
-            || self.sleep_locks.has_lock(SleepLockKind::DiscoveryDwell)
+        self.radio
+            .sleep_locks
+            .has_lock(SleepLockKind::RadioTxActive)
+            || self
+                .radio
+                .sleep_locks
+                .has_lock(SleepLockKind::RadioRxWindow)
+            || self
+                .radio
+                .sleep_locks
+                .has_lock(SleepLockKind::DiscoveryDwell)
     }
 
     fn open_rx_listen(
@@ -1652,8 +1711,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         is_discovery: bool,
         out: &mut dyn OutputSink,
     ) {
+        if self
+            .radio
+            .rx_lease
+            .is_some_and(|lease| lease.phy != phy || lease.until_ms <= now_ms)
+        {
+            self.radio.rx_lease = None;
+        }
         let target_until = until_ms.max(now_ms);
-        let eff_until = match self.radio_mode {
+        let eff_until = match self.radio.mode {
             RadioMode::RxListen {
                 freq_hz: cur_f,
                 phy: cur_p,
@@ -1661,7 +1727,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } if cur_f == freq_hz && cur_p == phy && cur_u >= now_ms => cur_u.max(target_until),
             _ => target_until,
         };
-        self.rx_listen_until_ms = eff_until;
 
         let kind = if is_discovery {
             SleepLockKind::DiscoveryDwell
@@ -1672,7 +1737,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             .saturating_sub(now_ms)
             .max(1)
             .min(kind.max_ttl_ms() as u64) as u32;
-        let _ = self.sleep_locks.acquire(kind, now_ms, dur_ms, false);
+        let _ = self.radio.sleep_locks.acquire(kind, now_ms, dur_ms, false);
         self.reap_and_eval_power(now_ms);
 
         let next_mode = RadioMode::RxListen {
@@ -1680,8 +1745,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             phy,
             until_ms: eff_until,
         };
-        if self.radio_mode != next_mode {
-            self.radio_mode = next_mode;
+        if self.radio.mode != next_mode {
+            self.radio.mode = next_mode;
             let _ = out.push(NodeOutput::SetRadioMode(next_mode));
         }
         if !self.is_always_on() {
@@ -1696,43 +1761,44 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.reap_and_eval_power(now_ms);
         if self.is_always_on() {
             let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
-            let mode = if self.in_discovery_window && now_ms < self.disc_window_until_ms {
+            let mode = if let Some(until_ms) = self
+                .radio
+                .discovery_until_ms
+                .filter(|&until_ms| now_ms < until_ms)
+            {
                 RadioMode::RxListen {
                     freq_hz: self.cfg.discovery_freq_hz,
                     phy: self.discovery_phy(),
-                    until_ms: self.disc_window_until_ms,
+                    until_ms,
                 }
             } else {
-                self.in_discovery_window = false;
+                self.radio.discovery_until_ms = None;
                 RadioMode::RxListen {
                     freq_hz: self.cfg.working_freq_hz,
                     phy: self.cfg.base_phy,
                     until_ms: until,
                 }
             };
-            if self.radio_mode != mode {
-                self.radio_mode = mode;
+            if self.radio.mode != mode {
+                self.radio.mode = mode;
                 let _ = out.push(NodeOutput::SetRadioMode(mode));
             }
             return;
         }
-        if !self.tx_in_flight
+        if !self.radio.tx_active()
             && !self.has_active_tx_or_rx_lock()
-            && now_ms >= self.rx_listen_until_ms
+            && now_ms >= self.radio.rx_until_ms()
         {
-            self.in_post_beacon_snoop = false;
-            if self.radio_mode != RadioMode::Sleep {
-                self.radio_mode = RadioMode::Sleep;
+            self.radio.rx_purpose = RxPurpose::Ordinary;
+            self.radio.rx_lease = None;
+            if self.radio.mode != RadioMode::Sleep {
+                self.radio.mode = RadioMode::Sleep;
                 let _ = out.push(NodeOutput::SetRadioMode(RadioMode::Sleep));
             }
         }
     }
 
     fn start_discovery_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let dwell_ms = self
-            .cfg
-            .disc_dwell_ms
-            .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         if !self.is_always_on()
             && matches!(
                 self.power_state,
@@ -1748,6 +1814,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             );
             self.rendezvous.phase = rec.next_phase;
         }
+        let dwell_ms = self
+            .cfg
+            .disc_dwell_ms
+            .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
         let disc_phy = self.discovery_phy();
         let until = now_ms.saturating_add(dwell_ms as u64);
@@ -1878,10 +1948,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         while i < MAX_NEIGHBORS {
             if self.neighbors[i].occupied && self.neighbors[i].uid == uid {
                 if now_ms.saturating_sub(self.neighbors[i].last_heard_ms) < 60_000 {
-                    let prev = self.neighbors[i].last_snr_db_x4 as i32;
-                    self.neighbors[i].last_snr_db_x4 = ((prev + snr_db_x4 as i32) / 2) as i16;
+                    self.neighbors[i].last_snr_db_x4 = self.neighbors[i]
+                        .last_snr_db_x4
+                        .mean(SnrQuarterDb(snr_db_x4));
                 } else {
-                    self.neighbors[i].last_snr_db_x4 = snr_db_x4;
+                    self.neighbors[i].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
                 }
                 self.neighbors[i].is_hilltop |= is_hilltop;
                 self.neighbors[i].last_heard_ms = now_ms;
@@ -1896,7 +1967,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     occupied: true,
                     uid,
                     is_hilltop,
-                    last_snr_db_x4: snr_db_x4,
+                    last_snr_db_x4: SnrQuarterDb(snr_db_x4),
                     last_heard_ms: now_ms,
                     peer_neg_fp: [0u8; 16],
                 };
@@ -1917,7 +1988,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             occupied: true,
             uid,
             is_hilltop,
-            last_snr_db_x4: snr_db_x4,
+            last_snr_db_x4: SnrQuarterDb(snr_db_x4),
             last_heard_ms: now_ms,
             peer_neg_fp: [0u8; 16],
         };
@@ -1928,7 +1999,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         while i < MAX_NEIGHBORS {
             if self.neighbors[i].occupied && self.neighbors[i].uid == uid {
                 if now_ms.saturating_sub(self.neighbors[i].last_heard_ms) <= 120_000 {
-                    let s = self.neighbors[i].last_snr_db_x4;
+                    let s = self.neighbors[i].last_snr_db_x4.0;
                     return Some(if self.cfg.role == NodeRoleKind::MobileFerry {
                         s.saturating_sub(10) // -2.5 dB mobility margin
                     } else {
@@ -1942,7 +2013,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         None
     }
 
-    fn select_link_phy(&self, snr_db_x4: i16) -> PhyModulation {
+    fn select_link_phy(&self, SnrQuarterDb(snr_db_x4): SnrQuarterDb) -> PhyModulation {
         if !self.cfg.enable_adaptive_phy {
             return if self.cfg.enable_fsk_local && snr_db_x4 >= 48 {
                 PhyModulation::FSK_50K
@@ -1973,7 +2044,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
-    fn anchor_score_x4(snr_db_x4: i16, ewma_permille: u16) -> i32 {
+    fn anchor_score_x4(SnrQuarterDb(snr_db_x4): SnrQuarterDb, ewma_permille: u16) -> i32 {
         // score = snr_db + 12.0 * (ewma - 0.5), scaled *4: snr_x4 + (48 * (ewma - 500)) / 1000
         let ewma_diff = (ewma_permille as i32) - 500;
         (snr_db_x4 as i32) + ((48 * ewma_diff) / 1_000)
@@ -2164,23 +2235,27 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 self.step_radio_rx(now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes, out);
             }
             NodeInput::TxDone { now_ms } => {
+                if !matches!(self.radio.tx, TxSession::Sending { started_at_ms, .. } if now_ms >= started_at_ms)
+                {
+                    return;
+                }
                 self.advance_time(now_ms);
-                self.tx_in_flight = false;
-                self.tx_busy_until_ms = now_ms;
-                let _ = self.sleep_locks.release(SleepLockKind::RadioTxActive);
-                if let Some((leased_phy, lease_until)) = self.pending_rx_phy_lease.take() {
-                    if lease_until > now_ms {
-                        self.open_rx_listen(
-                            now_ms,
-                            self.cfg.working_freq_hz,
-                            leased_phy,
-                            lease_until,
-                            false,
-                            out,
-                        );
-                    } else {
-                        self.maybe_enter_sleep(now_ms, out);
-                    }
+                let TxSession::Sending { then_listen, .. } =
+                    core::mem::replace(&mut self.radio.tx, TxSession::Idle)
+                else {
+                    unreachable!();
+                };
+                let _ = self.radio.sleep_locks.release(SleepLockKind::RadioTxActive);
+                if let Some(lease) = then_listen.filter(|lease| lease.until_ms > now_ms) {
+                    self.open_rx_listen(
+                        now_ms,
+                        self.cfg.working_freq_hz,
+                        lease.phy,
+                        lease.until_ms,
+                        false,
+                        out,
+                    );
+                    self.radio.rx_lease = Some(lease);
                 } else {
                     self.maybe_enter_sleep(now_ms, out);
                 }

@@ -13,14 +13,49 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> Result<u64, ()> {
-        let phy = phy_token.phy();
-        let len = frame_bytes.len();
-        if len == 0 || len > MAX_INNER_MTU {
+        let frame = MtuFrame::new(frame_bytes)?;
+        self.transmit_mtu_frame(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            class,
+            dst_uid.map(NodeUid),
+            frame,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_mtu_frame(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        dst_uid: Option<NodeUid>,
+        frame: MtuFrame<'_>,
+        out: &mut dyn OutputSink,
+    ) -> Result<u64, ()> {
+        let phy = match (phy_token, is_discovery) {
+            (PhyLeaseToken::Base, false) => Some(self.cfg.base_phy),
+            (PhyLeaseToken::Pull { peer, .. }, false) if dst_uid == Some(peer) => {
+                Some(self.cfg.base_phy)
+            }
+            (PhyLeaseToken::Discovery, true) => Some(self.discovery_phy()),
+            (PhyLeaseToken::Peer(lease), false) => lease.authorized_phy(dst_uid, now_ms),
+            _ => None,
+        };
+        let Some(phy) = phy else {
+            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
             return Err(());
-        }
-        if self.tx_in_flight || now_ms < self.tx_busy_until_ms {
+        };
+        let frame_bytes = frame.0;
+        let len = frame_bytes.len();
+        if self.radio.tx_active() {
             self.enqueue_ctrl_tx(
-                frame_bytes,
+                frame,
                 phy_token,
                 is_discovery,
                 is_p2_traffic,
@@ -69,19 +104,13 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         let toa_us = phy_toa_us(phy, len);
         let toa_ms = toa_us.div_ceil(1_000).max(1);
-        let eff_power_cb =
-            if is_discovery && self.cfg.region == SimRegime::Eu868 && self.cfg.tx_power_cb <= 2_700
-            {
-                if self.cfg.tx_power_cb > 0 {
-                    self.cfg
-                        .tx_power_cb
-                        .min(1_615i32.saturating_sub(self.cfg.antenna_gain_cb).max(0))
-                } else {
-                    self.cfg.tx_power_cb
-                }
-            } else {
-                self.cfg.tx_power_cb
-            };
+        let configured_power = Centibel(self.cfg.tx_power_cb);
+        let antenna_gain = Centibel(self.cfg.antenna_gain_cb);
+        let eff_power = if is_discovery && self.cfg.region == SimRegime::Eu868 {
+            configured_power.eu868_discovery_power(antenna_gain)
+        } else {
+            configured_power
+        };
 
         // Lazy O(1) per-channel bucket decay before check_tx_legal
         match self.cfg.region {
@@ -109,8 +138,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             num_fhss as u16,
             bw_khz,
             toa_us,
-            eff_power_cb,
-            self.cfg.antenna_gain_cb,
+            eff_power.0,
+            antenna_gain.0,
             self.util_pct,
             is_p2_traffic,
             &mut self.eu_buckets,
@@ -143,15 +172,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let lock_ttl = (toa_ms as u32)
             .saturating_add(2)
             .min(SleepLockKind::RadioTxActive.max_ttl_ms());
-        let _ = self
-            .sleep_locks
-            .acquire(SleepLockKind::RadioTxActive, now_ms, lock_ttl, false);
+        let _ =
+            self.radio
+                .sleep_locks
+                .acquire(SleepLockKind::RadioTxActive, now_ms, lock_ttl, false);
         self.reap_and_eval_power(now_ms);
-        self.tx_in_flight = true;
-        self.tx_busy_until_ms = now_ms.saturating_add(toa_ms).saturating_add(1);
+        self.radio.tx = TxSession::Sending {
+            started_at_ms: self.now_ms,
+            then_listen: match phy_token {
+                PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
+                    peer,
+                    phy: reply_phy,
+                    until_ms: now_ms
+                        .saturating_add(toa_ms)
+                        .saturating_add(lease_window_ms(reply_phy)),
+                }),
+                _ => None,
+            },
+        };
         self.last_telemetry = Some(TxTelemetry {
             class,
-            dst_uid,
+            dst_uid: dst_uid.map(|uid| uid.0),
             is_discovery,
         });
         if !(is_discovery && self.cfg.region == SimRegime::Eu868) {
@@ -171,22 +212,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     fn enqueue_ctrl_tx(
         &mut self,
-        frame_bytes: &[u8],
+        frame: MtuFrame<'_>,
         phy_token: PhyLeaseToken,
         is_discovery: bool,
         is_p2: bool,
         class: TxTrafficClass,
-        dst_uid: Option<u32>,
+        dst_uid: Option<NodeUid>,
     ) {
-        if frame_bytes.is_empty() || frame_bytes.len() > MAX_INNER_MTU {
-            return;
-        }
+        let frame_bytes = frame.0;
         let mut i = 0;
-        while i < self.ctrl_queue.len() {
-            if !self.ctrl_queue[i].occupied {
+        while i < self.radio.ctrl_queue.len() {
+            if !self.radio.ctrl_queue[i].occupied {
                 let mut bytes = [0u8; MAX_INNER_MTU];
                 bytes[..frame_bytes.len()].copy_from_slice(frame_bytes);
-                self.ctrl_queue[i] = QueuedCtrlTx {
+                self.radio.ctrl_queue[i] = QueuedCtrlTx {
                     occupied: true,
                     len: frame_bytes.len() as u8,
                     phy_token,
@@ -200,18 +239,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             }
             i += 1;
         }
+        self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
     }
 
     pub(super) fn pump_queues(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if self.tx_in_flight || now_ms < self.tx_busy_until_ms {
+        if self.radio.tx_active() {
             return;
         }
         // 1. Control queue first
         let mut i = 0;
-        while i < self.ctrl_queue.len() {
-            if self.ctrl_queue[i].occupied {
-                let item = self.ctrl_queue[i];
-                self.ctrl_queue[i].occupied = false;
+        while i < self.radio.ctrl_queue.len() {
+            if self.radio.ctrl_queue[i].occupied {
+                let item = self.radio.ctrl_queue[i];
+                self.radio.ctrl_queue[i].occupied = false;
                 let len = item.len as usize;
                 let _ = self.try_transmit_frame(
                     now_ms,
@@ -219,7 +259,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     item.is_discovery,
                     item.is_p2,
                     item.class,
-                    item.dst_uid,
+                    item.dst_uid.map(|uid| uid.0),
                     &item.bytes[..len],
                     out,
                 );
@@ -228,7 +268,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             i += 1;
         }
         // 2. Active DataBundle burst
-        if self.pending_burst.active {
+        if self.radio.pending_burst.active {
             self.pump_burst_frame(now_ms, out);
         }
     }
@@ -260,7 +300,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::discovery(self.discovery_phy()),
+                PhyLeaseToken::Discovery,
                 true,
                 false,
                 TxTrafficClass::Discovery,
@@ -295,8 +335,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.cfg.enable_cell_tdma
             && self.cfg.role == NodeRoleKind::BatteryLeaf
             && !self.cfg.is_spammer
-            && self.in_post_beacon_snoop
-            && now_ms < self.rx_listen_until_ms
+            && self.radio.rx_purpose == RxPurpose::PostBeaconSnoop
+            && now_ms < self.radio.rx_until_ms()
         {
             self.store_pending_uplink(event_id, priority, dst, false, attempt, is_pli, payload);
             let jitter = ((self.cfg.node_idx as u64).wrapping_mul(43)
@@ -304,7 +344,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 % 240;
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: self
-                    .rx_listen_until_ms
+                    .radio
+                    .rx_until_ms()
                     .saturating_add(40)
                     .saturating_add(jitter),
                 timer_id: TimerId::AppOriginRetry { event_id, attempt },
@@ -409,7 +450,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             let Ok(mut chunker) = DataBundleChunker::with_item_count(
                 HeaderProfile::Baseline,
                 TransportAdapter::NativeLora,
-                self.cell_id,
+                self.cell_id.0,
                 0,
                 1,
                 bid,
@@ -448,7 +489,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if let Ok(actual_toa) = self.try_transmit_frame(
             now_ms,
-            PhyLeaseToken::base(self.cfg.base_phy),
+            PhyLeaseToken::Base,
             false,
             priority == Priority::P2Backfill,
             class,
@@ -502,7 +543,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             && attempt < self.cfg.uplink_retry_limit
         {
             // Only retry if blocked by transient busy radio (not illegal region/power config)
-            if self.stats.legal_tx_blocked == 0 || self.tx_in_flight {
+            if self.stats.legal_tx_blocked == 0 || self.radio.tx_active() {
                 self.store_pending_uplink(
                     event_id,
                     priority,
@@ -660,7 +701,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::base(self.cfg.base_phy),
+                PhyLeaseToken::Base,
                 false,
                 false,
                 TxTrafficClass::ControlSync,

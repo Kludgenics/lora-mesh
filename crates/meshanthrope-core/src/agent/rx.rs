@@ -1,5 +1,34 @@
 use super::*;
 
+/// Authorization from a decoded, addressed cursor request with work to send.
+/// See design note 11, Cursor-pull PHY selection.
+#[derive(Clone, Copy)]
+pub(super) struct PeerTxLease {
+    phy: PhyModulation,
+    peer: NodeUid,
+    until_ms: u64,
+}
+
+impl PeerTxLease {
+    pub(super) fn is_live(self, now_ms: u64) -> bool {
+        now_ms < self.until_ms
+    }
+
+    pub(super) fn authorized_phy(
+        self,
+        peer: Option<NodeUid>,
+        now_ms: u64,
+    ) -> Option<PhyModulation> {
+        (peer == Some(self.peer) && self.is_live(now_ms)).then_some(self.phy)
+    }
+
+    pub(super) fn extend_after_chunk(&mut self, completed_at_ms: u64) {
+        self.until_ms = self
+            .until_ms
+            .max(completed_at_ms.saturating_add(lease_window_ms(self.phy)));
+    }
+}
+
 impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_radio_rx(
@@ -75,7 +104,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         beacon: &BeaconFrame,
         out: &mut dyn OutputSink,
     ) {
-        if beacon.cell_id == self.cell_id {
+        if CellId(beacon.cell_id) == self.cell_id {
             return;
         }
         if beacon.util_pct > self.util_pct && self.forced_util_pct.is_none() {
@@ -90,7 +119,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let Some(a_idx) = self.upsert_tracked_anchor(beacon.cell_id, 0, false) else {
             return;
         };
-        self.tracked_anchors[a_idx].last_snr_db_x4 = snr_db_x4;
+        self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
         self.tracked_anchors[a_idx].last_heard_ms = now_ms;
         self.tracked_anchors[a_idx].last_beacon_seq = beacon.beacon_seq;
         self.tracked_anchors[a_idx].last_beacon_at_ms = now_ms;
@@ -107,7 +136,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         // MicroAnchor listening to HilltopAnchor beacon
         if self.cfg.role == NodeRoleKind::MicroAnchor {
             let up_ewma = self.tracked_anchors[a_idx].uplink_ewma_permille;
-            let score = Self::anchor_score_x4(snr_db_x4, up_ewma);
+            let score = Self::anchor_score_x4(SnrQuarterDb(snr_db_x4), up_ewma);
             let update_up = match self.micro_upstream_cell_id {
                 None => true,
                 Some(cur_cid) => {
@@ -207,11 +236,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 ttl_s: MAX_WORKING_CELL_TTL_S,
             },
         });
-        let _ = self.sleep_locks.release(SleepLockKind::DiscoveryDwell);
+        let _ = self
+            .radio
+            .sleep_locks
+            .release(SleepLockKind::DiscoveryDwell);
 
         // Bidirectional anchor selection
         let up_ewma = self.tracked_anchors[a_idx].uplink_ewma_permille;
-        let score = Self::anchor_score_x4(snr_db_x4, up_ewma);
+        let score = Self::anchor_score_x4(SnrQuarterDb(snr_db_x4), up_ewma);
         let update_anchor = match self.best_anchor_cell_id {
             None => true,
             Some(cur_cid) => {
@@ -239,7 +271,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
         if self.best_anchor_cell_id != Some(beacon.cell_id) {
             if has_post_bcast {
-                self.in_post_beacon_snoop = true;
+                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
                 self.open_rx_listen(
                     now_ms,
                     self.cfg.working_freq_hz,
@@ -282,7 +314,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             };
 
             if has_post_bcast {
-                self.in_post_beacon_snoop = true;
+                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
             }
             // Open RxListen window for PostBeaconBroadcast (even in one-way RX-only alligator state!)
             self.open_rx_listen(
@@ -404,7 +436,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             interval_ms
         };
         if let Some(a_idx) = self.upsert_tracked_anchor(adv.repeater_id, hdr.src_node, is_ma) {
-            self.tracked_anchors[a_idx].last_snr_db_x4 = snr_db_x4;
+            self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
             self.tracked_anchors[a_idx].last_heard_ms = now_ms;
             if !is_ma {
                 self.tracked_anchors[a_idx].next_beacon_at_ms = now_ms.saturating_add(phase_ms);
@@ -441,7 +473,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } else {
                 self.best_micro_cell_id.get_or_insert(adv.repeater_id);
             }
-            let _ = self.sleep_locks.release(SleepLockKind::DiscoveryDwell);
+            let _ = self
+                .radio
+                .sleep_locks
+                .release(SleepLockKind::DiscoveryDwell);
             // Switch RxListen to working channel for initial sync
             let sync_delay = 90 + ((self.cfg.node_idx as u64 * 41) % 300);
             self.open_rx_listen(
@@ -481,7 +516,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         }
         let target_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        if target_id != 0 && target_id != self.cell_id && hdr.dst_node != self.cfg.node_uid {
+        if target_id != 0 && CellId(target_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid
+        {
             return;
         }
         let sender_role = body[59];
@@ -515,7 +551,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 interval_ms
             };
         let mut ack_body = [0u8; 24];
-        ack_body[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        ack_body[0..4].copy_from_slice(&self.cell_id.0.to_le_bytes());
         ack_body[4..8].copy_from_slice(&self.cfg.working_freq_hz.to_le_bytes());
         ack_body[8..10].copy_from_slice(&(phy_to_code(self.cfg.base_phy) as u16).to_le_bytes());
         ack_body[10..14].copy_from_slice(&(ms_until_bcn.min(u32::MAX as u64) as u32).to_le_bytes());
@@ -541,7 +577,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::discovery(self.discovery_phy()),
+                PhyLeaseToken::Discovery,
                 true,
                 false,
                 TxTrafficClass::Discovery,
@@ -576,7 +612,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let Some(a_idx) = self.upsert_tracked_anchor(cell_id, hdr.src_node, is_ma) else {
             return;
         };
-        self.tracked_anchors[a_idx].last_snr_db_x4 = snr_db_x4;
+        self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
         self.tracked_anchors[a_idx].last_heard_ms = now_ms;
         if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
             self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
@@ -604,7 +640,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 ttl_s: MAX_WORKING_CELL_TTL_S,
             },
         });
-        let _ = self.sleep_locks.release(SleepLockKind::DiscoveryDwell);
+        let _ = self
+            .radio
+            .sleep_locks
+            .release(SleepLockKind::DiscoveryDwell);
 
         if is_ma {
             if self.best_micro_cell_id.is_none() {
@@ -676,7 +715,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let Ok(req) = SyncCursorReq::decode_body(body) else {
             return;
         };
-        if req.cell_id != self.cell_id && hdr.dst_node != self.cfg.node_uid {
+        if CellId(req.cell_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid {
             return;
         }
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
@@ -708,9 +747,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             && requested_phy == self.cfg.base_phy
             && self.cfg.role == NodeRoleKind::HilltopAnchor
         {
-            match &mut self.pending_coalesce {
+            match &mut self.radio.pending_coalesce {
                 None => {
-                    self.pending_coalesce = Some((req.last_seq, hdr.src_node));
+                    self.radio.pending_coalesce = Some((req.last_seq, hdr.src_node));
                     let _ = out.push(NodeOutput::SetTimer {
                         at_ms: now_ms.saturating_add(350),
                         timer_id: TimerId::FlushCoalescedSync,
@@ -732,16 +771,50 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if head <= req.last_seq {
             return;
         }
+        let phy_token = if requested_phy == self.cfg.base_phy {
+            PhyLeaseToken::Base
+        } else if hdr.dst_node == self.cfg.node_uid
+            && hdr.src_node != 0
+            && hdr.src_node != u32::MAX
+            && is_micro_pull
+        {
+            PhyLeaseToken::Peer(PeerTxLease {
+                phy: requested_phy,
+                peer: NodeUid(hdr.src_node),
+                until_ms: now_ms.saturating_add(lease_window_ms(requested_phy)),
+            })
+        } else {
+            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
+            return;
+        };
         let _ = self.start_bundle_burst(
             now_ms.saturating_add(6),
             req.last_seq,
             head,
             burst_cap,
             hdr.src_node,
-            requested_phy,
+            phy_token,
             is_micro_pull,
             out,
         );
+    }
+
+    fn refresh_rx_lease(&mut self, now_ms: u64, phy: PhyModulation, out: &mut dyn OutputSink) {
+        let Some(mut lease) = self.radio.rx_lease else {
+            return;
+        };
+        lease.until_ms = lease
+            .until_ms
+            .max(now_ms.saturating_add(lease_window_ms(phy)));
+        self.open_rx_listen(
+            now_ms,
+            self.cfg.working_freq_hz,
+            phy,
+            lease.until_ms,
+            false,
+            out,
+        );
+        self.radio.rx_lease = Some(lease);
     }
 
     fn on_rx_data_bundle(
@@ -775,7 +848,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if (is_target || is_broadcast) && !is_inter_anchor && !is_uplink {
             if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull)
             {
-                self.tracked_anchors[a_idx].last_snr_db_x4 = snr_db_x4;
+                self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
                 self.tracked_anchors[a_idx].last_heard_ms = now_ms;
                 if self.tracked_anchors[a_idx]
                     .pending_cursor_req_sent_ms
@@ -788,19 +861,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             }
         }
 
-        if is_target && phy != self.cfg.base_phy && !always_on {
-            let chunk_ms = phy_toa_ms_ceil(phy, MAX_INNER_MTU).max(20) as u64;
-            self.open_rx_listen(
-                now_ms,
-                self.cfg.working_freq_hz,
-                phy,
-                now_ms.saturating_add(chunk_ms).saturating_add(80),
-                false,
-                out,
-            );
-        }
-
-        if self.cfg.enable_cell_tdma && !is_inter_anchor && !is_uplink && is_leaf && !at_head {
+        let leased_response = is_target
+            && !is_uplink
+            && !is_inter_anchor
+            && self.radio.rx_lease.is_some_and(|lease| {
+                lease.peer == NodeUid(hdr.src_node) && lease.phy == phy && lease.until_ms > now_ms
+            });
+        if self.cfg.enable_cell_tdma
+            && phy == self.cfg.base_phy
+            && !is_inter_anchor
+            && !is_uplink
+            && is_leaf
+            && !at_head
+        {
             self.open_rx_listen(
                 now_ms,
                 self.cfg.working_freq_hz,
@@ -874,9 +947,16 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 idx
             };
 
-            let Ok(Some(_)) = self.reassemblers[slot_idx].reasm.ingest_body(body) else {
-                return;
-            };
+            match self.reassemblers[slot_idx].reasm.ingest_body(body) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if leased_response {
+                        self.refresh_rx_lease(now_ms, phy, out);
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
             self.reassemblers[slot_idx].reasm.reassembled_bytes()
         };
 
@@ -1017,23 +1097,28 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             self.ulp_cache.cached_state_fp =
                                 self.tracked_anchors[a_idx].last_beacon_fp;
                         }
-                        if is_leaf && is_target && !self.in_post_beacon_snoop {
-                            let _ = self.sleep_locks.release(SleepLockKind::RadioRxWindow);
-                            self.rx_listen_until_ms = now_ms;
+                        if leased_response && self.radio.rx_purpose == RxPurpose::PostBeaconSnoop {
+                            self.open_rx_listen(
+                                now_ms,
+                                self.cfg.working_freq_hz,
+                                self.cfg.base_phy,
+                                self.radio.rx_until_ms(),
+                                false,
+                                out,
+                            );
+                        }
+                        if is_leaf && is_target && self.radio.rx_purpose == RxPurpose::Ordinary {
+                            let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                            if let RadioMode::RxListen {
+                                ref mut until_ms, ..
+                            } = self.radio.mode
+                            {
+                                *until_ms = now_ms;
+                            }
                             self.maybe_enter_sleep(now_ms, out);
                         }
-                    } else if is_leaf && is_target && is_micro_pull && phy != self.cfg.base_phy {
-                        let chunk_ms = phy_toa_ms_ceil(phy, MAX_INNER_MTU).max(20) as u64;
-                        self.open_rx_listen(
-                            now_ms,
-                            self.cfg.working_freq_hz,
-                            phy,
-                            now_ms
-                                .saturating_add(chunk_ms.saturating_mul(2))
-                                .saturating_add(250),
-                            false,
-                            out,
-                        );
+                    } else if leased_response {
+                        self.refresh_rx_lease(now_ms, phy, out);
                     }
                 }
             }
@@ -1113,7 +1198,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             last_seq,
                             1,
                             up_uid,
-                            self.cfg.base_phy,
+                            PhyLeaseToken::Base,
                             false,
                             out,
                         );
@@ -1180,7 +1265,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     ]);
                     i += 1;
                 }
-                self.pending_burst = PendingBurst {
+                self.radio.pending_burst = PendingBurst {
                     active: true,
                     is_neg_push: true,
                     is_inter_anchor,
@@ -1188,7 +1273,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                         && self.cfg.role == NodeRoleKind::HilltopAnchor,
                     is_sparse_fallback: false,
                     dst_uid: hdr.src_node,
-                    phy: self.cfg.base_phy,
+                    phy_token: PhyLeaseToken::Base,
                     neg_push_eids: eids,
                     neg_push_count: take as u8,
                     neg_push_pos: 0,
@@ -1303,8 +1388,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 let head_seq = u32::from_le_bytes([body[5], body[6], body[7], body[8]]);
                 if is_target {
                     self.mark_uplink_acked(event_id);
-                    if now_ms >= self.rx_listen_until_ms {
-                        let _ = self.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                    if now_ms >= self.radio.rx_until_ms() {
+                        let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                         self.maybe_enter_sleep(now_ms, out);
                     }
                     if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {

@@ -151,8 +151,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             TimerId::UplinkAckCheck { event_id, attempt } => {
-                if now_ms >= self.rx_listen_until_ms {
-                    let _ = self.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                if now_ms >= self.radio.rx_until_ms() {
+                    let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                     self.maybe_enter_sleep(now_ms, out);
                 }
                 let Some(up) = self.take_pending_uplink(event_id) else {
@@ -187,7 +187,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             TimerId::P2pFallbackCheck { event_id } => {
-                let _ = self.sleep_locks.release(SleepLockKind::RadioRxWindow);
+                let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                 let Some(up) = self.take_pending_uplink(event_id) else {
                     self.maybe_enter_sleep(now_ms, out);
                     return;
@@ -263,7 +263,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 } else if tag == TIMER_TAG_CTRL_PUMP {
                     self.pump_queues(now_ms, out);
                 } else if tag == TIMER_TAG_END_DISC_WINDOW {
-                    self.in_discovery_window = false;
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
@@ -346,7 +345,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
         let beacon = BeaconFrame {
             ver_flags,
-            cell_id: self.cell_id,
+            cell_id: self.cell_id.0,
             beacon_seq: self.next_beacon_seq,
             epoch: self.active_epoch,
             util_pct: self.util_pct,
@@ -364,7 +363,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if let Ok(bcn_toa) = self.try_transmit_frame(
             now_ms,
-            PhyLeaseToken::base(self.cfg.base_phy),
+            PhyLeaseToken::Base,
             false,
             false,
             TxTrafficClass::Beacon,
@@ -375,8 +374,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.beacons_emitted = self.beacons_emitted.saturating_add(1);
             self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
             if let Some(base_seq) = bcast_base_seq {
-                self.pending_burst.cur_base_seq = base_seq;
-                self.pending_burst.target_end_seq = head_seq;
+                self.radio.pending_burst.cur_base_seq = base_seq;
+                self.radio.pending_burst.target_end_seq = head_seq;
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(bcn_toa).saturating_add(80),
                     timer_id: TimerId::PostBeaconBroadcast,
@@ -407,18 +406,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let disc_phy = self.discovery_phy();
         if self.cfg.region == SimRegime::Eu868 {
             let dwell = self.cfg.disc_dwell_ms.clamp(200, 2_000) as u64;
-            self.in_discovery_window = true;
-            self.disc_window_until_ms = now_ms.saturating_add(dwell);
+            let until_ms = now_ms.saturating_add(dwell);
+            self.radio.discovery_until_ms = Some(until_ms);
             self.open_rx_listen(
                 now_ms,
                 self.cfg.discovery_freq_hz,
                 disc_phy,
-                self.disc_window_until_ms,
+                until_ms,
                 true,
                 out,
             );
             let _ = out.push(NodeOutput::SetTimer {
-                at_ms: self.disc_window_until_ms,
+                at_ms: until_ms,
                 timer_id: TimerId::Custom {
                     tag: TIMER_TAG_END_DISC_WINDOW,
                     arg: 0,
@@ -435,7 +434,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 bcn_interval_ms
             };
             let adv = SignedDiscoveryAdvert {
-                repeater_id: self.cell_id,
+                repeater_id: self.cell_id.0,
                 working_freq_hz: self.cfg.working_freq_hz,
                 working_phy: phy_to_code(self.cfg.base_phy) as u16,
                 tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
@@ -461,7 +460,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
                 let _ = self.try_transmit_frame(
                     now_ms,
-                    PhyLeaseToken::discovery(disc_phy),
+                    PhyLeaseToken::Discovery,
                     true,
                     false,
                     TxTrafficClass::Discovery,

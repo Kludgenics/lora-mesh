@@ -111,7 +111,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
         let requested_phy = if !is_micro_anchor_pull || candidate_phy == self.cfg.base_phy {
             self.cfg.base_phy
-        } else if snr_x4 < -22 {
+        } else if snr_x4 < SnrQuarterDb(-22) {
             // Weak shadowed indoor link: allow robustness downshift even for small diffs
             candidate_phy
         } else {
@@ -175,16 +175,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             );
         }
 
-        if let Ok(req_toa) = self.try_transmit_frame(
-            now_ms,
-            PhyLeaseToken::base(self.cfg.base_phy),
-            false,
-            false,
-            TxTrafficClass::ControlSync,
-            Some(peer_uid),
-            &req_buf[..req_len],
-            out,
-        ) {
+        let phy_token = if requested_phy == self.cfg.base_phy {
+            PhyLeaseToken::Base
+        } else {
+            PhyLeaseToken::Pull {
+                peer: NodeUid(peer_uid),
+                reply_phy: requested_phy,
+            }
+        };
+        if self
+            .try_transmit_frame(
+                now_ms,
+                phy_token,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(peer_uid),
+                &req_buf[..req_len],
+                out,
+            )
+            .is_ok()
+        {
             self.tracked_anchors[anchor_idx].pending_cursor_req_sent_ms = Some(now_ms);
             self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
             let timeout_ms = if is_micro_anchor_pull {
@@ -201,16 +212,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     attempt,
                 },
             });
-            if requested_phy != self.cfg.base_phy {
-                let chunk_ms = phy_toa_ms_ceil(requested_phy, MAX_INNER_MTU).max(20) as u64;
-                self.pending_rx_phy_lease = Some((
-                    requested_phy,
-                    now_ms
-                        .saturating_add(req_toa)
-                        .saturating_add(chunk_ms.saturating_mul(2))
-                        .saturating_add(250),
-                ));
-            }
         } else if attempt < self.cfg.uplink_retry_limit {
             let retry_timer = if is_micro_anchor_pull {
                 TimerId::MicroAnchorPull {
@@ -239,7 +240,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         end_seq: u32,
         burst_cap: usize,
         dst_uid: u32,
-        phy: PhyModulation,
+        phy_token: PhyLeaseToken,
         is_micro_anchor_pull: bool,
         out: &mut dyn OutputSink,
     ) -> bool {
@@ -248,14 +249,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.mmr.deltas_since(base_seq, &mut test_items),
             Err(MmrError::HistoryEvicted)
         );
-        self.pending_burst = PendingBurst {
+        self.radio.pending_burst = PendingBurst {
             active: true,
             is_neg_push: false,
             is_inter_anchor: false,
             is_micro_anchor_pull,
             is_sparse_fallback,
             dst_uid,
-            phy,
+            phy_token,
             cur_base_seq: base_seq,
             target_end_seq: end_seq.max(self.mmr.head_seq),
             remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
@@ -267,50 +268,51 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn prepare_next_burst_chunk(&mut self) -> bool {
-        if !self.pending_burst.active {
+        if !self.radio.pending_burst.active {
             return false;
         }
-        if self.pending_burst.is_neg_push {
-            let pos = self.pending_burst.neg_push_pos as usize;
-            let total = self.pending_burst.neg_push_count as usize;
+        if self.radio.pending_burst.is_neg_push {
+            let pos = self.radio.pending_burst.neg_push_pos as usize;
+            let total = self.radio.pending_burst.neg_push_count as usize;
             if pos >= total {
-                self.pending_burst.active = false;
+                self.radio.pending_burst.active = false;
                 return false;
             }
             let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
             let take = (total - pos).min(max_per);
             let is_final: u32 = if pos + take >= total { 1 } else { 0 };
             let mut plen = 7usize;
-            self.pending_burst.chunk_payload[0..4].copy_from_slice(&is_final.to_le_bytes());
-            self.pending_burst.chunk_payload[4..6].copy_from_slice(&(take as u16).to_le_bytes());
-            self.pending_burst.chunk_payload[6] = 9;
+            self.radio.pending_burst.chunk_payload[0..4].copy_from_slice(&is_final.to_le_bytes());
+            self.radio.pending_burst.chunk_payload[4..6]
+                .copy_from_slice(&(take as u16).to_le_bytes());
+            self.radio.pending_burst.chunk_payload[6] = 9;
             let mut i = 0;
             while i < take {
-                let eid = self.pending_burst.neg_push_eids[pos + i];
+                let eid = self.radio.pending_burst.neg_push_eids[pos + i];
                 let meta = self.lookup_item_meta(eid);
-                self.pending_burst.chunk_payload[plen..plen + 4]
+                self.radio.pending_burst.chunk_payload[plen..plen + 4]
                     .copy_from_slice(&meta.event_id.to_le_bytes());
-                self.pending_burst.chunk_payload[plen + 4..plen + 8]
+                self.radio.pending_burst.chunk_payload[plen + 4..plen + 8]
                     .copy_from_slice(&meta.origin_uid.to_le_bytes());
-                self.pending_burst.chunk_payload[plen + 8..plen + 12]
+                self.radio.pending_burst.chunk_payload[plen + 8..plen + 12]
                     .copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-                self.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
+                self.radio.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
                 plen += 13;
                 i += 1;
             }
-            self.pending_burst.neg_push_pos = (pos + take) as u8;
+            self.radio.pending_burst.neg_push_pos = (pos + take) as u8;
             self.setup_chunker_buffer(0, take as u8, plen, is_final == 1);
             return true;
         }
 
-        if self.pending_burst.remaining_cap == 0 {
-            self.pending_burst.active = false;
+        if self.radio.pending_burst.remaining_cap == 0 {
+            self.radio.pending_burst.active = false;
             return false;
         }
         let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
-        let take_cap = max_per.min(self.pending_burst.remaining_cap as usize);
+        let take_cap = max_per.min(self.radio.pending_burst.remaining_cap as usize);
         let mut sync_buf = [SyncItem::EMPTY; 24];
-        let base = self.pending_burst.cur_base_seq;
+        let base = self.radio.pending_burst.cur_base_seq;
 
         let mut eids = [0u32; 24];
         let mut seqs = [0u32; 24];
@@ -318,7 +320,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut total_avail = 0usize;
 
         // Gather up to take_cap items from MMR
-        if !self.pending_burst.is_sparse_fallback {
+        if !self.radio.pending_burst.is_sparse_fallback {
             match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
                 Ok(cnt) => {
                     total_avail = cnt;
@@ -343,7 +345,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     }
                 }
                 Err(MmrError::HistoryEvicted) => {
-                    self.pending_burst.is_sparse_fallback = true;
+                    self.radio.pending_burst.is_sparse_fallback = true;
                 }
                 Err(MmrError::BufferTooSmall) => {
                     let mmr_len = self.mmr.len();
@@ -369,13 +371,13 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     }
                 }
                 Err(_) => {
-                    self.pending_burst.active = false;
+                    self.radio.pending_burst.active = false;
                     return false;
                 }
             }
         }
 
-        if self.pending_burst.is_sparse_fallback {
+        if self.radio.pending_burst.is_sparse_fallback {
             let mut m = 0;
             while m < W && collected < take_cap {
                 if self.item_meta[m].occupied
@@ -391,7 +393,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
 
         if collected == 0 && self.mmr.head_seq <= base {
-            self.pending_burst.active = false;
+            self.radio.pending_burst.active = false;
             return false;
         }
 
@@ -408,30 +410,32 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let at_head = batch_end_seq >= self.mmr.head_seq;
 
         let mut plen = 7usize;
-        self.pending_burst.chunk_payload[0..4].copy_from_slice(&batch_end_seq.to_le_bytes());
-        self.pending_burst.chunk_payload[4..6].copy_from_slice(&(collected as u16).to_le_bytes());
-        self.pending_burst.chunk_payload[6] = 9;
+        self.radio.pending_burst.chunk_payload[0..4].copy_from_slice(&batch_end_seq.to_le_bytes());
+        self.radio.pending_burst.chunk_payload[4..6]
+            .copy_from_slice(&(collected as u16).to_le_bytes());
+        self.radio.pending_burst.chunk_payload[6] = 9;
         let mut i = 0;
         while i < collected {
             let meta = self.lookup_item_meta(eids[i]);
-            self.pending_burst.chunk_payload[plen..plen + 4]
+            self.radio.pending_burst.chunk_payload[plen..plen + 4]
                 .copy_from_slice(&meta.event_id.to_le_bytes());
-            self.pending_burst.chunk_payload[plen + 4..plen + 8]
+            self.radio.pending_burst.chunk_payload[plen + 4..plen + 8]
                 .copy_from_slice(&meta.origin_uid.to_le_bytes());
-            self.pending_burst.chunk_payload[plen + 8..plen + 12]
+            self.radio.pending_burst.chunk_payload[plen + 8..plen + 12]
                 .copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-            self.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
+            self.radio.pending_burst.chunk_payload[plen + 12] = meta.priority_flags;
             plen += 13;
             i += 1;
         }
 
-        self.pending_burst.cur_base_seq = batch_end_seq;
-        self.pending_burst.remaining_cap = self
+        self.radio.pending_burst.cur_base_seq = batch_end_seq;
+        self.radio.pending_burst.remaining_cap = self
+            .radio
             .pending_burst
             .remaining_cap
             .saturating_sub(collected as u16);
         if at_head || collected == 0 {
-            self.pending_burst.remaining_cap = 0;
+            self.radio.pending_burst.remaining_cap = 0;
         }
         self.setup_chunker_buffer(base, collected as u8, plen, at_head);
         true
@@ -454,43 +458,49 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         } else {
             payload_len.div_ceil(stride).min(u8::MAX as usize)
         };
-        self.pending_burst.chunk_active = true;
-        self.pending_burst.chunk_bundle_id = bid;
-        self.pending_burst.chunk_base_seq = base_seq;
-        self.pending_burst.chunk_item_count = item_count;
-        self.pending_burst.chunk_idx = 0;
-        self.pending_burst.chunk_total = total as u8;
-        self.pending_burst.chunk_stride = stride;
-        self.pending_burst.chunk_payload_len = payload_len;
-        self.pending_burst.at_head = at_head;
+        self.radio.pending_burst.chunk_active = true;
+        self.radio.pending_burst.chunk_bundle_id = bid;
+        self.radio.pending_burst.chunk_base_seq = base_seq;
+        self.radio.pending_burst.chunk_item_count = item_count;
+        self.radio.pending_burst.chunk_idx = 0;
+        self.radio.pending_burst.chunk_total = total as u8;
+        self.radio.pending_burst.chunk_stride = stride;
+        self.radio.pending_burst.chunk_payload_len = payload_len;
+        self.radio.pending_burst.at_head = at_head;
     }
 
     pub(super) fn pump_burst_frame(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
-        if !self.pending_burst.active {
+        if !self.radio.pending_burst.active {
             return false;
         }
-        if !self.pending_burst.chunk_active && !self.prepare_next_burst_chunk() {
+        if matches!(self.radio.pending_burst.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(now_ms))
+        {
+            self.radio.pending_burst.active = false;
+            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
             return false;
         }
-        if !self.pending_burst.chunk_active {
+        if !self.radio.pending_burst.chunk_active && !self.prepare_next_burst_chunk() {
             return false;
         }
-        let idx = self.pending_burst.chunk_idx as usize;
-        let stride = self.pending_burst.chunk_stride;
-        let plen = self.pending_burst.chunk_payload_len;
+        if !self.radio.pending_burst.chunk_active {
+            return false;
+        }
+        let idx = self.radio.pending_burst.chunk_idx as usize;
+        let stride = self.radio.pending_burst.chunk_stride;
+        let plen = self.radio.pending_burst.chunk_payload_len;
         let start = idx.saturating_mul(stride);
         let end = start.saturating_add(stride).min(plen);
         let slice = if start <= plen {
-            &self.pending_burst.chunk_payload[start..end]
+            &self.radio.pending_burst.chunk_payload[start..end]
         } else {
             &[]
         };
 
         let mut body = [0u8; MAX_INNER_MTU];
         let bh = DataBundleHeader {
-            cell_id: self.cell_id,
-            base_seq: self.pending_burst.chunk_base_seq,
-            count: self.pending_burst.chunk_item_count,
+            cell_id: self.cell_id.0,
+            base_seq: self.radio.pending_burst.chunk_base_seq,
+            count: self.radio.pending_burst.chunk_item_count,
             flags: crate::codec::FLAG_CHUNKED,
         };
         let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
@@ -498,9 +508,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         body[0..crate::codec::DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
 
         let ch = crate::codec::ChunkHeader {
-            bundle_id: self.pending_burst.chunk_bundle_id,
-            chunk_idx: self.pending_burst.chunk_idx,
-            total_chunks: self.pending_burst.chunk_total,
+            bundle_id: self.radio.pending_burst.chunk_bundle_id,
+            chunk_idx: self.radio.pending_burst.chunk_idx,
+            total_chunks: self.radio.pending_burst.chunk_total,
         };
         let mut ch_bytes = [0u8; crate::codec::CHUNK_HDR_LEN];
         ch.encode(&mut ch_bytes);
@@ -514,17 +524,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             .copy_from_slice(slice);
 
         let mut flags_suite = 0x01u8;
-        if self.pending_burst.is_micro_anchor_pull {
+        if self.radio.pending_burst.is_micro_anchor_pull {
             flags_suite |= FLAG_BUNDLE_MICRO_ANCHOR_PULL;
         }
-        if self.pending_burst.is_inter_anchor {
+        if self.radio.pending_burst.is_inter_anchor {
             flags_suite |= FLAG_BUNDLE_INTER_ANCHOR;
         }
-        if self.pending_burst.is_sparse_fallback {
+        if self.radio.pending_burst.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
-        if self.pending_burst.at_head
-            && self.pending_burst.chunk_idx + 1 == self.pending_burst.chunk_total
+        if self.radio.pending_burst.at_head
+            && self.radio.pending_burst.chunk_idx + 1 == self.radio.pending_burst.chunk_total
         {
             flags_suite |= FLAG_BUNDLE_AT_HEAD;
         }
@@ -533,7 +543,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             msg_type: MsgType::DataBundle as u8,
             proto_ver: 1,
             src_node: self.cfg.node_uid,
-            dst_node: self.pending_burst.dst_uid,
+            dst_node: self.radio.pending_burst.dst_uid,
             epoch: self.active_epoch,
             flags_suite,
             scope_id: None,
@@ -541,19 +551,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut frame = [0u8; MAX_INNER_MTU];
         let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
         else {
-            self.pending_burst.active = false;
+            self.radio.pending_burst.active = false;
             return false;
         };
 
-        let dst_opt = if self.pending_burst.dst_uid == u32::MAX {
+        let dst_opt = if self.radio.pending_burst.dst_uid == u32::MAX {
             None
         } else {
-            Some(self.pending_burst.dst_uid)
+            Some(self.radio.pending_burst.dst_uid)
         };
-        let phy = self.pending_burst.phy;
+        let phy_token = self.radio.pending_burst.phy_token;
         if let Ok(toa_ms) = self.try_transmit_frame(
             now_ms,
-            PhyLeaseToken::from_peer_request(phy),
+            phy_token,
             false,
             false,
             TxTrafficClass::P1,
@@ -561,20 +571,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             &frame[..flen],
             out,
         ) {
-            self.pending_burst.chunk_idx = self.pending_burst.chunk_idx.saturating_add(1);
-            if self.pending_burst.chunk_idx >= self.pending_burst.chunk_total {
-                self.pending_burst.chunk_active = false;
-                if self.pending_burst.is_neg_push {
-                    if self.pending_burst.neg_push_pos >= self.pending_burst.neg_push_count {
-                        self.pending_burst.active = false;
+            if let PhyLeaseToken::Peer(lease) = &mut self.radio.pending_burst.phy_token {
+                lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
+            }
+            self.radio.pending_burst.chunk_idx =
+                self.radio.pending_burst.chunk_idx.saturating_add(1);
+            if self.radio.pending_burst.chunk_idx >= self.radio.pending_burst.chunk_total {
+                self.radio.pending_burst.chunk_active = false;
+                if self.radio.pending_burst.is_neg_push {
+                    if self.radio.pending_burst.neg_push_pos
+                        >= self.radio.pending_burst.neg_push_count
+                    {
+                        self.radio.pending_burst.active = false;
                     }
-                } else if self.pending_burst.remaining_cap == 0
-                    || self.pending_burst.cur_base_seq >= self.pending_burst.target_end_seq
+                } else if self.radio.pending_burst.remaining_cap == 0
+                    || self.radio.pending_burst.cur_base_seq
+                        >= self.radio.pending_burst.target_end_seq
                 {
-                    self.pending_burst.active = false;
+                    self.radio.pending_burst.active = false;
                 }
             }
-            if self.pending_burst.active {
+            if self.radio.pending_burst.active {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
                     timer_id: TimerId::Custom {
@@ -593,7 +610,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.cfg.role != NodeRoleKind::HilltopAnchor {
             return;
         }
-        let base_seq = self.pending_burst.cur_base_seq;
+        let base_seq = self.radio.pending_burst.cur_base_seq;
         let end_seq = self.mmr.head_seq;
         if end_seq <= base_seq {
             let new_head = self.bcast_hist[0].max(end_seq);
@@ -607,7 +624,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             end_seq,
             self.cfg.bundle_burst_cap,
             u32::MAX,
-            self.cfg.base_phy,
+            PhyLeaseToken::Base,
             false,
             out,
         );
@@ -621,7 +638,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub(super) fn on_flush_coalesced_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let Some((min_seq, first_leaf_uid)) = self.pending_coalesce.take() else {
+        let Some((min_seq, first_leaf_uid)) = self.radio.pending_coalesce.take() else {
             return;
         };
         if !self.is_always_on() {
@@ -637,7 +654,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             head,
             self.cfg.bundle_burst_cap,
             first_leaf_uid,
-            self.cfg.base_phy,
+            PhyLeaseToken::Base,
             false,
             out,
         );
@@ -671,7 +688,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if nb.occupied
                 && nb.is_hilltop
                 && now_ms.saturating_sub(nb.last_heard_ms) <= 240_000
-                && nb.last_snr_db_x4 >= demod_snr_x4(self.cfg.base_phy)
+                && nb.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
                 && nb.peer_neg_fp != full_fp
             {
                 target_idx = Some(idx);
@@ -712,10 +729,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if a.occupied
                 && !a.is_micro_anchor
                 && now_ms.saturating_sub(a.last_heard_ms) <= 60_000
-                && a.last_snr_db_x4 >= demod_snr_x4(self.cfg.base_phy)
-                && best.is_none_or(|(_, bs)| a.last_snr_db_x4 > bs)
+                && a.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
+                && best.is_none_or(|(_, bs)| a.last_snr_db_x4.0 > bs)
             {
-                best = Some((a.peer_uid, a.last_snr_db_x4));
+                best = Some((a.peer_uid, a.last_snr_db_x4.0));
             }
             i += 1;
         }
@@ -880,7 +897,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             };
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::base(self.cfg.base_phy),
+                PhyLeaseToken::Base,
                 false,
                 false,
                 class,
