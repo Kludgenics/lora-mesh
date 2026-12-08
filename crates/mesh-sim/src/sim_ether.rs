@@ -1577,11 +1577,8 @@ impl<'a> SimEther<'a> {
                 rep_mah_sum += r.estimate_mah_per_day(self.scenario.duration_ms, true);
                 rep_mah_cnt += 1;
             } else if nd.role != NodeRole::Spammer {
-                leaf_mah_sum += r.estimate_mah_per_day_for_board(
-                    self.scenario.duration_ms,
-                    meshanthrope_core::boards::BoardTarget::XiaoNrf52840Sx1262,
-                    continuous_rx_leaves,
-                );
+                leaf_mah_sum +=
+                    r.estimate_mah_per_day(self.scenario.duration_ms, continuous_rx_leaves);
                 leaf_mah_cnt += 1;
             }
         }
