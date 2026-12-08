@@ -155,6 +155,8 @@ pub struct SimConfig {
     #[serde(default)]
     pub enable_fsk_local: bool,
     #[serde(default)]
+    pub enable_cad_wake: bool,
+    #[serde(default)]
     pub enable_adaptive_phy: bool,
     #[serde(default = "default_true")]
     pub enable_uplink_ack: bool,
@@ -174,6 +176,7 @@ impl SimConfig {
             region,
             phy,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             enable_adaptive_phy: region == RegionConfig::Eu868,
             enable_uplink_ack: true,
             enable_cell_tdma: true,
@@ -190,6 +193,7 @@ impl Default for SimConfig {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             enable_adaptive_phy: false,
             enable_uplink_ack: true,
             enable_cell_tdma: true,

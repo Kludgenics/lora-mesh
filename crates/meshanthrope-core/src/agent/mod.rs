@@ -141,7 +141,9 @@ pub enum TimerId {
     },
     DtnDrain,
     SleepLockReap,
-    CadPoll,
+    CadPoll {
+        wake_until_ms: u64,
+    },
     Custom {
         tag: u16,
         arg: u64,
@@ -153,6 +155,10 @@ pub enum PowerSource {
     Mains,
     Battery,
 }
+
+/// Private capability token proving the radio is currently armed in `RadioMode::Cad`
+/// with `uses_cad_wor() == true` and no active TX.
+struct CadWakeToken(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeInput<'a> {
@@ -384,6 +390,7 @@ pub struct AnchorAgentConfig {
     pub enable_uplink_ack: bool,
     pub enable_adaptive_phy: bool,
     pub enable_fsk_local: bool,
+    pub enable_cad_wake: bool,
     pub cursor_backoff_base_ms: u64,
     pub cursor_backoff_snr_scale_ms: u64,
     pub anchor_hyst_db_x4: i16,
@@ -445,6 +452,7 @@ impl AnchorAgentConfig {
             enable_uplink_ack: true,
             enable_adaptive_phy: false,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             cursor_backoff_base_ms: 80,
             cursor_backoff_snr_scale_ms: 20,
             anchor_hyst_db_x4: 18, // 4.5 dB
@@ -489,6 +497,7 @@ impl AnchorAgentConfig {
             enable_uplink_ack: true,
             enable_adaptive_phy: true,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             cursor_backoff_base_ms: 100,
             cursor_backoff_snr_scale_ms: 45,
             anchor_hyst_db_x4: 20, // 5.0 dB
@@ -1750,7 +1759,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     const fn uses_cad_wor(&self) -> bool {
-        !self.is_always_on() && matches!(self.cfg.board, BoardTarget::XiaoEsp32S3WioSx1262)
+        !self.is_always_on() && self.cfg.enable_cad_wake
     }
 
     const fn discovery_phy(&self) -> PhyModulation {
@@ -1969,6 +1978,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.radio.rx_purpose = RxPurpose::Ordinary;
                 self.radio.rx_lease = None;
             }
+        }
+    }
+
+    fn wake_from_cad(
+        &mut self,
+        _token: CadWakeToken,
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
+        out: &mut dyn OutputSink,
+    ) {
+        self.advance_time(now_ms);
+        let window_ms = (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80);
+        let until_ms = now_ms.saturating_add(window_ms);
+        if self.open_rx_listen(now_ms, freq_hz, phy, until_ms, false, out) {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: until_ms,
+                timer_id: TimerId::CadPoll {
+                    wake_until_ms: until_ms,
+                },
+            });
         }
     }
 
@@ -2479,16 +2509,12 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 freq_hz,
                 phy,
             } => {
-                if self.radio.mode == RadioMode::Cad && !self.radio.tx_active() {
-                    self.advance_time(now_ms);
-                    let window_ms = (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80);
-                    let until_ms = now_ms.saturating_add(window_ms);
-                    if self.open_rx_listen(now_ms, freq_hz, phy, until_ms, false, out) {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: until_ms,
-                            timer_id: TimerId::CadPoll,
-                        });
-                    }
+                if self.uses_cad_wor()
+                    && self.radio.mode == RadioMode::Cad
+                    && !self.radio.tx_active()
+                {
+                    let token = CadWakeToken(());
+                    self.wake_from_cad(token, now_ms, freq_hz, phy, out);
                 }
             }
         }

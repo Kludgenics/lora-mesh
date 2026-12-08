@@ -1502,7 +1502,7 @@ fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
     let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let peer = leaf.upsert_tracked_anchor(7, 70, false).unwrap();
     let mut out = AgentOutputBuf::<16>::new();
-    let mut timeouts = [(0, TimerId::CadPoll); 2];
+    let mut timeouts = [(0, TimerId::CadPoll { wake_until_ms: 0 }); 2];
 
     for (slot, now_ms) in timeouts.iter_mut().zip([1_000, 1_300]) {
         out.clear();
@@ -1650,7 +1650,7 @@ fn queued_beacon_advertisement_schedules_a_matching_broadcast_on_completion() {
     anchor.step(
         NodeInput::Timer {
             now_ms: 1_101,
-            timer_id: TimerId::CadPoll,
+            timer_id: TimerId::CadPoll { wake_until_ms: 0 },
         },
         &mut out,
     );
@@ -1723,6 +1723,7 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
     let mut cfg = AnchorAgentConfig::default_us915(77, 2, NodeRoleKind::BatteryLeaf);
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
+    cfg.enable_cad_wake = true;
     let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
@@ -1757,16 +1758,27 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
     assert_eq!(leaf.power_state, PowerState::Active);
     assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
 
-    let poll_at = out
+    let (poll_at, wake_until_ms) = out
         .iter()
         .find_map(|e| match *e {
             NodeOutput::SetTimer {
                 at_ms,
-                timer_id: TimerId::CadPoll,
-            } => Some(at_ms),
+                timer_id: TimerId::CadPoll { wake_until_ms },
+            } => Some((at_ms, wake_until_ms)),
             _ => None,
         })
         .expect("CadPoll timer scheduled");
+
+    // Early/stale CadPoll before wake_until_ms does not re-arm Cad.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: wake_until_ms - 1,
+            timer_id: TimerId::CadPoll { wake_until_ms },
+        },
+        &mut out,
+    );
+    assert!(matches!(leaf.radio.mode, RadioMode::RxListen { .. }));
 
     // Stale CadActivity while already in RxListen is ignored.
     out.clear();
@@ -1785,7 +1797,7 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
     leaf.step(
         NodeInput::Timer {
             now_ms: poll_at,
-            timer_id: TimerId::CadPoll,
+            timer_id: TimerId::CadPoll { wake_until_ms },
         },
         &mut out,
     );
@@ -1799,6 +1811,7 @@ fn battery_powered_micro_anchor_behaves_like_battery_node() {
     let mut cfg = AnchorAgentConfig::default_us915(88, 3, NodeRoleKind::MicroAnchor);
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
+    cfg.enable_cad_wake = true;
     let mut micro = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
@@ -1815,6 +1828,7 @@ fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
     let mut cfg = AnchorAgentConfig::default_us915(89, 4, NodeRoleKind::BatteryLeaf);
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
+    cfg.enable_cad_wake = true;
     let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
     let mut full = AgentOutputBuf::<0>::new();
 
@@ -1826,10 +1840,24 @@ fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
     leaf.step(
         NodeInput::Timer {
             now_ms: 1,
-            timer_id: TimerId::CadPoll,
+            timer_id: TimerId::CadPoll { wake_until_ms: 1 },
         },
         &mut out,
     );
     assert_eq!(leaf.radio.mode, RadioMode::Cad);
     assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+}
+
+#[test]
+fn cad_wake_disabled_keeps_battery_node_in_sleep() {
+    let mut cfg = AnchorAgentConfig::default_us915(90, 5, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.power_source = PowerSource::Battery;
+    cfg.enable_cad_wake = false;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    leaf.bootstrap(0, &mut out);
+    assert_eq!(leaf.radio.mode, RadioMode::Sleep);
+    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
 }

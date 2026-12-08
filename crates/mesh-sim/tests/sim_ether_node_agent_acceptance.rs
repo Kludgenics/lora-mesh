@@ -1162,17 +1162,59 @@ fn anchor_radio_feature_non_regression_matrix() {
 
     // Counts include overhearers tuned to a different PHY during a unicast lease.
     // The TDMA-off and ACK-off floors capture the respective pre-refactor baselines.
-    for (mode, fsk_local, adaptive_phy, tdma, uplink_ack, mismatch_limit, pdr_floor, shind_floor) in [
-        ("lora_only", false, false, true, true, 0, 88.0, 75.0),
-        ("no_tdma", false, false, false, true, 0, 69.5, 52.1),
-        ("no_uplink_ack", false, false, true, false, 0, 88.0, 81.2),
-        ("fsk_local", true, false, true, true, 42_000, 88.0, 75.0),
-        ("adaptive_phy", false, true, true, true, 50_000, 88.0, 75.0),
+    for (
+        mode,
+        fsk_local,
+        adaptive_phy,
+        tdma,
+        uplink_ack,
+        cad_wake,
+        mismatch_limit,
+        pdr_floor,
+        shind_floor,
+    ) in [
+        ("lora_only", false, false, true, true, false, 0, 88.0, 75.0),
+        ("no_tdma", false, false, false, true, false, 0, 69.5, 52.1),
+        (
+            "no_uplink_ack",
+            false,
+            false,
+            true,
+            false,
+            false,
+            0,
+            88.0,
+            81.2,
+        ),
+        (
+            "fsk_local",
+            true,
+            false,
+            true,
+            true,
+            false,
+            42_000,
+            88.0,
+            75.0,
+        ),
+        (
+            "adaptive_phy",
+            false,
+            true,
+            true,
+            true,
+            false,
+            50_000,
+            88.0,
+            75.0,
+        ),
+        ("cad_wake", false, false, true, true, true, 0, 88.0, 75.0),
     ] {
         let cfg = SimConfig {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
             enable_fsk_local: fsk_local,
+            enable_cad_wake: cad_wake,
             enable_adaptive_phy: adaptive_phy,
             enable_cell_tdma: tdma,
             enable_uplink_ack: uplink_ack,
@@ -1315,6 +1357,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
     let mut s3_cfg = AnchorAgentConfig::default_eu868(200, 1, NodeRoleKind::BatteryLeaf);
     s3_cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     s3_cfg.power_source = PowerSource::Battery;
+    s3_cfg.enable_cad_wake = true;
     s3_cfg.join_time_ms = 5_000;
     let s3_agent = Box::new(AnchorBeaconedAgent::<16, _>::new(
         s3_cfg,

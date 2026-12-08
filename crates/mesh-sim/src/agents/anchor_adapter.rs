@@ -104,6 +104,7 @@ impl AnchorBeaconedSimAgent {
             enable_uplink_ack: cfg.enable_uplink_ack,
             enable_adaptive_phy: cfg.enable_adaptive_phy,
             enable_fsk_local: cfg.enable_fsk_local,
+            enable_cad_wake: cfg.enable_cad_wake,
             cursor_backoff_base_ms: prof.leaf_handheld_battery.cursor_backoff_base_ms,
             cursor_backoff_snr_scale_ms: prof.leaf_handheld_battery.cursor_backoff_snr_scale_ms,
             anchor_hyst_db_x4: (prof.leaf_handheld_battery.anchor_hyst_db * 4.0).round() as i16,

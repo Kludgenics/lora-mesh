@@ -259,8 +259,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             TimerId::SleepLockReap => {
                 self.maybe_enter_sleep(now_ms, out);
             }
-            TimerId::CadPoll => {
-                self.maybe_enter_sleep(now_ms, out);
+            TimerId::CadPoll { wake_until_ms } => {
+                if now_ms >= wake_until_ms {
+                    self.maybe_enter_sleep(now_ms, out);
+                }
             }
             TimerId::BurstPump { burst } => {
                 if self.radio.pending_burst.id == burst {
