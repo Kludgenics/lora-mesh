@@ -67,6 +67,8 @@ Alloy checks and witnesses; and all Kani harnesses. It also scans Git history fo
 checks Rust, Python and Quint dependencies for known vulnerabilities, runs Semgrep and CodeQL,
 and tests the CI policy itself. Dependabot proposes updates to Cargo, npm, Python and
 GitHub Actions dependencies. The workflow runs on pushes, pull requests and weekly.
+New CI runs cancel older runs for the same source branch. The repository retains
+Actions logs and artifacts for 14 days; the workflow does not upload build artifacts.
 
 Install the local hooks with `uvx pre-commit install`; use `uvx pre-commit run --all-files`
 to run them manually. Formal verification requires Java and the Alloy 6.2.0 distribution;
