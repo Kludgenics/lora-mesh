@@ -90,6 +90,7 @@ def run_mesh_sim(
     seed: int,
     profile: dict[str, Any],
     trace_path: Path | None,
+    inject_spammer: bool = True,
 ) -> dict[str, Any]:
     """Execute `mesh-sim benchmark` with a candidate profile and return AnchorBeaconed summary."""
     with tempfile.TemporaryDirectory() as td:
@@ -108,12 +109,13 @@ def run_mesh_sim(
             str(duration_s),
             "--seed",
             str(seed),
-            "--inject-spammer",
             "--profile-json",
             str(prof_path),
             "--out-json",
             str(out_path),
         ]
+        if inject_spammer:
+            cmd.append("--inject-spammer")
         if trace_path is not None and trace_path.exists():
             cmd.extend(["--trace", str(trace_path)])
 
@@ -126,8 +128,8 @@ def run_mesh_sim(
         raise RuntimeError("anchor_beaconed summary missing from mesh-sim output")
 
 
-def score_summary(summary: dict[str, Any]) -> float:
-    """Scalarized multi-criteria objective honoring hard regulatory and beacon airtime constraints."""
+def score_summary(summary: dict[str, Any], region: str) -> float:
+    """Scalarized multi-criteria objective honoring regulatory, airtime, fairness, and catchup gates."""
     legal_v = int(summary["legal_tx_violations"]) + int(summary["rf_compliance_violations"])
     beacon_pct = float(summary["beacon_airtime_pct"])
     if legal_v > 0 or beacon_pct >= 0.5:
@@ -137,16 +139,31 @@ def score_summary(summary: dict[str, Any]) -> float:
     roof_min = float(summary["rooftop_min_pct"])
     sh_ind = float(summary["shadowed_indoor_reconstruction_pct"])
     pdr = float(summary["delivery_ratio_pct"])
+    p0_pdr = float(summary["p0_pdr_pct"])
     ttc95_s = float(summary["time_to_convergence_p95_ms"]) / 1000.0
     leaf_mah = float(summary["leaf_mah_per_day"])
+    phy_drops_k = float(summary.get("phy_mismatch_drops", 0)) / 1000.0
+    catchup_ms = summary.get("new_client_catchup_ms")
+
+    # Enforce per-region rooftop_min_pct fairness floor so Optuna cannot starve one rooftop node.
+    roof_min_floor = 70.0 if region == "us915" else 50.0
+    if roof_min < roof_min_floor:
+        return -100_000.0 - 1_000.0 * (roof_min_floor - roof_min)
+
+    catchup_penalty = (
+        0.2 * (float(catchup_ms) / 1000.0) if catchup_ms is not None else 5_000.0
+    )
 
     return (
-        2.2 * roof
-        + 1.6 * pdr
+        2.0 * roof
+        + 1.5 * pdr
         + 1.2 * sh_ind
-        + 0.6 * roof_min
+        + 1.2 * roof_min
+        + 1.0 * p0_pdr
         - 0.08 * ttc95_s
         - 0.65 * leaf_mah
+        - 0.5 * phy_drops_k
+        - catchup_penalty
     )
 
 
@@ -167,13 +184,25 @@ def tune_region(
 
     def objective(trial: Any) -> float:
         profile = build_profile_from_trial(trial, region)
-        s_syn = run_mesh_sim(bin_path, region, phy, duration_s, seed, profile, None)
-        score = score_summary(s_syn)
-        eval_summary = s_syn
+        s_clean = run_mesh_sim(
+            bin_path, region, phy, duration_s, seed, profile, None, inject_spammer=False
+        )
+        s_spam = run_mesh_sim(
+            bin_path, region, phy, duration_s, seed, profile, None, inject_spammer=True
+        )
+        scores = [
+            score_summary(s_clean, region),
+            score_summary(s_spam, region),
+        ]
         if trace_path is not None and trace_path.exists():
-            s_tr = run_mesh_sim(bin_path, region, phy, duration_s, seed, profile, trace_path)
-            score = 0.5 * score + 0.5 * score_summary(s_tr)
-            eval_summary = s_syn
+            s_tr = run_mesh_sim(
+                bin_path, region, phy, duration_s, seed, profile, trace_path, inject_spammer=True
+            )
+            scores.append(score_summary(s_tr, region))
+
+        # Weight worst-case scenario heavily so a profile cannot pass one mode while collapsing in another.
+        score = 0.4 * min(scores) + 0.6 * (sum(scores) / len(scores))
+        eval_summary = s_spam
 
         if not best_cache or score > float(best_cache["score"]):
             best_cache["score"] = score

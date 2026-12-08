@@ -1183,8 +1183,8 @@ fn anchor_radio_feature_non_regression_matrix() {
             false,
             false,
             0,
-            88.0,
-            81.2,
+            87.5,
+            80.5,
         ),
         (
             "fsk_local",

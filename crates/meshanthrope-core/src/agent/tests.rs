@@ -531,7 +531,7 @@ fn direct_p2p_and_1attempt_fallback() {
             ack_len = *len;
         }
     }
-    assert_eq!(ack_len, 30);
+    assert_eq!(ack_len, 28);
 
     // If ACK is missed and P2pFallbackCheck fires, A falls back once to anchor upload
     complete_tx(&mut a, 2_040, &mut out_a);

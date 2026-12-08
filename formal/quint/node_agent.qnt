@@ -35,9 +35,9 @@ module node_agent {
   pure val ALLIGATOR_COOLDOWN_MS: int = 30000
   pure val DISC_DWELL_MS: int = 600
 
-  pure val LEN_JOIN_REQ: int = 81
-  pure val LEN_SYNC_CURSOR_REQ: int = 31
-  pure val LEN_APP_UPLINK_BUNDLE: int = 55
+  pure val LEN_JOIN_REQ: int = 75
+  pure val LEN_SYNC_CURSOR_REQ: int = 29
+  pure val LEN_APP_UPLINK_BUNDLE: int = 27
 
   var nowMs: int
   var phase: RendezvousPhase

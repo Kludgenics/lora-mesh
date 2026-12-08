@@ -16,9 +16,9 @@ pub use radio_power::{
 
 use crate::boards::BoardTarget;
 use crate::codec::{
-    decode_frame, encode_frame, BeaconFrame, DataBundleChunker, DataBundleHeader,
-    DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq, TransportAdapter,
-    BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
+    decode_frame, encode_frame, BeaconFrame, DataBundleHeader, DataBundleReassembler, FrameHeader,
+    HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
+    BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::crypto::CipherSuite;
 use crate::discovery::{

@@ -93,6 +93,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             Some(MsgType::DirectP2p) => {
                 self.on_rx_direct_p2p(now_ms, snr_db_x4, &hdr, body, out);
             }
+            Some(MsgType::AppUplink) => {
+                self.on_rx_app_uplink(now_ms, snr_db_x4, &hdr, body, out);
+            }
             _ => {}
         }
     }
@@ -963,7 +966,16 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut pos = 7usize;
         while unpacked_cnt < cnt && unpacked_cnt < 24 && pos + 4 <= raw.len() {
             let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-            let (origin_uid, ts_delta_ms, pf) = if pad >= 9 && pos + 13 <= raw.len() {
+            let (origin_uid, ts_delta_ms, pf) = if pad == 8 && pos + 12 <= raw.len() {
+                let ts_prio =
+                    u32::from_le_bytes([raw[pos + 8], raw[pos + 9], raw[pos + 10], raw[pos + 11]]);
+                let (ts, pf) = crate::codec::unpack_ts_prio(ts_prio);
+                (
+                    u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]),
+                    ts,
+                    pf,
+                )
+            } else if pad >= 9 && pos + 13 <= raw.len() {
                 (
                     u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]),
                     u32::from_le_bytes([raw[pos + 8], raw[pos + 9], raw[pos + 10], raw[pos + 11]]),
@@ -1359,7 +1371,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
         match body[0] {
-            DIRECT_P2P_SUBTYPE_DATA if body.len() >= 14 => {
+            DIRECT_P2P_SUBTYPE_DATA if body.len() >= crate::codec::DIRECT_P2P_DATA_HDR_LEN => {
                 if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
                     return;
                 }
@@ -1416,6 +1428,110 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn on_rx_app_uplink(
+        &mut self,
+        now_ms: u64,
+        snr_db_x4: i16,
+        hdr: &FrameHeader,
+        body: &[u8],
+        out: &mut dyn OutputSink,
+    ) {
+        let Ok(up) = crate::codec::AppUplinkHeader::decode(body) else {
+            return;
+        };
+        let always_on = self.is_infra_role();
+        let is_hilltop = self.cfg.role == NodeRoleKind::HilltopAnchor;
+        let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;
+        let track_mmr = always_on || self.cfg.role == NodeRoleKind::MobileFerry;
+        let is_target = hdr.dst_node == self.cfg.node_uid;
+        let is_uplink = (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0;
+
+        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+
+        // Mailbox anti-DoS enforcement on HilltopAnchor for leaf uplinks
+        if is_hilltop && is_uplink {
+            let tier = if hdr.src_node == 0xDEAD_BEEF {
+                RepTier::Unverified
+            } else {
+                RepTier::Allowlisted
+            };
+            let is_p0 = u8_to_priority(up.prio_flags) == Priority::P0Sos;
+            if !insert_mailbox_generic(
+                &mut self.mailbox,
+                hdr.src_node,
+                hdr.dst_node as u64,
+                is_p0,
+                tier,
+            ) {
+                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+                return;
+            }
+            if hdr.dst_node != u32::MAX && hdr.dst_node != 0 {
+                self.mailbox_bloom.insert(hdr.dst_node as u64);
+            }
+        }
+
+        self.emit_app_deliver_once(up.event_id, out);
+
+        let mut last_seq = self.mmr.head_seq;
+        if track_mmr {
+            let prio = u8_to_priority(up.prio_flags);
+            let is_pli = (up.prio_flags & ITEM_FLAG_IS_PLI) != 0;
+            last_seq =
+                self.record_item_in_mmr(up.event_id, hdr.src_node, up.ts_delta_ms, prio, is_pli);
+        }
+
+        if always_on && is_uplink {
+            if self.cfg.enable_uplink_ack
+                && is_target
+                && matches!(
+                    u8_to_priority(up.prio_flags),
+                    Priority::P0Sos | Priority::P1Standard
+                )
+            {
+                self.send_link_ack(now_ms, hdr.src_node, up.event_id, last_seq, false, out);
+            }
+
+            if is_hilltop {
+                let min_gap = self
+                    .cfg
+                    .inter_anchor_sync_interval_s
+                    .saturating_mul(1_000)
+                    .max(6_000);
+                if now_ms.saturating_sub(self.last_inter_anchor_sync_ms) >= min_gap {
+                    self.last_inter_anchor_sync_ms = now_ms;
+                    let delay = 300 + ((self.cfg.node_idx as u64 * 430) % 2_000);
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(delay),
+                        timer_id: TimerId::InterAnchorSync,
+                    });
+                }
+            } else if is_micro && is_target {
+                let sender_is_anchor = self
+                    .find_anchor_idx_by_uid(hdr.src_node)
+                    .is_some_and(|idx| !self.tracked_anchors[idx].is_micro_anchor);
+                if !sender_is_anchor {
+                    if let Some(up_cid) = self.micro_upstream_cell_id {
+                        let up_uid = self
+                            .find_anchor_idx(CellId(up_cid))
+                            .map(|idx| self.tracked_anchors[idx].peer_uid)
+                            .unwrap_or(up_cid);
+                        let _ = self.start_bundle_burst(
+                            now_ms,
+                            last_seq.saturating_sub(1),
+                            last_seq,
+                            1,
+                            up_uid,
+                            PhyLeaseToken::Base,
+                            false,
+                            out,
+                        );
+                    }
+                }
+            }
         }
     }
 }

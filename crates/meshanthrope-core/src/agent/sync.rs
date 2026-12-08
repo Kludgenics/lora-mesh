@@ -114,6 +114,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         } else if snr_x4 < SnrQuarterDb(-22) {
             // Weak shadowed indoor link: allow robustness downshift even for small diffs
             candidate_phy
+        } else if !unknown_diff && seq_diff < 2 {
+            // Single-item pulls do not amortize a PHY-lease turnaround unless weak-link downshifting.
+            self.cfg.base_phy
         } else {
             let est_bytes = if unknown_diff {
                 MAX_INNER_MTU

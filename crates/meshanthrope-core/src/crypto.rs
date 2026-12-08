@@ -10,8 +10,8 @@
 //!         `kani_proofs.rs` (`proof_crypto_scope_and_suite_boundaries`)
 
 use crate::codec::{
-    decode_frame, CodecError, FrameHeader, HeaderProfile, MsgType, HDR_BASELINE_LEN,
-    HDR_FULL_AEAD_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
+    decode_frame, pack_ver_type, wire_header_len, CodecError, FrameHeader, HeaderProfile, MsgType,
+    MAX_INNER_MTU,
 };
 
 pub const SCOPED_AAD_LEN: usize = 25;
@@ -326,22 +326,33 @@ pub fn seal_frame_header(
     out: &mut [u8; MAX_INNER_MTU],
     cipher: &impl AeadCipher,
 ) -> Result<usize, CryptoError> {
-    let hlen = profile.header_len();
+    let is_bcast = hdr.dst_node == u32::MAX;
+    let hlen = wire_header_len(profile, is_bcast);
     if payload.len() > MAX_INNER_MTU - hlen {
         return Err(CryptoError::Codec(CodecError::PayloadExceedsMtu));
     }
-    out[0] = hdr.msg_type;
-    out[1] = hdr.proto_ver;
-    out[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
-    out[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
-    out[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
-    out[12] = hdr.flags_suite;
+    out[0] = pack_ver_type(hdr.proto_ver, is_bcast, hdr.msg_type);
+    out[1..5].copy_from_slice(&hdr.src_node.to_le_bytes());
+    let mut off = 5usize;
+    if !is_bcast {
+        out[5..9].copy_from_slice(&hdr.dst_node.to_le_bytes());
+        off = 9;
+    }
+    out[off] = hdr.epoch as u8;
+    out[off + 1] = hdr.flags_suite;
+    off += 2;
 
     let effective_nonce = match profile {
         HeaderProfile::Baseline | HeaderProfile::FullAead => compact_wire_nonce_4b(wire_nonce)?,
         HeaderProfile::ScopedAead => wire_nonce,
     };
-    let aad = build_scoped_aad(hdr, effective_nonce);
+    let normalized_hdr = FrameHeader {
+        msg_type: hdr.msg_type & 0x1F,
+        proto_ver: hdr.proto_ver & 0x03,
+        epoch: (hdr.epoch as u8) as u16,
+        ..*hdr
+    };
+    let aad = build_scoped_aad(&normalized_hdr, effective_nonce);
     let total = hlen + payload.len();
     out[hlen..total].copy_from_slice(payload);
 
@@ -352,17 +363,17 @@ pub fn seal_frame_header(
 
     match profile {
         HeaderProfile::Baseline => {
-            out[13..17].copy_from_slice(&effective_nonce[0..4]);
-            out[17..HDR_BASELINE_LEN].copy_from_slice(&tag[0..4]);
+            out[off..off + 4].copy_from_slice(&effective_nonce[0..4]);
+            out[off + 4..off + 8].copy_from_slice(&tag[0..4]);
         }
         HeaderProfile::FullAead => {
-            out[13..17].copy_from_slice(&effective_nonce[0..4]);
-            out[17..HDR_FULL_AEAD_LEN].copy_from_slice(&tag);
+            out[off..off + 4].copy_from_slice(&effective_nonce[0..4]);
+            out[off + 4..off + 20].copy_from_slice(&tag);
         }
         HeaderProfile::ScopedAead => {
-            out[13..17].copy_from_slice(&hdr.scope_id.unwrap_or(0).to_le_bytes());
-            out[17..25].copy_from_slice(&effective_nonce);
-            out[25..HDR_SCOPED_AEAD_LEN].copy_from_slice(&tag);
+            out[off..off + 4].copy_from_slice(&hdr.scope_id.unwrap_or(0).to_le_bytes());
+            out[off + 4..off + 12].copy_from_slice(&effective_nonce);
+            out[off + 12..off + 28].copy_from_slice(&tag);
         }
     }
     Ok(total)
@@ -380,11 +391,22 @@ pub fn open_frame_header(
     let pt_len = ciphertext.len();
     out_plaintext[..pt_len].copy_from_slice(ciphertext);
 
+    let suffix_off = if hdr.dst_node == u32::MAX {
+        7usize
+    } else {
+        11usize
+    };
     let mut wire_nonce = [0u8; 8];
     match profile {
-        HeaderProfile::Baseline => wire_nonce[0..4].copy_from_slice(&buf[13..17]),
-        HeaderProfile::FullAead => wire_nonce[0..4].copy_from_slice(&buf[13..17]),
-        HeaderProfile::ScopedAead => wire_nonce.copy_from_slice(&buf[17..25]),
+        HeaderProfile::Baseline => {
+            wire_nonce[0..4].copy_from_slice(&buf[suffix_off..suffix_off + 4])
+        }
+        HeaderProfile::FullAead => {
+            wire_nonce[0..4].copy_from_slice(&buf[suffix_off..suffix_off + 4])
+        }
+        HeaderProfile::ScopedAead => {
+            wire_nonce.copy_from_slice(&buf[suffix_off + 4..suffix_off + 12])
+        }
     }
 
     let aad = build_scoped_aad(&hdr, wire_nonce);
@@ -394,7 +416,12 @@ pub fn open_frame_header(
 
     match profile {
         HeaderProfile::Baseline => {
-            let tag4 = [buf[17], buf[18], buf[19], buf[20]];
+            let tag4 = [
+                buf[suffix_off + 4],
+                buf[suffix_off + 5],
+                buf[suffix_off + 6],
+                buf[suffix_off + 7],
+            ];
             cipher.decrypt_in_place_truncated_4b(
                 key,
                 &nonce12,
@@ -405,7 +432,7 @@ pub fn open_frame_header(
         }
         HeaderProfile::FullAead => {
             let mut tag = [0u8; 16];
-            tag.copy_from_slice(&buf[17..33]);
+            tag.copy_from_slice(&buf[suffix_off + 4..suffix_off + 20]);
             cipher.decrypt_in_place_detached(
                 key,
                 &nonce12,
@@ -416,7 +443,7 @@ pub fn open_frame_header(
         }
         HeaderProfile::ScopedAead => {
             let mut tag = [0u8; 16];
-            tag.copy_from_slice(&buf[25..41]);
+            tag.copy_from_slice(&buf[suffix_off + 12..suffix_off + 28]);
             cipher.decrypt_in_place_detached(
                 key,
                 &nonce12,

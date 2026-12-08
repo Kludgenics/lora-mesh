@@ -1198,7 +1198,7 @@ mod tests {
                 id,
             });
         }
-        let mut out_frame = [0u8; 216];
+        let mut out_frame = [0u8; crate::codec::MAX_INNER_MTU];
         let empty_fp = [0u8; 16];
 
         // Top-level split on [100, 101) produces Mode 1 ranges
@@ -1282,7 +1282,7 @@ mod tests {
                 fingerprint: [0xBB; 16],
             },
         ];
-        let mut buf = [0u8; 216];
+        let mut buf = [0u8; crate::codec::MAX_INNER_MTU];
         let n = encode_neg_mode1(HeaderProfile::Baseline, &ranges, &mut buf).unwrap();
         let mut out = [NegRangeFp::ZERO; 8];
         let dec_n = decode_neg_mode1(&buf[..n], &mut out).unwrap();

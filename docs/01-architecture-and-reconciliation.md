@@ -12,9 +12,9 @@ Meshanthrope separates a ~200-node LoRa deployment into **6–12 always-on Tier 
 ### 1.1 Wire Framing & Constants (`crates/meshanthrope-core/src/codec.rs`)
 
 - **Inner MTU & Header Profiles (`HeaderProfile`):**
-  - `Baseline = 0` (`HDR_BASELINE_LEN = 21` B): `13 B` base (`msg_type 1B + proto_ver 1B + src_node 4B + dst_node 4B + epoch 2B + flags_suite 1B`) + `4 B` `nonce_trunc` + `4 B` `mic_trunc` $\rightarrow$ **`216 B` payload**.
-  - `FullAead = 1` (`HDR_FULL_AEAD_LEN = 33` B): `13 B` base + `4 B` `nonce_trunc` + `16 B` Poly1305/AES-GCM tag $\rightarrow$ **`204 B` payload**.
-  - `ScopedAead = 2` (`HDR_SCOPED_AEAD_LEN = 41` B): `13 B` base + `4 B` `scope_id` + `8 B` `wire_nonce` + `16 B` tag $\rightarrow$ **`196 B` payload**.
+  - `Baseline = 0` (`HDR_BASELINE_LEN = 19` B unicast / `15` B broadcast): `11 B` unicast base (`ver_type 1B + src_node 4B + dst_node 4B + epoch 1B + flags_suite 1B`; broadcast omits `dst_node` for `7 B` base) + `4 B` `nonce_trunc` + `4 B` `mic_trunc` $\rightarrow$ **`218 B` payload** (`222 B` broadcast).
+  - `FullAead = 1` (`HDR_FULL_AEAD_LEN = 31` B unicast / `27` B broadcast): `11 B` base (`7 B` broadcast) + `4 B` `nonce_trunc` + `16 B` Poly1305/AES-GCM tag $\rightarrow$ **`206 B` payload** (`210 B` broadcast).
+  - `ScopedAead = 2` (`HDR_SCOPED_AEAD_LEN = 39` B unicast / `35` B broadcast): `11 B` base (`7 B` broadcast) + `4 B` `scope_id` + `8 B` `wire_nonce` + `16 B` tag $\rightarrow$ **`198 B` payload** (`202 B` broadcast).
 - **Native L2 Anchor Beacons (`BeaconFrame`):** Transmitted directly on the LoRa PHY without the external `16 B` `PacketHeader`:
   - `BEACON_MIN_LEN = 16` B: `ver_flags (1B) + cell_id (4B) + beacon_seq (2B) + util_pct (1B) + cell_state_fp (8B)`.
   - `BEACON_STD_LEN = 24` B (**default**): adds `epoch (2B) + active_cnt (2B) + mac_trunc (4B)`.
@@ -24,23 +24,24 @@ Meshanthrope separates a ~200-node LoRa deployment into **6–12 always-on Tier 
 | Value | Variant | Purpose & Framing |
 |---|---|---|
 | `0x01` | `Beacon` | `16 / 24 / 32 B` native L2 anchor beacon |
-| `0x02` | `SyncCursorReq` | `31 B` (`21 B` hdr + `cell_id 4B + last_seq 4B + mmr_tip_trunc 2B`) |
-| `0x03` | `DataBundle` | `10 B` bundle metadata (`cell_id 4B + base_seq 4B + count 1B + flags 1B`) + optional `4 B` `ChunkHeader` (`bundle_id u16 + chunk_idx u8 + total_chunks u8` when `flags & FLAG_CHUNKED != 0`) + packed items `<= 237 B` |
+| `0x02` | `SyncCursorReq` | `29 B` (`19 B` hdr + `cell_id 4B + last_seq 4B + mmr_tip_trunc 2B`) |
+| `0x03` | `DataBundle` | Multi-item sync burst: `9 B` bundle metadata (`cell_id 4B + base_seq 4B + count_flags 1B` packing `FLAG_CHUNKED` in bit 7 and `count` in bits `0..6`) + optional `4 B` `ChunkHeader` (`bundle_id u16 + chunk_idx u8 + total_chunks u8` when `count_flags & FLAG_CHUNKED != 0`) + packed items `<= 237 B` |
 | `0x04` | `NegSyncFrame` | `NEGENTROPY_VERSION = 0x61`: Mode `0` Skip, Mode `1` Fingerprint (`<= 8` ranges @ `Baseline/FullAead` or `<= 7` @ `ScopedAead`), Mode `2` IdList (`<= 12` IDs @ `Baseline/FullAead` or `<= 11` @ `ScopedAead`) |
 | `0x05` | `DiscoveryAdvert` | `18 B` compact body or `90 B` `SignedDiscoveryAdvert` (`26 B` body + `64 B` Ed25519 sig) |
-| `0x06` | `MailboxIndex` | `12 B` metadata + `80 B` `RecipientBloom640` (`113–133 B <= 237 B`) |
-| `0x07` | `DirectP2p` | 1-hop P2P data frame + `LinkAck` subtype |
+| `0x06` | `MailboxIndex` | `12 B` metadata + `80 B` `RecipientBloom640` (`111–131 B <= 237 B`) |
+| `0x07` | `DirectP2p` | Compact 1-hop P2P data frame (`9 B` body: `subtype 1B + event_id 4B + ts_prio 4B` + up to `209 B` payload; `origin_uid` inherited from `FrameHeader.src_node`) + `LinkAck` / `UplinkAck` subtypes |
 | `0x08` / `0x09` | `JoinReq` / `JoinAck` | Unkeyed discovery onboarding with PoW + `DeviceCert` digest |
 | `0x0A` | `ConfigEpoch` | `120 B` two-phase `STAGE`/`TRIAL`/`CONFIRM` signed config frame |
 | `0x0B` | `PhyLease` | Extension 1 `41 B` `PHY_LEASE_REQ` / `PHY_LEASE_ACK` / `LEASE_DONE_ACK` |
 | `0x0C` | `OwnerControl` | Signed remote `OwnerControlCmd` / `DeviceOwnerAcl` update |
 | `0x0D` | `KemHandshake` | Extension 3 chunked `KEM_INIT` / `KEM_RESP` |
+| `0x0E` | `AppUplink` | Compact client-to-anchor uplink (`8 B` body: `event_id 4B + ts_prio 4B` + up to `210 B` payload, `214 B` broadcast; `origin_uid` inherited from `FrameHeader.src_node`, `cell_id` from `dst_node` — `27 B` unicast / `23 B` broadcast total overhead) |
 
 ### 1.2 Two-Stage Hybrid Reconciliation (`reconcile.rs`)
 
 - **Stage 1 — `MmrLog<N>` (`MAX_PEAKS = 32`):** True append-only Merkle Mountain Range peak accumulator over `(cell_id, seq)` (`u32` sequence numbers require at most `32` bagged peaks). `MmrLog::append` uses monotonic `u64` write indexing (zero underflow on `head_seq == 0` wraparound). `deltas_since(since_seq)` returns items strictly in ascending `seq` order, or returns `Err(MmrError::HistoryEvicted)` if `since_seq` fell outside the `N`-item window — triggering deterministic Stage-2 escalation.
 - **Stage 2 — `NegentropyStore<N>` & `NegentropyEngine`:** Canonical sorting by **`(ts_delta_ms, id)`** (deterministic tie-breaking when multiple items share a millisecond timestamp). `ts_delta_ms` is capped at `MAX_EPOCH_TS_DELTA_MS = (1 << 28) - 1` (`1–4 B` varint). `split_range_mid(lo, hi)` uses overflow-free `lo + (hi - lo) / 2` (and sub-splits by `id_prefix` when timestamps span 1 ms). `reconcile_step` compares peer `Mode 1` fingerprints, emits `Mode 0`/`Mode 1`/`Mode 2`, and computes exact `missing_from_peer` / `needed_by_peer` ID lists via `decode_neg_mode2`.
-- **Multi-Frame `DataBundleChunker` & `DataBundleReassembler<MAX_BUF, MAX_CHUNKS>`:** Splits oversized event bursts (`> 202 B` net body) into `<= 237 B` `DataBundle` chunks tagged with `ChunkHeader`, tracking received chunks via a bounded bitmask for zero-panic, zero-heap reassembly.
+- **Multi-Frame `DataBundleChunker` & `DataBundleReassembler<MAX_BUF, MAX_CHUNKS>`:** Splits oversized event bursts (`> 205 B` net body) into `<= 237 B` `DataBundle` chunks tagged with `ChunkHeader`, tracking received chunks via a bounded bitmask for zero-panic, zero-heap reassembly.
 - **Multi-Hop Inter-Anchor Negentropy:** Anchors do **not** teleport events. Neighbor anchors (`R0 <-> R1 <-> R2`) maintain per-neighbor `NegentropyStore` cursors and exchange `NEG_SYNC_FRAME` + chunked `DATA_BUNDLE` frames over real half-duplex RF channels gated by `check_tx_legal` and `evaluate_reception`.
 
 ### 1.3 Airtime-Aware DTN Priority Queue (`dtn.rs`)
