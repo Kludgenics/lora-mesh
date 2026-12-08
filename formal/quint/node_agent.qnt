@@ -112,6 +112,7 @@ module node_agent {
     lastTxLegal' = true,
   }
 
+  // Models completion of the outstanding RadioTx. The replay adapter echoes that output's TxId.
   action stepTxDone(atMs: int): bool = all {
     txInFlight(lastOutputs),
     atMs == nowMs + 100,

@@ -3,7 +3,8 @@
 
 use meshanthrope_core::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, CellId, NodeAgent, NodeInput,
-    NodeOutput, OutputSink, RadioMode, TimerId, FLAG_BEACON_POST_BCAST, MAX_ACTIVE_REASSEMBLERS,
+    NodeOutput, OutputSink, RadioMode, TimerId, TxId, FLAG_BEACON_POST_BCAST,
+    MAX_ACTIVE_REASSEMBLERS,
 };
 use meshanthrope_core::codec::{
     encode_frame, BeaconFrame, ChunkHeader, DataBundleHeader, FrameHeader, HeaderProfile, MsgType,
@@ -45,6 +46,7 @@ fn assert_outputs_valid<const N: usize>(
             phy,
             bytes,
             len,
+            ..
         } = o
         {
             assert!(*len > 0 && *len <= MAX_INNER_MTU, "invalid len {len}");
@@ -218,6 +220,7 @@ fn probe_boundary_malformed_and_truncated_radio_rx_zero_panics() {
                 agent.step(
                     NodeInput::TxDone {
                         now_ms: now_ms + 10,
+                        tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
                     },
                     &mut out,
                 );
@@ -315,6 +318,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
     anchor.step(
         NodeInput::TxDone {
             now_ms: near_max - 400,
+            tx_id: anchor.active_tx_id().unwrap_or(TxId::from_sequence(0)),
         },
         &mut out,
     );
@@ -339,6 +343,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
     anchor.step(
         NodeInput::TxDone {
             now_ms: near_max + 50,
+            tx_id: anchor.active_tx_id().unwrap_or(TxId::from_sequence(0)),
         },
         &mut out,
     );
@@ -352,6 +357,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
     anchor.step(
         NodeInput::TxDone {
             now_ms: near_max + 150,
+            tx_id: anchor.active_tx_id().unwrap_or(TxId::from_sequence(0)),
         },
         &mut out,
     );
@@ -538,7 +544,13 @@ fn probe_output_sink_capacity_exhaustion_never_panics() {
         },
         &mut sink,
     );
-    anchor.step(NodeInput::TxDone { now_ms: 1_100 }, &mut sink);
+    anchor.step(
+        NodeInput::TxDone {
+            now_ms: 1_100,
+            tx_id: anchor.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+        },
+        &mut sink,
+    );
     anchor.step(
         NodeInput::Timer {
             now_ms: 2_000,

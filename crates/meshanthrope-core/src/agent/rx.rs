@@ -853,7 +853,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
                 self.tracked_anchors[a_idx].last_heard_ms = now_ms;
                 if self.tracked_anchors[a_idx]
-                    .pending_cursor_req_sent_ms
+                    .pending_cursor_tx
                     .take()
                     .is_some()
                 {
@@ -1260,7 +1260,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     ]);
                     i += 1;
                 }
-                self.radio.pending_burst = PendingBurst {
+                self.begin_burst(PendingBurst {
                     active: true,
                     is_neg_push: true,
                     is_inter_anchor,
@@ -1273,7 +1273,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     neg_push_count: take as u8,
                     neg_push_pos: 0,
                     ..PendingBurst::EMPTY
-                };
+                });
                 self.pump_burst_frame(now_ms, out);
             }
             if miss_cnt == 0 && need_cnt == 0 && !self.neg.is_empty() {

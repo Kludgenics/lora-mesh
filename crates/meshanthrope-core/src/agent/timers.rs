@@ -30,15 +30,16 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     self.send_sync_cursor_req(now_ms, a_idx, target, attempt, false, out);
                 }
             }
-            TimerId::CursorSyncTimeout { peer_cell, attempt } => {
+            TimerId::CursorSyncTimeout {
+                peer_cell,
+                request_tx,
+                attempt,
+            } => {
                 if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
-                    if self.tracked_anchors[a_idx]
-                        .pending_cursor_req_sent_ms
-                        .is_none()
-                    {
+                    if self.tracked_anchors[a_idx].pending_cursor_tx != Some(request_tx) {
                         return;
                     }
-                    self.tracked_anchors[a_idx].pending_cursor_req_sent_ms = None;
+                    self.tracked_anchors[a_idx].pending_cursor_tx = None;
                     let is_ma = self.tracked_anchors[a_idx].is_micro_anchor;
                     let known = self.tracked_anchors[a_idx].leaf_cursor;
                     let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
@@ -254,15 +255,21 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             TimerId::CadPoll => {
                 self.maybe_enter_sleep(now_ms, out);
             }
-            TimerId::Custom { tag, .. } => {
-                if tag == TIMER_TAG_BURST_PUMP {
+            TimerId::BurstPump { burst } => {
+                if self.radio.pending_burst.id == burst {
                     self.pump_burst_frame(now_ms, out);
-                } else if tag == TIMER_TAG_CTRL_PUMP {
-                    self.pump_queues(now_ms, out);
-                } else if tag == TIMER_TAG_END_DISC_WINDOW {
+                }
+            }
+            TimerId::EndDiscoveryWindow { until_ms } => {
+                if self.radio.discovery_until_ms == Some(until_ms) && now_ms >= until_ms {
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
+            TimerId::Custom {
+                tag: TIMER_TAG_CTRL_PUMP,
+                ..
+            } => self.pump_queues(now_ms, out),
+            TimerId::Custom { .. } => {}
         }
     }
 
@@ -358,7 +365,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut bbuf = [0u8; BEACON_EXT_LEN];
         let blen = beacon.encode(&mut bbuf);
 
-        if let Ok(bcn_toa) = self.try_transmit_frame(
+        if let Ok(TxReceipt {
+            toa_ms: bcn_toa, ..
+        }) = self.try_transmit_frame(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -415,10 +424,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.radio.discovery_until_ms = Some(until_ms);
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: until_ms,
-                    timer_id: TimerId::Custom {
-                        tag: TIMER_TAG_END_DISC_WINDOW,
-                        arg: 0,
-                    },
+                    timer_id: TimerId::EndDiscoveryWindow { until_ms },
                 });
             }
         }

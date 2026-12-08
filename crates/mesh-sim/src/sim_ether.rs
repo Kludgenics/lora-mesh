@@ -378,6 +378,7 @@ enum EtherEventKind {
     },
     AirEnd {
         tx: AirTransmission,
+        agent_tx_id: meshanthrope_core::agent::TxId,
         bytes: Vec<u8>,
         flash_kind: &'static str,
         flash_dst: Option<usize>,
@@ -764,6 +765,7 @@ impl<'a> SimEther<'a> {
                 }
                 EtherEventKind::AirEnd {
                     tx,
+                    agent_tx_id,
                     bytes,
                     flash_kind,
                     flash_dst,
@@ -858,7 +860,13 @@ impl<'a> SimEther<'a> {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
                         sink.clear();
                         let mut wrapper = VecOutputSink(sink);
-                        self.agents[src].step(NodeInput::TxDone { now_ms }, &mut wrapper);
+                        self.agents[src].step(
+                            NodeInput::TxDone {
+                                now_ms,
+                                tx_id: agent_tx_id,
+                            },
+                            &mut wrapper,
+                        );
                         sink = wrapper.0;
                         self.process_outputs(src, now_ms, &sink);
                         sink.clear();
@@ -1073,6 +1081,7 @@ impl<'a> SimEther<'a> {
                     }
                 }
                 NodeOutput::RadioTx {
+                    tx_id: agent_tx_id,
                     freq_hz,
                     phy,
                     bytes,
@@ -1212,6 +1221,7 @@ impl<'a> SimEther<'a> {
                         seq: self.next_seq,
                         kind: EtherEventKind::AirEnd {
                             tx,
+                            agent_tx_id,
                             bytes: bytes[..len].to_vec(),
                             flash_kind,
                             flash_dst,

@@ -31,7 +31,7 @@ use mesh_sim::workload::{
 };
 use meshanthrope_core::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    OutputSink, RadioMode, TimerId,
+    OutputSink, RadioMode, TimerId, TxId,
 };
 use meshanthrope_core::boards::BoardTarget;
 use meshanthrope_core::codec::MAX_INNER_MTU;
@@ -81,6 +81,7 @@ impl NodeAgent for ScriptedTxAgent {
             let copy_len = self.payload.len().min(MAX_INNER_MTU);
             buf[..copy_len].copy_from_slice(&self.payload[..copy_len]);
             let _ = out.push(NodeOutput::RadioTx {
+                tx_id: TxId::from_sequence(u64::from(event_id)),
                 freq_hz: self.freq_hz,
                 phy: self.phy,
                 bytes: buf,
@@ -1025,6 +1026,7 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
                         phy,
                         bytes,
                         len,
+                        ..
                     } => Some((*freq_hz, *phy, *bytes, *len)),
                     _ => None,
                 })

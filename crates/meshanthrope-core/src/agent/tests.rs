@@ -15,6 +15,15 @@ fn make_agent(
     AnchorBeaconedAgent::new(cfg, DeterministicTestHash)
 }
 
+fn complete_tx<const W: usize, H: CryptoHash>(
+    agent: &mut AnchorBeaconedAgent<W, H>,
+    now_ms: u64,
+    out: &mut dyn OutputSink,
+) {
+    let tx_id = agent.active_tx_id().unwrap_or(TxId::from_sequence(0));
+    agent.step(NodeInput::TxDone { now_ms, tx_id }, out);
+}
+
 #[test]
 fn fail_closed_unknown_region_out_of_band_and_long_fast() {
     let mut out = AgentOutputBuf::<16>::new();
@@ -123,7 +132,7 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
         },
         &mut out_a,
     );
-    anchor.step(NodeInput::TxDone { now_ms: 200 }, &mut out_a);
+    complete_tx(&mut anchor, 200, &mut out_a);
     out_a.clear();
     anchor.step(
         NodeInput::Timer {
@@ -166,7 +175,7 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
     let (sync_at, peer_cell, attempt) = sync_timer.expect("leaf must schedule LeafCursorSync");
 
     // Anchor emits PostBeaconBroadcast before LeafCursorSync fires
-    anchor.step(NodeInput::TxDone { now_ms: 1_040 }, &mut out_a);
+    complete_tx(&mut anchor, 1_040, &mut out_a);
     out_a.clear();
     anchor.step(
         NodeInput::Timer {
@@ -213,7 +222,7 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
         .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
 
     // Next beacon with unchanged fingerprint -> ULP silent skip (0 wakes, 0 RadioTx)
-    anchor.step(NodeInput::TxDone { now_ms: 1_300 }, &mut out_a);
+    complete_tx(&mut anchor, 1_300, &mut out_a);
     out_a.clear();
     anchor.step(
         NodeInput::Timer {
@@ -301,13 +310,15 @@ fn alligator_failover_and_one_way_rx_progress() {
     // Repeated CursorSyncTimeout on cell 1 drops EWMA < 350 -> alligator cooldown + failover to cell 2!
     for att in 0..=2u8 {
         if let Some(a_idx) = leaf.find_anchor_idx(CellId(1)) {
-            leaf.tracked_anchors[a_idx].pending_cursor_req_sent_ms = Some(2_000 + att as u64 * 100);
+            leaf.tracked_anchors[a_idx].pending_cursor_tx =
+                Some(TxId::from_sequence(2_000 + u64::from(att)));
         }
         leaf.step(
             NodeInput::Timer {
                 now_ms: 3_000 + att as u64 * 1_000,
                 timer_id: TimerId::CursorSyncTimeout {
                     peer_cell: CellId(1),
+                    request_tx: TxId::from_sequence(2_000 + u64::from(att)),
                     attempt: att,
                 },
             },
@@ -445,9 +456,8 @@ fn micro_anchor_zero_beacons_no_chaining_and_eu868_discovery_timeshare() {
     ma.step(
         NodeInput::Timer {
             now_ms: 3_500,
-            timer_id: TimerId::Custom {
-                tag: TIMER_TAG_END_DISC_WINDOW,
-                arg: 0,
+            timer_id: TimerId::EndDiscoveryWindow {
+                until_ms: ma.radio.discovery_until_ms.unwrap(),
             },
         },
         &mut out,
@@ -514,7 +524,7 @@ fn direct_p2p_and_1attempt_fallback() {
     assert_eq!(ack_len, 30);
 
     // If ACK is missed and P2pFallbackCheck fires, A falls back once to anchor upload
-    a.step(NodeInput::TxDone { now_ms: 2_040 }, &mut out_a);
+    complete_tx(&mut a, 2_040, &mut out_a);
     out_a.clear();
     a.step(
         NodeInput::Timer {
@@ -567,7 +577,7 @@ fn dtn_p2_suppression_deferral_and_drain() {
         &mut out,
     );
     assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
-    leaf.step(NodeInput::TxDone { now_ms: 1_200 }, &mut out);
+    complete_tx(&mut leaf, 1_200, &mut out);
 
     // Once util recovers (< 37%), DtnDrain transmits deferred P2 item
     out.clear();
@@ -650,6 +660,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
             phy,
             bytes,
             len,
+            ..
         } = o
         {
             assert_eq!(*freq_hz, 868_100_000);
@@ -658,7 +669,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         }
     }
     let (jreq_b, jreq_l) = join_req.expect("JoinReq emitted");
-    leaf.step(NodeInput::TxDone { now_ms: 1_120 }, &mut out_l);
+    complete_tx(&mut leaf, 1_120, &mut out_l);
 
     // MicroAnchor receives JoinReq -> emits JoinAck on 868.1 MHz
     out_ma.clear();
@@ -680,6 +691,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
             phy,
             bytes,
             len,
+            ..
         } = o
         {
             assert_eq!(*freq_hz, 868_100_000);
@@ -688,7 +700,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         }
     }
     let (jack_b, jack_l) = join_ack.expect("JoinAck emitted");
-    ma.step(NodeInput::TxDone { now_ms: 1_180 }, &mut out_ma);
+    complete_tx(&mut ma, 1_180, &mut out_ma);
 
     // Leaf receives JoinAck -> switches to LocalWorkingSlot, picks MicroAnchor
     out_l.clear();
@@ -726,6 +738,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
             phy,
             bytes,
             len,
+            ..
         } = o
         {
             assert_eq!(*freq_hz, 869_525_000);
@@ -735,7 +748,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     }
     let (req_b, req_l) = req_tx.expect("SyncCursorReq emitted");
     out_l.clear();
-    leaf.step(NodeInput::TxDone { now_ms: 1_380 }, &mut out_l);
+    complete_tx(&mut leaf, 1_380, &mut out_l);
     assert!(matches!(
         leaf.radio_mode(),
         RadioMode::RxListen {
@@ -749,9 +762,8 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     ma.step(
         NodeInput::Timer {
             now_ms: 2_300,
-            timer_id: TimerId::Custom {
-                tag: TIMER_TAG_END_DISC_WINDOW,
-                arg: 0,
+            timer_id: TimerId::EndDiscoveryWindow {
+                until_ms: ma.radio.discovery_until_ms.unwrap(),
             },
         },
         &mut out_ma,
@@ -813,7 +825,7 @@ fn bounded_uplink_retries_never_exceed_limit() {
         },
         &mut out,
     );
-    leaf.step(NodeInput::TxDone { now_ms: 160 }, &mut out);
+    complete_tx(&mut leaf, 160, &mut out);
 
     let mut retries_scheduled = 0u8;
     let mut next_attempt = 0u8;
@@ -857,7 +869,7 @@ fn bounded_uplink_retries_never_exceed_limit() {
             },
             &mut out,
         );
-        leaf.step(NodeInput::TxDone { now_ms: t + 60 }, &mut out);
+        complete_tx(&mut leaf, t + 60, &mut out);
         t += 350;
     }
     assert_eq!(retries_scheduled, leaf.config().uplink_retry_limit);
@@ -905,6 +917,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         let cfg = leaf.cfg;
         let mut out = AgentOutputBuf::<16>::new();
         leaf.radio.tx = TxSession::Sending {
+            tx_id: TxId::from_sequence(20),
             started_at_ms: 500,
             then_listen: Some(RxPhyLease {
                 phy: PhyModulation::FSK_50K,
@@ -941,18 +954,22 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         leaf.step(
             NodeInput::TxDone {
                 now_ms: now_ms + 50,
+                tx_id: TxId::from_sequence(20),
             },
             &mut out,
         );
-        for tag in [
-            TIMER_TAG_CTRL_PUMP,
-            TIMER_TAG_BURST_PUMP,
-            TIMER_TAG_END_DISC_WINDOW,
+        for timer_id in [
+            TimerId::Custom {
+                tag: TIMER_TAG_CTRL_PUMP,
+                arg: 0,
+            },
+            TimerId::BurstPump { burst: BurstId(1) },
+            TimerId::EndDiscoveryWindow { until_ms: 3_090 },
         ] {
             leaf.step(
                 NodeInput::Timer {
                     now_ms: now_ms + 100,
-                    timer_id: TimerId::Custom { tag, arg: 0 },
+                    timer_id,
                 },
                 &mut out,
             );
@@ -972,6 +989,7 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
     let phy = PhyModulation::FSK_50K;
     let freq_hz = leaf.cfg.working_freq_hz;
     leaf.radio.tx = TxSession::Sending {
+        tx_id: TxId::from_sequence(20),
         started_at_ms: 1_000,
         then_listen: Some(RxPhyLease {
             phy,
@@ -979,7 +997,7 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
             until_ms: 1_400,
         }),
     };
-    leaf.step(NodeInput::TxDone { now_ms: 1_050 }, &mut out);
+    complete_tx(&mut leaf, 1_050, &mut out);
     let mut body = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN + 1];
     DataBundleHeader {
         cell_id: 3,
@@ -1068,6 +1086,7 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
     let mut out = AgentOutputBuf::<16>::new();
     leaf.radio.tx = TxSession::Sending {
+        tx_id: TxId::from_sequence(20),
         started_at_ms: 1_000,
         then_listen: None,
     };
@@ -1077,7 +1096,7 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
         .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
 
     out.clear();
-    leaf.step(NodeInput::TxDone { now_ms: 1_020 }, &mut out);
+    complete_tx(&mut leaf, 1_020, &mut out);
     assert!(out.iter().any(|event| matches!(
         event,
         NodeOutput::RadioTx {
@@ -1087,7 +1106,7 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     )));
     assert!(leaf.radio.rx_lease.is_none());
 
-    leaf.step(NodeInput::TxDone { now_ms: 1_100 }, &mut out);
+    complete_tx(&mut leaf, 1_100, &mut out);
     let lease = leaf
         .radio
         .rx_lease
@@ -1179,7 +1198,7 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
         };
         let charged = used_airtime(&agent);
 
-        agent.step(NodeInput::TxDone { now_ms: 1_001 }, &mut full);
+        complete_tx(&mut agent, 1_001, &mut full);
         assert!(!agent.radio.tx_active());
         assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
         assert_eq!(agent.last_tx_telemetry(), telemetry);
@@ -1266,7 +1285,7 @@ fn cursor_timer_and_retry_keep_the_full_cell_id() {
     let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let low_idx = leaf.upsert_tracked_anchor(low_cell, 70, false).unwrap();
     leaf.tracked_anchors[low_idx].pending_cursor_target_seq = 4;
-    leaf.tracked_anchors[low_idx].pending_cursor_req_sent_ms = Some(900);
+    leaf.tracked_anchors[low_idx].pending_cursor_tx = Some(TxId::from_sequence(900));
     let mut out = AgentOutputBuf::<16>::new();
     let mut bytes = [0u8; BEACON_EXT_LEN];
     let len = BeaconFrame {
@@ -1329,47 +1348,40 @@ fn cursor_timer_and_retry_keep_the_full_cell_id() {
         .expect("timer transmits a cursor request");
     assert_eq!(header.dst_node, high_cell);
     assert_eq!(request.cell_id, high_cell);
-    let timeout = out
+    let (timeout, timeout_id) = out
         .iter()
         .find_map(|event| match *event {
             NodeOutput::SetTimer {
                 at_ms,
                 timer_id:
-                    TimerId::CursorSyncTimeout {
+                    timer @ TimerId::CursorSyncTimeout {
                         peer_cell,
                         attempt: 0,
+                        ..
                     },
             } => {
                 assert_eq!(peer_cell, CellId::from_wire(high_cell));
-                Some(at_ms)
+                Some((at_ms, timer))
             }
             _ => None,
         })
         .expect("cursor request schedules its own timeout");
 
     out.clear();
-    leaf.step(
-        NodeInput::TxDone {
-            now_ms: at_ms + 100,
-        },
-        &mut out,
-    );
+    complete_tx(&mut leaf, at_ms + 100, &mut out);
     out.clear();
     leaf.step(
         NodeInput::Timer {
             now_ms: timeout,
-            timer_id: TimerId::CursorSyncTimeout {
-                peer_cell: CellId::from_wire(high_cell),
-                attempt: 0,
-            },
+            timer_id: timeout_id,
         },
         &mut out,
     );
     assert_eq!(leaf.uplink_ewma_permille(high_cell), 375);
     assert_eq!(leaf.uplink_ewma_permille(low_cell), 750);
     assert_eq!(
-        leaf.tracked_anchors[low_idx].pending_cursor_req_sent_ms,
-        Some(900)
+        leaf.tracked_anchors[low_idx].pending_cursor_tx,
+        Some(TxId::from_sequence(900))
     );
     assert!(out.iter().any(|event| matches!(
         event,
@@ -1412,4 +1424,153 @@ fn periodic_micro_anchor_pull_keeps_the_full_cell_id() {
             ..
         } if *peer_cell == CellId::from_wire(high_cell)
     )));
+}
+
+#[test]
+fn stale_tx_completion_cannot_finish_the_transmission_started_after_reset() {
+    for cold_boot in [false, true] {
+        let mut agent = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+        let mut out = AgentOutputBuf::<16>::new();
+        agent.step_app_tx(1_000, 1, Priority::P1Standard, None, &[1], &mut out);
+        let old_tx = out
+            .iter()
+            .find_map(|event| match event {
+                NodeOutput::RadioTx { tx_id, .. } => Some(*tx_id),
+                _ => None,
+            })
+            .unwrap();
+
+        out.clear();
+        if cold_boot {
+            // Keep the next application TX independent of the discovery solicitation.
+            agent.cfg.is_spammer = true;
+            agent.cold_boot(2_000, &mut out);
+        } else {
+            agent.reset_with_config(agent.cfg, DeterministicTestHash);
+        }
+        agent.cfg.is_spammer = false;
+        out.clear();
+        agent.step_app_tx(3_000, 2, Priority::P1Standard, None, &[2], &mut out);
+        let new_tx = out
+            .iter()
+            .find_map(|event| match event {
+                NodeOutput::RadioTx { tx_id, .. } => Some(*tx_id),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(old_tx, new_tx);
+
+        out.clear();
+        agent.step(
+            NodeInput::TxDone {
+                now_ms: 3_100,
+                tx_id: old_tx,
+            },
+            &mut out,
+        );
+        assert_eq!(agent.active_tx_id(), Some(new_tx));
+        assert!(agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
+        assert!(out.is_empty());
+
+        agent.step(
+            NodeInput::TxDone {
+                now_ms: 3_100,
+                tx_id: new_tx,
+            },
+            &mut out,
+        );
+        assert_eq!(agent.active_tx_id(), None);
+        assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
+    }
+}
+
+#[test]
+fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
+    let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let peer = leaf.upsert_tracked_anchor(7, 70, false).unwrap();
+    let mut out = AgentOutputBuf::<16>::new();
+    let mut timeouts = [(0, TimerId::CadPoll); 2];
+
+    for (slot, now_ms) in timeouts.iter_mut().zip([1_000, 1_300]) {
+        out.clear();
+        leaf.send_sync_cursor_req(now_ms, peer, 4, 0, false, &mut out);
+        let tx_id = leaf.active_tx_id().expect("cursor request transmitted");
+        *slot = out
+            .iter()
+            .find_map(|event| match *event {
+                NodeOutput::SetTimer {
+                    at_ms,
+                    timer_id: timer @ TimerId::CursorSyncTimeout { .. },
+                } => Some((at_ms, timer)),
+                _ => None,
+            })
+            .unwrap();
+        leaf.step(
+            NodeInput::TxDone {
+                now_ms: now_ms + 100,
+                tx_id,
+            },
+            &mut out,
+        );
+    }
+    assert_ne!(timeouts[0].1, timeouts[1].1);
+    let current_request = leaf.tracked_anchors[peer].pending_cursor_tx;
+
+    out.clear();
+    let (now_ms, timer_id) = timeouts[0];
+    leaf.step(NodeInput::Timer { now_ms, timer_id }, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(leaf.uplink_ewma_permille(7), 750);
+    assert_eq!(
+        leaf.tracked_anchors[peer].pending_cursor_tx,
+        current_request
+    );
+
+    let (now_ms, timer_id) = timeouts[1];
+    leaf.step(NodeInput::Timer { now_ms, timer_id }, &mut out);
+    assert_eq!(leaf.uplink_ewma_permille(7), 375);
+}
+
+#[test]
+fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
+    let mut anchor = make_agent(90, 1, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+    let burst = PendingBurst {
+        active: true,
+        dst_uid: 70,
+        target_end_seq: 1,
+        remaining_cap: 1,
+        ..PendingBurst::EMPTY
+    };
+    anchor.begin_burst(burst);
+    let old_timer = TimerId::BurstPump {
+        burst: anchor.radio.pending_burst.id,
+    };
+    anchor.reset_with_config(anchor.cfg, DeterministicTestHash);
+    anchor.record_item_in_mmr(31, 90, 500, Priority::P1Standard, false);
+    anchor.begin_burst(burst);
+    let current_timer = TimerId::BurstPump {
+        burst: anchor.radio.pending_burst.id,
+    };
+    assert_ne!(old_timer, current_timer);
+
+    let mut out = AgentOutputBuf::<16>::new();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id: old_timer,
+        },
+        &mut out,
+    );
+    assert!(out.is_empty());
+    assert_eq!(anchor.active_tx_id(), None);
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id: current_timer,
+        },
+        &mut out,
+    );
+    assert!(out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
 }
