@@ -163,6 +163,8 @@ pub struct SimConfig {
     pub region: RegionConfig,
     pub phy: PhyPreset,
     pub enable_fsk_local: bool,
+    #[serde(default)]
+    pub enable_adaptive_phy: bool,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
@@ -174,6 +176,7 @@ impl Default for SimConfig {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
             enable_fsk_local: false,
+            enable_adaptive_phy: false,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
         }
@@ -652,6 +655,44 @@ fn unpack_bundle_payload(bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
         pos += stride;
     }
     Some((batch_end_seq, res))
+}
+
+/// Select per-link data-bundle PHY based on measured link SNR and regional compliance rules.
+/// Control planes (beacons, discovery, `SyncCursorReq`) stay on the common `base_phy`.
+fn select_link_phy(
+    region: RegionConfig,
+    base_phy: PhyPreset,
+    snr_db: f32,
+    enable_fsk_local: bool,
+    enable_adaptive_phy: bool,
+) -> PhyPreset {
+    if !enable_adaptive_phy {
+        return if enable_fsk_local && snr_db >= 12.0 {
+            PhyPreset::Fsk50k
+        } else {
+            base_phy
+        };
+    }
+    match region {
+        RegionConfig::Us915 => {
+            if snr_db >= 12.0 {
+                PhyPreset::Fsk50k
+            } else if snr_db >= 1.0 {
+                PhyPreset::ShortTurbo
+            } else if snr_db >= -5.5 {
+                PhyPreset::ShortFast
+            } else {
+                PhyPreset::Sf8_250
+            }
+        }
+        RegionConfig::Eu868 => {
+            if snr_db >= 12.0 {
+                PhyPreset::Fsk50k
+            } else {
+                base_phy
+            }
+        }
+    }
 }
 
 /// Encode a genuine `<= 237 B` `MsgType::NegSyncFrame` (`Mode 1` k-split or `Mode 2` `IdList`)
@@ -3323,13 +3364,13 @@ fn run_single_protocol(
                                 if more_remain {
                                     to_send.truncate(burst_cap);
                                 }
-                                let bundle_phy = if cfg.enable_fsk_local
-                                    && rf.snr[repeater_idx][leaf_idx] >= 12.0
-                                {
-                                    PhyPreset::Fsk50k
-                                } else {
-                                    cfg.phy
-                                };
+                                let bundle_phy = select_link_phy(
+                                    cfg.region,
+                                    cfg.phy,
+                                    rf.snr[repeater_idx][leaf_idx],
+                                    cfg.enable_fsk_local,
+                                    cfg.enable_adaptive_phy,
+                                );
 
                                 // Chunk into <= 237 B `DataBundle` frames via `DataBundleChunker`
                                 let max_per_frame = prof
@@ -3772,6 +3813,13 @@ fn run_single_protocol(
                                                 &payload,
                                             ) {
                                                 let mut fbuf = [0u8; MAX_INNER_MTU];
+                                                let ia_bundle_phy = select_link_phy(
+                                                    cfg.region,
+                                                    cfg.phy,
+                                                    rf.snr[dst_anchor][src_anchor],
+                                                    cfg.enable_fsk_local,
+                                                    cfg.enable_adaptive_phy,
+                                                );
                                                 while let Ok(Some(flen)) = chunker.next_frame(
                                                     scenario.nodes[dst_anchor].node_uid,
                                                     scenario.nodes[src_anchor].node_uid,
@@ -3781,7 +3829,7 @@ fn run_single_protocol(
                                                     &mut fbuf,
                                                 ) {
                                                     let c_toa =
-                                                        (cfg.phy.toa_us(flen) / 1000).max(1);
+                                                        (ia_bundle_phy.toa_us(flen) / 1000).max(1);
                                                     next_seq += 1;
                                                     heap.push(DesEvent {
                                                         time_ms: now_ms + t_off,
@@ -3793,7 +3841,7 @@ fn run_single_protocol(
                                                             is_micro_anchor_pull: false,
                                                             is_sparse_fallback: false,
                                                             frame_bytes: fbuf[..flen].to_vec(),
-                                                            phy: cfg.phy,
+                                                            phy: ia_bundle_phy,
                                                         },
                                                     });
                                                     t_off += c_toa + 8;
@@ -4171,6 +4219,13 @@ fn run_single_protocol(
                                                 &payload,
                                             ) {
                                                 let mut fbuf = [0u8; MAX_INNER_MTU];
+                                                let ferry_bundle_phy = select_link_phy(
+                                                    cfg.region,
+                                                    cfg.phy,
+                                                    rf.snr[dst_idx][src_idx],
+                                                    cfg.enable_fsk_local,
+                                                    cfg.enable_adaptive_phy,
+                                                );
                                                 while let Ok(Some(flen)) = chunker.next_frame(
                                                     scenario.nodes[dst_idx].node_uid,
                                                     scenario.nodes[src_idx].node_uid,
@@ -4180,7 +4235,7 @@ fn run_single_protocol(
                                                     &mut fbuf,
                                                 ) {
                                                     let c_toa =
-                                                        (cfg.phy.toa_us(flen) / 1000).max(1);
+                                                        (ferry_bundle_phy.toa_us(flen) / 1000).max(1);
                                                     next_seq += 1;
                                                     heap.push(DesEvent {
                                                         time_ms: now_ms + t_off,
@@ -4192,7 +4247,7 @@ fn run_single_protocol(
                                                             is_micro_anchor_pull: dst_is_rep,
                                                             is_sparse_fallback: false,
                                                             frame_bytes: fbuf[..flen].to_vec(),
-                                                            phy: cfg.phy,
+                                                            phy: ferry_bundle_phy,
                                                         },
                                                     });
                                                     t_off += c_toa + 8;

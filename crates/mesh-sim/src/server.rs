@@ -25,6 +25,8 @@ struct SimulateRequest {
     region: RegionConfig,
     phy: PhyPreset,
     enable_fsk_local: bool,
+    #[serde(default)]
+    enable_adaptive_phy: bool,
     inject_new_client: bool,
     inject_spammer: bool,
     custom_repeaters: Option<Vec<(f64, f64)>>,
@@ -101,6 +103,7 @@ pub fn serve_web(
                         region: sim_req.region,
                         phy: sim_req.phy,
                         enable_fsk_local: sim_req.enable_fsk_local,
+                        enable_adaptive_phy: sim_req.enable_adaptive_phy,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };

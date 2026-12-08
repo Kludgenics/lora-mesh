@@ -44,6 +44,10 @@ enum Commands {
         profile_json: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        fsk_local: bool,
+        #[arg(long, default_value_t = false)]
+        adaptive_phy: bool,
     },
     /// Serve the interactive 2D terrain & RF web visualizer.
     Serve {
@@ -114,6 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_spammer,
             profile_json,
             out_json,
+            fsk_local,
+            adaptive_phy,
         } => {
             let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
             let opts = ScenarioOptions {
@@ -131,7 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = SimConfig {
                 region: parsed_region,
                 phy: parse_phy(&phy),
-                enable_fsk_local: false,
+                enable_fsk_local: fsk_local,
+                enable_adaptive_phy: adaptive_phy,
                 beacon_interval_s,
                 profiles,
             };
@@ -295,6 +302,44 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(sized_buf[199].id[..4].try_into().unwrap()),
             200
+        );
+    }
+
+    #[test]
+    fn adaptive_phy_rightsizing_zero_legal_violations_and_reduces_airtime() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let opts = ScenarioOptions {
+            num_nodes: 200,
+            num_repeaters: 8,
+            duration_s: 300,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: false,
+            custom_repeaters: None,
+        };
+        let scenario = build_scenario(&terrain, &opts, None);
+        let base_cfg = SimConfig::default();
+        let adaptive_cfg = SimConfig {
+            enable_adaptive_phy: true,
+            ..SimConfig::default()
+        };
+        let base_res = run_head_to_head(&terrain, &scenario, &base_cfg);
+        let adap_res = run_head_to_head(&terrain, &scenario, &adaptive_cfg);
+        let base = &base_res.runs[2].summary;
+        let adap = &adap_res.runs[2].summary;
+        assert_eq!(adap.legal_tx_violations, 0);
+        assert_eq!(adap.rf_compliance_violations, 0);
+        assert!(
+            adap.channel_util_pct < base.channel_util_pct,
+            "adaptive PHY did not reduce channel util: {} vs {}",
+            adap.channel_util_pct,
+            base.channel_util_pct
+        );
+        assert!(
+            adap.delivery_ratio_pct >= base.delivery_ratio_pct,
+            "adaptive PHY lowered PDR: {} vs {}",
+            adap.delivery_ratio_pct,
+            base.delivery_ratio_pct
         );
     }
 }
