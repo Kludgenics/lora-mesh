@@ -180,7 +180,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         // BatteryLeaf / MobileFerry handling HilltopAnchor beacon
         if matches!(
-            self.power_state,
+            self.power_state(),
             PowerState::DeepSleep | PowerState::PowerDown
         ) {
             let rec = restore_after_wake(
@@ -236,10 +236,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 ttl_s: MAX_WORKING_CELL_TTL_S,
             },
         });
-        let _ = self
-            .radio
-            .sleep_locks
-            .release(SleepLockKind::DiscoveryDwell);
 
         // Bidirectional anchor selection
         let up_ewma = self.tracked_anchors[a_idx].uplink_ewma_permille;
@@ -270,17 +266,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.schedule_next_slotted_beacon_wake(now_ms, out);
         let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
         if self.best_anchor_cell_id != Some(beacon.cell_id) {
-            if has_post_bcast
-                && self.open_rx_listen(
+            if has_post_bcast {
+                self.open_rx_listen_kind(
                     now_ms,
                     self.cfg.working_freq_hz,
                     self.cfg.base_phy,
                     now_ms.saturating_add(1_500),
-                    false,
+                    RxKind::PostBeaconSnoop,
                     out,
-                )
-            {
-                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
+                );
             }
             return;
         }
@@ -315,17 +309,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             };
 
             // Open RxListen window for PostBeaconBroadcast (even in one-way RX-only alligator state!)
-            if self.open_rx_listen(
+            let rx_kind = if has_post_bcast {
+                RxKind::PostBeaconSnoop
+            } else {
+                RxKind::Ordinary
+            };
+            self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 now_ms.saturating_add(snoop_ms),
-                false,
+                rx_kind,
                 out,
-            ) && has_post_bcast
-            {
-                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
-            }
+            );
 
             // Only schedule SyncCursorReq if anchor is not in alligator cooldown and cursor lags
             let in_cooldown = self.tracked_anchors[a_idx].alligator_cooldown_until_ms > now_ms;
@@ -474,10 +470,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } else {
                 self.best_micro_cell_id.get_or_insert(adv.repeater_id);
             }
-            let _ = self
-                .radio
-                .sleep_locks
-                .release(SleepLockKind::DiscoveryDwell);
             // Switch RxListen to working channel for initial sync
             let sync_delay = 90 + ((self.cfg.node_idx as u64 * 41) % 300);
             self.open_rx_listen(
@@ -641,10 +633,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 ttl_s: MAX_WORKING_CELL_TTL_S,
             },
         });
-        let _ = self
-            .radio
-            .sleep_locks
-            .release(SleepLockKind::DiscoveryDwell);
 
         if is_ma {
             if self.best_micro_cell_id.is_none() {
@@ -801,7 +789,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn refresh_rx_lease(&mut self, now_ms: u64, phy: PhyModulation, out: &mut dyn OutputSink) {
-        let Some(mut lease) = self.radio.rx_lease else {
+        let Some(mut lease) = self.radio.rx_lease() else {
             return;
         };
         lease.until_ms = lease
@@ -815,7 +803,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             false,
             out,
         ) {
-            self.radio.rx_lease = Some(lease);
+            self.radio.set_rx_lease(Some(lease));
         }
     }
 
@@ -866,7 +854,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let leased_response = is_target
             && !is_uplink
             && !is_inter_anchor
-            && self.radio.rx_lease.is_some_and(|lease| {
+            && self.radio.rx_lease().is_some_and(|lease| {
                 lease.peer == NodeUid(hdr.src_node) && lease.phy == phy && lease.until_ms > now_ms
             });
         if self.cfg.enable_cell_tdma
@@ -1099,7 +1087,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             self.ulp_cache.cached_state_fp =
                                 self.tracked_anchors[a_idx].last_beacon_fp;
                         }
-                        if leased_response && self.radio.rx_purpose == RxPurpose::PostBeaconSnoop {
+                        if leased_response
+                            && self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop)
+                        {
                             self.open_rx_listen(
                                 now_ms,
                                 self.cfg.working_freq_hz,
@@ -1109,7 +1099,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                                 out,
                             );
                         }
-                        if is_leaf && is_target && self.radio.rx_purpose == RxPurpose::Ordinary {
+                        if is_leaf
+                            && is_target
+                            && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
+                        {
                             self.finish_rx_listen(now_ms, out);
                         }
                     } else if leased_response {
@@ -1381,7 +1374,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 if is_target {
                     self.mark_uplink_acked(event_id);
                     if now_ms >= self.radio.rx_until_ms() {
-                        let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                         self.maybe_enter_sleep(now_ms, out);
                     }
                     if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {

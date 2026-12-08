@@ -13,8 +13,8 @@
 use core::mem::size_of;
 
 use crate::agent::{
-    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    PowerSource, RadioMode, TimerId, TxId,
+    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, AuxSleepLockKind, NodeAgent, NodeInput,
+    NodeOutput, PowerEvalContext, PowerSource, RadioController, RadioMode, RxKind, TimerId, TxId,
 };
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -42,7 +42,10 @@ use crate::persistence::{
     restore_after_wake, ColdState, NeighborSnrEntry, PhyLeaseEntry, TtlLeaseMeta, WakeKind,
     WarmState, WorkingCellLease,
 };
-use crate::power::{PowerState, SleepLockKind, SleepLockTable};
+use crate::power::{
+    BlePowerMode, FlashPowerMode, PowerRail, PowerState, RailDemand, SleepController,
+    SleepControllerError, SleepLockKind, SleepLockTable, WifiPowerMode,
+};
 use crate::reconcile::{
     decode_neg_mode2, encode_neg_mode2, negentropy_mode1_wire_bytes, negentropy_mode2_wire_bytes,
     split_range_mid, MicroAnchorProxyPolicy, MmrError, MmrLog, NegentropyStore, NodeRoleKind,
@@ -2200,4 +2203,222 @@ fn proof_cad_wake_preserves_locks_and_cooldown() {
     } else {
         assert!(matches!(agent.radio_mode(), RadioMode::RxListen { .. }));
     }
+}
+
+/// Proof #36: `RadioController` enforces single-source-of-truth projection between
+/// `RadioPowerState`, `RadioMode`, `SleepLockTable`, and `PowerState`, guarantees mutual
+/// exclusion of `RadioTxActive` and `CadWorArmed`, preserves `resume_rx` across `Tx`,
+/// and commits state strictly after `OutputSink` acceptance.
+/// Spec: `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` §1.2.1
+/// Formal: `inv_agent_radio_mode_power_valid`, `inv_sleep_lock_min_needed_now`
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_radio_controller_unified_state_and_rejection_atomicity() {
+    let uses_cad_wor: bool = kani::any();
+    let warm_cache_retained: bool = kani::any();
+    let rtc_armed: bool = kani::any();
+    let now_ms: u64 = kani::any();
+    kani::assume(now_ms >= 100 && now_ms <= 50_000);
+    let rx_dur: u64 = kani::any();
+    kani::assume(rx_dur >= 10 && rx_dur <= 1_500);
+    let toa_ms: u64 = kani::any();
+    kani::assume(toa_ms >= 20 && toa_ms <= 400);
+
+    let ctx = PowerEvalContext {
+        is_always_on: false,
+        uses_cad_wor,
+        warm_cache_retained,
+        rtc_armed,
+    };
+    let mut ctrl = RadioController::<(), ()>::new_sleep();
+    let mut full = AgentOutputBuf::<0>::new();
+    let mut out = AgentOutputBuf::<8>::new();
+
+    // 1. Rejected RX open leaves state, RadioMode, and sleep_locks unchanged.
+    let before = ctrl;
+    assert!(ctrl
+        .try_open_rx(
+            now_ms,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            now_ms + rx_dur,
+            RxKind::Discovery,
+            |_| (),
+            ctx,
+            &mut full,
+        )
+        .is_err());
+    assert!(ctrl == before);
+
+    // 2. Accepted Discovery RX -> Active + DiscoveryDwell + RxListen.
+    assert!(ctrl
+        .try_open_rx(
+            now_ms,
+            906_875_000,
+            PhyModulation::SHORT_FAST,
+            now_ms + rx_dur,
+            RxKind::Discovery,
+            |_| (),
+            ctx,
+            &mut out,
+        )
+        .is_ok());
+    assert!(ctrl.power_state() == PowerState::Active);
+    assert!(ctrl.has_sleep_lock(SleepLockKind::DiscoveryDwell));
+    assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+    assert!(matches!(ctrl.radio_mode(), RadioMode::RxListen { .. }));
+
+    // 3. TX interrupting Discovery captures resume_rx, never coexists with CadWorArmed.
+    let tx_id = TxId::from_sequence(7);
+    ctrl.commit_tx_started(now_ms, tx_id, toa_ms, (), ctx);
+    assert!(ctrl.tx_active());
+    assert!(ctrl.has_sleep_lock(SleepLockKind::RadioTxActive));
+    assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+    assert!(ctrl.try_mint_cad_wake_token(true).is_none());
+    assert!(ctrl.power_state() == PowerState::Active);
+
+    // 4. TxDone clears RadioTxActive and restores resume_rx.
+    let done_ms = now_ms + toa_ms;
+    assert!(ctrl.complete_tx(done_ms, tx_id, ctx).is_some());
+    assert!(!ctrl.tx_active());
+    assert!(!ctrl.has_sleep_lock(SleepLockKind::RadioTxActive));
+
+    // 5. After RX window expires, rejected settle_idle leaves state intact; accepted settle_idle
+    //    transitions to CadArmed (WarmSleep) or Sleep (minimum-needed-now floor).
+    let settle_ms = now_ms + rx_dur + toa_ms + 10;
+    ctrl.recompute_power_state(settle_ms, ctx);
+    let snap = ctrl;
+    assert!(!ctrl.settle_idle(settle_ms, ctx, None, &mut full));
+    assert!(ctrl == snap);
+
+    out.clear();
+    assert!(ctrl.settle_idle(settle_ms, ctx, None, &mut out));
+    if uses_cad_wor {
+        assert!(ctrl.radio_mode() == RadioMode::Cad);
+        assert!(ctrl.power_state() == PowerState::WarmSleep);
+        assert!(ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+    } else {
+        assert!(ctrl.radio_mode() == RadioMode::Sleep);
+        assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+        let expected_floor = if warm_cache_retained {
+            PowerState::WarmSleep
+        } else if rtc_armed {
+            PowerState::DeepSleep
+        } else {
+            PowerState::PowerDown
+        };
+        assert!(ctrl.power_state() == expected_floor);
+    }
+
+    // 6. Aux non-radio lock (BLE/Display) composes orthogonally without disturbing RadioMode.
+    let mode_before_aux = ctrl.radio_mode();
+    assert!(ctrl
+        .acquire_aux_lock(
+            AuxSleepLockKind::PeripheralDisplayOrBle,
+            settle_ms,
+            500,
+            true,
+            ctx,
+        )
+        .is_ok());
+    assert!(ctrl.radio_mode() == mode_before_aux);
+    assert!(ctrl.power_state() == PowerState::Active);
+    assert!(ctrl
+        .sleep_locks()
+        .has_lock(SleepLockKind::PeripheralDisplayOrBle));
+}
+
+/// Proof #37: `SleepController` enforces WiFi ModemSleep/Active floors, BLE/Display/GNSS
+/// board-capability fail-closed gates, Flash DeepPowerDown protection (never DPD while
+/// `ExtFlash` is active or MCU is `Active`), bounded-TTL expiry, and `SleepLockTable` parity.
+/// Spec: `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` §1.2.2
+/// Formal: `SleepLockPreventsLowerPowerState`, `inv_sleep_lock_min_needed_now`
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_sleep_controller_rail_modes_and_flash_safety() {
+    let board_sel: u8 = kani::any();
+    let board = match board_sel % 6 {
+        0 => BoardTarget::XiaoNrf52840Sx1262,
+        1 => BoardTarget::XiaoEsp32S3WioSx1262,
+        2 => BoardTarget::HeltecV3,
+        3 => BoardTarget::Rak4631WisBlock,
+        4 => BoardTarget::LilyGoTBeam,
+        _ => BoardTarget::LilyGoTEcho,
+    };
+    let mut ctrl = SleepController::new(board);
+    let now_ms: u64 = kani::any();
+    kani::assume(now_ms <= 50_000);
+    let wifi_active: bool = kani::any();
+    let wifi_ttl: u32 = kani::any();
+    kani::assume(wifi_ttl >= 1 && wifi_ttl <= 5_000);
+    let flash_write: bool = kani::any();
+    let ble_low: bool = kani::any();
+
+    // 1. WiFi fails closed on non-WiFi boards (nRF52840) and holds >= WarmSleep on ESP32-S3.
+    let wifi_demand = if wifi_active {
+        RailDemand::Active
+    } else {
+        RailDemand::LowPower
+    };
+    let wifi_res = ctrl.acquire_rail(PowerRail::Wifi, wifi_demand, now_ms, wifi_ttl);
+    if board.profile().has_wifi() {
+        assert!(wifi_res.is_ok());
+    } else {
+        assert!(wifi_res == Err(SleepControllerError::UnsupportedOnBoard));
+    }
+
+    if ble_low {
+        assert!(ctrl
+            .acquire_rail(PowerRail::Ble, RailDemand::LowPower, now_ms, 2_000)
+            .is_ok());
+    }
+    if flash_write {
+        assert!(ctrl
+            .acquire_rail(PowerRail::ExtFlash, RailDemand::Active, now_ms, 500)
+            .is_ok());
+    }
+
+    let plan = ctrl.evaluate(now_ms, None, false, false, true);
+    if board.profile().has_wifi() {
+        if wifi_active {
+            assert!(plan.wifi == WifiPowerMode::Active);
+            assert!(plan.mcu_state == PowerState::Active);
+        } else {
+            assert!(plan.wifi == WifiPowerMode::ModemSleep);
+            assert!(plan.mcu_state >= PowerState::WarmSleep);
+            assert!(!plan.apply_amnesia);
+        }
+    } else {
+        assert!(plan.wifi == WifiPowerMode::Off);
+    }
+    if ble_low {
+        assert!(plan.ble == BlePowerMode::LowPower);
+        assert!(plan.mcu_state >= PowerState::WarmSleep);
+    }
+
+    // Flash safety: NEVER DeepPowerDown while ExtFlash write lease is active or MCU is Active.
+    if flash_write {
+        assert!(plan.flash == FlashPowerMode::Active);
+        assert!(plan.mcu_state == PowerState::Active);
+    }
+    if plan.flash == FlashPowerMode::DeepPowerDown {
+        assert!(!flash_write);
+        assert!(plan.mcu_state.is_low_power());
+    }
+
+    // Projected SleepLockTable reflects PeripheralDisplayOrBle whenever any peripheral rail is active.
+    let projected = ctrl.project_sleep_locks(now_ms, SleepLockTable::new());
+    if board.profile().has_wifi() || ble_low || flash_write {
+        assert!(projected.has_lock(SleepLockKind::PeripheralDisplayOrBle));
+    }
+
+    // After all bounded TTLs expire, all rails power off and Flash enters DeepPowerDown.
+    let later = now_ms + 6_000;
+    let settled = ctrl.evaluate(later, None, false, false, true);
+    assert!(settled.mcu_state == PowerState::DeepSleep);
+    assert!(settled.wifi == WifiPowerMode::Off);
+    assert!(settled.ble == BlePowerMode::Off);
+    assert!(settled.flash == FlashPowerMode::DeepPowerDown);
+    assert!(settled.apply_gpio_holds);
+    assert!(settled.apply_amnesia);
 }

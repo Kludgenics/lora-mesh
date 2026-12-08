@@ -8,6 +8,12 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+pub mod radio_power;
+pub use radio_power::{
+    AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
+    RadioPowerState, RadioTransitionError, RxKind, RxWindow,
+};
+
 use crate::boards::BoardTarget;
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, DataBundleChunker, DataBundleHeader,
@@ -155,10 +161,6 @@ pub enum PowerSource {
     Mains,
     Battery,
 }
-
-/// Private capability token proving the radio is currently armed in `RadioMode::Cad`
-/// with `uses_cad_wor() == true` and no active TX.
-struct CadWakeToken(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeInput<'a> {
@@ -925,20 +927,10 @@ struct RxPhyLease {
     until_ms: u64,
 }
 
-enum TxSession {
-    Idle,
-    Sending {
-        tx_id: TxId,
-        started_at_ms: u64,
-        then_listen: Option<RxPhyLease>,
-        post_beacon: Option<PostBeaconPlan>,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RxPurpose {
-    Ordinary,
-    PostBeaconSnoop,
+#[derive(Clone, Copy)]
+struct AnchorTxMeta {
+    then_listen: Option<RxPhyLease>,
+    post_beacon: Option<PostBeaconPlan>,
 }
 
 #[derive(Clone, Copy)]
@@ -959,44 +951,73 @@ impl CadWakeCooldown {
 }
 
 struct VolatileRadioState {
-    mode: RadioMode,
-    tx: TxSession,
-    rx_purpose: RxPurpose,
+    ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     discovery_until_ms: Option<u64>,
-    rx_lease: Option<RxPhyLease>,
     ctrl_queue: [QueuedCtrlTx; 4],
     pending_burst: Option<ActiveBurst>,
     pending_coalesce: Option<(u32, u32)>,
     post_beacon: Option<PostBeaconState>,
     cad_cooldown: CadWakeCooldown,
-    sleep_locks: SleepLockTable<8>,
 }
 
 impl VolatileRadioState {
-    const fn new(mode: RadioMode) -> Self {
+    const fn new_sleep() -> Self {
+        Self::new_sleep_with_power(PowerState::DeepSleep)
+    }
+
+    const fn new_sleep_with_power(power_state: PowerState) -> Self {
         Self {
-            mode,
-            tx: TxSession::Idle,
-            rx_purpose: RxPurpose::Ordinary,
+            ctrl: RadioController::new_sleep_with_power(power_state),
             discovery_until_ms: None,
-            rx_lease: None,
             ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             pending_burst: None,
             pending_coalesce: None,
             post_beacon: None,
             cad_cooldown: CadWakeCooldown::Ready,
-            sleep_locks: SleepLockTable::new(),
+        }
+    }
+
+    fn new_initial(
+        is_always_on: bool,
+        working_freq_hz: u32,
+        base_phy: PhyModulation,
+        until_ms: u64,
+    ) -> Self {
+        Self {
+            ctrl: RadioController::new_initial(
+                0,
+                is_always_on,
+                working_freq_hz,
+                base_phy,
+                until_ms,
+            ),
+            discovery_until_ms: None,
+            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
+            pending_burst: None,
+            pending_coalesce: None,
+            post_beacon: None,
+            cad_cooldown: CadWakeCooldown::Ready,
         }
     }
 
     const fn tx_active(&self) -> bool {
-        matches!(self.tx, TxSession::Sending { .. })
+        self.ctrl.tx_active()
     }
 
     const fn rx_until_ms(&self) -> u64 {
-        match self.mode {
-            RadioMode::RxListen { until_ms, .. } => until_ms,
-            _ => 0,
+        self.ctrl.rx_until_ms()
+    }
+
+    const fn rx_lease(&self) -> Option<RxPhyLease> {
+        match self.ctrl.rx_meta() {
+            Some(lease) => *lease,
+            None => None,
+        }
+    }
+
+    fn set_rx_lease(&mut self, lease: Option<RxPhyLease>) {
+        if let Some(slot) = self.ctrl.rx_meta_mut() {
+            *slot = lease;
         }
     }
 }
@@ -1061,7 +1082,6 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     mailbox_bloom: RecipientBloom64,
     join_admission: JoinAdmissionTable<16>,
     rendezvous: RendezvousState,
-    power_state: PowerState,
     cold: ColdState,
     warm: WarmState,
     rtc_valid: bool,
@@ -1102,12 +1122,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     pub(crate) fn seed_queued_tx_for_proof(&mut self, len: u8) {
         let tx_id = self.next_tx_id;
         self.next_tx_id = tx_id.next();
-        self.radio.tx = TxSession::Sending {
+        self.radio.ctrl.seed_tx_for_proof(
             tx_id,
-            started_at_ms: 1_000,
-            then_listen: None,
-            post_beacon: None,
-        };
+            1_000,
+            AnchorTxMeta {
+                then_listen: None,
+                post_beacon: None,
+            },
+        );
         self.radio.ctrl_queue[0] = QueuedCtrlTx {
             occupied: true,
             len,
@@ -1125,7 +1147,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     #[cfg(kani)]
     pub(crate) fn has_sleep_lock(&self, kind: SleepLockKind) -> bool {
-        self.radio.sleep_locks.has_lock(kind)
+        self.radio.ctrl.has_sleep_lock(kind)
     }
 
     pub const fn zeroed_placeholder(crypto: H) -> Self {
@@ -1174,13 +1196,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             mailbox_bloom: RecipientBloom64::new(),
             join_admission: JoinAdmissionTable::new(),
             rendezvous: RendezvousState::new(false),
-            power_state: PowerState::DeepSleep,
             cold,
             warm: WarmState::empty(),
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
-            radio: VolatileRadioState::new(RadioMode::Sleep),
+            radio: VolatileRadioState::new_sleep(),
             next_tx_id: TxId(1),
             next_burst_id: BurstId(1),
             airtime_sec_buckets: [0u16; 16],
@@ -1231,15 +1252,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 },
             });
         }
-        let radio_mode = if is_always_on {
-            RadioMode::RxListen {
-                freq_hz: cfg.working_freq_hz,
-                phy: cfg.base_phy,
-                until_ms: cfg.sim_duration_ms.max(60_000),
-            }
-        } else {
-            RadioMode::Sleep
-        };
+        let radio = VolatileRadioState::new_initial(
+            is_always_on,
+            cfg.working_freq_hz,
+            cfg.base_phy,
+            cfg.sim_duration_ms.max(60_000),
+        );
         let init_hop_cursor = cfg.node_idx as usize;
         Self {
             cfg,
@@ -1266,17 +1284,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             mailbox_bloom: RecipientBloom64::new(),
             join_admission: JoinAdmissionTable::new(),
             rendezvous: RendezvousState::new(is_always_on),
-            power_state: if is_always_on {
-                PowerState::Active
-            } else {
-                PowerState::DeepSleep
-            },
             cold,
             warm,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
-            radio: VolatileRadioState::new(radio_mode),
+            radio,
             next_tx_id: TxId(1),
             next_burst_id: BurstId(1),
             airtime_sec_buckets: [0u16; 16],
@@ -1327,15 +1340,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 },
             });
         }
-        let radio_mode = if is_always_on {
-            RadioMode::RxListen {
-                freq_hz: cfg.working_freq_hz,
-                phy: cfg.base_phy,
-                until_ms: cfg.sim_duration_ms.max(60_000),
-            }
-        } else {
-            RadioMode::Sleep
-        };
+        let radio = VolatileRadioState::new_initial(
+            is_always_on,
+            cfg.working_freq_hz,
+            cfg.base_phy,
+            cfg.sim_duration_ms.max(60_000),
+        );
 
         let init_hop_cursor = cfg.node_idx as usize;
         self.cfg = cfg;
@@ -1362,17 +1372,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.mailbox_bloom = RecipientBloom64::new();
         self.join_admission = JoinAdmissionTable::new();
         self.rendezvous = RendezvousState::new(is_always_on);
-        self.power_state = if is_always_on {
-            PowerState::Active
-        } else {
-            PowerState::DeepSleep
-        };
         self.cold = cold;
         self.warm = warm;
         self.rtc_valid = true;
         self.rtc_armed = true;
         self.ulp_cache = RtcBeaconCache::EMPTY;
-        self.radio = VolatileRadioState::new(radio_mode);
+        self.radio = radio;
         self.airtime_sec_buckets = [0u16; 16];
         self.last_airtime_sec = 0;
         self.forced_util_pct = None;
@@ -1407,13 +1412,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.now_ms = now_ms;
         if self.is_always_on() {
             let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
-            let mode = RadioMode::RxListen {
-                freq_hz: self.cfg.working_freq_hz,
-                phy: self.cfg.base_phy,
-                until_ms: until,
-            };
-            if self.publish_radio_mode(mode, out) {
-                self.power_state = PowerState::Active;
+            if !self.radio.ctrl.try_bootstrap_always_on(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                until,
+                out,
+            ) {
+                self.stats.radio_output_rejected =
+                    self.stats.radio_output_rejected.saturating_add(1);
             }
         } else {
             self.maybe_enter_sleep(now_ms, out);
@@ -1507,7 +1514,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.scheduled_beacon_wake_ms = 0;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
-        self.radio = VolatileRadioState::new(RadioMode::Sleep);
+        let prev_power = self.power_state();
+        self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
         self.pending_uplinks = [PendingUplink::EMPTY; 8];
         self.last_telemetry = None;
         for anchor in &mut self.tracked_anchors {
@@ -1551,14 +1559,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub const fn power_state(&self) -> PowerState {
-        self.power_state
+        self.radio.ctrl.power_state()
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
-        match self.radio.tx {
-            TxSession::Idle => None,
-            TxSession::Sending { tx_id, .. } => Some(tx_id),
-        }
+        self.radio.ctrl.active_tx_id()
     }
 
     fn begin_burst(
@@ -1584,7 +1589,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub const fn radio_mode(&self) -> RadioMode {
-        self.radio.mode
+        self.radio.ctrl.radio_mode()
     }
 
     pub const fn reboot_epoch(&self) -> u32 {
@@ -1690,8 +1695,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.seen_bitmap.total_delivered
     }
 
-    pub const fn sleep_locks(&self) -> &SleepLockTable<8> {
-        &self.radio.sleep_locks
+    pub fn sleep_locks(&self) -> SleepLockTable<8> {
+        self.radio.ctrl.sleep_locks()
     }
 
     pub const fn mmr_head_seq(&self) -> u32 {
@@ -1857,44 +1862,23 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.util_pct = if pct > 100 { 100 } else { pct as u8 };
     }
 
+    fn power_eval_context(&self) -> PowerEvalContext {
+        PowerEvalContext {
+            is_always_on: self.is_always_on(),
+            uses_cad_wor: self.uses_cad_wor(),
+            warm_cache_retained: self.rtc_valid && self.warm.has_valid_working_lease(),
+            rtc_armed: self.rtc_armed,
+        }
+    }
+
     fn reap_and_eval_power(&mut self, now_ms: u64) {
-        let is_rep = self.is_always_on();
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-        self.power_state =
-            self.radio
-                .sleep_locks
-                .evaluate_power_state(now_ms, is_rep, warm_ok, self.rtc_armed);
-        if matches!(
-            self.power_state,
-            PowerState::DeepSleep | PowerState::PowerDown
-        ) {
+        let ctx = self.power_eval_context();
+        let next_power = self.radio.ctrl.recompute_power_state(now_ms, ctx);
+        if matches!(next_power, PowerState::DeepSleep | PowerState::PowerDown) {
             apply_deep_sleep_amnesia(&mut self.warm);
         }
-    }
-
-    fn has_active_tx_or_rx_lock(&self) -> bool {
-        self.radio
-            .sleep_locks
-            .has_lock(SleepLockKind::RadioTxActive)
-            || self
-                .radio
-                .sleep_locks
-                .has_lock(SleepLockKind::RadioRxWindow)
-            || self
-                .radio
-                .sleep_locks
-                .has_lock(SleepLockKind::DiscoveryDwell)
-    }
-
-    fn publish_radio_mode(&mut self, mode: RadioMode, out: &mut dyn OutputSink) -> bool {
-        if !out.push(NodeOutput::SetRadioMode(mode)) {
-            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
-            return false;
-        }
-        self.radio.mode = mode;
-        true
     }
 
     fn open_rx_listen(
@@ -1907,57 +1891,42 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         out: &mut dyn OutputSink,
     ) -> bool {
         let kind = if is_discovery {
-            SleepLockKind::DiscoveryDwell
+            RxKind::Discovery
         } else {
-            SleepLockKind::RadioRxWindow
+            RxKind::Ordinary
         };
-        self.open_rx_listen_with_lock(now_ms, freq_hz, phy, until_ms, kind, out)
+        self.open_rx_listen_kind(now_ms, freq_hz, phy, until_ms, kind, out)
     }
 
-    fn open_rx_listen_with_lock(
+    fn open_rx_listen_kind(
         &mut self,
         now_ms: u64,
         freq_hz: u32,
         phy: PhyModulation,
         until_ms: u64,
-        kind: SleepLockKind,
+        kind: RxKind,
         out: &mut dyn OutputSink,
     ) -> bool {
-        let target_until = until_ms.max(now_ms);
-        let eff_until = match self.radio.mode {
-            RadioMode::RxListen {
-                freq_hz: cur_f,
-                phy: cur_p,
-                until_ms: cur_u,
-            } if cur_f == freq_hz && cur_p == phy && cur_u >= now_ms => cur_u.max(target_until),
-            _ => target_until,
-        };
-
-        let next_mode = RadioMode::RxListen {
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        let Ok(eff_until) = self.radio.ctrl.try_open_rx(
+            now_ms,
             freq_hz,
             phy,
-            until_ms: eff_until,
-        };
-        if self.radio.mode != next_mode && !self.publish_radio_mode(next_mode, out) {
+            until_ms,
+            kind,
+            |prior_lease| {
+                prior_lease
+                    .flatten()
+                    .filter(|l| l.phy == phy && l.until_ms > now_ms)
+            },
+            ctx,
+            out,
+        ) else {
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return false;
-        }
-        if kind != SleepLockKind::CadWorArmed {
-            let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
-        }
-        if self
-            .radio
-            .rx_lease
-            .is_some_and(|lease| lease.phy != phy || lease.until_ms <= now_ms)
-        {
-            self.radio.rx_lease = None;
-        }
-
-        let dur_ms = eff_until
-            .saturating_sub(now_ms)
-            .max(1)
-            .min(kind.max_ttl_ms() as u64) as u32;
-        let _ = self.radio.sleep_locks.acquire(kind, now_ms, dur_ms, false);
-        self.reap_and_eval_power(now_ms);
+        };
 
         if !self.is_always_on() {
             let _ = out.push(NodeOutput::SetTimer {
@@ -1968,62 +1937,52 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         true
     }
 
-    fn maybe_enter_sleep(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        self.reap_and_eval_power(now_ms);
-        if self.is_always_on() {
-            let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
-            let mode = if let Some(until_ms) = self
-                .radio
-                .discovery_until_ms
-                .filter(|&until_ms| now_ms < until_ms)
-            {
-                RadioMode::RxListen {
-                    freq_hz: self.cfg.discovery_freq_hz,
-                    phy: self.discovery_phy(),
-                    until_ms,
-                }
-            } else {
-                self.radio.discovery_until_ms = None;
-                RadioMode::RxListen {
-                    freq_hz: self.cfg.working_freq_hz,
-                    phy: self.cfg.base_phy,
-                    until_ms: until,
-                }
-            };
-            if self.radio.mode != mode {
-                self.publish_radio_mode(mode, out);
-            }
-            return;
+    fn always_on_idle_rx(&mut self, now_ms: u64) -> Option<AlwaysOnIdleRx<Option<RxPhyLease>>> {
+        if !self.is_always_on() {
+            return None;
         }
-        if !self.radio.tx_active()
-            && !self.has_active_tx_or_rx_lock()
-            && now_ms >= self.radio.rx_until_ms()
+        let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
+        if let Some(until_ms) = self
+            .radio
+            .discovery_until_ms
+            .filter(|&until_ms| now_ms < until_ms)
         {
-            if self.uses_cad_wor() {
-                if self.radio.mode == RadioMode::Cad || self.publish_radio_mode(RadioMode::Cad, out)
-                {
-                    let _ = self.radio.sleep_locks.acquire(
-                        SleepLockKind::CadWorArmed,
-                        now_ms,
-                        SleepLockKind::CadWorArmed.max_ttl_ms(),
-                        false,
-                    );
-                    self.reap_and_eval_power(now_ms);
-                    self.radio.rx_purpose = RxPurpose::Ordinary;
-                    self.radio.rx_lease = None;
-                }
-            } else if self.radio.mode == RadioMode::Sleep
-                || self.publish_radio_mode(RadioMode::Sleep, out)
-            {
-                self.radio.rx_purpose = RxPurpose::Ordinary;
-                self.radio.rx_lease = None;
-            }
+            Some(AlwaysOnIdleRx {
+                freq_hz: self.cfg.discovery_freq_hz,
+                phy: self.discovery_phy(),
+                until_ms,
+                meta: None,
+            })
+        } else {
+            self.radio.discovery_until_ms = None;
+            Some(AlwaysOnIdleRx {
+                freq_hz: self.cfg.working_freq_hz,
+                phy: self.cfg.base_phy,
+                until_ms: until,
+                meta: None,
+            })
+        }
+    }
+
+    fn maybe_enter_sleep(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        let idle = self.always_on_idle_rx(now_ms);
+        if !self.radio.ctrl.settle_idle(now_ms, ctx, idle, out) {
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
+        }
+        if matches!(
+            self.power_state(),
+            PowerState::DeepSleep | PowerState::PowerDown
+        ) {
+            apply_deep_sleep_amnesia(&mut self.warm);
         }
     }
 
     fn wake_from_cad(
         &mut self,
-        _token: CadWakeToken,
+        token: CadWakeToken,
         now_ms: u64,
         freq_hz: u32,
         phy: PhyModulation,
@@ -2043,23 +2002,31 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80)
         };
         let until_ms = now_ms.saturating_add(window_ms);
-        if self.open_rx_listen_with_lock(
-            now_ms,
-            freq_hz,
-            phy,
-            until_ms,
-            SleepLockKind::CadWorArmed,
-            out,
-        ) {
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        if let Ok(eff_until) = self
+            .radio
+            .ctrl
+            .wake_from_cad(token, now_ms, freq_hz, phy, until_ms, ctx, out)
+        {
             self.radio.cad_cooldown = CadWakeCooldown::CoolingDown {
                 last_wake_ms: now_ms,
             };
+            if !self.is_always_on() {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: eff_until.saturating_add(1),
+                    timer_id: TimerId::SleepLockReap,
+                });
+            }
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: until_ms,
                 timer_id: TimerId::CadPoll {
                     wake_until_ms: until_ms,
                 },
             });
+        } else {
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
         }
     }
 
@@ -2078,24 +2045,31 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn finish_rx_listen(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        self.reap_and_eval_power(now_ms);
-        let prior_locks = self.radio.sleep_locks;
-        let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
-        if self.radio.tx_active()
-            || self.has_active_tx_or_rx_lock()
-            || !self.publish_radio_mode(RadioMode::Sleep, out)
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        let idle = self.always_on_idle_rx(now_ms);
+        if !self
+            .radio
+            .ctrl
+            .end_rx_and_settle(now_ms, RxKind::Ordinary, ctx, idle, out)
+            && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
+            && !self.radio.tx_active()
         {
-            self.radio.sleep_locks = prior_locks;
-            return;
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
         }
-        self.radio.rx_lease = None;
-        self.reap_and_eval_power(now_ms);
+        if matches!(
+            self.power_state(),
+            PowerState::DeepSleep | PowerState::PowerDown
+        ) {
+            apply_deep_sleep_amnesia(&mut self.warm);
+        }
     }
 
     fn start_discovery_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         if !self.is_always_on()
             && matches!(
-                self.power_state,
+                self.power_state(),
                 PowerState::DeepSleep | PowerState::PowerDown
             )
         {
@@ -2529,21 +2503,18 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 self.step_radio_rx(now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes, out);
             }
             NodeInput::TxDone { now_ms, tx_id } => {
-                if !matches!(self.radio.tx, TxSession::Sending { tx_id: active, started_at_ms, .. } if active == tx_id && now_ms >= started_at_ms)
-                {
+                let now_s = now_ms / 1_000;
+                self.warm.reap_expired(self.rtc_valid, now_s);
+                let ctx = self.power_eval_context();
+                let Some(completed) = self.radio.ctrl.complete_tx(now_ms, tx_id, ctx) else {
                     return;
-                }
-                self.advance_time(now_ms);
-                let TxSession::Sending {
-                    then_listen,
-                    post_beacon,
-                    ..
-                } = core::mem::replace(&mut self.radio.tx, TxSession::Idle)
-                else {
-                    unreachable!();
                 };
-                let _ = self.radio.sleep_locks.release(SleepLockKind::RadioTxActive);
-                if let Some(lease) = then_listen.filter(|lease| lease.until_ms > now_ms) {
+                self.advance_time(now_ms);
+                if let Some(lease) = completed
+                    .meta
+                    .then_listen
+                    .filter(|lease| lease.until_ms > now_ms)
+                {
                     if self.open_rx_listen(
                         now_ms,
                         self.cfg.working_freq_hz,
@@ -2552,12 +2523,12 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                         false,
                         out,
                     ) {
-                        self.radio.rx_lease = Some(lease);
+                        self.radio.set_rx_lease(Some(lease));
                     }
                 } else {
                     self.maybe_enter_sleep(now_ms, out);
                 }
-                if let Some(mut plan) = post_beacon {
+                if let Some(mut plan) = completed.meta.post_beacon {
                     plan.at_ms = plan.at_ms.max(now_ms);
                     self.radio.post_beacon = Some(PostBeaconState::AwaitingTimer(plan));
                 }
@@ -2570,11 +2541,7 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 freq_hz,
                 phy,
             } => {
-                if self.uses_cad_wor()
-                    && self.radio.mode == RadioMode::Cad
-                    && !self.radio.tx_active()
-                {
-                    let token = CadWakeToken(());
+                if let Some(token) = self.radio.ctrl.try_mint_cad_wake_token(self.uses_cad_wor()) {
                     self.wake_from_cad(token, now_ms, freq_hz, phy, out);
                 }
             }

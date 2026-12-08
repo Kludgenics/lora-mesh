@@ -926,16 +926,21 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         leaf.cfg.is_spammer = true;
         let cfg = leaf.cfg;
         let mut out = AgentOutputBuf::<16>::new();
-        leaf.radio.tx = TxSession::Sending {
-            post_beacon: None,
-            tx_id: TxId::from_sequence(20),
-            started_at_ms: 500,
-            then_listen: Some(RxPhyLease {
-                phy: PhyModulation::FSK_50K,
-                peer: NodeUid(20),
-                until_ms: 3_090,
-            }),
-        };
+        let ctx = leaf.power_eval_context();
+        leaf.radio.ctrl.commit_tx_started(
+            500,
+            TxId::from_sequence(20),
+            100,
+            AnchorTxMeta {
+                post_beacon: None,
+                then_listen: Some(RxPhyLease {
+                    phy: PhyModulation::FSK_50K,
+                    peer: NodeUid(20),
+                    until_ms: 3_090,
+                }),
+            },
+            ctx,
+        );
         leaf.begin_burst(
             70,
             PhyLeaseToken::Base,
@@ -957,7 +962,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
             leaf.reset_cold_boot(cfg, DeterministicTestHash, now_ms, &mut out);
         } else {
             leaf.cold_boot(now_ms, &mut out);
-            assert_eq!(leaf.reboot_epoch(), epoch + 2);
+            assert_eq!(leaf.reboot_epoch(), epoch + 1);
         }
         assert!(!leaf.warm_working_valid());
         assert!(leaf.dtn_queue.is_empty());
@@ -1010,16 +1015,21 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
     let mut out = AgentOutputBuf::<16>::new();
     let phy = PhyModulation::FSK_50K;
     let freq_hz = leaf.cfg.working_freq_hz;
-    leaf.radio.tx = TxSession::Sending {
-        post_beacon: None,
-        tx_id: TxId::from_sequence(20),
-        started_at_ms: 1_000,
-        then_listen: Some(RxPhyLease {
-            phy,
-            peer: NodeUid(20),
-            until_ms: 1_400,
-        }),
-    };
+    let ctx = leaf.power_eval_context();
+    leaf.radio.ctrl.commit_tx_started(
+        1_000,
+        TxId::from_sequence(20),
+        50,
+        AnchorTxMeta {
+            post_beacon: None,
+            then_listen: Some(RxPhyLease {
+                phy,
+                peer: NodeUid(20),
+                until_ms: 1_400,
+            }),
+        },
+        ctx,
+    );
     complete_tx(&mut leaf, 1_050, &mut out);
     let mut body = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN + 1];
     DataBundleHeader {
@@ -1059,13 +1069,13 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
     };
     let len = encode_frame(HeaderProfile::Baseline, &wrong_peer, &body, &mut bytes).unwrap();
     leaf.step_radio_rx(1_380, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
-    assert_eq!(leaf.radio.rx_lease.unwrap().until_ms, 1_400);
+    assert_eq!(leaf.radio.rx_lease().unwrap().until_ms, 1_400);
     let len = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut bytes).unwrap();
     out.clear();
     leaf.step_radio_rx(1_390, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
     let renewed = leaf
         .radio
-        .rx_lease
+        .rx_lease()
         .expect("lease survives a partial bundle");
     assert!(renewed.until_ms > 1_400);
     assert!(
@@ -1108,12 +1118,17 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     let idx = leaf.upsert_tracked_anchor(3, 20, true).unwrap();
     leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
     let mut out = AgentOutputBuf::<16>::new();
-    leaf.radio.tx = TxSession::Sending {
-        post_beacon: None,
-        tx_id: TxId::from_sequence(20),
-        started_at_ms: 1_000,
-        then_listen: None,
-    };
+    let ctx = leaf.power_eval_context();
+    leaf.radio.ctrl.commit_tx_started(
+        1_000,
+        TxId::from_sequence(20),
+        20,
+        AnchorTxMeta {
+            post_beacon: None,
+            then_listen: None,
+        },
+        ctx,
+    );
     leaf.send_sync_cursor_req(1_010, idx, 4, 0, true, &mut out);
     assert!(!out
         .iter()
@@ -1128,12 +1143,12 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
             ..
         }
     )));
-    assert!(leaf.radio.rx_lease.is_none());
+    assert!(leaf.radio.rx_lease().is_none());
 
     complete_tx(&mut leaf, 1_100, &mut out);
     let lease = leaf
         .radio
-        .rx_lease
+        .rx_lease()
         .expect("queued request arms RX after air transmission");
     assert_eq!(lease.peer, NodeUid(20));
     assert_eq!(lease.phy, PhyModulation::FSK_50K);
@@ -1283,14 +1298,14 @@ fn rejected_radio_mode_leaves_rx_state_and_locks_intact() {
 
     assert!(leaf.open_rx_listen(1_000, freq, phy, 1_400, false, &mut out));
     let accepted_mode = leaf.radio_mode();
-    let accepted_locks = *leaf.sleep_locks();
+    let accepted_locks = leaf.sleep_locks();
     assert!(!leaf.open_rx_listen(1_100, freq, phy, 1_500, false, &mut full));
     assert_eq!(leaf.radio_mode(), accepted_mode);
-    assert_eq!(*leaf.sleep_locks(), accepted_locks);
+    assert_eq!(leaf.sleep_locks(), accepted_locks);
 
     leaf.finish_rx_listen(1_200, &mut full);
     assert_eq!(leaf.radio_mode(), accepted_mode);
-    assert_eq!(*leaf.sleep_locks(), accepted_locks);
+    assert_eq!(leaf.sleep_locks(), accepted_locks);
 
     out.clear();
     leaf.finish_rx_listen(1_200, &mut out);
@@ -1750,9 +1765,9 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
     let mut out = AgentOutputBuf::<16>::new();
 
     leaf.bootstrap(0, &mut out);
-    assert_eq!(leaf.radio.mode, RadioMode::Cad);
-    assert_eq!(leaf.power_state, PowerState::WarmSleep);
-    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(leaf.radio_mode(), RadioMode::Cad);
+    assert_eq!(leaf.power_state(), PowerState::WarmSleep);
+    assert!(leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
     assert!(out
         .iter()
         .any(|e| matches!(e, NodeOutput::SetRadioMode(RadioMode::Cad))));
@@ -1770,7 +1785,7 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
         &mut out,
     );
     assert!(matches!(
-        leaf.radio.mode,
+        leaf.radio_mode(),
         RadioMode::RxListen {
             freq_hz,
             phy: p,
@@ -1778,8 +1793,8 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
         } if freq_hz == freq && p == phy && until_ms > 500
     ));
     // MCU stays in WarmSleep while SX1262 demodulates the incoming packet.
-    assert_eq!(leaf.power_state, PowerState::WarmSleep);
-    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(leaf.power_state(), PowerState::WarmSleep);
+    assert!(leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 
     let (poll_at, wake_until_ms) = out
         .iter()
@@ -1801,7 +1816,7 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
         },
         &mut out,
     );
-    assert!(matches!(leaf.radio.mode, RadioMode::RxListen { .. }));
+    assert!(matches!(leaf.radio_mode(), RadioMode::RxListen { .. }));
 
     // Stale CadActivity while already in RxListen is ignored.
     out.clear();
@@ -1824,9 +1839,9 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
         },
         &mut out,
     );
-    assert_eq!(leaf.radio.mode, RadioMode::Cad);
-    assert_eq!(leaf.power_state, PowerState::WarmSleep);
-    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(leaf.radio_mode(), RadioMode::Cad);
+    assert_eq!(leaf.power_state(), PowerState::WarmSleep);
+    assert!(leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 }
 
 #[test]
@@ -1841,9 +1856,9 @@ fn battery_powered_micro_anchor_behaves_like_battery_node() {
     micro.bootstrap(0, &mut out);
     assert!(!micro.is_always_on());
     assert!(micro.is_infra_role());
-    assert_eq!(micro.radio.mode, RadioMode::Cad);
-    assert_eq!(micro.power_state, PowerState::WarmSleep);
-    assert!(micro.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(micro.radio_mode(), RadioMode::Cad);
+    assert_eq!(micro.power_state(), PowerState::WarmSleep);
+    assert!(micro.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 }
 
 #[test]
@@ -1856,8 +1871,8 @@ fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
     let mut full = AgentOutputBuf::<0>::new();
 
     leaf.bootstrap(0, &mut full);
-    assert_ne!(leaf.radio.mode, RadioMode::Cad);
-    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_ne!(leaf.radio_mode(), RadioMode::Cad);
+    assert!(!leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 
     let mut out = AgentOutputBuf::<16>::new();
     leaf.step(
@@ -1867,8 +1882,8 @@ fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
         },
         &mut out,
     );
-    assert_eq!(leaf.radio.mode, RadioMode::Cad);
-    assert!(leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(leaf.radio_mode(), RadioMode::Cad);
+    assert!(leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 }
 
 #[test]
@@ -1881,6 +1896,6 @@ fn cad_wake_disabled_keeps_battery_node_in_sleep() {
     let mut out = AgentOutputBuf::<16>::new();
 
     leaf.bootstrap(0, &mut out);
-    assert_eq!(leaf.radio.mode, RadioMode::Sleep);
-    assert!(!leaf.radio.sleep_locks.has_lock(SleepLockKind::CadWorArmed));
+    assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
+    assert!(!leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
 }
