@@ -294,11 +294,7 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
     let strong_rssi = vec![vec![-89.0f32; 2]; 2];
     let strong_snr = vec![vec![25.0f32; 2]; 2];
 
-    for phy in [
-        PhyPreset::Fsk50k,
-        PhyPreset::ShortTurbo,
-        PhyPreset::Sf8_250,
-    ] {
+    for phy in [PhyPreset::Fsk50k, PhyPreset::ShortTurbo, PhyPreset::Sf8_250] {
         let tx = AirTransmission {
             tx_id: 10,
             src_idx: 0,
@@ -310,7 +306,16 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
             payload_bytes: 24,
         };
         assert_eq!(
-            evaluate_reception(&tx, 1, 0, &strong_rssi, &strong_snr, &[], base_phy, base_phy),
+            evaluate_reception(
+                &tx,
+                1,
+                0,
+                &strong_rssi,
+                &strong_snr,
+                &[],
+                base_phy,
+                base_phy
+            ),
             Err("phy_mismatch"),
             "receiver tuned to ShortFast must reject {:?}",
             phy
@@ -344,9 +349,19 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
         };
         let res = evaluate_reception(&tx, 1, 0, &marginal_rssi, &marginal_snr, &[], phy, base_phy);
         if should_pass {
-            assert!(res.is_ok(), "{:?} should decode at -4.6 dB base SNR, got {:?}", phy, res);
+            assert!(
+                res.is_ok(),
+                "{:?} should decode at -4.6 dB base SNR, got {:?}",
+                phy,
+                res
+            );
         } else {
-            assert_eq!(res, Err("below_sensitivity"), "{:?} should fail below_sensitivity at -4.6 dB base SNR", phy);
+            assert_eq!(
+                res,
+                Err("below_sensitivity"),
+                "{:?} should fail below_sensitivity at -4.6 dB base SNR",
+                phy
+            );
         }
     }
 
@@ -365,10 +380,27 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
         payload_bytes: 24,
     };
     assert_eq!(
-        evaluate_reception(&fsk_tx, 1, 0, &fsk_rssi, &fsk_snr, &[], PhyPreset::ShortFast, base_phy),
+        evaluate_reception(
+            &fsk_tx,
+            1,
+            0,
+            &fsk_rssi,
+            &fsk_snr,
+            &[],
+            PhyPreset::ShortFast,
+            base_phy
+        ),
         Err("phy_mismatch")
     );
-    assert!(
-        evaluate_reception(&fsk_tx, 1, 0, &fsk_rssi, &fsk_snr, &[], PhyPreset::Fsk50k, base_phy).is_ok()
-    );
+    assert!(evaluate_reception(
+        &fsk_tx,
+        1,
+        0,
+        &fsk_rssi,
+        &fsk_snr,
+        &[],
+        PhyPreset::Fsk50k,
+        base_phy
+    )
+    .is_ok());
 }

@@ -156,10 +156,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let profiles = load_profiles(profile_json.as_ref(), parsed_region)?;
             let beacon_interval_s = profiles.anchor_always_on.beacon_interval_s;
             let (enable_fsk_local, enable_adaptive_phy) = match parsed_region {
-                RegionConfig::Us915 => (
-                    fsk_local && !no_fsk_local,
-                    adaptive_phy && !no_adaptive_phy,
-                ),
+                RegionConfig::Us915 => {
+                    (fsk_local && !no_fsk_local, adaptive_phy && !no_adaptive_phy)
+                }
                 RegionConfig::Eu868 => (
                     fsk_local && !no_fsk_local,
                     adaptive_phy || (!no_adaptive_phy && !fsk_local),
