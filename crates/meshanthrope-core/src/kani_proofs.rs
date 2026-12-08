@@ -14,8 +14,9 @@ use core::mem::size_of;
 
 use crate::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    RadioMode, TimerId, TxId,
+    PowerSource, RadioMode, TimerId, TxId,
 };
+use crate::boards::BoardTarget;
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, ChunkHeader, CodecError, DataBundleChunker,
     DataBundleHeader, DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq,
@@ -1611,7 +1612,7 @@ fn proof_queued_beacon_schedules_its_post_broadcast() {
     agent.step(
         NodeInput::Timer {
             now_ms: 2_031,
-            timer_id: TimerId::CadPoll,
+            timer_id: TimerId::CadPoll { wake_until_ms: 0 },
         },
         &mut out,
     );
@@ -1624,7 +1625,7 @@ fn proof_queued_beacon_schedules_its_post_broadcast() {
     agent.step(
         NodeInput::Timer {
             now_ms: 2_032,
-            timer_id: TimerId::CadPoll,
+            timer_id: TimerId::CadPoll { wake_until_ms: 0 },
         },
         &mut out,
     );
@@ -2082,5 +2083,121 @@ fn proof_node_agent_p2_util_suppression() {
             assert!(!matches!(slice[idx], Some(NodeOutput::RadioTx { .. })));
         }
         idx += 1;
+    }
+}
+
+/// Proof #26: S3 CAD wake-on-activity preserves `CadWorArmed` on `OutputSink` rejection,
+/// ignores early `CadPoll`, and enforces `cad_wake_cooldown_ms` across symbolic inputs.
+#[kani::proof]
+#[kani::unwind(65)]
+#[kani::solver(kissat)]
+fn proof_cad_wake_preserves_locks_and_cooldown() {
+    let mut cfg = AnchorAgentConfig::default_us915(0x4002, 5, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.power_source = PowerSource::Battery;
+    cfg.enable_cad_wake = true;
+    let window_ms: u64 = kani::any();
+    let cooldown_ms: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    let delta_ms: u64 = kani::any();
+    kani::assume(window_ms >= 20 && window_ms <= 300);
+    kani::assume(cooldown_ms >= 500 && cooldown_ms <= 5_000);
+    kani::assume(now_ms >= 100 && now_ms <= 1_000_000);
+    kani::assume(delta_ms <= 6_000);
+    cfg.cad_wake_window_ms = window_ms;
+    cfg.cad_wake_cooldown_ms = cooldown_ms;
+
+    let freq = cfg.working_freq_hz;
+    let phy = cfg.base_phy;
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut full = AgentOutputBuf::<0>::new();
+    let mut out = AgentOutputBuf::<8>::new();
+
+    // 1. Rejected bootstrap SetRadioMode(Cad) must not arm CadWorArmed or RadioMode::Cad.
+    agent.bootstrap(0, &mut full);
+    assert!(agent.radio_mode() != RadioMode::Cad);
+    assert!(!agent.has_sleep_lock(SleepLockKind::CadWorArmed));
+
+    // 2. Retry via CadPoll with non-full sink arms RadioMode::Cad and WarmSleep.
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 1,
+            timer_id: TimerId::CadPoll { wake_until_ms: 1 },
+        },
+        &mut out,
+    );
+    assert!(agent.radio_mode() == RadioMode::Cad);
+    assert!(agent.power_state() == PowerState::WarmSleep);
+    assert!(agent.has_sleep_lock(SleepLockKind::CadWorArmed));
+
+    // 3. Rejected CadActivity leaves radio in Cad.
+    agent.step(
+        NodeInput::CadActivity {
+            now_ms,
+            freq_hz: freq,
+            phy,
+        },
+        &mut full,
+    );
+    assert!(agent.radio_mode() == RadioMode::Cad);
+
+    // 4. Accepted CadActivity wakes to RxListen with WarmSleep demodulation and schedules CadPoll.
+    out.clear();
+    agent.step(
+        NodeInput::CadActivity {
+            now_ms,
+            freq_hz: freq,
+            phy,
+        },
+        &mut out,
+    );
+    let expected_until = now_ms + window_ms;
+    assert!(matches!(
+        agent.radio_mode(),
+        RadioMode::RxListen { until_ms, .. } if until_ms == expected_until
+    ));
+    assert!(agent.power_state() == PowerState::WarmSleep);
+
+    // 5. Early CadPoll before wake_until_ms does not re-arm Cad.
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: expected_until - 1,
+            timer_id: TimerId::CadPoll {
+                wake_until_ms: expected_until,
+            },
+        },
+        &mut out,
+    );
+    assert!(matches!(agent.radio_mode(), RadioMode::RxListen { .. }));
+
+    // 6. CadPoll at wake_until_ms re-arms Cad.
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: expected_until,
+            timer_id: TimerId::CadPoll {
+                wake_until_ms: expected_until,
+            },
+        },
+        &mut out,
+    );
+    assert!(agent.radio_mode() == RadioMode::Cad);
+
+    // 7. Second CadActivity respects cad_wake_cooldown_ms.
+    let second_ms = expected_until + delta_ms;
+    out.clear();
+    agent.step(
+        NodeInput::CadActivity {
+            now_ms: second_ms,
+            freq_hz: freq,
+            phy,
+        },
+        &mut out,
+    );
+    if second_ms - now_ms < cooldown_ms {
+        assert!(agent.radio_mode() == RadioMode::Cad);
+    } else {
+        assert!(matches!(agent.radio_mode(), RadioMode::RxListen { .. }));
     }
 }

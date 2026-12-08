@@ -1126,6 +1126,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
     }
 
+    #[cfg(kani)]
+    pub(crate) fn has_sleep_lock(&self, kind: SleepLockKind) -> bool {
+        self.radio.sleep_locks.has_lock(kind)
+    }
+
     pub const fn zeroed_placeholder(crypto: H) -> Self {
         let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
         let dev = DeviceId([0u8; 32]);

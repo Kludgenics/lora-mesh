@@ -1208,7 +1208,7 @@ fn anchor_radio_feature_non_regression_matrix() {
             88.0,
             75.0,
         ),
-        ("cad_wake", false, false, true, true, true, 0, 88.0, 75.0),
+        ("cad_wake", false, false, true, true, true, 0, 94.0, 85.0),
     ] {
         let cfg = SimConfig {
             region: RegionConfig::Us915,
@@ -1244,7 +1244,42 @@ fn anchor_radio_feature_non_regression_matrix() {
             anchor.shadowed_indoor_reconstruction_pct,
             anchor.phy_mismatch_drops
         );
+        if cad_wake {
+            assert!(
+                anchor.leaf_mah_per_day <= 60.0,
+                "{mode}: leaf_mah_per_day {:.2} exceeded 60.0",
+                anchor.leaf_mah_per_day
+            );
+        }
     }
+
+    // EU868 CAD-wake non-regression gate
+    let eu_cfg = SimConfig {
+        region: RegionConfig::Eu868,
+        phy: PhyPreset::ShortFast,
+        enable_cad_wake: true,
+        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
+        ..SimConfig::default()
+    };
+    let eu_res = run_head_to_head(&terrain, &scenario, &eu_cfg);
+    let eu_anchor = &eu_res.runs[2].summary;
+    assert_eq!(eu_anchor.legal_tx_violations, 0);
+    assert_eq!(eu_anchor.phy_mismatch_drops, 0);
+    assert!(
+        eu_anchor.delivery_ratio_pct >= 71.0,
+        "eu868_cad_wake: PDR {:.2}% dropped below 71.0%",
+        eu_anchor.delivery_ratio_pct
+    );
+    assert!(
+        eu_anchor.shadowed_indoor_reconstruction_pct >= 68.0,
+        "eu868_cad_wake: ShInd {:.2}% dropped below 68.0%",
+        eu_anchor.shadowed_indoor_reconstruction_pct
+    );
+    assert!(
+        eu_anchor.leaf_mah_per_day <= 40.0,
+        "eu868_cad_wake: leaf_mah_per_day {:.2} exceeded 40.0",
+        eu_anchor.leaf_mah_per_day
+    );
 }
 
 #[test]
