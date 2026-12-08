@@ -453,6 +453,133 @@ fn mark_rx(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NodeRadioTiming {
+    mode: RadioMode,
+    rx_listen_since_ms: Option<u64>,
+    tx_busy_until_ms: u64,
+    last_tx_start_ms: u64,
+}
+
+impl NodeRadioTiming {
+    const IDLE: Self = Self {
+        mode: RadioMode::Sleep,
+        rx_listen_since_ms: None,
+        tx_busy_until_ms: 0,
+        last_tx_start_ms: 0,
+    };
+
+    fn set_mode(&mut self, now_ms: u64, mode: RadioMode) {
+        match mode {
+            RadioMode::RxListen {
+                freq_hz,
+                phy,
+                until_ms: _,
+            } => {
+                let contiguous = matches!(
+                    self.mode,
+                    RadioMode::RxListen {
+                        freq_hz: cur_f,
+                        phy: cur_p,
+                        until_ms: cur_u,
+                    } if cur_f == freq_hz && cur_p == phy && cur_u >= now_ms
+                );
+                if !contiguous || self.rx_listen_since_ms.is_none() {
+                    self.rx_listen_since_ms = Some(now_ms.max(self.tx_busy_until_ms));
+                }
+                self.mode = mode;
+            }
+            RadioMode::Sleep | RadioMode::Cad => {
+                self.rx_listen_since_ms = None;
+                self.mode = mode;
+            }
+        }
+    }
+
+    fn next_tx_start(&mut self, now_ms: u64) -> u64 {
+        self.rx_listen_since_ms = None;
+        now_ms.max(self.tx_busy_until_ms)
+    }
+
+    fn commit_tx(&mut self, start_ms: u64, end_ms: u64) {
+        self.last_tx_start_ms = start_ms;
+        self.tx_busy_until_ms = end_ms;
+    }
+
+    fn finish_tx(&mut self, now_ms: u64) {
+        if let RadioMode::RxListen { until_ms, .. } = self.mode {
+            if until_ms > now_ms && self.rx_listen_since_ms.is_none() {
+                self.rx_listen_since_ms = Some(now_ms);
+            }
+        }
+    }
+
+    fn can_cad_wake(&self, start_ms: u64) -> bool {
+        self.mode == RadioMode::Cad && self.tx_busy_until_ms <= start_ms
+    }
+
+    fn half_duplex_rx_busy(&self, tx: &AirTransmission) -> u64 {
+        if self.last_tx_start_ms < tx.end_ms && self.tx_busy_until_ms > tx.start_ms {
+            self.tx_busy_until_ms.max(tx.start_ms + 1)
+        } else {
+            0
+        }
+    }
+
+    fn freq_matches(&self, rx_freq: u32, tx: &AirTransmission, region: RegionConfig) -> bool {
+        match region {
+            RegionConfig::Eu868 => rx_freq == tx.freq_hz,
+            RegionConfig::Us915 => {
+                rx_freq == tx.freq_hz
+                    || (rx_freq == 906_875_000
+                        && subband_or_ch_for_freq(
+                            SimRegime::Us915,
+                            tx.phy.bw_khz() as u32,
+                            tx.phy.legal_fhss_channels(RegionConfig::Us915) as u8,
+                            tx.freq_hz,
+                        )
+                        .is_some())
+            }
+        }
+    }
+
+    fn is_listening_for(&self, tx: &AirTransmission, region: RegionConfig) -> bool {
+        let RadioMode::RxListen {
+            freq_hz: rx_freq,
+            phy: rx_phy,
+            until_ms,
+        } = self.mode
+        else {
+            return false;
+        };
+        let Some(since_ms) = self.rx_listen_since_ms else {
+            return false;
+        };
+        since_ms <= tx.start_ms
+            && until_ms >= tx.end_ms
+            && PhyPreset::from_modulation(rx_phy) == tx.phy
+            && self.freq_matches(rx_freq, tx, region)
+    }
+
+    fn is_phy_mismatch_for(&self, tx: &AirTransmission, region: RegionConfig) -> bool {
+        let RadioMode::RxListen {
+            freq_hz: rx_freq,
+            phy: rx_phy,
+            until_ms,
+        } = self.mode
+        else {
+            return false;
+        };
+        let Some(since_ms) = self.rx_listen_since_ms else {
+            return false;
+        };
+        since_ms <= tx.start_ms
+            && until_ms >= tx.end_ms
+            && PhyPreset::from_modulation(rx_phy) != tx.phy
+            && (rx_freq == tx.freq_hz || (region == RegionConfig::Us915 && rx_freq == 906_875_000))
+    }
+}
+
 /// Protocol-agnostic, cheat-proof discrete-event RF ether driving `Vec<Box<dyn SimProtocolAgent>>`.
 pub struct SimEther<'a> {
     proto: ProtocolKind,
@@ -461,10 +588,7 @@ pub struct SimEther<'a> {
     rf: DynamicRfField<'a>,
     agents: Vec<Box<dyn SimProtocolAgent>>,
     radios: Vec<NodeRadioState>,
-    rx_mode: Vec<RadioMode>,
-    rx_listen_since_ms: Vec<Option<u64>>,
-    tx_busy_until_ms: Vec<u64>,
-    last_tx_start_ms: Vec<u64>,
+    node_timing: Vec<NodeRadioTiming>,
     active_air: Vec<AirTransmission>,
     heap: BinaryHeap<EtherEvent>,
     next_tx_id: u64,
@@ -629,10 +753,7 @@ impl<'a> SimEther<'a> {
             rf,
             agents,
             radios,
-            rx_mode: vec![RadioMode::Sleep; n],
-            rx_listen_since_ms: vec![None; n],
-            tx_busy_until_ms: vec![0; n],
-            last_tx_start_ms: vec![0; n],
+            node_timing: vec![NodeRadioTiming::IDLE; n],
             active_air: Vec::new(),
             heap: BinaryHeap::new(),
             next_tx_id: 1,
@@ -818,34 +939,13 @@ impl<'a> SimEther<'a> {
                         if self.scenario.nodes[rx].join_time_ms > tx.start_ms {
                             continue;
                         }
-                        if !self.receiver_is_listening_for(rx, &tx) {
-                            if let RadioMode::RxListen {
-                                freq_hz: rx_freq,
-                                phy: rx_phy,
-                                until_ms,
-                            } = self.rx_mode[rx]
-                            {
-                                if let Some(since_ms) = self.rx_listen_since_ms[rx] {
-                                    if since_ms <= tx.start_ms
-                                        && until_ms >= tx.end_ms
-                                        && PhyPreset::from_modulation(rx_phy) != tx.phy
-                                        && (rx_freq == tx.freq_hz
-                                            || (self.cfg.region == RegionConfig::Us915
-                                                && rx_freq == 906_875_000))
-                                    {
-                                        self.phy_mismatch_drops += 1;
-                                    }
-                                }
+                        if !self.node_timing[rx].is_listening_for(&tx, self.cfg.region) {
+                            if self.node_timing[rx].is_phy_mismatch_for(&tx, self.cfg.region) {
+                                self.phy_mismatch_drops += 1;
                             }
                             continue;
                         }
-                        let rx_busy = if self.last_tx_start_ms[rx] < tx.end_ms
-                            && self.tx_busy_until_ms[rx] > tx.start_ms
-                        {
-                            self.tx_busy_until_ms[rx].max(tx.start_ms + 1)
-                        } else {
-                            0
-                        };
+                        let rx_busy = self.node_timing[rx].half_duplex_rx_busy(&tx);
                         match evaluate_reception_flat_mw(
                             &tx,
                             rx,
@@ -876,11 +976,7 @@ impl<'a> SimEther<'a> {
                         now_ms,
                         self.is_infra_node[src],
                     );
-                    if let RadioMode::RxListen { until_ms, .. } = self.rx_mode[src] {
-                        if until_ms > now_ms && self.rx_listen_since_ms[src].is_none() {
-                            self.rx_listen_since_ms[src] = Some(now_ms);
-                        }
-                    }
+                    self.node_timing[src].finish_tx(now_ms);
 
                     {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
@@ -957,40 +1053,6 @@ impl<'a> SimEther<'a> {
         }
     }
 
-    fn receiver_is_listening_for(&self, rx: usize, tx: &AirTransmission) -> bool {
-        let RadioMode::RxListen {
-            freq_hz: rx_freq,
-            phy: rx_phy,
-            until_ms,
-        } = self.rx_mode[rx]
-        else {
-            return false;
-        };
-        let Some(since_ms) = self.rx_listen_since_ms[rx] else {
-            return false;
-        };
-        if since_ms > tx.start_ms || until_ms < tx.end_ms {
-            return false;
-        }
-        if PhyPreset::from_modulation(rx_phy) != tx.phy {
-            return false;
-        }
-        match self.cfg.region {
-            RegionConfig::Eu868 => rx_freq == tx.freq_hz,
-            RegionConfig::Us915 => {
-                rx_freq == tx.freq_hz
-                    || (rx_freq == 906_875_000
-                        && subband_or_ch_for_freq(
-                            SimRegime::Us915,
-                            tx.phy.bw_khz() as u32,
-                            tx.phy.legal_fhss_channels(RegionConfig::Us915) as u8,
-                            tx.freq_hz,
-                        )
-                        .is_some())
-            }
-        }
-    }
-
     fn process_outputs(&mut self, node_idx: usize, now_ms: u64, outputs: &[NodeOutput]) {
         for out in outputs {
             match *out {
@@ -1020,25 +1082,9 @@ impl<'a> SimEther<'a> {
                 NodeOutput::SetRadioMode(mode) => {
                     let is_infra = self.is_infra_node[node_idx];
                     self.radios[node_idx].integrate_power_to(now_ms, is_infra);
+                    self.node_timing[node_idx].set_mode(now_ms, mode);
                     match mode {
-                        RadioMode::RxListen {
-                            freq_hz,
-                            phy,
-                            until_ms,
-                        } => {
-                            let contiguous = matches!(
-                                self.rx_mode[node_idx],
-                                RadioMode::RxListen {
-                                    freq_hz: cur_f,
-                                    phy: cur_p,
-                                    until_ms: cur_u,
-                                } if cur_f == freq_hz && cur_p == phy && cur_u >= now_ms
-                            );
-                            if !contiguous || self.rx_listen_since_ms[node_idx].is_none() {
-                                self.rx_listen_since_ms[node_idx] =
-                                    Some(now_ms.max(self.tx_busy_until_ms[node_idx]));
-                            }
-                            self.rx_mode[node_idx] = mode;
+                        RadioMode::RxListen { until_ms, .. } => {
                             if !is_infra {
                                 let dur_ms = until_ms
                                     .saturating_sub(now_ms)
@@ -1055,8 +1101,6 @@ impl<'a> SimEther<'a> {
                             }
                         }
                         RadioMode::Sleep => {
-                            self.rx_listen_since_ms[node_idx] = None;
-                            self.rx_mode[node_idx] = RadioMode::Sleep;
                             self.radios[node_idx].release_lock(
                                 SleepLockKind::RadioRxWindow,
                                 now_ms,
@@ -1074,8 +1118,6 @@ impl<'a> SimEther<'a> {
                             );
                         }
                         RadioMode::Cad => {
-                            self.rx_listen_since_ms[node_idx] = None;
-                            self.rx_mode[node_idx] = RadioMode::Cad;
                             self.radios[node_idx].total_cad_wakes += 1;
                             self.radios[node_idx].release_lock(
                                 SleepLockKind::RadioRxWindow,
@@ -1113,12 +1155,11 @@ impl<'a> SimEther<'a> {
                     bytes,
                     len,
                 } => {
-                    self.rx_listen_since_ms[node_idx] = None;
+                    let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
                     if len == 0 || len > MAX_INNER_MTU {
                         self.legal_tx_violations += 1;
                         continue;
                     }
-                    let start_ms = now_ms.max(self.tx_busy_until_ms[node_idx]);
                     if start_ms >= self.scenario.duration_ms {
                         continue;
                     }
@@ -1171,8 +1212,7 @@ impl<'a> SimEther<'a> {
                         (toa_ms as u32 + 2).min(SleepLockKind::RadioTxActive.max_ttl_ms()),
                         is_infra,
                     );
-                    self.last_tx_start_ms[node_idx] = start_ms;
-                    self.tx_busy_until_ms[node_idx] = end_ms;
+                    self.node_timing[node_idx].commit_tx(start_ms, end_ms);
                     self.radios[node_idx].tx_busy_until_ms = end_ms;
                     self.radios[node_idx].total_tx_ms += toa_ms;
                     self.total_tx_count += 1;
@@ -1233,8 +1273,7 @@ impl<'a> SimEther<'a> {
                     let tx_mod = phy_preset.to_modulation();
                     for &rx in &self.rf.audible[node_idx] {
                         if self.scenario.nodes[rx].join_time_ms <= start_ms
-                            && self.rx_mode[rx] == RadioMode::Cad
-                            && self.tx_busy_until_ms[rx] <= start_ms
+                            && self.node_timing[rx].can_cad_wake(start_ms)
                         {
                             self.next_seq += 1;
                             self.heap.push(EtherEvent {
