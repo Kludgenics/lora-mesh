@@ -407,22 +407,23 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.cfg.region == SimRegime::Eu868 {
             let dwell = self.cfg.disc_dwell_ms.clamp(200, 2_000) as u64;
             let until_ms = now_ms.saturating_add(dwell);
-            self.radio.discovery_until_ms = Some(until_ms);
-            self.open_rx_listen(
+            if self.open_rx_listen(
                 now_ms,
                 self.cfg.discovery_freq_hz,
                 disc_phy,
                 until_ms,
                 true,
                 out,
-            );
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: until_ms,
-                timer_id: TimerId::Custom {
-                    tag: TIMER_TAG_END_DISC_WINDOW,
-                    arg: 0,
-                },
-            });
+            ) {
+                self.radio.discovery_until_ms = Some(until_ms);
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: until_ms,
+                    timer_id: TimerId::Custom {
+                        tag: TIMER_TAG_END_DISC_WINDOW,
+                        arg: 0,
+                    },
+                });
+            }
         }
 
         // Only HilltopAnchor emits periodic DiscoveryAdvert; MicroAnchor listens for JoinReq

@@ -48,6 +48,8 @@ Any active radio, crypto, retention, or peripheral subsystem acquires a bounded-
 2. **Minimum Floor Calculation:** `min_req = max(lock.min_state for active locks, board_min_sleep_floor)`.
 3. **Exact Settlement:** `actual_state == min_req` whenever gates allow, and `actual_state >= min_req` **always** while any lock of level `min_req` is held.
 
+The agent commits a requested radio mode and its associated RX locks only after the output sink accepts the command. A rejected TX command leaves the agent idle and rolls back the attempted transmission’s airtime debit. The agent counts rejected radio outputs so a bounded firmware sink can surface them.
+
 ### 1.3 Deep-Sleep Amnesia Semantics
 
 - Entering `DeepSleep` or `PowerDown` immediately drops volatile state: `neighbor_snr_cache`, active `PhyLease`, unpersisted volatile RX queues, ephemeral `CryptoHandshake` state, and any volatile `WarmSleep` locks once released.

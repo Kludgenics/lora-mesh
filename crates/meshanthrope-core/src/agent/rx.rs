@@ -270,16 +270,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.schedule_next_slotted_beacon_wake(now_ms, out);
         let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
         if self.best_anchor_cell_id != Some(beacon.cell_id) {
-            if has_post_bcast {
-                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
-                self.open_rx_listen(
+            if has_post_bcast
+                && self.open_rx_listen(
                     now_ms,
                     self.cfg.working_freq_hz,
                     self.cfg.base_phy,
                     now_ms.saturating_add(1_500),
                     false,
                     out,
-                );
+                )
+            {
+                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
             }
             return;
         }
@@ -313,18 +314,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 (1_200u64, delay)
             };
 
-            if has_post_bcast {
-                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
-            }
             // Open RxListen window for PostBeaconBroadcast (even in one-way RX-only alligator state!)
-            self.open_rx_listen(
+            if self.open_rx_listen(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 now_ms.saturating_add(snoop_ms),
                 false,
                 out,
-            );
+            ) && has_post_bcast
+            {
+                self.radio.rx_purpose = RxPurpose::PostBeaconSnoop;
+            }
 
             // Only schedule SyncCursorReq if anchor is not in alligator cooldown and cursor lags
             let in_cooldown = self.tracked_anchors[a_idx].alligator_cooldown_until_ms > now_ms;
@@ -806,15 +807,16 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         lease.until_ms = lease
             .until_ms
             .max(now_ms.saturating_add(lease_window_ms(phy)));
-        self.open_rx_listen(
+        if self.open_rx_listen(
             now_ms,
             self.cfg.working_freq_hz,
             phy,
             lease.until_ms,
             false,
             out,
-        );
-        self.radio.rx_lease = Some(lease);
+        ) {
+            self.radio.rx_lease = Some(lease);
+        }
     }
 
     fn on_rx_data_bundle(
@@ -1108,14 +1110,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                             );
                         }
                         if is_leaf && is_target && self.radio.rx_purpose == RxPurpose::Ordinary {
-                            let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
-                            if let RadioMode::RxListen {
-                                ref mut until_ms, ..
-                            } = self.radio.mode
-                            {
-                                *until_ms = now_ms;
-                            }
-                            self.maybe_enter_sleep(now_ms, out);
+                            self.finish_rx_listen(now_ms, out);
                         }
                     } else if leased_response {
                         self.refresh_rx_lease(now_ms, phy, out);

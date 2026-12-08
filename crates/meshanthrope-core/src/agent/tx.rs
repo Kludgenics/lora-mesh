@@ -12,8 +12,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         dst_uid: Option<u32>,
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
-    ) -> Result<u64, ()> {
-        let frame = MtuFrame::new(frame_bytes)?;
+    ) -> Result<u64, TxError> {
+        let frame = MtuFrame::new(frame_bytes).map_err(|()| TxError::Blocked)?;
         self.transmit_mtu_frame(
             now_ms,
             phy_token,
@@ -37,7 +37,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         dst_uid: Option<NodeUid>,
         frame: MtuFrame<'_>,
         out: &mut dyn OutputSink,
-    ) -> Result<u64, ()> {
+    ) -> Result<u64, TxError> {
         let phy = match (phy_token, is_discovery) {
             (PhyLeaseToken::Base, false) => Some(self.cfg.base_phy),
             (PhyLeaseToken::Pull { peer, .. }, false) if dst_uid == Some(peer) => {
@@ -49,7 +49,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
         let Some(phy) = phy else {
             self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
-            return Err(());
+            return Err(TxError::Blocked);
         };
         let frame_bytes = frame.0;
         let len = frame_bytes.len();
@@ -62,7 +62,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 class,
                 dst_uid,
             );
-            return Err(());
+            return Err(TxError::Blocked);
         }
 
         let bw_khz = phy.bw_khz();
@@ -73,6 +73,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.cfg.working_freq_hz
         };
 
+        let hop_cursor_before_tx = self.fhss_hop_cursor;
         let (subband_or_ch, phys_freq_hz) = if self.cfg.region == SimRegime::Unknown
             || !is_freq_in_regional_band(self.cfg.region, bw_khz as u32, nominal_freq)
         {
@@ -151,7 +152,29 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if self.cfg.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
-            return Err(());
+            return Err(TxError::Blocked);
+        }
+
+        let mut bytes = [0u8; MAX_INNER_MTU];
+        bytes[..len].copy_from_slice(frame_bytes);
+        if !out.push(NodeOutput::RadioTx {
+            freq_hz: phys_freq_hz,
+            phy,
+            bytes,
+            len,
+        }) {
+            // The successful legal gate charged exactly one bucket for EU868 or FHSS.
+            let charged_bucket = match self.cfg.region {
+                SimRegime::Eu868 => self.eu_buckets.get_mut(subband_or_ch),
+                SimRegime::Us915 if bw_khz < 500 => self.us_dwell_buckets.get_mut(subband_or_ch),
+                _ => None,
+            };
+            if let Some(bucket) = charged_bucket {
+                bucket.used_airtime_us -= toa_us;
+            }
+            self.fhss_hop_cursor = hop_cursor_before_tx;
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
+            return Err(TxError::OutputRejected);
         }
 
         if !self.is_always_on()
@@ -199,14 +222,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.record_airtime_for_util(now_ms, toa_ms);
         }
 
-        let mut bytes = [0u8; MAX_INNER_MTU];
-        bytes[..len].copy_from_slice(frame_bytes);
-        let _ = out.push(NodeOutput::RadioTx {
-            freq_hz: phys_freq_hz,
-            phy,
-            bytes,
-            len,
-        });
         Ok(toa_ms)
     }
 
@@ -251,9 +266,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         while i < self.radio.ctrl_queue.len() {
             if self.radio.ctrl_queue[i].occupied {
                 let item = self.radio.ctrl_queue[i];
-                self.radio.ctrl_queue[i].occupied = false;
                 let len = item.len as usize;
-                let _ = self.try_transmit_frame(
+                let result = self.try_transmit_frame(
                     now_ms,
                     item.phy_token,
                     item.is_discovery,
@@ -263,6 +277,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     &item.bytes[..len],
                     out,
                 );
+                if result != Err(TxError::OutputRejected) {
+                    self.radio.ctrl_queue[i].occupied = false;
+                }
                 return;
             }
             i += 1;
@@ -363,6 +380,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } else {
                 self.util_pct
             };
+        let dtn_before_tx = self.dtn_bucket;
         if !self.dtn_bucket.admit(priority, toa_ms, effective_util) {
             if self.cfg.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
@@ -487,7 +505,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             Some(dst_uid_wire)
         };
 
-        if let Ok(actual_toa) = self.try_transmit_frame(
+        let tx_result = self.try_transmit_frame(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -496,7 +514,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             dst_opt,
             &frame[..tx_len],
             out,
-        ) {
+        );
+        if tx_result == Err(TxError::OutputRejected) {
+            self.dtn_bucket = dtn_before_tx;
+        }
+        if let Ok(actual_toa) = tx_result {
             self.emit_app_deliver_once(event_id, out);
             if self.is_always_on() || self.cfg.role == NodeRoleKind::MobileFerry {
                 let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));

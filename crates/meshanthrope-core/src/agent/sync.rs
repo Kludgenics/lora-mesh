@@ -157,7 +157,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         };
 
-        if !self.is_always_on() {
+        let rx_ready = if self.is_always_on() {
+            true
+        } else {
             let rx_win_ms: u64 = if is_micro_anchor_pull {
                 550
             } else if self.cfg.enable_cell_tdma {
@@ -172,8 +174,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 now_ms.saturating_add(rx_win_ms),
                 false,
                 out,
-            );
-        }
+            )
+        };
 
         let phy_token = if requested_phy == self.cfg.base_phy {
             PhyLeaseToken::Base
@@ -183,18 +185,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 reply_phy: requested_phy,
             }
         };
-        if self
-            .try_transmit_frame(
-                now_ms,
-                phy_token,
-                false,
-                false,
-                TxTrafficClass::ControlSync,
-                Some(peer_uid),
-                &req_buf[..req_len],
-                out,
-            )
-            .is_ok()
+        if rx_ready
+            && self
+                .try_transmit_frame(
+                    now_ms,
+                    phy_token,
+                    false,
+                    false,
+                    TxTrafficClass::ControlSync,
+                    Some(peer_uid),
+                    &req_buf[..req_len],
+                    out,
+                )
+                .is_ok()
         {
             self.tracked_anchors[anchor_idx].pending_cursor_req_sent_ms = Some(now_ms);
             self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
