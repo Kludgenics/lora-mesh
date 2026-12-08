@@ -1,4 +1,4 @@
-//! Strict Zero-Wildcard `winery-pos`-Style Quint-to-Core ITF Conformance Test.
+//! Strict Zero-Wildcard Quint-to-Core ITF Conformance Test.
 //!
 //! Three-Part Feature Rule Cross-References:
 //! - Part 1 (Human Spec): `docs/09-formal-verification-and-quint-bridge.md`
@@ -671,7 +671,7 @@ fn quint_itf_trace_replays_step_for_step_with_zero_wildcards() {
             );
         }
         cluster
-            .step(action)
+            .step(action, &meshanthrope_crypto::RustCryptoProvider)
             .unwrap_or_else(|err| panic!("step {idx} ({action_tag}) failed in core: {err}"));
 
         assert_state_matches_quint(&cluster, st_obj, idx);

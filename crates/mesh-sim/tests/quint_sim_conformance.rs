@@ -1,4 +1,4 @@
-//! Strict Zero-Wildcard `winery-pos`-Style Quint-to-Simulator ITF Conformance Test.
+//! Strict Zero-Wildcard Quint-to-Simulator ITF Conformance Test.
 //!
 //! Replays `formal/quint/traces/lora_reconcile.itf.json` step-by-step with zero-wildcard
 //! `vars` and `lastAction` decoding across BOTH `meshanthrope_core::conformance::MeshConformanceCluster`
@@ -419,7 +419,7 @@ impl SimNodeConformanceHarness {
 
     fn step(&mut self, action: ConformanceAction, step_idx: usize) {
         self.cluster
-            .step(action)
+            .step(action, &meshanthrope_crypto::RustCryptoProvider)
             .unwrap_or_else(|e| panic!("step {step_idx} core failed: {e}"));
 
         match action {

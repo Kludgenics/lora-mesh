@@ -22,7 +22,7 @@ A roaming hiker, vehicle ferry, or freshly rebooted node must discover local rep
 - **`RendezvousState` & Crystal-Drift Guard:**
   - Phases: `UnkeyedDiscovery` $\leftrightarrow$ `LocalWorkingSlot` $\rightarrow$ `SyncLostFallback` $\rightarrow$ `UnkeyedDiscovery`.
   - Pure integer guard equation:
-    $$\text{guard\_ms} = \frac{2 \cdot \text{ppm} \cdot \text{sync\_elapsed\_s}}{1000} + 2$$
+    $$\text{guard\\_ms} = \frac{2 \cdot \text{ppm} \cdot \text{sync\\_elapsed\\_s}}{1000} + 2$$
   - Exceeding `max_guard_ms` (e.g., `62 ms` at `50 ppm / 600 s`) or `missed_beacons >= 3` transitions deterministically to `SyncLostFallback` $\rightarrow$ `UnkeyedDiscovery`.
 
 ### 1.2 Cold vs. Warm Persistent State & TTL Validation (`persistence.rs`)
@@ -44,17 +44,17 @@ A roaming hiker, vehicle ferry, or freshly rebooted node must discover local rep
 ```mermaid
 sequenceDiagram
     participant L as Leaf Node (Cold + Warm Store)
-    participant A as Anchor Repeater (JoinAdmissionTable<64>)
+    participant A as Anchor Repeater (JoinAdmissionTable 64)
 
-    Note over L: Power-on / Cold Boot (rtc_valid=false) -> Warm leases invalidated
-    L->>L: restore_after_wake() -> phase = UnkeyedDiscovery, bump reboot_epoch
+    Note over L: Power-on / Cold Boot (rtc_valid=false) → Warm leases invalidated
+    L->>L: restore_after_wake() → phase = UnkeyedDiscovery, bump reboot_epoch
     A-->>L: 90 B SignedDiscoveryAdvert (868.100 MHz / 906.875 MHz)
     Note over A: Holds RX open for T_disc_dwell = 1,000 ms
     L->>L: Verify 64 B Ed25519 sig & compute k-bit PoW
     L->>A: JOIN_REQ (DeviceCert digest + PoW nonce + cap_bitmap)
     A->>A: Check RepTier & 1/60s pubkey quota
     A-->>L: JOIN_ACK (WorkingChannelLease ttl <= 3600s, epoch, tdma_phase)
-    L->>L: Persist WorkingCellLease to WarmState -> enter LocalWorkingSlot
+    L->>L: Persist WorkingCellLease to WarmState → enter LocalWorkingSlot
 ```
 
 ---

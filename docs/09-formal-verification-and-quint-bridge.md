@@ -7,19 +7,19 @@
 
 ## 1. What It Is
 
-Meshanthrope enforces a **three-tool formal verification architecture** paired with a `winery-pos`-style **Quint-to-Implementation ITF Conformance Bridge** (`crates/meshanthrope-core/src/conformance.rs` + `tests/quint_itf_conformance.rs` + `crates/mesh-sim/tests/quint_sim_conformance.rs`), mechanically gated by `formal/verify_formal_sync.py`.
+Meshanthrope enforces a **three-tool formal verification architecture** paired with a **Zero-Wildcard Quint-to-Implementation ITF Conformance Bridge** (`crates/meshanthrope-core/src/conformance.rs` + `tests/quint_itf_conformance.rs` + `crates/mesh-sim/tests/quint_sim_conformance.rs`), mechanically gated by `formal/verify_formal_sync.py`.
 
 ### 1.1 Division of Formal Responsibilities
 
 | Tool | Verification Domain | Key Files |
 |---|---|---|
-| **Alloy 6.2.0** | Static relational topology, RF↔MQTT echo-loop freedom, `LocalOnly` scope isolation, opaque-repeater & `MicroAnchor` key isolation (`OpaqueMicroAnchorIsolation`, `NoMicroAnchorChaining`, `witness_micro_anchor_shadowed_leaf`), separated `Owner` vs. `DeviceCert` / `DeviceOwnerAcl` $M$-of-$N$ control, sleep-lock vs. power-state ordering, discovery/working separation, and EU868/US915 + Ext 1 policy tables (**`14 check` UNSAT + `6 run` SAT** in topology; **`4 check` UNSAT + `3 run` SAT** in regulatory) | `formal/alloy/lora_topology_and_bridge.als`, `formal/alloy/lora_regulatory_policy.als` |
+| **Alloy 6.2.0** | Static relational topology, RF↔MQTT echo-loop freedom, `LocalOnly` scope isolation, opaque-repeater & `MicroAnchor` key isolation (`OpaqueMicroAnchorIsolation`, `NoMicroAnchorChaining`, `witness_micro_anchor_shadowed_leaf`), separated `Owner` vs. `DeviceCert` / `DeviceOwnerAcl` $M\text{-of-}N$ control, sleep-lock vs. power-state ordering, discovery/working separation, and EU868/US915 + Ext 1 policy tables (**`14 check` UNSAT + `6 run` SAT** in topology; **`4 check` UNSAT + `3 run` SAT** in regulatory) | `formal/alloy/lora_topology_and_bridge.als`, `formal/alloy/lora_regulatory_policy.als` |
 | **Quint + ITF** | Distributed temporal invariants (**`10` `val inv_*` in `inv_all`**) and bounded liveness (**`2` `temporal prop_*`**) across **`8` modeled nodes** (`R1, R2, L1..L4, F1, M1`) and **`20` `ActionEvent` variants**: `P2` storm suppression, `<0.5%` beacon airtime, `inv_micro_anchor_one_hop_and_no_beacon`, two-phase config `STAGE->TRIAL->COMMIT/ROLLBACK`, crystal-drift discovery fallback, ferry + scope isolation, `SleepLock` minimum-needed-now, deep-sleep amnesia, warm TTL bounds, and owner/device integrity (`121`-state, `11`-var strict ITF trace) | `formal/quint/lora_reconcile.qnt`, `formal/quint/traces/lora_reconcile.itf.json`, `formal/quint/test_itf_replay.py` |
 | **Kani (`#![no_std]`)** | Bit-exact bounded CBMC proofs (**`19/19` harnesses verified**, `0` failures, `0` `#[ignore]`) over symbolic inputs for `237 B` codec, beacon codec, `MmrLog` wraparound, `DataBundleChunker`, `Negentropy` splitting/Mode 2, `AirtimeBucket`, `MailboxSlot` quotas/tiers, `MicroAnchor` 1-hop opaque no-beacon bounds (`proof_micro_anchor_one_hop_opaque_no_beacon`), `Identity`/`DeviceOwnerAcl`, `WarmState`/`ColdState` TTL & amnesia, `SleepLockTable`, `check_tx_legal`, SRAM `size_of`, and ULP purity | `crates/meshanthrope-core/src/kani_proofs.rs` |
 
-### 1.2 `winery-pos`-Style Quint-to-Core/Simulator Conformance Bridge
+### 1.2 Zero-Wildcard Quint-to-Core/Simulator ITF Conformance Bridge
 
-Modeled directly on `/home/matthias/Play/winery-pos` (`ui_state_machine.qnt` + `itf_trace_replay_test.dart` + `quint_trace_replay_test.gleam`):
+The conformance bridge enforces strict, mechanical model-to-implementation parity across three layers:
 
 1. **Structured `lastAction` in Quint (`lora_reconcile.qnt`):** Every Quint step emits a structured `lastAction: ActionEvent` sum-type/record (**`20` variants** from `ActInit` to `ActStopGenerating`) carrying the exact action tag AND nondeterministically chosen arguments (`src`, `dst`, `node`, `evId`, `prio`, `ch`, `toaMs`, `utilPct`, `elapsedS`, `ppm`, `targetCell`, `lockKind`, `ttlMs`, `rtcValid`, `owner`, `cmdSeq`, `validSig`).
 2. **Deterministic Rust Wrapper (`crates/meshanthrope-core/src/conformance.rs`):** `MeshNodeModel` wraps `meshanthrope-core`'s real `MmrLog`, `NegentropyStore`, `AirtimeBucket`, `AirtimeTokenBucket`, `SleepLockTable`, `WarmState`, `ColdState`, `DeviceOwnerAcl`, `ConfigEpochFsm`, `RendezvousState`, `check_tx_legal`, `authorize_crypto_envelope`, `authorize_owner_command`, and `restore_after_wake`, driven by a 1-to-1 `ConformanceAction` enum (**`20/20` variants**).
@@ -58,7 +58,7 @@ flowchart TD
 
 ## 3. Why It Is There & Why It Is Important
 
-- **Eliminates Model-Code Divergence:** Formal models that are not mechanically checked against implementation code silently drift over time. The `winery-pos`-style zero-wildcard ITF bridge ensures that adding a variable or action in Quint immediately breaks `verify_formal_sync.py` and `cargo test` until Rust and `mesh-sim` implement and replay it identically.
+- **Eliminates Model-Code Divergence:** Formal models that are not mechanically checked against implementation code silently drift over time. The zero-wildcard ITF conformance bridge ensures that adding a variable or action in Quint immediately breaks `verify_formal_sync.py` and `cargo test` until Rust and `mesh-sim` implement and replay it identically.
 - **Prevents Vacuous Formal Proofs:** Every Alloy `check` is paired with `run witness_*` (`SAT`) to confirm constraints do not collapse to an empty model; every Quint `val inv_*` must appear inside `inv_all`.
 
 ---
@@ -74,7 +74,7 @@ flowchart TD
 
 | Verification / Code Layer | Artifact | Exact Targets & Cross-References |
 |---|---|---|
-| **Part 1 — Human Spec** | `docs/09-formal-verification-and-quint-bridge.md` | 3-tool architecture, `winery-pos` ITF bridge contract, 3-stage `verify_formal_sync.py` |
+| **Part 1 — Human Spec** | `docs/09-formal-verification-and-quint-bridge.md` | 3-tool architecture, zero-wildcard ITF bridge contract, 3-stage `verify_formal_sync.py` |
 | **Part 2a — Alloy 6.2.0** | `formal/alloy/lora_topology_and_bridge.als`, `formal/alloy/lora_regulatory_policy.als` | `14 + 4 = 18` `check` assertions (`UNSAT`, incl. `NoMicroAnchorChaining`, `OpaqueMicroAnchorIsolation`) + `6 + 3 = 9` `run witness_*` (`SAT`, incl. `witness_micro_anchor_shadowed_leaf`) |
 | **Part 2b — Quint + ITF** | `formal/quint/lora_reconcile.qnt`, `formal/quint/traces/lora_reconcile.itf.json`, `formal/quint/test_itf_replay.py` | All `10` `inv_*` in `inv_all` (incl. `inv_micro_anchor_one_hop_and_no_beacon`), `2` temporal `prop_*` (`prop_eventual_convergence`, `prop_rendezvous_no_deadlock`), `20` `ActionEvent` variants, `121`-state ITF trace |
 | **Part 2c — Kani (`#![no_std]`)** | `crates/meshanthrope-core/src/kani_proofs.rs` | **`19/19`** `#[kani::proof]` harnesses verified (incl. `proof_micro_anchor_one_hop_opaque_no_beacon`) |

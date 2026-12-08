@@ -353,8 +353,9 @@ def find_alloy_jar() -> Path | None:
     if env_jar and Path(env_jar).exists():
         return Path(env_jar)
     candidates = [
-        Path.home() / ".cache/tool-cache/winery-pos-ci/alloy/6.2.0/org.alloytools.alloy.dist.jar",
         Path("/usr/local/share/alloy/org.alloytools.alloy.dist.jar"),
+        Path.home() / ".cache/alloy/6.2.0/org.alloytools.alloy.dist.jar",
+        *sorted((Path.home() / ".cache/tool-cache").glob("*/alloy/6.2.0/org.alloytools.alloy.dist.jar")),
     ]
     for c in candidates:
         if c.exists():

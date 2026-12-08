@@ -32,9 +32,9 @@ use meshanthrope_core::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientB
 use meshanthrope_core::persistence::{TtlLeaseMeta, WorkingCellLease, MAX_WORKING_CELL_TTL_S};
 use meshanthrope_core::power::{PowerState, SleepLockKind};
 use meshanthrope_core::reconcile::{
-    decode_neg_mode1, decode_neg_mode2, encode_neg_mode1, encode_neg_mode2, max_mode2_ids,
-    negentropy_mode2_wire_bytes, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp,
-    NegStepAction, NegentropyStore, NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
+    decode_neg_mode1_with_skip, decode_neg_mode2, encode_neg_mode1_with_skip, encode_neg_mode2,
+    max_mode2_ids, negentropy_mode2_wire_bytes, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode,
+    NegRangeFp, NegStepAction, NegentropyStore, NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use meshanthrope_core::ulp::{evaluate_ulp_beacon_check, UlpWakeDecision};
 use serde::{Deserialize, Serialize};
@@ -696,6 +696,7 @@ fn encode_neg_sync_frame(
             hi_clamped,
             peer_fp,
             &mut body_buf,
+            &meshanthrope_crypto::RustCryptoProvider,
         ) {
             Ok(NegStepAction::Converged) => return None,
             Ok(NegStepAction::EmitMode2Ids { count }) => negentropy_mode2_wire_bytes(count),
@@ -734,7 +735,8 @@ fn encode_neg_mode1_split(
     out_body: &mut [u8; MAX_INNER_MTU],
 ) -> Option<usize> {
     let span = hi_ts.saturating_sub(lo_ts);
-    let k = split_k.clamp(2, 8).min(span as usize);
+    let max_k = if lo_ts > 0 { 7 } else { 8 };
+    let k = split_k.clamp(2, max_k).min(span as usize);
     if k >= 2 && span >= k as u32 {
         let mut ranges: Vec<NegRangeFp> = Vec::with_capacity(k);
         let mut prev_t = lo_ts;
@@ -745,7 +747,13 @@ fn encode_neg_mode1_split(
                 let candidate = lo_ts + ((span as u64 * i as u64) / (k as u64)) as u32;
                 candidate.max(prev_t + 1).min(hi_ts - (k - i) as u32)
             };
-            let fp = store.fingerprint_range_bound(prev_t, [0; 4], up_t, [0; 4]);
+            let fp = store.fingerprint_range_bound(
+                prev_t,
+                [0; 4],
+                up_t,
+                [0; 4],
+                &meshanthrope_crypto::RustCryptoProvider,
+            );
             ranges.push(NegRangeFp {
                 upper_ts_delta_ms: up_t,
                 id_prefix: [0; 4],
@@ -753,22 +761,34 @@ fn encode_neg_mode1_split(
             });
             prev_t = up_t;
         }
-        encode_neg_mode1(HeaderProfile::Baseline, &ranges, out_body).ok()
+        encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_body).ok()
     } else {
         let mid_p = [0x80, 0x00, 0x00, 0x00];
         let ranges = [
             NegRangeFp {
                 upper_ts_delta_ms: lo_ts,
                 id_prefix: mid_p,
-                fingerprint: store.fingerprint_range_bound(lo_ts, [0; 4], lo_ts, mid_p),
+                fingerprint: store.fingerprint_range_bound(
+                    lo_ts,
+                    [0; 4],
+                    lo_ts,
+                    mid_p,
+                    &meshanthrope_crypto::RustCryptoProvider,
+                ),
             },
             NegRangeFp {
                 upper_ts_delta_ms: hi_ts,
-                id_prefix: [0xFF; 4],
-                fingerprint: store.fingerprint_range_bound(lo_ts, mid_p, hi_ts, [0xFF; 4]),
+                id_prefix: [0; 4],
+                fingerprint: store.fingerprint_range_bound(
+                    lo_ts,
+                    mid_p,
+                    hi_ts,
+                    [0; 4],
+                    &meshanthrope_crypto::RustCryptoProvider,
+                ),
             },
         ];
-        encode_neg_mode1(HeaderProfile::Baseline, &ranges, out_body).ok()
+        encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_body).ok()
     }
 }
 
@@ -2212,7 +2232,11 @@ fn run_single_protocol(
                 if src_store.is_empty() {
                     continue;
                 }
-                let src_full_fp = src_store.fingerprint_range(0, u32::MAX);
+                let src_full_fp = src_store.fingerprint_range(
+                    0,
+                    u32::MAX,
+                    &meshanthrope_crypto::RustCryptoProvider,
+                );
                 let target_r = match dst_anchor {
                     Some(d) if audible_peers.contains(&d) => d,
                     _ => {
@@ -2351,7 +2375,9 @@ fn run_single_protocol(
                     // Encode real `NEG_SYNC_FRAME` from ferry's own `NegentropyStore`
                     // (force Mode-2 empty `IdList` if ferry store is empty so anchor knows ferry needs items!)
                     let mut sentinel_fp = [0xFFu8; 16];
-                    if f_store.fingerprint_range(0, hi_ts) == sentinel_fp {
+                    if f_store.fingerprint_range(0, hi_ts, &meshanthrope_crypto::RustCryptoProvider)
+                        == sentinel_fp
+                    {
                         sentinel_fp[0] ^= 0x01;
                     }
                     let Some(frame_bytes) = encode_neg_sync_frame(
@@ -2733,7 +2759,10 @@ fn run_single_protocol(
 
                                                 let item = make_sync_item(scenario, ev_idx);
                                                 if let Some(mmr) = anchor_mmr.get_mut(&rx) {
-                                                    mmr.append(item);
+                                                    mmr.append(
+                                                        item,
+                                                        &meshanthrope_crypto::RustCryptoProvider,
+                                                    );
                                                 }
                                                 if let Some(neg) = anchor_neg.get_mut(&rx) {
                                                     neg.insert(item);
@@ -3567,7 +3596,10 @@ fn run_single_protocol(
                                         {
                                             let item = make_sync_item(scenario, e_idx);
                                             if let Some(mmr) = anchor_mmr.get_mut(&rx) {
-                                                mmr.append(item);
+                                                mmr.append(
+                                                    item,
+                                                    &meshanthrope_crypto::RustCryptoProvider,
+                                                );
                                             }
                                             if let Some(neg) = anchor_neg.get_mut(&rx) {
                                                 neg.insert(item);
@@ -3592,7 +3624,11 @@ fn run_single_protocol(
                                         && scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                                     {
                                         if let Some(rx_store) = anchor_neg.get(&rx) {
-                                            let ack_fp = rx_store.fingerprint_range(0, u32::MAX);
+                                            let ack_fp = rx_store.fingerprint_range(
+                                                0,
+                                                u32::MAX,
+                                                &meshanthrope_crypto::RustCryptoProvider,
+                                            );
                                             let _ = schedule_tx(
                                                 now_ms + 8,
                                                 rx,
@@ -3799,7 +3835,11 @@ fn run_single_protocol(
                                             );
                                         }
                                     } else if miss_cnt == 0 && need_cnt == 0 && lo_ts == 0 {
-                                        let ack_fp = dst_store.fingerprint_range(0, u32::MAX);
+                                        let ack_fp = dst_store.fingerprint_range(
+                                            0,
+                                            u32::MAX,
+                                            &meshanthrope_crypto::RustCryptoProvider,
+                                        );
                                         let _ = schedule_tx(
                                             now_ms + 8,
                                             dst_anchor,
@@ -3836,13 +3876,15 @@ fn run_single_protocol(
                                         );
                                     }
                                 } else {
-                                    // Mode-1: decode range fingerprints, coalesce small mismatches, avoid Mode-1 fan-out cascade
+                                    // Mode-1: decode self-describing Skip + range fingerprints from wire bytes
                                     let mut ranges = [NegRangeFp::ZERO; 8];
-                                    let Ok(r_cnt) = decode_neg_mode1(body, &mut ranges) else {
+                                    let Ok((wire_lo_ts, wire_lo_p, r_cnt)) =
+                                        decode_neg_mode1_with_skip(body, &mut ranges)
+                                    else {
                                         continue;
                                     };
-                                    let mut cur_ts = lo_ts;
-                                    let mut cur_p = [0u8; 4];
+                                    let mut cur_ts = wire_lo_ts;
+                                    let mut cur_p = wire_lo_p;
                                     let mut mismatches: Vec<(u32, u32, [u8; 16])> = Vec::new();
                                     for r in &ranges[..r_cnt] {
                                         let dst_fp = dst_store.fingerprint_range_bound(
@@ -3850,6 +3892,7 @@ fn run_single_protocol(
                                             cur_p,
                                             r.upper_ts_delta_ms,
                                             r.id_prefix,
+                                            &meshanthrope_crypto::RustCryptoProvider,
                                         );
                                         if dst_fp != r.fingerprint {
                                             let sub_hi =
@@ -3954,7 +3997,11 @@ fn run_single_protocol(
                                         }
                                     }
                                     if !any_mismatch && lo_ts == 0 {
-                                        let ack_fp = dst_store.fingerprint_range(0, u32::MAX);
+                                        let ack_fp = dst_store.fingerprint_range(
+                                            0,
+                                            u32::MAX,
+                                            &meshanthrope_crypto::RustCryptoProvider,
+                                        );
                                         let _ = schedule_tx(
                                             now_ms + 8,
                                             dst_anchor,
@@ -4187,11 +4234,13 @@ fn run_single_protocol(
                                     }
                                 } else {
                                     let mut ranges = [NegRangeFp::ZERO; 8];
-                                    let Ok(r_cnt) = decode_neg_mode1(body, &mut ranges) else {
+                                    let Ok((wire_lo_ts, wire_lo_p, r_cnt)) =
+                                        decode_neg_mode1_with_skip(body, &mut ranges)
+                                    else {
                                         continue;
                                     };
-                                    let mut cur_ts = lo_ts;
-                                    let mut cur_p = [0u8; 4];
+                                    let mut cur_ts = wire_lo_ts;
+                                    let mut cur_p = wire_lo_p;
                                     let mut mismatches: Vec<(u32, u32, [u8; 16])> = Vec::new();
                                     for r in &ranges[..r_cnt] {
                                         let dst_fp = dst_store.fingerprint_range_bound(
@@ -4199,6 +4248,7 @@ fn run_single_protocol(
                                             cur_p,
                                             r.upper_ts_delta_ms,
                                             r.id_prefix,
+                                            &meshanthrope_crypto::RustCryptoProvider,
                                         );
                                         if dst_fp != r.fingerprint {
                                             let sub_hi =

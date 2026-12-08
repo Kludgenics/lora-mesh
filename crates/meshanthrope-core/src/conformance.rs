@@ -1,4 +1,4 @@
-//! `winery-pos`-Style Quint-to-Core Deterministic Conformance Driver (`#![no_std]`, zero heap).
+//! Zero-Wildcard Quint-to-Core Deterministic Conformance Driver (`#![no_std]`, zero heap).
 //!
 //! Exposes `MeshNodeModel` wrapping real `meshanthrope-core` components (`MmrLog`,
 //! `NegentropyStore`, `AirtimeBucket`, `AirtimeTokenBucket`, `SleepLockTable`, `WarmState`,
@@ -333,7 +333,11 @@ impl MeshConformanceCluster {
         }
     }
 
-    pub fn step(&mut self, action: ConformanceAction) -> Result<(), &'static str> {
+    pub fn step(
+        &mut self,
+        action: ConformanceAction,
+        hasher: &impl crate::identity::CryptoHash,
+    ) -> Result<(), &'static str> {
         match action {
             ConformanceAction::ActInit => {
                 *self = Self::new();
@@ -356,7 +360,7 @@ impl MeshConformanceCluster {
                     ts_delta_ms: (self.clock_s as u32).saturating_mul(10) + ev_id,
                     id: [ev_id as u8; 16],
                 };
-                self.nodes[src].mmr.append(item);
+                self.nodes[src].mmr.append(item, hasher);
                 self.nodes[src].neg.insert(item);
                 self.nodes[src].known_event_mask |= bit;
                 self.global_committed_mask |= bit;
@@ -858,58 +862,88 @@ mod tests {
     fn conformance_cluster_executes_key_actions() {
         let mut c = MeshConformanceCluster::new();
         assert!(c.verify_beacon_airtime_under_half_pct());
-        c.step(ConformanceAction::ActOriginateEvent {
-            src: 2,
-            ev_id: 1,
-            scope: ScopeTag::LocalOnly,
-            is_p0: false,
-        })
+        c.step(
+            ConformanceAction::ActOriginateEvent {
+                src: 2,
+                ev_id: 1,
+                scope: ScopeTag::LocalOnly,
+                is_p0: false,
+            },
+            &crate::identity::DeterministicTestHash,
+        )
         .unwrap();
         assert!(c
-            .step(ConformanceAction::ActBridgeToMqtt { gw: 0, ev_id: 1 })
+            .step(
+                ConformanceAction::ActBridgeToMqtt { gw: 0, ev_id: 1 },
+                &crate::identity::DeterministicTestHash,
+            )
             .is_err());
 
-        c.step(ConformanceAction::ActAcquireSleepLock {
-            node: 2,
-            lock_kind: SleepLockKind::RadioTxActive,
-            ttl_ms: 1000,
-        })
+        c.step(
+            ConformanceAction::ActAcquireSleepLock {
+                node: 2,
+                lock_kind: SleepLockKind::RadioTxActive,
+                ttl_ms: 1000,
+            },
+            &crate::identity::DeterministicTestHash,
+        )
         .unwrap();
         assert_eq!(c.nodes[2].power_state, PowerState::Active);
-        c.step(ConformanceAction::ActReleaseSleepLock {
-            node: 2,
-            lock_kind: SleepLockKind::RadioTxActive,
-        })
+        c.step(
+            ConformanceAction::ActReleaseSleepLock {
+                node: 2,
+                lock_kind: SleepLockKind::RadioTxActive,
+            },
+            &crate::identity::DeterministicTestHash,
+        )
         .unwrap();
         assert!(c.nodes[2].is_low_power());
 
         // M1 (idx 7) is a non-beaconing, opaque MicroAnchor; L4 (idx 5) pulls/pushes via M1
         assert!(!c.nodes[7].emits_beacons);
         assert_eq!(c.nodes[7].held_scope_mask, 0);
-        c.step(ConformanceAction::ActAcquireSleepLock {
-            node: 5,
-            lock_kind: SleepLockKind::RadioTxActive,
-            ttl_ms: 1000,
-        })
+        c.step(
+            ConformanceAction::ActAcquireSleepLock {
+                node: 5,
+                lock_kind: SleepLockKind::RadioTxActive,
+                ttl_ms: 1000,
+            },
+            &crate::identity::DeterministicTestHash,
+        )
         .unwrap();
-        c.step(ConformanceAction::ActOriginateEvent {
-            src: 5,
-            ev_id: 2,
-            scope: ScopeTag::CellCluster,
-            is_p0: false,
-        })
+        c.step(
+            ConformanceAction::ActOriginateEvent {
+                src: 5,
+                ev_id: 2,
+                scope: ScopeTag::CellCluster,
+                is_p0: false,
+            },
+            &crate::identity::DeterministicTestHash,
+        )
         .unwrap();
-        c.step(ConformanceAction::ActMicroAnchorPull { src: 5, dst: 7 })
-            .unwrap();
-        c.step(ConformanceAction::ActMicroAnchorPull { src: 7, dst: 1 })
-            .unwrap();
+        c.step(
+            ConformanceAction::ActMicroAnchorPull { src: 5, dst: 7 },
+            &crate::identity::DeterministicTestHash,
+        )
+        .unwrap();
+        c.step(
+            ConformanceAction::ActMicroAnchorPull { src: 7, dst: 1 },
+            &crate::identity::DeterministicTestHash,
+        )
+        .unwrap();
         assert_ne!(c.nodes[1].known_event_mask & (1 << 2), 0);
         // MicroAnchor-to-MicroAnchor or Ferry-to-MicroAnchor rejected
         assert!(c
-            .step(ConformanceAction::ActMicroAnchorPull { src: 7, dst: 7 })
+            .step(
+                ConformanceAction::ActMicroAnchorPull { src: 7, dst: 7 },
+                &crate::identity::DeterministicTestHash,
+            )
             .is_err());
         assert!(c
-            .step(ConformanceAction::ActMicroAnchorPull { src: 6, dst: 7 })
+            .step(
+                ConformanceAction::ActMicroAnchorPull { src: 6, dst: 7 },
+                &crate::identity::DeterministicTestHash,
+            )
             .is_err());
     }
 }

@@ -18,10 +18,10 @@ Meshanthrope supports four operational traffic flows inside the `237 B` inner MT
    - XML-to-`TAKPacketV2` Protobuf + pre-trained `zstd` dictionary compression runs exclusively on the EUD/companion app, yielding a **`~87–93 B` median** payload (`<= 195 B` strict cap + `1 B` flags inside `41 B` scoped AEAD `196 B` budget).
    - **Latest-Wins PLI Coalescing (`anchor_latest_pli`):** Queued and reconciled PLIs are keyed by `(origin_node, cot_uid)` and replaced **in-place** before TX and during `NEG_SYNC`, so obsolete coordinates are never transmitted over the air (`TAK_TEAM` never maps to `GlobalBackhaul`).
 4. **TTL-Bounded Encrypted Mailboxes (`MsgType::MailboxIndex = 0x06`) & Mobile DTN Ferrying:**
-   - **Blinded Tag:** $\text{recipient\_tag} = \text{Trunc}_{64}(\text{HMAC-SHA256}(K_{\text{hint\_epoch}}, \text{dst\_pubkey} \parallel \text{epoch}))$ keeps repeaters blind to `dst_pubkey`.
+   - **Blinded Tag:** $`\text{recipient\_tag} = \text{Trunc}_{64}(\text{HMAC-SHA256}(K_{\text{hint\_epoch}}, \text{dst\_pubkey} \parallel \text{epoch}))`$ keeps repeaters blind to `dst_pubkey`.
    - **Two Bloom Profiles (`mailbox.rs`):**
-     - `RecipientBloom64` (`8 B = 64 bits`, $n \le 8$, $k = 5$, $p \approx 2.17\%$) embedded in `32 B` Extended Beacons.
-     - `RecipientBloom640` (`80 B = 640 bits`, $n \le 64$, $k = 7$, $p \approx 0.819\%$) inside `MAILBOX_INDEX` (`113–133 B <= 237 B`).
+     - `RecipientBloom64` (`8 B = 64 bits`, $n \le 8$, $k = 5$, $`p \approx 2.17\%`$) embedded in `32 B` Extended Beacons.
+     - `RecipientBloom640` (`80 B = 640 bits`, $n \le 64$, $k = 7$, $`p \approx 0.819\%`$) inside `MAILBOX_INDEX` (`113–133 B <= 237 B`).
    - **Mobile DTN Ferry (`FerrySync`):** Vehicle nodes (`MobileFerry`) actively schedule `NEG_SYNC_FRAME` (`0x61`) + chunked `DATA_BUNDLE` exchanges via `authorize_tx` and `evaluate_reception` whenever entering partitioned anchor cells, merging disconnected cell histories order-independently while preserving immutable `(origin_node, msg_id)` and `via_mqtt` provenance.
 
 ---
@@ -49,7 +49,7 @@ sequenceDiagram
 
     CA-->>F: 24 B Beacon (cell_state_fp_R1)
     F->>CA: NEG_SYNC_FRAME (0x61, Scoped Mode 1)
-    CA-->>F: Chunked DATA_BUNDLEs (P0/P1; P2 barred if util >= 40%)
+    CA-->>F: Chunked DATA_BUNDLEs (P0/P1, P2 barred if util >= 40%)
     Note over F: Travels across RF dead zone (0 TX)
     CB-->>F: 24 B Beacon (cell_state_fp_R2)
     F->>CB: NEG_SYNC_FRAME (0x61, <= 8 ranges / 12 IDs)

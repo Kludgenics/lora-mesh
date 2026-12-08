@@ -10,7 +10,7 @@
 //!         `kani_proofs.rs` (`proof_warm_cold_ttl_and_deep_sleep_amnesia_recovery`)
 
 use crate::codec::CodecError;
-use crate::identity::{sha256, CryptoVerifier};
+use crate::identity::{CryptoHash, CryptoVerifier};
 use crate::mailbox::RepTier;
 use crate::regulatory::{validate_rf_compliance, RfTxRequest};
 
@@ -148,13 +148,13 @@ pub const fn leading_zero_bits(digest: &[u8; 32]) -> u8 {
 
 /// Verify Hashcash PoW: `SHA256(repeater_id || epoch_challenge || src_pubkey || pow_nonce)`
 /// has at least `pow_bits` leading zero bits.
-pub fn verify_join_pow(req: &JoinReq, pow_bits: u8) -> bool {
+pub fn verify_join_pow(req: &JoinReq, pow_bits: u8, hasher: &impl CryptoHash) -> bool {
     let mut preimage = [0u8; 47];
     preimage[0..4].copy_from_slice(&req.repeater_id.to_le_bytes());
     preimage[4..7].copy_from_slice(&req.epoch_challenge);
     preimage[7..39].copy_from_slice(&req.src_pubkey);
     preimage[39..47].copy_from_slice(&req.pow_nonce.to_le_bytes());
-    let digest = sha256(&preimage);
+    let digest = hasher.sha256(&preimage);
     leading_zero_bits(&digest) >= pow_bits
 }
 

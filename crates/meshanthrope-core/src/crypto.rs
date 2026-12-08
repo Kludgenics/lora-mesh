@@ -13,7 +13,6 @@ use crate::codec::{
     decode_frame, CodecError, FrameHeader, HeaderProfile, MsgType, HDR_BASELINE_LEN,
     HDR_FULL_AEAD_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
 };
-use crate::identity::ct_eq_16;
 
 pub const SCOPED_AAD_LEN: usize = 25;
 pub const KEM_INIT_BYTES: usize = 1_280;
@@ -115,6 +114,7 @@ pub enum CryptoError {
     ScopeMismatch,
     AuthenticationFailed,
     NonceExhausted,
+    ReplayDetected,
     Codec(CodecError),
 }
 
@@ -152,6 +152,37 @@ pub fn validate_suite_negotiation(
         return Err(CryptoError::SuiteDowngradeRejected);
     }
     Ok(offered)
+}
+
+/// Pluggable AEAD cipher (`12 B` nonce, `25 B` AAD, `16 B` tag),
+/// backed in production by audited RustCrypto `chacha20poly1305` in `meshanthrope-crypto`.
+pub trait AeadCipher {
+    fn encrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> [u8; 16];
+
+    fn decrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError>;
+
+    /// Authenticate a 4-byte truncated tag (`HeaderProfile::Baseline`) and decrypt in place.
+    fn decrypt_in_place_truncated_4b(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag4: &[u8; 4],
+    ) -> Result<(), CryptoError>;
 }
 
 /// Build the `25 B` cleartext Authenticated Header (AAD):
@@ -202,57 +233,90 @@ impl RebootNonceGuard {
     }
 }
 
-/// Constant-time keyed 16-byte AEAD authentication tag over `(key, aad, payload)`.
-pub fn compute_aead_tag(key: &[u8; 32], aad: &[u8; SCOPED_AAD_LEN], payload: &[u8]) -> [u8; 16] {
-    let mut s0: u64 = 0x517C_C1B7_2722_0A95;
-    let mut s1: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut i = 0;
-    while i < 32 {
-        s0 = (s0 ^ (key[i] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_left(7)
-            .wrapping_add(key[i] as u64)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        i += 1;
-    }
-    let mut a = 0;
-    while a < SCOPED_AAD_LEN {
-        s0 = (s0 ^ (aad[a] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_left(11)
-            .wrapping_add(aad[a] as u64)
-            .wrapping_mul(0x94D0_49BB_1331_11EB);
-        a += 1;
-    }
-    let mut p = 0;
-    while p < payload.len() && p < MAX_INNER_MTU {
-        s0 = (s0 ^ (payload[p] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_right(9)
-            .wrapping_add(payload[p] as u64)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        p += 1;
-    }
-    s0 = s0.rotate_left(17).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    s1 = s1.rotate_right(13).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let mut tag = [0u8; 16];
-    tag[0..8].copy_from_slice(&s0.to_le_bytes());
-    tag[8..16].copy_from_slice(&s1.to_le_bytes());
-    tag
-}
-
-/// Fold an 8-byte `(reboot_epoch, msg_counter)` nonce into a unique 4-byte wire nonce
-/// for `Baseline` and `FullAead` header profiles (`[w4[0..4], 0, 0, 0, 0]` in 25 B AAD).
+/// Bijectively pack `(reboot_epoch: u16, msg_counter: u16)` into a non-colliding 4-byte wire nonce
+/// for `Baseline` and `FullAead` header profiles, rejecting exhaustion instead of colliding (`F5` fix).
 #[inline]
-const fn compact_wire_nonce_4b(wire_nonce: [u8; 8]) -> [u8; 8] {
+const fn compact_wire_nonce_4b(wire_nonce: [u8; 8]) -> Result<[u8; 8], CryptoError> {
     let epoch = u32::from_le_bytes([wire_nonce[0], wire_nonce[1], wire_nonce[2], wire_nonce[3]]);
     let counter = u32::from_le_bytes([wire_nonce[4], wire_nonce[5], wire_nonce[6], wire_nonce[7]]);
-    let folded = epoch ^ counter.wrapping_mul(0x9E37_79B9);
-    let w4 = folded.to_le_bytes();
-    [w4[0], w4[1], w4[2], w4[3], 0, 0, 0, 0]
+    if epoch > (u16::MAX as u32) || counter > (u16::MAX as u32) {
+        return Err(CryptoError::NonceExhausted);
+    }
+    let e = (epoch as u16).to_le_bytes();
+    let c = (counter as u16).to_le_bytes();
+    Ok([e[0], e[1], c[0], c[1], 0, 0, 0, 0])
 }
 
-/// Seal header fields + real `wire_nonce` + MAC/AEAD tag over `25 B` AAD + payload.
+/// Sliding-window 64-packet RX replay guard over `(reboot_epoch, msg_counter)` / compact wire nonces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayWindow {
+    pub last_epoch: u32,
+    pub highest_seq: u32,
+    pub bitmap: u64,
+}
+
+impl ReplayWindow {
+    pub const fn new() -> Self {
+        Self {
+            last_epoch: 0,
+            highest_seq: 0,
+            bitmap: 0,
+        }
+    }
+
+    pub fn check_and_accept(
+        &mut self,
+        profile: HeaderProfile,
+        wire_nonce: [u8; 8],
+    ) -> Result<(), CryptoError> {
+        let (epoch, seq) = match profile {
+            HeaderProfile::ScopedAead => (
+                u32::from_le_bytes([wire_nonce[0], wire_nonce[1], wire_nonce[2], wire_nonce[3]]),
+                u32::from_le_bytes([wire_nonce[4], wire_nonce[5], wire_nonce[6], wire_nonce[7]]),
+            ),
+            HeaderProfile::Baseline | HeaderProfile::FullAead => (
+                u16::from_le_bytes([wire_nonce[0], wire_nonce[1]]) as u32,
+                u16::from_le_bytes([wire_nonce[2], wire_nonce[3]]) as u32,
+            ),
+        };
+        if epoch == 0 || seq == 0 {
+            return Err(CryptoError::ReplayDetected);
+        }
+        if epoch < self.last_epoch {
+            return Err(CryptoError::ReplayDetected);
+        }
+        if epoch > self.last_epoch {
+            self.last_epoch = epoch;
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            return Ok(());
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.highest_seq = seq;
+            return Ok(());
+        }
+        let age = self.highest_seq - seq;
+        if age >= 64 || ((self.bitmap >> age) & 1) != 0 {
+            return Err(CryptoError::ReplayDetected);
+        }
+        self.bitmap |= 1u64 << age;
+        Ok(())
+    }
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Seal header fields, AEAD-encrypt `payload` via `cipher`, and write wire tag over `25 B` AAD + ciphertext.
 pub fn seal_frame_header(
     profile: HeaderProfile,
     hdr: &FrameHeader,
@@ -260,6 +324,7 @@ pub fn seal_frame_header(
     key: &[u8; 32],
     payload: &[u8],
     out: &mut [u8; MAX_INNER_MTU],
+    cipher: &impl AeadCipher,
 ) -> Result<usize, CryptoError> {
     let hlen = profile.header_len();
     if payload.len() > MAX_INNER_MTU - hlen {
@@ -273,11 +338,18 @@ pub fn seal_frame_header(
     out[12] = hdr.flags_suite;
 
     let effective_nonce = match profile {
-        HeaderProfile::Baseline | HeaderProfile::FullAead => compact_wire_nonce_4b(wire_nonce),
+        HeaderProfile::Baseline | HeaderProfile::FullAead => compact_wire_nonce_4b(wire_nonce)?,
         HeaderProfile::ScopedAead => wire_nonce,
     };
     let aad = build_scoped_aad(hdr, effective_nonce);
-    let tag = compute_aead_tag(key, &aad, payload);
+    let total = hlen + payload.len();
+    out[hlen..total].copy_from_slice(payload);
+
+    let mut nonce12 = [0u8; 12];
+    nonce12[0..4].copy_from_slice(&aad[2..6]);
+    nonce12[4..12].copy_from_slice(&aad[17..25]);
+    let tag = cipher.encrypt_in_place_detached(key, &nonce12, &aad, &mut out[hlen..total]);
+
     match profile {
         HeaderProfile::Baseline => {
             out[13..17].copy_from_slice(&effective_nonce[0..4]);
@@ -293,51 +365,68 @@ pub fn seal_frame_header(
             out[25..HDR_SCOPED_AEAD_LEN].copy_from_slice(&tag);
         }
     }
-    let total = hlen + payload.len();
-    out[hlen..total].copy_from_slice(payload);
     Ok(total)
 }
 
-/// Open and authenticate an encoded frame header + `25 B` AAD + AEAD tag.
-pub fn open_frame_header<'a>(
+/// Verify AEAD tag over `25 B` AAD + ciphertext via `cipher` and decrypt payload into `out_plaintext`.
+pub fn open_frame_header(
     profile: HeaderProfile,
     key: &[u8; 32],
-    buf: &'a [u8],
-) -> Result<(FrameHeader, [u8; 8], &'a [u8]), CryptoError> {
-    let (hdr, payload) = decode_frame(profile, buf)?;
+    buf: &[u8],
+    out_plaintext: &mut [u8; MAX_INNER_MTU],
+    cipher: &impl AeadCipher,
+) -> Result<(FrameHeader, [u8; 8], usize), CryptoError> {
+    let (hdr, ciphertext) = decode_frame(profile, buf)?;
+    let pt_len = ciphertext.len();
+    out_plaintext[..pt_len].copy_from_slice(ciphertext);
+
     let mut wire_nonce = [0u8; 8];
-    let ok = match profile {
+    match profile {
+        HeaderProfile::Baseline => wire_nonce[0..4].copy_from_slice(&buf[13..17]),
+        HeaderProfile::FullAead => wire_nonce[0..4].copy_from_slice(&buf[13..17]),
+        HeaderProfile::ScopedAead => wire_nonce.copy_from_slice(&buf[17..25]),
+    }
+
+    let aad = build_scoped_aad(&hdr, wire_nonce);
+    let mut nonce12 = [0u8; 12];
+    nonce12[0..4].copy_from_slice(&hdr.src_node.to_le_bytes());
+    nonce12[4..12].copy_from_slice(&wire_nonce);
+
+    match profile {
         HeaderProfile::Baseline => {
-            wire_nonce[0..4].copy_from_slice(&buf[13..17]);
-            let aad = build_scoped_aad(&hdr, wire_nonce);
-            let expected = compute_aead_tag(key, &aad, payload);
-            (buf[17] ^ expected[0])
-                | (buf[18] ^ expected[1])
-                | (buf[19] ^ expected[2])
-                | (buf[20] ^ expected[3])
-                == 0
+            let tag4 = [buf[17], buf[18], buf[19], buf[20]];
+            cipher.decrypt_in_place_truncated_4b(
+                key,
+                &nonce12,
+                &aad,
+                &mut out_plaintext[..pt_len],
+                &tag4,
+            )?;
         }
         HeaderProfile::FullAead => {
-            wire_nonce[0..4].copy_from_slice(&buf[13..17]);
-            let aad = build_scoped_aad(&hdr, wire_nonce);
-            let expected = compute_aead_tag(key, &aad, payload);
-            let mut actual = [0u8; 16];
-            actual.copy_from_slice(&buf[17..33]);
-            ct_eq_16(&expected, &actual)
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&buf[17..33]);
+            cipher.decrypt_in_place_detached(
+                key,
+                &nonce12,
+                &aad,
+                &mut out_plaintext[..pt_len],
+                &tag,
+            )?;
         }
         HeaderProfile::ScopedAead => {
-            wire_nonce.copy_from_slice(&buf[17..25]);
-            let aad = build_scoped_aad(&hdr, wire_nonce);
-            let expected = compute_aead_tag(key, &aad, payload);
-            let mut actual = [0u8; 16];
-            actual.copy_from_slice(&buf[25..41]);
-            ct_eq_16(&expected, &actual)
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&buf[25..41]);
+            cipher.decrypt_in_place_detached(
+                key,
+                &nonce12,
+                &aad,
+                &mut out_plaintext[..pt_len],
+                &tag,
+            )?;
         }
-    };
-    if !ok {
-        return Err(CryptoError::AuthenticationFailed);
     }
-    Ok((hdr, wire_nonce, payload))
+    Ok((hdr, wire_nonce, pt_len))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +488,7 @@ impl<'a> KemHandshakeChunker<'a> {
         self.total_chunks
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn next_frame(
         &mut self,
         src_node: u32,
@@ -407,6 +497,7 @@ impl<'a> KemHandshakeChunker<'a> {
         wire_nonce: [u8; 8],
         auth_key: &[u8; 32],
         out: &mut [u8; MAX_INNER_MTU],
+        cipher: &impl AeadCipher,
     ) -> Result<Option<usize>, CryptoError> {
         if self.next_idx >= self.total_chunks {
             return Ok(None);
@@ -440,6 +531,7 @@ impl<'a> KemHandshakeChunker<'a> {
             auth_key,
             &body[..body_len],
             out,
+            cipher,
         )?;
         self.next_idx = self.next_idx.saturating_add(1);
         Ok(Some(written))
@@ -479,6 +571,88 @@ impl Default for KemHandshakeBuffer {
 mod tests {
     use super::*;
 
+    struct DeterministicTestAead;
+
+    impl DeterministicTestAead {
+        fn ks(key: &[u8; 32], nonce12: &[u8; 12], idx: usize) -> u8 {
+            key[idx & 31] ^ nonce12[idx % 12] ^ (idx as u8).wrapping_mul(0x9E).wrapping_add(17)
+        }
+
+        fn mac(key: &[u8; 32], nonce12: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+            let mut s = [0x6A09_E667u32, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A];
+            for (i, &b) in key.iter().chain(nonce12).chain(aad).chain(ct).enumerate() {
+                s[0] = s[0].wrapping_add(b as u32).wrapping_mul(0x0100_0193);
+                s[i & 3] ^= s[0].rotate_left((i % 29) as u32);
+                s[0] = s[0].rotate_left(5) ^ s[(i + 1) & 3];
+            }
+            let mut tag = [0u8; 16];
+            for (w, chunk) in s.iter().zip(tag.as_chunks_mut::<4>().0.iter_mut()) {
+                chunk.copy_from_slice(&w.to_le_bytes());
+            }
+            tag
+        }
+    }
+
+    impl AeadCipher for DeterministicTestAead {
+        fn encrypt_in_place_detached(
+            &self,
+            key: &[u8; 32],
+            nonce12: &[u8; 12],
+            aad: &[u8],
+            buffer: &mut [u8],
+        ) -> [u8; 16] {
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b ^= Self::ks(key, nonce12, i);
+            }
+            Self::mac(key, nonce12, aad, buffer)
+        }
+
+        fn decrypt_in_place_detached(
+            &self,
+            key: &[u8; 32],
+            nonce12: &[u8; 12],
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag: &[u8; 16],
+        ) -> Result<(), CryptoError> {
+            let expected = Self::mac(key, nonce12, aad, buffer);
+            let mut diff = 0u8;
+            for i in 0..16 {
+                diff |= expected[i] ^ tag[i];
+            }
+            if diff != 0 {
+                return Err(CryptoError::AuthenticationFailed);
+            }
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b ^= Self::ks(key, nonce12, i);
+            }
+            Ok(())
+        }
+
+        fn decrypt_in_place_truncated_4b(
+            &self,
+            key: &[u8; 32],
+            nonce12: &[u8; 12],
+            aad: &[u8],
+            buffer: &mut [u8],
+            tag4: &[u8; 4],
+        ) -> Result<(), CryptoError> {
+            let expected = Self::mac(key, nonce12, aad, buffer);
+            if (expected[0] ^ tag4[0])
+                | (expected[1] ^ tag4[1])
+                | (expected[2] ^ tag4[2])
+                | (expected[3] ^ tag4[3])
+                != 0
+            {
+                return Err(CryptoError::AuthenticationFailed);
+            }
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b ^= Self::ks(key, nonce12, i);
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn scoped_aead_seal_open_and_tamper_rejection() {
         let key = [0x42u8; 32];
@@ -505,18 +679,34 @@ mod tests {
             &key,
             payload,
             &mut frame,
+            &DeterministicTestAead,
         )
         .unwrap();
-        let (dec_hdr, dec_nonce, dec_payload) =
-            open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..len]).unwrap();
+        let mut pt = [0u8; MAX_INNER_MTU];
+        let (dec_hdr, dec_nonce, dec_len) = open_frame_header(
+            HeaderProfile::ScopedAead,
+            &key,
+            &frame[..len],
+            &mut pt,
+            &DeterministicTestAead,
+        )
+        .unwrap();
         assert_eq!(dec_hdr, hdr);
         assert_eq!(dec_nonce, nonce);
-        assert_eq!(dec_payload, payload);
+        assert_eq!(&pt[..dec_len], payload);
+        // Verify payload bytes are encrypted on air
+        assert_ne!(&frame[41..len], payload);
 
         // Tamper with scope_id in AAD -> authentication fails
         frame[13] ^= 0x01;
         assert_eq!(
-            open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..len]),
+            open_frame_header(
+                HeaderProfile::ScopedAead,
+                &key,
+                &frame[..len],
+                &mut pt,
+                &DeterministicTestAead,
+            ),
             Err(CryptoError::AuthenticationFailed)
         );
     }
@@ -555,14 +745,29 @@ mod tests {
         let key = [0x99u8; 32];
         let mut guard = RebootNonceGuard::new(1);
         while let Some(n) = chunker
-            .next_frame(1, 2, 1, guard.next_wire_nonce().unwrap(), &key, &mut frame)
+            .next_frame(
+                1,
+                2,
+                1,
+                guard.next_wire_nonce().unwrap(),
+                &key,
+                &mut frame,
+                &DeterministicTestAead,
+            )
             .unwrap()
         {
             assert!(n <= MAX_INNER_MTU);
-            let (hdr, _nonce, body) =
-                open_frame_header(HeaderProfile::FullAead, &key, &frame[..n]).unwrap();
+            let mut pt = [0u8; MAX_INNER_MTU];
+            let (hdr, _nonce, pt_len) = open_frame_header(
+                HeaderProfile::FullAead,
+                &key,
+                &frame[..n],
+                &mut pt,
+                &DeterministicTestAead,
+            )
+            .unwrap();
             assert_eq!(hdr.msg_type, MsgType::KemHandshake as u8);
-            assert_eq!(body[3], count);
+            assert_eq!(pt[..pt_len][3], count);
             count += 1;
         }
         assert_eq!(count, 7);
@@ -594,11 +799,27 @@ mod tests {
                 },
             };
             let mut frame = [0u8; MAX_INNER_MTU];
-            let len = seal_frame_header(profile, &hdr, nonce, &key, payload, &mut frame).unwrap();
-            let (dec_hdr, dec_nonce, dec_payload) =
-                open_frame_header(profile, &key, &frame[..len]).unwrap();
+            let len = seal_frame_header(
+                profile,
+                &hdr,
+                nonce,
+                &key,
+                payload,
+                &mut frame,
+                &DeterministicTestAead,
+            )
+            .unwrap();
+            let mut pt = [0u8; MAX_INNER_MTU];
+            let (dec_hdr, dec_nonce, dec_len) = open_frame_header(
+                profile,
+                &key,
+                &frame[..len],
+                &mut pt,
+                &DeterministicTestAead,
+            )
+            .unwrap();
             assert_eq!(dec_hdr, hdr);
-            assert_eq!(dec_payload, payload);
+            assert_eq!(&pt[..dec_len], payload);
             if matches!(profile, HeaderProfile::ScopedAead) {
                 assert_eq!(dec_nonce, nonce);
             } else {
@@ -608,9 +829,48 @@ mod tests {
 
             frame[12] ^= 0x01;
             assert_eq!(
-                open_frame_header(profile, &key, &frame[..len]),
+                open_frame_header(
+                    profile,
+                    &key,
+                    &frame[..len],
+                    &mut pt,
+                    &DeterministicTestAead,
+                ),
                 Err(CryptoError::AuthenticationFailed)
             );
         }
+    }
+
+    #[test]
+    fn replay_window_rejects_duplicates_and_stale_epochs() {
+        let mut rw = ReplayWindow::new();
+        let n1 = RebootNonceGuard {
+            reboot_epoch: 2,
+            msg_counter: 10,
+        }
+        .next_wire_nonce()
+        .unwrap();
+        let n2 = RebootNonceGuard {
+            reboot_epoch: 2,
+            msg_counter: 12,
+        }
+        .next_wire_nonce()
+        .unwrap();
+        let n_old = RebootNonceGuard {
+            reboot_epoch: 1,
+            msg_counter: 99,
+        }
+        .next_wire_nonce()
+        .unwrap();
+        assert!(rw.check_and_accept(HeaderProfile::ScopedAead, n2).is_ok());
+        assert!(rw.check_and_accept(HeaderProfile::ScopedAead, n1).is_ok());
+        assert_eq!(
+            rw.check_and_accept(HeaderProfile::ScopedAead, n1),
+            Err(CryptoError::ReplayDetected)
+        );
+        assert_eq!(
+            rw.check_and_accept(HeaderProfile::ScopedAead, n_old),
+            Err(CryptoError::ReplayDetected)
+        );
     }
 }

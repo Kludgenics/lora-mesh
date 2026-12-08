@@ -41,7 +41,7 @@ Implement the feature in the `#![no_std]`, `#![forbid(unsafe_code)]` core crate 
 
 1. **Spec & Proof Come First:** Write the human-readable spec (Part 1) and formal invariants/models (Part 2) **before** writing the implementation (Part 3). If implementation uncovers a design flaw or constraint, update the spec and formal proof *first*, then update the implementation.
 2. **Joint Update Requirement:** A change that updates only code, only docs, or only proofs is **incomplete** and will not be accepted. All three parts and their cross-references must be updated together.
-3. **Never Weaken Verification:** Per [AGENTS.md](file:///home/matthias/Play/lora-mesh/AGENTS.md), never weaken, skip, `#[ignore]`, loosen assertions in, or delete any Kani harness, Quint invariant, ITF replay test, Alloy check, regulatory RF check, or linter to make a build pass. Fix the underlying defect across all affected layers.
+3. **Never Weaken Verification:** Per [AGENTS.md](./AGENTS.md), never weaken, skip, `#[ignore]`, loosen assertions in, or delete any Kani harness, Quint invariant, ITF replay test, Alloy check, regulatory RF check, or linter to make a build pass. Fix the underlying defect across all affected layers.
 
 ## Pre-Submission Checklist
 

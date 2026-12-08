@@ -100,10 +100,18 @@ fn aead_seal_open_roundtrip_all_profiles_and_kem_chunker() {
             &key,
             b"meshanthrope-payload",
             &mut buf,
+            &meshanthrope_crypto::RustCryptoProvider,
         )
         .expect("seal must succeed");
-        let (dec_hdr, dec_nonce, dec_payload) =
-            open_frame_header(prof, &key, &buf[..len]).expect("open must authenticate");
+        let mut pt = [0u8; MAX_INNER_MTU];
+        let (dec_hdr, dec_nonce, dec_len) = open_frame_header(
+            prof,
+            &key,
+            &buf[..len],
+            &mut pt,
+            &meshanthrope_crypto::RustCryptoProvider,
+        )
+        .expect("open must authenticate");
         assert_eq!(dec_hdr, prof_hdr);
         if matches!(prof, HeaderProfile::ScopedAead) {
             assert_eq!(dec_nonce, nonce);
@@ -111,7 +119,7 @@ fn aead_seal_open_roundtrip_all_profiles_and_kem_chunker() {
             seen_4b_nonces[i].copy_from_slice(&dec_nonce[0..4]);
             assert_eq!(&dec_nonce[4..8], &[0u8; 4]);
         }
-        assert_eq!(dec_payload, b"meshanthrope-payload");
+        assert_eq!(&pt[..dec_len], b"meshanthrope-payload");
     }
     assert_ne!(seen_4b_nonces[0], seen_4b_nonces[1]);
 
@@ -125,13 +133,21 @@ fn aead_seal_open_roundtrip_all_profiles_and_kem_chunker() {
         &key,
         b"aad",
         &mut scoped_buf,
+        &meshanthrope_crypto::RustCryptoProvider,
     )
     .unwrap();
     for byte_idx in 0..SCOPED_AAD_LEN {
         let mut tampered = scoped_buf;
+        let mut pt = [0u8; MAX_INNER_MTU];
         tampered[byte_idx] ^= 0x01;
         assert_eq!(
-            open_frame_header(HeaderProfile::ScopedAead, &key, &tampered[..scoped_len]),
+            open_frame_header(
+                HeaderProfile::ScopedAead,
+                &key,
+                &tampered[..scoped_len],
+                &mut pt,
+                &meshanthrope_crypto::RustCryptoProvider,
+            ),
             Err(CryptoError::AuthenticationFailed)
         );
     }
@@ -145,15 +161,31 @@ fn aead_seal_open_roundtrip_all_profiles_and_kem_chunker() {
         for prof in [HeaderProfile::FullAead, HeaderProfile::ScopedAead] {
             let mut chunker = KemHandshakeChunker::new(kind, prof, 7, &data).unwrap();
             let mut out = [0u8; MAX_INNER_MTU];
+            let mut pt = [0u8; MAX_INNER_MTU];
             let mut count = 0u8;
             while let Some(n) = chunker
-                .next_frame(1, 2, 1, guard.next_wire_nonce().unwrap(), &key, &mut out)
+                .next_frame(
+                    1,
+                    2,
+                    1,
+                    guard.next_wire_nonce().unwrap(),
+                    &key,
+                    &mut out,
+                    &meshanthrope_crypto::RustCryptoProvider,
+                )
                 .unwrap()
             {
                 assert!(n <= MAX_LORA_PAYLOAD_BYTES);
-                let (h, _, p) = open_frame_header(prof, &key, &out[..n]).unwrap();
+                let (h, _, plen) = open_frame_header(
+                    prof,
+                    &key,
+                    &out[..n],
+                    &mut pt,
+                    &meshanthrope_crypto::RustCryptoProvider,
+                )
+                .unwrap();
                 assert_eq!(h.msg_type, MsgType::KemHandshake as u8);
-                assert_eq!(p[0], kind as u8);
+                assert_eq!(pt[..plen][0], kind as u8);
                 count += 1;
             }
             assert_eq!(count, chunker.total_chunks());
@@ -167,38 +199,53 @@ fn mmr_wraparound_and_oldest_minus_one_consistency() {
     let mut mmr_wrap = MmrLog::<4>::new(1);
     mmr_wrap.head_seq = u32::MAX - 2;
     assert_eq!(
-        mmr_wrap.append(SyncItem {
-            ts_delta_ms: 10,
-            id: [1; 16]
-        }),
+        mmr_wrap.append(
+            SyncItem {
+                ts_delta_ms: 10,
+                id: [1; 16]
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        ),
         u32::MAX - 1
     );
     assert_eq!(
-        mmr_wrap.append(SyncItem {
-            ts_delta_ms: 20,
-            id: [2; 16]
-        }),
+        mmr_wrap.append(
+            SyncItem {
+                ts_delta_ms: 20,
+                id: [2; 16]
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        ),
         u32::MAX
     );
     assert_eq!(
-        mmr_wrap.append(SyncItem {
-            ts_delta_ms: 30,
-            id: [3; 16]
-        }),
+        mmr_wrap.append(
+            SyncItem {
+                ts_delta_ms: 30,
+                id: [3; 16]
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        ),
         0
     );
     assert_eq!(
-        mmr_wrap.append(SyncItem {
-            ts_delta_ms: 40,
-            id: [4; 16]
-        }),
+        mmr_wrap.append(
+            SyncItem {
+                ts_delta_ms: 40,
+                id: [4; 16]
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        ),
         1
     );
     assert_eq!(
-        mmr_wrap.append(SyncItem {
-            ts_delta_ms: 50,
-            id: [5; 16]
-        }),
+        mmr_wrap.append(
+            SyncItem {
+                ts_delta_ms: 50,
+                id: [5; 16]
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        ),
         2
     );
     assert_eq!(mmr_wrap.oldest_retained_seq(), Some(u32::MAX));
@@ -224,10 +271,13 @@ fn mmr_wraparound_and_oldest_minus_one_consistency() {
     // Non-wrapped window MUST match wrapped semantics for oldest_seq.wrapping_sub(1)
     let mut mmr_nowrap = MmrLog::<4>::new(1);
     for i in 1..=5u32 {
-        mmr_nowrap.append(SyncItem {
-            ts_delta_ms: i * 10,
-            id: [i as u8; 16],
-        });
+        mmr_nowrap.append(
+            SyncItem {
+                ts_delta_ms: i * 10,
+                id: [i as u8; 16],
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        );
     }
     assert_eq!(mmr_nowrap.oldest_retained_seq(), Some(2));
     assert_eq!(
@@ -245,7 +295,7 @@ fn mmr_wraparound_and_oldest_minus_one_consistency() {
     );
 
     let mut mmr0 = MmrLog::<0>::new(1);
-    let _ = mmr0.append(SyncItem::EMPTY);
+    let _ = mmr0.append(SyncItem::EMPTY, &meshanthrope_crypto::RustCryptoProvider);
     assert_eq!(mmr0.deltas_since(0, &mut out), Err(MmrError::ZeroCapacity));
 }
 
@@ -276,7 +326,13 @@ fn negentropy_timestamp_tie_bounded_prefix_split_converges() {
     while let Some((lo_ts, hi_ts, lo_p, hi_p)) = queue.pop() {
         steps += 1;
         assert!(steps < 64, "prefix tie-splitting must terminate promptly");
-        let peer_fp = store_b.fingerprint_range_bound(lo_ts, lo_p, hi_ts, hi_p);
+        let peer_fp = store_b.fingerprint_range_bound(
+            lo_ts,
+            lo_p,
+            hi_ts,
+            hi_p,
+            &meshanthrope_crypto::RustCryptoProvider,
+        );
         let mut frame = [0u8; 216];
         match store_a
             .reconcile_step_bounded(
@@ -287,6 +343,7 @@ fn negentropy_timestamp_tie_bounded_prefix_split_converges() {
                 hi_p,
                 &peer_fp,
                 &mut frame,
+                &meshanthrope_crypto::RustCryptoProvider,
             )
             .unwrap()
         {
@@ -325,8 +382,8 @@ fn negentropy_timestamp_tie_bounded_prefix_split_converges() {
         });
     }
     assert_eq!(
-        store_a.fingerprint_range(0, u32::MAX),
-        store_b.fingerprint_range(0, u32::MAX)
+        store_a.fingerprint_range(0, u32::MAX, &meshanthrope_crypto::RustCryptoProvider),
+        store_b.fingerprint_range(0, u32::MAX, &meshanthrope_crypto::RustCryptoProvider)
     );
 }
 
@@ -625,13 +682,22 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
     );
 
     // Spoofed src_node_uid vs AAD mismatch
-    assert_eq!(verify_sender_binding(dev.node_uid(), &dev, true), Ok(()));
+    let uid = dev.node_uid(&meshanthrope_crypto::RustCryptoProvider);
     assert_eq!(
-        verify_sender_binding(dev.node_uid() ^ 1, &dev, true),
+        verify_sender_binding(uid, &dev, true, &meshanthrope_crypto::RustCryptoProvider),
+        Ok(())
+    );
+    assert_eq!(
+        verify_sender_binding(
+            uid ^ 1,
+            &dev,
+            true,
+            &meshanthrope_crypto::RustCryptoProvider
+        ),
         Err(IdentityError::SpoofedSender)
     );
     assert_eq!(
-        verify_sender_binding(dev.node_uid(), &dev, false),
+        verify_sender_binding(uid, &dev, false, &meshanthrope_crypto::RustCryptoProvider),
         Err(IdentityError::SpoofedSender)
     );
 
@@ -653,15 +719,21 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
 
     let mut cluster = MeshConformanceCluster::new();
     cluster
-        .step(ConformanceAction::ActOriginateEvent {
-            src: 2,
-            ev_id: 1,
-            scope: ScopeTag::LocalOnly,
-            is_p0: false,
-        })
+        .step(
+            ConformanceAction::ActOriginateEvent {
+                src: 2,
+                ev_id: 1,
+                scope: ScopeTag::LocalOnly,
+                is_p0: false,
+            },
+            &meshanthrope_crypto::RustCryptoProvider,
+        )
         .unwrap();
     assert!(cluster
-        .step(ConformanceAction::ActBridgeToMqtt { gw: 0, ev_id: 1 })
+        .step(
+            ConformanceAction::ActBridgeToMqtt { gw: 0, ev_id: 1 },
+            &meshanthrope_crypto::RustCryptoProvider,
+        )
         .is_err());
 }
 

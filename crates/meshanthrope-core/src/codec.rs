@@ -144,6 +144,7 @@ pub enum CodecError {
     InvalidChunkIndex,
     ChunkBundleMismatch,
     DuplicateOrTooManyChunks,
+    NonCanonicalVarint,
 }
 
 /// Deterministic header-binding digest for `encode_frame` so header bytes `13..hlen`
@@ -329,6 +330,7 @@ pub struct DataBundleChunker<'a> {
     pub adapter: TransportAdapter,
     pub cell_id: u32,
     pub base_seq: u32,
+    pub item_count: u8,
     pub bundle_id: u16,
     pub data: &'a [u8],
     total_chunks: u8,
@@ -342,6 +344,18 @@ impl<'a> DataBundleChunker<'a> {
         adapter: TransportAdapter,
         cell_id: u32,
         base_seq: u32,
+        bundle_id: u16,
+        data: &'a [u8],
+    ) -> Result<Self, CodecError> {
+        Self::with_item_count(profile, adapter, cell_id, base_seq, 1, bundle_id, data)
+    }
+
+    pub fn with_item_count(
+        profile: HeaderProfile,
+        adapter: TransportAdapter,
+        cell_id: u32,
+        base_seq: u32,
+        item_count: u8,
         bundle_id: u16,
         data: &'a [u8],
     ) -> Result<Self, CodecError> {
@@ -364,6 +378,7 @@ impl<'a> DataBundleChunker<'a> {
             adapter,
             cell_id,
             base_seq,
+            item_count,
             bundle_id,
             data,
             total_chunks: total as u8,
@@ -408,7 +423,7 @@ impl<'a> DataBundleChunker<'a> {
         let bh = DataBundleHeader {
             cell_id: self.cell_id,
             base_seq: self.base_seq,
-            count: 1,
+            count: self.item_count,
             flags: FLAG_CHUNKED,
         };
         let mut bh_bytes = [0u8; DATA_BUNDLE_HDR_LEN];
@@ -450,6 +465,9 @@ impl<'a> DataBundleChunker<'a> {
 
 /// Zero-panic, zero-heap multi-frame `DATA_BUNDLE` reassembler with bitmask tracking.
 pub struct DataBundleReassembler<const MAX_BUF: usize, const MAX_CHUNKS: usize> {
+    cell_id: u32,
+    base_seq: u32,
+    item_count: u8,
     bundle_id: u16,
     total_chunks: u8,
     chunk_stride: usize,
@@ -465,6 +483,9 @@ pub struct DataBundleReassembler<const MAX_BUF: usize, const MAX_CHUNKS: usize> 
 impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BUF, MAX_CHUNKS> {
     pub const fn new() -> Self {
         Self {
+            cell_id: 0,
+            base_seq: 0,
+            item_count: 0,
             bundle_id: 0,
             total_chunks: 0,
             chunk_stride: 0,
@@ -479,6 +500,9 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
     }
 
     pub fn reset(&mut self) {
+        self.cell_id = 0;
+        self.base_seq = 0;
+        self.item_count = 0;
         self.bundle_id = 0;
         self.total_chunks = 0;
         self.chunk_stride = 0;
@@ -538,9 +562,16 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
         if !self.active || self.bundle_id != ch.bundle_id {
             self.reset();
             self.active = true;
+            self.cell_id = bh.cell_id;
+            self.base_seq = bh.base_seq;
+            self.item_count = bh.count;
             self.bundle_id = ch.bundle_id;
             self.total_chunks = ch.total_chunks;
-        } else if self.total_chunks != ch.total_chunks {
+        } else if self.total_chunks != ch.total_chunks
+            || self.cell_id != bh.cell_id
+            || self.base_seq != bh.base_seq
+            || self.item_count != bh.count
+        {
             return Err(CodecError::ChunkBundleMismatch);
         }
 
@@ -700,6 +731,35 @@ impl BeaconFrame {
         BEACON_MIN_LEN
     }
 
+    /// Compute keyed 32-bit `SHA-256` truncated MAC (`mac_trunc`) over beacon metadata + `cell_state_fp`.
+    pub fn compute_mac_trunc(
+        &self,
+        cell_key: &[u8; 32],
+        hasher: &impl crate::identity::CryptoHash,
+    ) -> u32 {
+        let mut msg = [0u8; 63];
+        msg[0..12].copy_from_slice(b"MSH-BCN-MAC1");
+        msg[12..44].copy_from_slice(cell_key);
+        msg[44] = self.ver_flags;
+        msg[45..49].copy_from_slice(&self.cell_id.to_le_bytes());
+        msg[49..51].copy_from_slice(&self.beacon_seq.to_le_bytes());
+        msg[51..53].copy_from_slice(&self.epoch.to_le_bytes());
+        msg[53] = self.util_pct;
+        msg[54] = (self.active_cnt & 0xFF) as u8;
+        msg[55..63].copy_from_slice(&self.cell_state_fp.to_le_bytes());
+        let d = hasher.sha256(&msg);
+        u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+    }
+
+    /// Verify `mac_trunc` against `cell_key`.
+    pub fn verify_mac(
+        &self,
+        cell_key: &[u8; 32],
+        hasher: &impl crate::identity::CryptoHash,
+    ) -> bool {
+        self.mac_trunc == self.compute_mac_trunc(cell_key, hasher)
+    }
+
     /// Decode a `16 B`, `24 B`, or `32 B` beacon.
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         match buf.len() {
@@ -840,8 +900,11 @@ impl DiscoveryAdvert {
     }
 }
 
-/// Encode an unsigned LEB128 varint (at most 4 bytes for values `<= 2^28 - 1`).
+/// Encode an unsigned LEB128 varint (strictly canonical, at most 4 bytes for values `<= 2^28 - 1`).
 pub fn encode_varint_u32(mut v: u32, out: &mut [u8]) -> Result<usize, CodecError> {
+    if v > ((1u32 << 28) - 1) {
+        return Err(CodecError::PayloadExceedsMtu);
+    }
     let mut idx = 0;
     loop {
         if idx >= out.len() {
@@ -859,7 +922,7 @@ pub fn encode_varint_u32(mut v: u32, out: &mut [u8]) -> Result<usize, CodecError
     }
 }
 
-/// Decode an unsigned LEB128 varint (bounded to `<= 4` bytes, zero panic).
+/// Decode an unsigned LEB128 varint (bounded to `<= 4` bytes, rejects non-canonical overlong forms, zero panic).
 pub fn decode_varint_u32(buf: &[u8]) -> Result<(u32, usize), CodecError> {
     let mut val: u32 = 0;
     let mut shift: u32 = 0;
@@ -869,6 +932,9 @@ pub fn decode_varint_u32(buf: &[u8]) -> Result<(u32, usize), CodecError> {
         val |= ((b & 0x7F) as u32) << shift;
         i += 1;
         if (b & 0x80) == 0 {
+            if i > 1 && b == 0 {
+                return Err(CodecError::NonCanonicalVarint);
+            }
             return Ok((val, i));
         }
         shift += 7;

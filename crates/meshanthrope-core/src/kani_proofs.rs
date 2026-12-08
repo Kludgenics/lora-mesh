@@ -5,7 +5,7 @@
 //! separated User/Owner vs. Device identity & multi-owner ACLs, Warm/Cold TTL + deep-sleep amnesia,
 //! `SleepLockTable` minimum-needed-now + bounded release, EU868/US915/Ext1 `check_tx_legal`,
 //! crypto-suite/key-scope downgrade rejection, SRAM `size_of` + ULP wake purity, and
-//! 1-hop Micro-Anchor unicast proxy isolation (`>= 19` harnesses, zero skipped harnesses).
+//! 1-hop Micro-Anchor unicast proxy isolation (`>= 20` harnesses, zero skipped harnesses).
 //!
 //! Spec: `docs/01`–`docs/09`, `docs/11`, `docs/13`
 //! Formal: `formal/verify_formal_sync.py` (`MIN_KANI_HARNESSES = 18`)
@@ -20,14 +20,14 @@ use crate::codec::{
 };
 use crate::crypto::{
     authorize_crypto_envelope, build_scoped_aad, open_frame_header, seal_frame_header,
-    validate_suite_negotiation, CipherSuite, CryptoError, RebootNonceGuard,
+    validate_suite_negotiation, AeadCipher, CipherSuite, CryptoError, RebootNonceGuard,
 };
 use crate::discovery::{drift_guard_ms, RendezvousPhase};
 use crate::dtn::{AirtimeBucket, Priority, DC_RESERVE_PCT, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{
     authorize_owner_command, authorize_owner_command_with_approvals, verify_sender_binding,
-    ControlAction, CryptoVerifier, DeviceCert, DeviceId, DeviceIdentityState, DeviceOwnerAcl,
-    IdentityError, OwnerApproval, OwnerControlCmd, OwnerId, OwnerRole,
+    ControlAction, CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceIdentityState,
+    DeviceOwnerAcl, IdentityError, OwnerApproval, OwnerControlCmd, OwnerId, OwnerRole,
 };
 use crate::mailbox::{
     insert_mailbox, MailboxSlot, RecipientBloom64, RepTier, MAX_MAILBOXES, P0_PER_PUBKEY_QUOTA,
@@ -62,6 +62,120 @@ struct KaniMockVerifier {
 impl CryptoVerifier for KaniMockVerifier {
     fn verify_ed25519(&self, pubkey: &[u8; 32], _message: &[u8], signature: &[u8; 64]) -> bool {
         signature[0] == (pubkey[0] ^ self.expected_sig_byte)
+    }
+}
+
+/// Fast bounded mock `CryptoHash` for Kani (structural MMR/UID proofs without 64-round SHA-256 bit-blasting).
+struct KaniMockHash;
+
+impl CryptoHash for KaniMockHash {
+    fn sha256(&self, data: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut acc: u8 = 0x5A;
+        let mut i = 0usize;
+        while i < data.len() {
+            acc = acc.wrapping_add(data[i]).rotate_left(3);
+            out[i & 31] ^= acc;
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Fast bounded structural `AeadCipher` mock for Kani (invertible XOR stream + keyed AAD/ciphertext MAC).
+struct KaniMockAead;
+
+impl KaniMockAead {
+    fn keystream_byte(key: &[u8; 32], nonce12: &[u8; 12], idx: usize) -> u8 {
+        key[idx & 31] ^ nonce12[idx % 12] ^ (idx as u8).wrapping_mul(0x9E)
+    }
+
+    fn mac(key: &[u8; 32], nonce12: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut tag = [0u8; 16];
+        let mut i = 0usize;
+        while i < 16 {
+            tag[i] = key[i] ^ key[16 + i] ^ nonce12[i % 12];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < aad.len() {
+            tag[j & 15] = tag[j & 15].wrapping_add(aad[j] ^ 0xA5).rotate_left(1);
+            j += 1;
+        }
+        let mut k = 0usize;
+        while k < ct.len() {
+            tag[k & 15] = tag[k & 15].wrapping_add(ct[k] ^ 0x5A).rotate_left(3);
+            k += 1;
+        }
+        tag
+    }
+}
+
+impl AeadCipher for KaniMockAead {
+    fn encrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> [u8; 16] {
+        let mut i = 0usize;
+        while i < buffer.len() {
+            buffer[i] ^= Self::keystream_byte(key, nonce12, i);
+            i += 1;
+        }
+        Self::mac(key, nonce12, aad, buffer)
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), CryptoError> {
+        let expected = Self::mac(key, nonce12, aad, buffer);
+        let mut diff = 0u8;
+        let mut i = 0usize;
+        while i < 16 {
+            diff |= expected[i] ^ tag[i];
+            i += 1;
+        }
+        if diff != 0 {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        let mut j = 0usize;
+        while j < buffer.len() {
+            buffer[j] ^= Self::keystream_byte(key, nonce12, j);
+            j += 1;
+        }
+        Ok(())
+    }
+
+    fn decrypt_in_place_truncated_4b(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag4: &[u8; 4],
+    ) -> Result<(), CryptoError> {
+        let expected = Self::mac(key, nonce12, aad, buffer);
+        if (expected[0] ^ tag4[0])
+            | (expected[1] ^ tag4[1])
+            | (expected[2] ^ tag4[2])
+            | (expected[3] ^ tag4[3])
+            != 0
+        {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        let mut j = 0usize;
+        while j < buffer.len() {
+            buffer[j] ^= Self::keystream_byte(key, nonce12, j);
+            j += 1;
+        }
+        Ok(())
     }
 }
 
@@ -260,6 +374,7 @@ fn proof_mailbox_per_pubkey_quota_anti_dos() {
 }
 
 #[kani::proof]
+#[kani::solver(kissat)]
 fn proof_recipient_bloom64_zero_false_negatives() {
     let tag1: u64 = kani::any();
     let tag2: u64 = kani::any();
@@ -462,10 +577,13 @@ fn proof_mmr_wraparound_and_cursor_order_no_panic() {
     let since: u32 = kani::any();
 
     for i in 0..5u32 {
-        let _ = mmr.append(SyncItem {
-            ts_delta_ms: ts1.wrapping_add(i),
-            id: [i as u8; 16],
-        });
+        let _ = mmr.append(
+            SyncItem {
+                ts_delta_ms: ts1.wrapping_add(i),
+                id: [i as u8; 16],
+            },
+            &KaniMockHash,
+        );
     }
     let mut out = [SyncItem::EMPTY; 4];
     let res = mmr.deltas_since(since, &mut out);
@@ -479,10 +597,13 @@ fn proof_mmr_wraparound_and_cursor_order_no_panic() {
 
     // Wraparound at u32::MAX -> 0 must never underflow
     mmr.head_seq = u32::MAX;
-    let wrapped_seq = mmr.append(SyncItem {
-        ts_delta_ms: ts2,
-        id: [0x99; 16],
-    });
+    let wrapped_seq = mmr.append(
+        SyncItem {
+            ts_delta_ms: ts2,
+            id: [0x99; 16],
+        },
+        &KaniMockHash,
+    );
     assert!(wrapped_seq == 0);
 }
 
@@ -568,7 +689,7 @@ fn proof_negentropy_mode2_roundtrip_and_diff_soundness() {
 /// Spec: `docs/04-identity-ownership-and-crypto.md` §1.1–§1.2
 /// Formal: `DeviceIdDistinctFromOwnerId`, `SpoofedOwnerOrUnboundDeviceNeverControls`
 #[kani::proof]
-#[kani::unwind(66)]
+#[kani::unwind(46)]
 fn proof_identity_user_device_separation_and_anti_spoofing() {
     let dev_byte: u8 = kani::any();
     kani::assume(dev_byte != 0);
@@ -618,12 +739,17 @@ fn proof_identity_user_device_separation_and_anti_spoofing() {
     // Anti-spoofing: sender binding fails closed whenever AAD tag verification fails
     let aad_ok: bool = kani::any();
     let hdr_uid: u32 = kani::any();
-    let bind_res = verify_sender_binding(hdr_uid, &dev, aad_ok);
+    let bind_res = verify_sender_binding(hdr_uid, &dev, aad_ok, &KaniMockHash);
     if !aad_ok {
         assert!(matches!(bind_res, Err(IdentityError::SpoofedSender)));
     }
+}
 
-    // Scoped AEAD 25 B AAD + seal/open tamper rejection
+/// Proof #20: `ScopedAead` 25 B AAD + AEAD seal/open roundtrip and AAD tamper rejection.
+/// Spec: `docs/04-identity-ownership-and-crypto.md` §1.2
+#[kani::proof]
+#[kani::unwind(28)]
+fn proof_scoped_aead_seal_open_and_tamper_rejection() {
     let key = [0x33u8; 32];
     let mut guard = RebootNonceGuard::new(1);
     let nonce = guard.next_wire_nonce().expect("nonce");
@@ -645,12 +771,28 @@ fn proof_identity_user_device_separation_and_anti_spoofing() {
         &key,
         b"p2p",
         &mut frame,
+        &KaniMockAead,
     )
     .expect("seal");
-    assert!(open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..n]).is_ok());
+    let mut pt = [0u8; MAX_INNER_MTU];
+    let (_dec_hdr, _dec_nonce, plen) = open_frame_header(
+        HeaderProfile::ScopedAead,
+        &key,
+        &frame[..n],
+        &mut pt,
+        &KaniMockAead,
+    )
+    .expect("valid open");
+    assert!(plen == 3 && pt[0] == b'p' && pt[1] == b'2' && pt[2] == b'p');
     frame[13] ^= 0x01; // Tamper scope_id in AAD
     assert!(matches!(
-        open_frame_header(HeaderProfile::ScopedAead, &key, &frame[..n]),
+        open_frame_header(
+            HeaderProfile::ScopedAead,
+            &key,
+            &frame[..n],
+            &mut pt,
+            &KaniMockAead,
+        ),
         Err(CryptoError::AuthenticationFailed)
     ));
 }
