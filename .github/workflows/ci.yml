@@ -232,6 +232,9 @@ jobs:
           uv pip compile tools/optuna/pyproject.toml -o "$RUNNER_TEMP/optuna-requirements.txt"
           uvx pip-audit -r "$RUNNER_TEMP/mqtt-requirements.txt" -r "$RUNNER_TEMP/optuna-requirements.txt"
       - name: Scan source with Semgrep
+        env:
+          SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/semgrep-settings.yml
+          SEMGREP_SEND_METRICS: "off"
         run: uvx --python 3.12 semgrep@1.155.0 scan --config p/security-audit --config p/secrets --error .
 
   codeql:
