@@ -26,6 +26,8 @@ struct SimulateRequest {
     phy: PhyPreset,
     enable_fsk_local: bool,
     #[serde(default)]
+    enable_cad_wake: bool,
+    #[serde(default)]
     enable_adaptive_phy: bool,
     inject_new_client: bool,
     inject_spammer: bool,
@@ -103,6 +105,7 @@ pub fn serve_web(
                         region: sim_req.region,
                         phy: sim_req.phy,
                         enable_fsk_local: sim_req.enable_fsk_local,
+                        enable_cad_wake: sim_req.enable_cad_wake,
                         enable_adaptive_phy: sim_req.enable_adaptive_phy,
                         enable_uplink_ack: true,
                         enable_cell_tdma: true,

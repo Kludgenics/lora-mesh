@@ -218,6 +218,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let lock_ttl = (toa_ms as u32)
             .saturating_add(2)
             .min(SleepLockKind::RadioTxActive.max_ttl_ms());
+        let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
         let _ =
             self.radio
                 .sleep_locks
@@ -484,7 +485,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             };
             (flen, d_uid)
         } else {
-            let target_uid = if self.is_always_on() {
+            let target_uid = if self.is_infra_role() {
                 dst.unwrap_or(u32::MAX)
             } else {
                 self.best_healthy_anchor_uid(now_ms)
@@ -518,7 +519,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             ) else {
                 return;
             };
-            let flags_suite = if !self.is_always_on() {
+            let flags_suite = if !self.is_infra_role() {
                 0x01 | FLAG_BUNDLE_UPLINK
             } else {
                 0x01
@@ -565,7 +566,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }) = tx_result
         {
             self.emit_app_deliver_once(event_id, out);
-            if self.is_always_on() || self.cfg.role == NodeRoleKind::MobileFerry {
+            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
                 let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
                 self.record_item_in_mmr(event_id, self.cfg.node_uid, ts_d, priority, is_pli);
             }
@@ -583,7 +584,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     at_ms: now_ms.saturating_add(actual_toa).saturating_add(450),
                     timer_id: TimerId::P2pFallbackCheck { event_id },
                 });
-            } else if !self.is_always_on()
+            } else if !self.is_infra_role()
                 && !self.cfg.is_spammer
                 && self.cfg.enable_uplink_ack
                 && matches!(priority, Priority::P0Sos | Priority::P1Standard)
@@ -602,7 +603,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     timer_id: TimerId::UplinkAckCheck { event_id, attempt },
                 });
             }
-        } else if !self.is_always_on()
+        } else if !self.is_infra_role()
             && !self.cfg.is_spammer
             && self.cfg.enable_uplink_ack
             && !is_direct_p2p

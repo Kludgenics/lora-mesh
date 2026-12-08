@@ -49,6 +49,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_fsk_local: bool,
         #[arg(long, default_value_t = false)]
+        cad_wake: bool,
+        #[arg(long, default_value_t = false)]
         adaptive_phy: bool,
         #[arg(long, default_value_t = false)]
         no_adaptive_phy: bool,
@@ -134,6 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_json,
             fsk_local,
             no_fsk_local,
+            cad_wake,
             adaptive_phy,
             no_adaptive_phy,
             uplink_ack,
@@ -168,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 region: parsed_region,
                 phy: parse_phy(&phy),
                 enable_fsk_local,
+                enable_cad_wake: cad_wake,
                 enable_adaptive_phy,
                 enable_uplink_ack: uplink_ack || !no_uplink_ack,
                 enable_cell_tdma: cell_tdma || !no_cell_tdma,

@@ -141,12 +141,24 @@ pub enum TimerId {
     },
     DtnDrain,
     SleepLockReap,
-    CadPoll,
+    CadPoll {
+        wake_until_ms: u64,
+    },
     Custom {
         tag: u16,
         arg: u64,
     },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerSource {
+    Mains,
+    Battery,
+}
+
+/// Private capability token proving the radio is currently armed in `RadioMode::Cad`
+/// with `uses_cad_wor() == true` and no active TX.
+struct CadWakeToken(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeInput<'a> {
@@ -172,6 +184,12 @@ pub enum NodeInput<'a> {
     TxDone {
         now_ms: u64,
         tx_id: TxId,
+    },
+    /// Hardware carrier-detect / preamble wake while the radio is armed in `RadioMode::Cad`.
+    CadActivity {
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
     },
 }
 
@@ -343,6 +361,8 @@ pub struct AnchorAgentConfig {
     pub node_uid: u32,
     pub node_idx: u16,
     pub role: NodeRoleKind,
+    pub board: BoardTarget,
+    pub power_source: PowerSource,
     pub is_spammer: bool,
     pub join_time_ms: u64,
     pub region: SimRegime,
@@ -370,6 +390,9 @@ pub struct AnchorAgentConfig {
     pub enable_uplink_ack: bool,
     pub enable_adaptive_phy: bool,
     pub enable_fsk_local: bool,
+    pub enable_cad_wake: bool,
+    pub cad_wake_window_ms: u64,
+    pub cad_wake_cooldown_ms: u64,
     pub cursor_backoff_base_ms: u64,
     pub cursor_backoff_snr_scale_ms: u64,
     pub anchor_hyst_db_x4: i16,
@@ -380,11 +403,30 @@ pub struct AnchorAgentConfig {
 }
 
 impl AnchorAgentConfig {
+    pub const fn default_board_for_role(role: NodeRoleKind) -> BoardTarget {
+        match role {
+            NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor => {
+                BoardTarget::XiaoEsp32S3WioSx1262
+            }
+            NodeRoleKind::MobileFerry => BoardTarget::LilyGoTBeam,
+            NodeRoleKind::BatteryLeaf => BoardTarget::XiaoNrf52840Sx1262,
+        }
+    }
+
+    pub const fn default_power_for_role(role: NodeRoleKind) -> PowerSource {
+        match role {
+            NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor => PowerSource::Mains,
+            NodeRoleKind::MobileFerry | NodeRoleKind::BatteryLeaf => PowerSource::Battery,
+        }
+    }
+
     pub const fn default_us915(node_uid: u32, node_idx: u16, role: NodeRoleKind) -> Self {
         Self {
             node_uid,
             node_idx,
             role,
+            board: Self::default_board_for_role(role),
+            power_source: Self::default_power_for_role(role),
             is_spammer: false,
             join_time_ms: 0,
             region: SimRegime::Us915,
@@ -412,6 +454,9 @@ impl AnchorAgentConfig {
             enable_uplink_ack: true,
             enable_adaptive_phy: false,
             enable_fsk_local: false,
+            enable_cad_wake: false,
+            cad_wake_window_ms: 0,
+            cad_wake_cooldown_ms: 0,
             cursor_backoff_base_ms: 80,
             cursor_backoff_snr_scale_ms: 20,
             anchor_hyst_db_x4: 18, // 4.5 dB
@@ -427,6 +472,8 @@ impl AnchorAgentConfig {
             node_uid,
             node_idx,
             role,
+            board: Self::default_board_for_role(role),
+            power_source: Self::default_power_for_role(role),
             is_spammer: false,
             join_time_ms: 0,
             region: SimRegime::Eu868,
@@ -454,6 +501,9 @@ impl AnchorAgentConfig {
             enable_uplink_ack: true,
             enable_adaptive_phy: true,
             enable_fsk_local: false,
+            enable_cad_wake: false,
+            cad_wake_window_ms: 0,
+            cad_wake_cooldown_ms: 0,
             cursor_backoff_base_ms: 100,
             cursor_backoff_snr_scale_ms: 45,
             anchor_hyst_db_x4: 20, // 5.0 dB
@@ -857,7 +907,7 @@ const fn u8_to_priority(v: u8) -> Priority {
     }
 }
 
-fn default_cold_state(node_uid: u32, role: NodeRoleKind) -> ColdState {
+fn default_cold_state(node_uid: u32, hw: BoardTarget) -> ColdState {
     let mut dev_bytes = [0x42u8; 32];
     let uid_b = node_uid.to_le_bytes();
     dev_bytes[0] = uid_b[0];
@@ -868,13 +918,6 @@ fn default_cold_state(node_uid: u32, role: NodeRoleKind) -> ColdState {
     let mut acl = DeviceOwnerAcl::new(1);
     let _ = acl.add_owner(&dev_id, OwnerId([0xA1; 32]), OwnerRole::Admin);
     acl.acl_epoch = 1;
-    let hw = match role {
-        NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor => {
-            BoardTarget::XiaoEsp32S3WioSx1262
-        }
-        NodeRoleKind::MobileFerry => BoardTarget::LilyGoTBeam,
-        NodeRoleKind::BatteryLeaf => BoardTarget::XiaoNrf52840Sx1262,
-    };
     ColdState {
         device_id: dev_id,
         device_cert: DeviceCert {
@@ -928,6 +971,7 @@ struct VolatileRadioState {
     pending_burst: PendingBurst,
     pending_coalesce: Option<(u32, u32)>,
     post_beacon: Option<PostBeaconState>,
+    last_cad_wake_ms: Option<u64>,
     sleep_locks: SleepLockTable<8>,
 }
 
@@ -943,6 +987,7 @@ impl VolatileRadioState {
             pending_burst: PendingBurst::EMPTY,
             pending_coalesce: None,
             post_beacon: None,
+            last_cad_wake_ms: None,
             sleep_locks: SleepLockTable::new(),
         }
     }
@@ -1081,6 +1126,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
     }
 
+    #[cfg(kani)]
+    pub(crate) fn has_sleep_lock(&self, kind: SleepLockKind) -> bool {
+        self.radio.sleep_locks.has_lock(kind)
+    }
+
     pub const fn zeroed_placeholder(crypto: H) -> Self {
         let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
         let dev = DeviceId([0u8; 32]);
@@ -1166,15 +1216,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     pub fn new(cfg: AnchorAgentConfig, crypto: H) -> Self {
         let cell_id = cfg.node_idx as u32 + 1;
-        let is_always_on = matches!(
-            cfg.role,
-            NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor
-        );
+        let is_always_on = matches!(cfg.power_source, PowerSource::Mains);
         let dtn_cap = match cfg.region {
             SimRegime::Eu868 => 360_000,
             SimRegime::Us915 | SimRegime::Unknown => 60_000,
         };
-        let cold = default_cold_state(cfg.node_uid, cfg.role);
+        let cold = default_cold_state(cfg.node_uid, cfg.board);
         let mut warm = WarmState::empty();
         if is_always_on {
             warm.cached_working_cell = Some(WorkingCellLease {
@@ -1265,15 +1312,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     pub fn reset_with_config(&mut self, cfg: AnchorAgentConfig, crypto: H) {
         let cell_id = cfg.node_idx as u32 + 1;
-        let is_always_on = matches!(
-            cfg.role,
-            NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor
-        );
+        let is_always_on = matches!(cfg.power_source, PowerSource::Mains);
         let dtn_cap = match cfg.region {
             SimRegime::Eu868 => 360_000,
             SimRegime::Us915 | SimRegime::Unknown => 60_000,
         };
-        let cold = default_cold_state(cfg.node_uid, cfg.role);
+        let cold = default_cold_state(cfg.node_uid, cfg.board);
         let mut warm = WarmState::empty();
         if is_always_on {
             warm.cached_working_cell = Some(WorkingCellLease {
@@ -1374,7 +1418,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if self.publish_radio_mode(mode, out) {
                 self.power_state = PowerState::Active;
             }
+        } else {
+            self.maybe_enter_sleep(now_ms, out);
+        }
 
+        if self.is_infra_role() {
             if self.cfg.role == NodeRoleKind::HilltopAnchor {
                 let bcn_at = now_ms
                     .saturating_add(1_000)
@@ -1713,10 +1761,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     // =====================================================================
 
     const fn is_always_on(&self) -> bool {
+        matches!(self.cfg.power_source, PowerSource::Mains)
+    }
+
+    const fn is_infra_role(&self) -> bool {
         matches!(
             self.cfg.role,
             NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor
         )
+    }
+
+    const fn uses_cad_wor(&self) -> bool {
+        !self.is_always_on() && self.cfg.enable_cad_wake
     }
 
     const fn discovery_phy(&self) -> PhyModulation {
@@ -1837,6 +1893,23 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         is_discovery: bool,
         out: &mut dyn OutputSink,
     ) -> bool {
+        let kind = if is_discovery {
+            SleepLockKind::DiscoveryDwell
+        } else {
+            SleepLockKind::RadioRxWindow
+        };
+        self.open_rx_listen_with_lock(now_ms, freq_hz, phy, until_ms, kind, out)
+    }
+
+    fn open_rx_listen_with_lock(
+        &mut self,
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
+        until_ms: u64,
+        kind: SleepLockKind,
+        out: &mut dyn OutputSink,
+    ) -> bool {
         let target_until = until_ms.max(now_ms);
         let eff_until = match self.radio.mode {
             RadioMode::RxListen {
@@ -1855,6 +1928,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.radio.mode != next_mode && !self.publish_radio_mode(next_mode, out) {
             return false;
         }
+        if kind != SleepLockKind::CadWorArmed {
+            let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
+        }
         if self
             .radio
             .rx_lease
@@ -1863,11 +1939,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.radio.rx_lease = None;
         }
 
-        let kind = if is_discovery {
-            SleepLockKind::DiscoveryDwell
-        } else {
-            SleepLockKind::RadioRxWindow
-        };
         let dur_ms = eff_until
             .saturating_sub(now_ms)
             .max(1)
@@ -1914,11 +1985,66 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if !self.radio.tx_active()
             && !self.has_active_tx_or_rx_lock()
             && now_ms >= self.radio.rx_until_ms()
-            && (self.radio.mode == RadioMode::Sleep
-                || self.publish_radio_mode(RadioMode::Sleep, out))
         {
-            self.radio.rx_purpose = RxPurpose::Ordinary;
-            self.radio.rx_lease = None;
+            if self.uses_cad_wor() {
+                if self.radio.mode == RadioMode::Cad || self.publish_radio_mode(RadioMode::Cad, out)
+                {
+                    let _ = self.radio.sleep_locks.acquire(
+                        SleepLockKind::CadWorArmed,
+                        now_ms,
+                        SleepLockKind::CadWorArmed.max_ttl_ms(),
+                        false,
+                    );
+                    self.reap_and_eval_power(now_ms);
+                    self.radio.rx_purpose = RxPurpose::Ordinary;
+                    self.radio.rx_lease = None;
+                }
+            } else if self.radio.mode == RadioMode::Sleep
+                || self.publish_radio_mode(RadioMode::Sleep, out)
+            {
+                self.radio.rx_purpose = RxPurpose::Ordinary;
+                self.radio.rx_lease = None;
+            }
+        }
+    }
+
+    fn wake_from_cad(
+        &mut self,
+        _token: CadWakeToken,
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
+        out: &mut dyn OutputSink,
+    ) {
+        if self
+            .radio
+            .last_cad_wake_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) < self.cfg.cad_wake_cooldown_ms)
+        {
+            return;
+        }
+        self.advance_time(now_ms);
+        let window_ms = if self.cfg.cad_wake_window_ms > 0 {
+            self.cfg.cad_wake_window_ms
+        } else {
+            (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80)
+        };
+        let until_ms = now_ms.saturating_add(window_ms);
+        if self.open_rx_listen_with_lock(
+            now_ms,
+            freq_hz,
+            phy,
+            until_ms,
+            SleepLockKind::CadWorArmed,
+            out,
+        ) {
+            self.radio.last_cad_wake_ms = Some(now_ms);
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: until_ms,
+                timer_id: TimerId::CadPoll {
+                    wake_until_ms: until_ms,
+                },
+            });
         }
     }
 
@@ -2423,6 +2549,19 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 self.schedule_post_beacon_broadcast(out);
                 self.pump_queues(now_ms, out);
                 return;
+            }
+            NodeInput::CadActivity {
+                now_ms,
+                freq_hz,
+                phy,
+            } => {
+                if self.uses_cad_wor()
+                    && self.radio.mode == RadioMode::Cad
+                    && !self.radio.tx_active()
+                {
+                    let token = CadWakeToken(());
+                    self.wake_from_cad(token, now_ms, freq_hz, phy, out);
+                }
             }
         }
         self.schedule_post_beacon_broadcast(out);

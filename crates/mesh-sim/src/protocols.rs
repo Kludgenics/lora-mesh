@@ -63,6 +63,10 @@ pub struct LeafHandheldBatteryProfile {
     pub uplink_retry_limit: u8,
     pub p2_defer_backoff_ms: u64,
     pub direct_p2p_snr_margin_db: f32,
+    #[serde(default)]
+    pub cad_wake_window_ms: u64,
+    #[serde(default)]
+    pub cad_wake_cooldown_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +111,8 @@ impl RoleTuningProfileSet {
                     uplink_retry_limit: 2,
                     p2_defer_backoff_ms: 2_000,
                     direct_p2p_snr_margin_db: 7.0,
+                    cad_wake_window_ms: 200,
+                    cad_wake_cooldown_ms: 4_250,
                 },
             },
             RegionConfig::Eu868 => Self {
@@ -134,6 +140,8 @@ impl RoleTuningProfileSet {
                     uplink_retry_limit: 3,
                     p2_defer_backoff_ms: 2_500,
                     direct_p2p_snr_margin_db: 7.0,
+                    cad_wake_window_ms: 120,
+                    cad_wake_cooldown_ms: 1_250,
                 },
             },
         }
@@ -155,6 +163,8 @@ pub struct SimConfig {
     #[serde(default)]
     pub enable_fsk_local: bool,
     #[serde(default)]
+    pub enable_cad_wake: bool,
+    #[serde(default)]
     pub enable_adaptive_phy: bool,
     #[serde(default = "default_true")]
     pub enable_uplink_ack: bool,
@@ -174,6 +184,7 @@ impl SimConfig {
             region,
             phy,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             enable_adaptive_phy: region == RegionConfig::Eu868,
             enable_uplink_ack: true,
             enable_cell_tdma: true,
@@ -190,6 +201,7 @@ impl Default for SimConfig {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             enable_adaptive_phy: false,
             enable_uplink_ack: true,
             enable_cell_tdma: true,

@@ -250,6 +250,7 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             region,
             phy,
             enable_fsk_local: false,
+            enable_cad_wake: false,
             enable_adaptive_phy: false,
             enable_uplink_ack: false,
             enable_cell_tdma: false,
