@@ -1,0 +1,898 @@
+
+use super::*;
+use crate::identity::DeterministicTestHash;
+use crate::regulatory::TxLegalError;
+
+fn make_agent(
+    uid: u32,
+    idx: u16,
+    role: NodeRoleKind,
+    region: SimRegime,
+) -> AnchorBeaconedAgent<16, DeterministicTestHash> {
+    let cfg = match region {
+        SimRegime::Eu868 => AnchorAgentConfig::default_eu868(uid, idx, role),
+        _ => AnchorAgentConfig::default_us915(uid, idx, role),
+    };
+    AnchorBeaconedAgent::new(cfg, DeterministicTestHash)
+}
+
+#[test]
+fn fail_closed_unknown_region_out_of_band_and_long_fast() {
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // 1. Unknown region -> 0 RadioTx
+    let mut cfg_unk = AnchorAgentConfig::default_us915(10, 1, NodeRoleKind::BatteryLeaf);
+    cfg_unk.region = SimRegime::Unknown;
+    let mut a_unk = AnchorBeaconedAgent::<8, _>::new(cfg_unk, DeterministicTestHash);
+    a_unk.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 1,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: b"sos",
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(a_unk.telemetry_stats().legal_tx_blocked > 0);
+
+    // 2. Out-of-band frequency -> 0 RadioTx
+    out.clear();
+    let mut cfg_oob = AnchorAgentConfig::default_us915(11, 2, NodeRoleKind::BatteryLeaf);
+    cfg_oob.working_freq_hz = 433_920_000;
+    let mut a_oob = AnchorBeaconedAgent::<8, _>::new(cfg_oob, DeterministicTestHash);
+    a_oob.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 2,
+            priority: Priority::P1Standard,
+            dst: None,
+            payload: b"msg",
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+
+    // 3. US915 1-ch LongFast -> 0 RadioTx
+    out.clear();
+    let mut cfg_lf = AnchorAgentConfig::default_us915(12, 3, NodeRoleKind::BatteryLeaf);
+    cfg_lf.base_phy = PhyModulation::LONG_FAST;
+    let mut a_lf = AnchorBeaconedAgent::<8, _>::new(cfg_lf, DeterministicTestHash);
+    a_lf.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 3,
+            priority: Priority::P1Standard,
+            dst: None,
+            payload: b"longfast",
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+}
+
+#[test]
+fn radio_tx_enforces_237b_mtu_and_valid_us915_fhss_freq() {
+    let mut agent = make_agent(100, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+    let big = [0x5Au8; 237];
+    agent.step(
+        NodeInput::AppTx {
+            now_ms: 500,
+            event_id: 1,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: &big,
+        },
+        &mut out,
+    );
+    let txs: [Option<(u32, usize)>; 16] = {
+        let mut arr = [None; 16];
+        for (idx, o) in out.iter().enumerate() {
+            if let NodeOutput::RadioTx { freq_hz, len, .. } = o {
+                arr[idx] = Some((*freq_hz, *len));
+            }
+        }
+        arr
+    };
+    let mut count = 0usize;
+    for item in txs.into_iter().flatten() {
+        count += 1;
+        let (freq_hz, len) = item;
+        assert!(len > 0 && len <= MAX_INNER_MTU);
+        assert!(subband_or_ch_for_freq(SimRegime::Us915, 250, 25, freq_hz).is_some());
+    }
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn ulp_silent_skip_and_sibling_overhearing_suppression() {
+    let mut anchor = make_agent(0xA000, 0, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+    let mut leaf = make_agent(0x1001, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out_a = AgentOutputBuf::<16>::new();
+    let mut out_l = AgentOutputBuf::<16>::new();
+
+    // Anchor ingests 1 event and emits beacon 1
+    anchor.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 1,
+            priority: Priority::P1Standard,
+            dst: None,
+            payload: b"hello",
+        },
+        &mut out_a,
+    );
+    anchor.step(NodeInput::TxDone { now_ms: 200 }, &mut out_a);
+    out_a.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out_a,
+    );
+    let mut bcn1 = None;
+    for o in out_a.iter() {
+        if let NodeOutput::RadioTx { bytes, len, .. } = o {
+            bcn1 = Some((*bytes, *len));
+        }
+    }
+    let (b1_bytes, b1_len) = bcn1.expect("anchor must emit beacon");
+
+    // Leaf hears beacon 1 -> wakes main core, schedules LeafCursorSync
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_040,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -80,
+            snr_db_x4: 40,
+            bytes: &b1_bytes[..b1_len],
+        },
+        &mut out_l,
+    );
+    assert_eq!(leaf.telemetry_stats().ulp_main_wakes, 1);
+    let mut sync_timer = None;
+    for o in out_l.iter() {
+        if let NodeOutput::SetTimer {
+            at_ms,
+            timer_id: TimerId::LeafCursorSync { peer_idx, attempt },
+        } = o
+        {
+            sync_timer = Some((*at_ms, *peer_idx, *attempt));
+        }
+    }
+    let (sync_at, peer_idx, attempt) = sync_timer.expect("leaf must schedule LeafCursorSync");
+
+    // Anchor emits PostBeaconBroadcast before LeafCursorSync fires
+    anchor.step(NodeInput::TxDone { now_ms: 1_040 }, &mut out_a);
+    out_a.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_120,
+            timer_id: TimerId::PostBeaconBroadcast,
+        },
+        &mut out_a,
+    );
+    let mut bundle = None;
+    for o in out_a.iter() {
+        if let NodeOutput::RadioTx { bytes, len, .. } = o {
+            bundle = Some((*bytes, *len));
+        }
+    }
+    let (bnd_bytes, bnd_len) = bundle.expect("anchor must broadcast bundle");
+
+    // Sibling DataBundle snooped -> delivers event 1 and advances cursor
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_200,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -80,
+            snr_db_x4: 40,
+            bytes: &bnd_bytes[..bnd_len],
+        },
+        &mut out_l,
+    );
+    assert!(leaf.is_event_delivered(1));
+    assert!(leaf.leaf_cursor(anchor.cell_id()) >= 1);
+
+    // LeafCursorSync fires -> suppressed (0 RadioTx)!
+    out_l.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: sync_at,
+            timer_id: TimerId::LeafCursorSync { peer_idx, attempt },
+        },
+        &mut out_l,
+    );
+    assert!(!out_l
+        .iter()
+        .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+
+    // Next beacon with unchanged fingerprint -> ULP silent skip (0 wakes, 0 RadioTx)
+    anchor.step(NodeInput::TxDone { now_ms: 1_300 }, &mut out_a);
+    out_a.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 56_000,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out_a,
+    );
+    let mut bcn2 = None;
+    for o in out_a.iter() {
+        if let NodeOutput::RadioTx { bytes, len, .. } = o {
+            bcn2 = Some((*bytes, *len));
+        }
+    }
+    let (b2_bytes, b2_len) = bcn2.expect("beacon 2");
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 56_040,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -80,
+            snr_db_x4: 40,
+            bytes: &b2_bytes[..b2_len],
+        },
+        &mut out_l,
+    );
+    assert_eq!(leaf.telemetry_stats().ulp_silent_skips, 1);
+    assert!(!out_l
+        .iter()
+        .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+}
+
+#[test]
+fn alligator_failover_and_one_way_rx_progress() {
+    let mut leaf = make_agent(0x1002, 2, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Hear beacon from anchor cell 1 and anchor cell 2
+    let b1 = BeaconFrame {
+        ver_flags: 0x10 | FLAG_BEACON_POST_BCAST,
+        cell_id: 1,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 2,
+        cell_state_fp: 0x1111,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    };
+    let mut bbuf = [0u8; BEACON_EXT_LEN];
+    let blen = b1.encode(&mut bbuf);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.best_anchor_id(), Some(1));
+
+    let b2 = BeaconFrame {
+        cell_id: 2,
+        cell_state_fp: 0x2222,
+        ..b1
+    };
+    let blen2 = b2.encode(&mut bbuf);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_500,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -85,
+            snr_db_x4: 10,
+            bytes: &bbuf[..blen2],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.best_anchor_id(), Some(1)); // hysteresis keeps cell 1
+
+    // Repeated CursorSyncTimeout on cell 1 drops EWMA < 350 -> alligator cooldown + failover to cell 2!
+    for att in 0..=2u8 {
+        if let Some(a_idx) = leaf.find_anchor_idx(1) {
+            leaf.tracked_anchors[a_idx].pending_cursor_req_sent_ms = Some(2_000 + att as u64 * 100);
+        }
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: 3_000 + att as u64 * 1_000,
+                timer_id: TimerId::CursorSyncTimeout {
+                    peer_idx: 1,
+                    attempt: att,
+                },
+            },
+            &mut out,
+        );
+    }
+    assert!(leaf.uplink_ewma_permille(1) < 350);
+    assert!(leaf.alligator_cooldown_until_ms(1) > 5_000);
+    assert_eq!(leaf.best_anchor_id(), Some(2));
+
+    // Even with cell 1 in cooldown (one-way RX-only), beacon from cell 1 still opens RxListen and delivers passive broadcast
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 6_000,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    assert!(matches!(leaf.radio_mode(), RadioMode::RxListen { .. }));
+}
+
+#[test]
+fn crystal_drift_and_cold_boot_amnesia_recovery() {
+    let mut leaf = make_agent(0x1003, 3, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Lock onto anchor 1
+    let b1 = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 0,
+        cell_state_fp: 0xABCD,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    };
+    let mut bbuf = [0u8; BEACON_EXT_LEN];
+    let blen = b1.encode(&mut bbuf);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -80,
+            snr_db_x4: 30,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+
+    // Long sleep interval causes drift overflow -> UnkeyedDiscovery scan
+    out.clear();
+    assert!(leaf.advance_crystal_drift_ms(2_000_000, 1_999, &mut out));
+    assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+    assert!(leaf.telemetry_stats().drift_sync_losses >= 1);
+
+    // Cold boot bumps reboot_epoch, clears warm lease, sets rtc_valid=false, forces UnkeyedDiscovery
+    let prev_epoch = leaf.reboot_epoch();
+    out.clear();
+    leaf.cold_boot(2_005_000, &mut out);
+    assert_eq!(leaf.reboot_epoch(), prev_epoch + 1);
+    assert!(!leaf.rtc_valid());
+    assert!(!leaf.warm_working_valid());
+    assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+    assert_eq!(leaf.power_state(), PowerState::Active);
+    assert!(matches!(leaf.radio_mode(), RadioMode::RxListen { .. }));
+}
+
+#[test]
+fn micro_anchor_zero_beacons_no_chaining_and_eu868_discovery_timeshare() {
+    let mut ma = make_agent(0x2001, 10, NodeRoleKind::MicroAnchor, SimRegime::Eu868);
+    let mut ma2 = make_agent(0x2002, 11, NodeRoleKind::MicroAnchor, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // MicroAnchor emits 0 BeaconFrames even if BeaconTick fires
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+
+    // EU868 DiscoveryBeaconTick switches RxListen to 868_100_000 (EuDefFast) temporarily
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id: TimerId::DiscoveryBeaconTick,
+        },
+        &mut out,
+    );
+    assert!(matches!(
+        ma.radio_mode(),
+        RadioMode::RxListen {
+            freq_hz: 868_100_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            ..
+        }
+    ));
+
+    // MicroAnchor -> MicroAnchor JoinReq is rejected (0 JoinAck)
+    let mut out2 = AgentOutputBuf::<16>::new();
+    ma2.send_join_req(2_050, 0, &mut out2);
+    let mut req_frame = None;
+    for o in out2.iter() {
+        if let NodeOutput::RadioTx { bytes, len, .. } = o {
+            req_frame = Some((*bytes, *len));
+        }
+    }
+    let (rf, rlen) = req_frame.expect("join req");
+    out.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 2_100,
+            freq_hz: 868_100_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &rf[..rlen],
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+
+    // End of EU868 discovery window returns RxListen to 869_525_000
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 3_500,
+            timer_id: TimerId::Custom {
+                tag: TIMER_TAG_END_DISC_WINDOW,
+                arg: 0,
+            },
+        },
+        &mut out,
+    );
+    assert!(matches!(
+        ma.radio_mode(),
+        RadioMode::RxListen {
+            freq_hz: 869_525_000,
+            ..
+        }
+    ));
+    let _ = TxLegalError::UnknownRegion;
+}
+
+#[test]
+fn direct_p2p_and_1attempt_fallback() {
+    let mut a = make_agent(0x3001, 4, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut b = make_agent(0x3002, 5, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out_a = AgentOutputBuf::<16>::new();
+    let mut out_b = AgentOutputBuf::<16>::new();
+
+    // A learns B has high SNR (+15 dB = 60 x4) via a dummy frame
+    a.record_neighbor(0x3002, false, 60, 1_000);
+    a.step(
+        NodeInput::AppTx {
+            now_ms: 2_000,
+            event_id: 77,
+            priority: Priority::P1Standard,
+            dst: Some(0x3002),
+            payload: b"p2p-ping",
+        },
+        &mut out_a,
+    );
+    let mut tx = None;
+    for o in out_a.iter() {
+        if let NodeOutput::RadioTx { bytes, len, .. } = o {
+            tx = Some((*bytes, *len));
+        }
+    }
+    let (bytes, len) = tx.expect("DirectP2p TX");
+    let (hdr, body) = decode_frame(HeaderProfile::Baseline, &bytes[..len]).unwrap();
+    assert_eq!(hdr.msg_type, MsgType::DirectP2p as u8);
+    assert_eq!(body[0], DIRECT_P2P_SUBTYPE_DATA);
+
+    // B receives DirectP2p -> emits AppDeliver + 30 B LinkAck
+    b.step(
+        NodeInput::RadioRx {
+            now_ms: 2_040,
+            freq_hz: 906_875_000,
+            phy: PhyModulation::SHORT_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 60,
+            bytes: &bytes[..len],
+        },
+        &mut out_b,
+    );
+    assert!(b.is_event_delivered(77));
+    let mut ack_len = 0usize;
+    for o in out_b.iter() {
+        if let NodeOutput::RadioTx { len, .. } = o {
+            ack_len = *len;
+        }
+    }
+    assert_eq!(ack_len, 30);
+
+    // If ACK is missed and P2pFallbackCheck fires, A falls back once to anchor upload
+    a.step(NodeInput::TxDone { now_ms: 2_040 }, &mut out_a);
+    out_a.clear();
+    a.step(
+        NodeInput::Timer {
+            now_ms: 2_600,
+            timer_id: TimerId::P2pFallbackCheck { event_id: 77 },
+        },
+        &mut out_a,
+    );
+    assert!(out_a
+        .iter()
+        .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+}
+
+#[test]
+fn dtn_p2_suppression_deferral_and_drain() {
+    let mut leaf = make_agent(0x4001, 6, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // High channel utilization (>= 40%) defers P2Backfill without dropping
+    leaf.set_observed_util_pct(45);
+    leaf.step(
+        NodeInput::AppTx {
+            now_ms: 1_000,
+            event_id: 101,
+            priority: Priority::P2Backfill,
+            dst: None,
+            payload: b"telemetry-p2",
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::DtnDrain,
+            ..
+        }
+    )));
+
+    // P0 SOS still admitted even under high util
+    out.clear();
+    leaf.step(
+        NodeInput::AppTx {
+            now_ms: 1_100,
+            event_id: 102,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: b"sos",
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    leaf.step(NodeInput::TxDone { now_ms: 1_200 }, &mut out);
+
+    // Once util recovers (< 37%), DtnDrain transmits deferred P2 item
+    out.clear();
+    leaf.set_observed_util_pct(10);
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 3_000,
+            timer_id: TimerId::DtnDrain,
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(leaf.is_event_delivered(101));
+}
+
+#[test]
+fn eu868_discovery_join_and_adaptive_phy_lease() {
+    let mut cfg_ma = AnchorAgentConfig::default_eu868(0x5001, 12, NodeRoleKind::MicroAnchor);
+    cfg_ma.enable_adaptive_phy = true;
+    cfg_ma.enable_fsk_local = true;
+    let mut ma = AnchorBeaconedAgent::<16, _>::new(cfg_ma, DeterministicTestHash);
+    // MicroAnchor learns upstream HilltopAnchor (cell_id = 1) via beacon
+    let mut hilltop_bcn = [0u8; BEACON_EXT_LEN];
+    let hb_len = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 2,
+        cell_state_fp: 0x9999,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    }
+    .encode(&mut hilltop_bcn);
+    let mut out_ma = AgentOutputBuf::<16>::new();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 500,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -75,
+            snr_db_x4: 32,
+            bytes: &hilltop_bcn[..hb_len],
+        },
+        &mut out_ma,
+    );
+    out_ma.clear();
+    ma.record_item_in_mmr(3001, 0xA000, 500, Priority::P1Standard, false);
+    ma.record_item_in_mmr(3002, 0xA000, 600, Priority::P1Standard, false);
+
+    let mut cfg_leaf = AnchorAgentConfig::default_eu868(0x5002, 13, NodeRoleKind::BatteryLeaf);
+    cfg_leaf.enable_adaptive_phy = true;
+    cfg_leaf.enable_fsk_local = true;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg_leaf, DeterministicTestHash);
+
+    let mut out_l = AgentOutputBuf::<16>::new();
+
+    // MicroAnchor opens EU868 868.1 MHz discovery window
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::DiscoveryBeaconTick,
+        },
+        &mut out_ma,
+    );
+
+    // Leaf enters DiscoveryScan -> sends JoinReq on 868.1 MHz
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 1_050,
+            timer_id: TimerId::DiscoveryScan,
+        },
+        &mut out_l,
+    );
+    let mut join_req = None;
+    for o in out_l.iter() {
+        if let NodeOutput::RadioTx {
+            freq_hz,
+            phy,
+            bytes,
+            len,
+        } = o
+        {
+            assert_eq!(*freq_hz, 868_100_000);
+            assert_eq!(*phy, PhyModulation::EU_DEF_FAST);
+            join_req = Some((*bytes, *len));
+        }
+    }
+    let (jreq_b, jreq_l) = join_req.expect("JoinReq emitted");
+    leaf.step(NodeInput::TxDone { now_ms: 1_120 }, &mut out_l);
+
+    // MicroAnchor receives JoinReq -> emits JoinAck on 868.1 MHz
+    out_ma.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 1_120,
+            freq_hz: 868_100_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 52, // +13 dB -> selects Fsk50k
+            bytes: &jreq_b[..jreq_l],
+        },
+        &mut out_ma,
+    );
+    let mut join_ack = None;
+    for o in out_ma.iter() {
+        if let NodeOutput::RadioTx {
+            freq_hz,
+            phy,
+            bytes,
+            len,
+        } = o
+        {
+            assert_eq!(*freq_hz, 868_100_000);
+            assert_eq!(*phy, PhyModulation::EU_DEF_FAST);
+            join_ack = Some((*bytes, *len));
+        }
+    }
+    let (jack_b, jack_l) = join_ack.expect("JoinAck emitted");
+    ma.step(NodeInput::TxDone { now_ms: 1_180 }, &mut out_ma);
+
+    // Leaf receives JoinAck -> switches to LocalWorkingSlot, picks MicroAnchor
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_180,
+            freq_hz: 868_100_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 52, // +13 dB -> adaptive PHY selects FSK_50K for data burst
+            bytes: &jack_b[..jack_l],
+        },
+        &mut out_l,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    assert_eq!(leaf.best_micro_anchor_id(), Some(ma.cell_id()));
+
+    // Leaf sends MicroAnchorPull SyncCursorReq with FSK_50K hint; TxDone arms RxListen(FSK_50K)!
+    out_l.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 1_300,
+            timer_id: TimerId::MicroAnchorPull {
+                peer_idx: ma.cell_id() as u16,
+                attempt: 0,
+                periodic: false,
+            },
+        },
+        &mut out_l,
+    );
+    let mut req_tx = None;
+    for o in out_l.iter() {
+        if let NodeOutput::RadioTx {
+            freq_hz,
+            phy,
+            bytes,
+            len,
+        } = o
+        {
+            assert_eq!(*freq_hz, 869_525_000);
+            assert_eq!(*phy, PhyModulation::EU_DEF_FAST); // control stays on base_phy
+            req_tx = Some((*bytes, *len));
+        }
+    }
+    let (req_b, req_l) = req_tx.expect("SyncCursorReq emitted");
+    out_l.clear();
+    leaf.step(NodeInput::TxDone { now_ms: 1_380 }, &mut out_l);
+    assert!(matches!(
+        leaf.radio_mode(),
+        RadioMode::RxListen {
+            freq_hz: 869_525_000,
+            phy: PhyModulation::FSK_50K,
+            ..
+        }
+    ));
+
+    // MicroAnchor receives SyncCursorReq -> replies with DataBundle on FSK_50K
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 2_300,
+            timer_id: TimerId::Custom {
+                tag: TIMER_TAG_END_DISC_WINDOW,
+                arg: 0,
+            },
+        },
+        &mut out_ma,
+    );
+    out_ma.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 2_350,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 52,
+            bytes: &req_b[..req_l],
+        },
+        &mut out_ma,
+    );
+    let mut bundle_tx = None;
+    for o in out_ma.iter() {
+        if let NodeOutput::RadioTx {
+            phy, bytes, len, ..
+        } = o
+        {
+            assert_eq!(*phy, PhyModulation::FSK_50K);
+            bundle_tx = Some((*bytes, *len));
+        }
+    }
+    let (bnd_b, bnd_l) = bundle_tx.expect("FSK DataBundle emitted");
+
+    // Leaf receives FSK DataBundle -> delivers event IDs (> 1350) cleanly!
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_380,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::FSK_50K,
+            rssi_dbm: -70,
+            snr_db_x4: 52,
+            bytes: &bnd_b[..bnd_l],
+        },
+        &mut out_l,
+    );
+    assert!(leaf.is_event_delivered(3001));
+    assert!(leaf.is_event_delivered(3002));
+    assert!(leaf.leaf_cursor(ma.cell_id()) >= 2);
+}
+
+#[test]
+fn bounded_uplink_retries_never_exceed_limit() {
+    let mut leaf = make_agent(0x6001, 14, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    leaf.step(
+        NodeInput::AppTx {
+            now_ms: 100,
+            event_id: 55,
+            priority: Priority::P1Standard,
+            dst: None,
+            payload: b"retry-test",
+        },
+        &mut out,
+    );
+    leaf.step(NodeInput::TxDone { now_ms: 160 }, &mut out);
+
+    let mut retries_scheduled = 0u8;
+    let mut next_attempt = 0u8;
+    let mut t = 400u64;
+    for _ in 0..6 {
+        out.clear();
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: t,
+                timer_id: TimerId::UplinkAckCheck {
+                    event_id: 55,
+                    attempt: next_attempt,
+                },
+            },
+            &mut out,
+        );
+        let mut scheduled = false;
+        for o in out.iter() {
+            if let NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::AppOriginRetry { attempt, .. },
+            } = o
+            {
+                retries_scheduled += 1;
+                next_attempt = *attempt;
+                t = *at_ms;
+                scheduled = true;
+            }
+        }
+        if !scheduled {
+            break;
+        }
+        out.clear();
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: t,
+                timer_id: TimerId::AppOriginRetry {
+                    event_id: 55,
+                    attempt: next_attempt,
+                },
+            },
+            &mut out,
+        );
+        leaf.step(NodeInput::TxDone { now_ms: t + 60 }, &mut out);
+        t += 350;
+    }
+    assert_eq!(retries_scheduled, leaf.config().uplink_retry_limit);
+    assert!(leaf.pending_retry_count() <= leaf.config().uplink_retry_limit);
+}
+
+#[test]
+fn eu868_discovery_negative_power_and_high_gain_fail_closed_no_panic() {
+    let mut cfg_neg = AnchorAgentConfig::default_eu868(0x6101, 15, NodeRoleKind::BatteryLeaf);
+    cfg_neg.tx_power_cb = -100;
+    let mut leaf_neg = AnchorBeaconedAgent::<8, _>::new(cfg_neg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf_neg.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::DiscoveryScan,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(leaf_neg.telemetry_stats().legal_tx_blocked >= 1);
+
+    let mut cfg_gain = AnchorAgentConfig::default_eu868(0x6102, 16, NodeRoleKind::BatteryLeaf);
+    cfg_gain.tx_power_cb = 1_400;
+    cfg_gain.antenna_gain_cb = 2_000;
+    let mut leaf_gain = AnchorBeaconedAgent::<8, _>::new(cfg_gain, DeterministicTestHash);
+    out.clear();
+    leaf_gain.step(
+        NodeInput::Timer {
+            now_ms: 1_000,
+            timer_id: TimerId::DiscoveryScan,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(leaf_gain.telemetry_stats().legal_tx_blocked >= 1);
+}
