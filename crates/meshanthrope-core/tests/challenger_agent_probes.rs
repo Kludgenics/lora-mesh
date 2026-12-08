@@ -2,8 +2,8 @@
 //! for `meshanthrope_core::agent::AnchorBeaconedAgent` (`NodeAgent::step`).
 
 use meshanthrope_core::agent::{
-    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    OutputSink, RadioMode, TimerId, FLAG_BEACON_POST_BCAST, MAX_ACTIVE_REASSEMBLERS,
+    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, CellId, NodeAgent, NodeInput,
+    NodeOutput, OutputSink, RadioMode, TimerId, FLAG_BEACON_POST_BCAST, MAX_ACTIVE_REASSEMBLERS,
 };
 use meshanthrope_core::codec::{
     encode_frame, BeaconFrame, ChunkHeader, DataBundleHeader, FrameHeader, HeaderProfile, MsgType,
@@ -431,7 +431,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
         NodeInput::Timer {
             now_ms: near_max + 100,
             timer_id: TimerId::MicroAnchorPull {
-                peer_idx: 5,
+                peer_cell: CellId::from_wire(5),
                 attempt: 0,
                 periodic: true,
             },

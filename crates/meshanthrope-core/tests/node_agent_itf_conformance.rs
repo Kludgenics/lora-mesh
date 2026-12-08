@@ -12,8 +12,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use meshanthrope_core::agent::{
-    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    RadioMode, TimerId, FLAG_BEACON_POST_BCAST,
+    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, CellId, NodeAgent, NodeInput,
+    NodeOutput, RadioMode, TimerId, FLAG_BEACON_POST_BCAST,
 };
 use meshanthrope_core::codec::{
     BeaconFrame, DataBundleChunker, HeaderProfile, TransportAdapter, BEACON_EXT_LEN, MAX_INNER_MTU,
@@ -519,7 +519,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     NodeInput::Timer {
                         now_ms: at_ms,
                         timer_id: TimerId::LeafCursorSync {
-                            peer_idx: anchor_id as u16,
+                            peer_cell: CellId::from_wire(anchor_id),
                             attempt,
                         },
                     },
@@ -538,7 +538,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     NodeInput::Timer {
                         now_ms: at_ms,
                         timer_id: TimerId::CursorSyncTimeout {
-                            peer_idx: anchor_id as u16,
+                            peer_cell: CellId::from_wire(anchor_id),
                             attempt,
                         },
                     },

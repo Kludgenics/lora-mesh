@@ -19,9 +19,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     self.start_discovery_scan(now_ms, out);
                 }
             }
-            TimerId::LeafCursorSync { peer_idx, attempt } => {
-                let target_cid = peer_idx as u32;
-                if let Some(a_idx) = self.find_anchor_idx(target_cid) {
+            TimerId::LeafCursorSync { peer_cell, attempt } => {
+                if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
                     let known = self.tracked_anchors[a_idx].leaf_cursor;
                     let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
                     // Sibling DataBundle overhearing suppression!
@@ -31,9 +30,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     self.send_sync_cursor_req(now_ms, a_idx, target, attempt, false, out);
                 }
             }
-            TimerId::CursorSyncTimeout { peer_idx, attempt } => {
-                let target_cid = peer_idx as u32;
-                if let Some(a_idx) = self.find_anchor_idx(target_cid) {
+            TimerId::CursorSyncTimeout { peer_cell, attempt } => {
+                if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
                     if self.tracked_anchors[a_idx]
                         .pending_cursor_req_sent_ms
                         .is_none()
@@ -48,7 +46,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     if is_ma && seen_head <= known && known > 0 {
                         return;
                     }
-                    self.penalize_uplink_ewma(target_cid, now_ms, true);
+                    self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
                     if !is_ma
                         && !self.is_always_on()
                         && known < target
@@ -66,7 +64,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                         let _ = out.push(NodeOutput::SetTimer {
                             at_ms: now_ms.saturating_add(r_backoff),
                             timer_id: TimerId::LeafCursorSync {
-                                peer_idx,
+                                peer_cell,
                                 attempt: next_attempt,
                             },
                         });
@@ -74,12 +72,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             TimerId::MicroAnchorPull {
-                peer_idx,
+                peer_cell,
                 attempt,
                 periodic,
             } => {
-                let ma_cid = peer_idx as u32;
-                if self.best_micro_cell_id != Some(ma_cid) {
+                if self.best_micro_cell_id != Some(peer_cell.0) {
                     return;
                 }
                 if periodic {
@@ -91,7 +88,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                         let _ = out.push(NodeOutput::SetTimer {
                             at_ms: now_ms.saturating_add(ma_ms),
                             timer_id: TimerId::MicroAnchorPull {
-                                peer_idx,
+                                peer_cell,
                                 attempt: 0,
                                 periodic: true,
                             },
@@ -99,7 +96,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     }
                 }
                 let has_healthy_hilltop = self.best_anchor_cell_id.is_some_and(|cid| {
-                    self.find_anchor_idx(cid).is_some_and(|idx| {
+                    self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
                         self.tracked_anchors[idx].uplink_ewma_permille >= 450
                             && self.tracked_anchors[idx].alligator_cooldown_until_ms <= now_ms
                     })
@@ -107,7 +104,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 if has_healthy_hilltop {
                     return;
                 }
-                if let Some(a_idx) = self.find_anchor_idx(ma_cid) {
+                if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
                     let target = self.tracked_anchors[a_idx]
                         .last_known_head_seq
                         .max(self.tracked_anchors[a_idx].leaf_cursor.saturating_add(1));
@@ -121,7 +118,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 let Some(up_cid) = self.micro_upstream_cell_id else {
                     return;
                 };
-                if let Some(a_idx) = self.find_anchor_idx(up_cid) {
+                if let Some(a_idx) = self.find_anchor_idx(CellId(up_cid)) {
                     let known = self.tracked_anchors[a_idx].leaf_cursor;
                     let head = self.tracked_anchors[a_idx].last_known_head_seq;
                     if head > known {

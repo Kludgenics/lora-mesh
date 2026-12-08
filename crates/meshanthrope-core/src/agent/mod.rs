@@ -88,15 +88,15 @@ pub enum TimerId {
     DiscoveryBeaconTick,
     DiscoveryScan,
     LeafCursorSync {
-        peer_idx: u16,
+        peer_cell: CellId,
         attempt: u8,
     },
     CursorSyncTimeout {
-        peer_idx: u16,
+        peer_cell: CellId,
         attempt: u8,
     },
     MicroAnchorPull {
-        peer_idx: u16,
+        peer_cell: CellId,
         attempt: u8,
         periodic: bool,
     },
@@ -905,8 +905,15 @@ impl VolatileRadioState {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct NodeUid(u32);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CellId(u32);
+/// A full-width cell identifier from a beacon or reconciliation frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CellId(u32);
+
+impl CellId {
+    pub const fn from_wire(value: u32) -> Self {
+        Self(value)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct SnrQuarterDb(i16);
@@ -1959,10 +1966,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
-    fn find_anchor_idx(&self, cell_id: u32) -> Option<usize> {
+    fn find_anchor_idx(&self, cell_id: CellId) -> Option<usize> {
         let mut i = 0;
         while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == cell_id {
+            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == cell_id.0 {
                 return Some(i);
             }
             i += 1;
@@ -2096,7 +2103,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     fn penalize_uplink_ewma(&mut self, cell_id: u32, now_ms: u64, halve: bool) {
         let cooldown_ms = self.cfg.alligator_cooldown_ms;
-        if let Some(idx) = self.find_anchor_idx(cell_id) {
+        if let Some(idx) = self.find_anchor_idx(CellId(cell_id)) {
             let cur = self.tracked_anchors[idx].uplink_ewma_permille as u32;
             let next = if halve {
                 (cur / 2).max(50)
@@ -2113,7 +2120,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn reward_uplink_ewma(&mut self, cell_id: u32) {
-        if let Some(idx) = self.find_anchor_idx(cell_id) {
+        if let Some(idx) = self.find_anchor_idx(CellId(cell_id)) {
             let cur = self.tracked_anchors[idx].uplink_ewma_permille as u32;
             let next = ((cur * 7 + 3_000) / 10).min(1_000) as u16;
             self.tracked_anchors[idx].uplink_ewma_permille = next;
@@ -2172,7 +2179,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if let Some((cid, _)) = best_cand {
                 self.micro_upstream_cell_id = Some(cid);
                 let up_uid = self
-                    .find_anchor_idx(cid)
+                    .find_anchor_idx(CellId(cid))
                     .map(|idx| self.tracked_anchors[idx].peer_uid)
                     .unwrap_or(cid);
                 self.micro_policy = Some(MicroAnchorProxyPolicy::new_micro_anchor(
@@ -2185,7 +2192,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     fn best_healthy_anchor_uid(&self, now_ms: u64) -> u32 {
         if let Some(cid) = self.best_anchor_cell_id {
-            if let Some(idx) = self.find_anchor_idx(cid) {
+            if let Some(idx) = self.find_anchor_idx(CellId(cid)) {
                 let a = &self.tracked_anchors[idx];
                 if a.alligator_cooldown_until_ms <= now_ms && a.uplink_ewma_permille >= 350 {
                     return a.peer_uid;
@@ -2213,7 +2220,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return uid;
         }
         if let Some(mcid) = self.best_micro_cell_id {
-            if let Some(idx) = self.find_anchor_idx(mcid) {
+            if let Some(idx) = self.find_anchor_idx(CellId(mcid)) {
                 return self.tracked_anchors[idx].peer_uid;
             }
         }

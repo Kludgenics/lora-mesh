@@ -58,6 +58,8 @@ Stationary, powered leaf-adjacent nodes—such as a neighbor's rooftop home node
 2. **Strict 1-Hop Unicast Proxy (Max 1 Extra Hop, No Chaining):** The `MicroAnchor` syncs with its upstream Tier-1 Hilltop Anchor (`SYNC_CURSOR_REQ` / `NEG_SYNC_FRAME`) and serves directly-audible shadowed indoor leaves exclusively via targeted **1-hop unicast `Negentropy-LoRa` / `SYNC_CURSOR_REQ` pull**. Micro-anchor-to-micro-anchor chaining or multi-hop forwarding loops are strictly forbidden (`NoMicroAnchorChaining`).
 3. **Cryptographically Opaque Proxy (`OpaqueMicroAnchorIsolation`):** Like Tier-1 repeaters, a `MicroAnchor` holds **zero** payload decryption keys for proxied traffic (unless the node itself is an authorized endpoint for a distinct scope), storing and reconciling only opaque ciphertext envelopes and `25 B` cleartext AAD metadata.
 
+Leaf cursor pulls, cursor timeouts, and MicroAnchor pull timers retain the full 32-bit cell identifier carried on the wire. A timer lookup uses that cell identifier even when another tracked cell has the same low 16 bits.
+
 ---
 
 ## 2. How It Fits Together
