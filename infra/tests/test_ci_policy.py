@@ -50,12 +50,22 @@ class CiPolicyTests(unittest.TestCase):
         jobs = dict(
             re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs_section, re.MULTILINE | re.DOTALL)
         )
-        self.assertEqual(set(jobs), {"rust", "python-and-web", "formal", "kani", "security", "codeql"})
+        self.assertEqual(
+            set(jobs), {"rust", "python-and-web", "formal", "quint-sim", "alloy", "kani", "security", "codeql"}
+        )
         for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertRegex(job, r"runs-on:\s*\n\s+group: Default\s*\n\s+labels: \[self-hosted, Linux,")
-                if name in {"formal", "kani"}:
+                if name in {"formal", "quint-sim", "alloy", "kani"}:
                     self.assertIn("labels: [self-hosted, Linux, fast]", job)
+        for name in ("rust", "kani", "security"):
+            self.assertIn("mlugg/setup-zig@", jobs[name])
+            self.assertIn('echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"', jobs[name])
+        for name in ("formal", "alloy"):
+            self.assertIn("actions/setup-java@", jobs[name])
+        for name in ("python-and-web", "security"):
+            self.assertIn("actions/setup-go@", jobs[name])
+        self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.14.1'
+          use-cache: false
+      - name: Provide C compiler
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc-bin"
+          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
+          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -35,6 +48,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
       - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
       - name: Python lint
         run: uvx ruff@0.17.6 check tools/ formal/ infra/
@@ -61,6 +81,10 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -77,9 +101,33 @@ jobs:
           mkdir -p "$HOME/.quint/apalache-dist-0.62.4"
           tar -xzf "$RUNNER_TEMP/apalache.tgz" -C "$HOME/.quint/apalache-dist-0.62.4"
       - name: Check Quint invariant and temporal model
-        run: |
-          formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
-          formal/quint/node_modules/.bin/quint run --backend=typescript --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
+        run: formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
+
+  quint-sim:
+    runs-on:
+      group: Default
+      labels: [self-hosted, Linux, fast]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install pinned Quint dependencies
+        run: npm ci --ignore-scripts --prefix formal/quint
+      - name: Simulate Quint invariant
+        run: formal/quint/node_modules/.bin/quint run --backend=typescript --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
+  alloy:
+    runs-on:
+      group: Default
+      labels: [self-hosted, Linux, fast]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
       - name: Install Alloy 6.2.0
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/alloy.jar" https://github.com/AlloyTools/org.alloytools.alloy/releases/download/v6.2.0/org.alloytools.alloy.dist.jar
@@ -96,10 +144,20 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.14.1'
+          use-cache: false
+      - name: Provide C compiler
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc-bin"
+          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
+          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
           kani-version: '0.68.0'
-          args: -p meshanthrope-core
+          args: -p meshanthrope-core -j 2 --output-format=terse
 
   security:
     runs-on:
@@ -110,6 +168,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.14.1'
+          use-cache: false
+      - name: Provide C compiler
+        run: |
+          mkdir -p "$RUNNER_TEMP/cc-bin"
+          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
+          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Scan Git history for secrets
         run: |
           go install github.com/zricethezav/gitleaks/v8@v8.30.0

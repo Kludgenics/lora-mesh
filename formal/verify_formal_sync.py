@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -377,7 +378,8 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     if jar is None or java is None:
         return [f"Alloy 6.2.0 jar ({jar}) or java ({java}) not available"]
 
-    for als in [ALLOY_TOPO, ALLOY_REG]:
+    def check_model(als: Path) -> list[str]:
+        model_errors: list[str] = []
         with tempfile.TemporaryDirectory() as td:
             proc = subprocess.run(
                 [java, "-jar", str(jar), "exec", "-q", "-f", "-o", td, str(als)],
@@ -387,24 +389,26 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
                 check=False,
             )
             if proc.returncode != 0:
-                errs.append(f"Alloy exec failed on {als.name}: {(proc.stdout + proc.stderr).strip()}")
-                continue
+                return [f"Alloy exec failed on {als.name}: {(proc.stdout + proc.stderr).strip()}"]
             receipt_path = Path(td) / "receipt.json"
             if not receipt_path.exists():
-                errs.append(f"Alloy receipt.json missing for {als.name}")
-                continue
+                return [f"Alloy receipt.json missing for {als.name}"]
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             commands = receipt.get("commands", {})
             if not commands:
-                errs.append(f"Alloy receipt has zero commands for {als.name}")
-                continue
+                return [f"Alloy receipt has zero commands for {als.name}"]
             for name, info in commands.items():
                 kind = info.get("type")
                 has_sol = bool(info.get("solution"))
                 if kind == "check" and has_sol:
-                    errs.append(f"Alloy check `{name}` in {als.name} returned SAT (counterexample found!)")
+                    model_errors.append(f"Alloy check `{name}` in {als.name} returned SAT (counterexample found!)")
                 if kind == "run" and not has_sol:
-                    errs.append(f"Alloy witness `{name}` in {als.name} returned UNSAT (vacuous model!)")
+                    model_errors.append(f"Alloy witness `{name}` in {als.name} returned UNSAT (vacuous model!)")
+        return model_errors
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        for model_errors in executor.map(check_model, (ALLOY_TOPO, ALLOY_REG)):
+            errs.extend(model_errors)
     return errs
 
 
