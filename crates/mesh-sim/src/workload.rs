@@ -16,7 +16,7 @@ use crate::terrain::TerrainGrid;
 use meshanthrope_core::boards::BoardTarget;
 use meshanthrope_core::dtn::Priority;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -440,10 +440,10 @@ pub fn build_scenario(
     let mut indoor_idx = 0usize;
     while nodes.len() < total_nodes {
         let id = nodes.len();
-        let roll: f64 = rng.gen();
+        let roll: f64 = rng.random();
         if roll < 0.25 {
-            let x = rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
-            let y = rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
+            let x = rng.random_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
+            let y = rng.random_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
             let is_ma = rooftop_idx.is_multiple_of(2);
             let board = if is_ma {
                 if rooftop_idx.is_multiple_of(4) {
@@ -470,16 +470,16 @@ pub fn build_scenario(
                 x_m: x,
                 y_m: y,
                 elev_m: terrain.elevation_at(x, y),
-                mast_m: rng.gen_range(7.0..11.0),
+                mast_m: rng.random_range(7.0..11.0),
                 tx_power_dbm: 21,
-                antenna_gain_dbi: rng.gen_range(2.5..4.0),
-                noise_floor_offset_db: rng.gen_range(1.0..3.0),
+                antenna_gain_dbi: rng.random_range(2.5..4.0),
+                noise_floor_offset_db: rng.random_range(1.0..3.0),
                 join_time_ms: 0,
                 waypoints: vec![],
             });
         } else if roll < 0.55 {
-            let x = rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
-            let y = rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
+            let x = rng.random_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
+            let y = rng.random_range(terrain.height_m * 0.05..terrain.height_m * 0.95);
             let board = match id % 3 {
                 0 => SimBoardTarget::XiaoNrf52840Sx1262,
                 1 => SimBoardTarget::LilyGoTEcho,
@@ -497,8 +497,8 @@ pub fn build_scenario(
                 elev_m: terrain.elevation_at(x, y),
                 mast_m: 1.5,
                 tx_power_dbm: 20,
-                antenna_gain_dbi: rng.gen_range(-2.5..0.0),
-                noise_floor_offset_db: rng.gen_range(1.5..4.0),
+                antenna_gain_dbi: rng.random_range(-2.5..0.0),
+                noise_floor_offset_db: rng.random_range(1.5..4.0),
                 join_time_ms: 0,
                 waypoints: vec![],
             });
@@ -507,20 +507,20 @@ pub fn build_scenario(
             let (x, y, gain_dbi, nf_off) =
                 if !rooftop_coords.is_empty() && indoor_idx.is_multiple_of(3) {
                     let (rx, ry) = rooftop_coords[indoor_idx % rooftop_coords.len()];
-                    let dx = rng.gen_range(-320.0..320.0);
-                    let dy = rng.gen_range(-320.0..320.0);
+                    let dx = rng.random_range(-320.0..320.0);
+                    let dy = rng.random_range(-320.0..320.0);
                     (
                         (rx + dx).clamp(terrain.width_m * 0.04, terrain.width_m * 0.96),
                         (ry + dy).clamp(terrain.height_m * 0.04, terrain.height_m * 0.96),
-                        rng.gen_range(-16.0..-12.0),
-                        rng.gen_range(6.5..10.5),
+                        rng.random_range(-16.0..-12.0),
+                        rng.random_range(6.5..10.5),
                     )
                 } else {
                     (
-                        rng.gen_range(terrain.width_m * 0.05..terrain.width_m * 0.95),
-                        rng.gen_range(terrain.height_m * 0.05..terrain.height_m * 0.95),
-                        rng.gen_range(-13.0..-9.0),
-                        rng.gen_range(5.0..9.0),
+                        rng.random_range(terrain.width_m * 0.05..terrain.width_m * 0.95),
+                        rng.random_range(terrain.height_m * 0.05..terrain.height_m * 0.95),
+                        rng.random_range(-13.0..-9.0),
+                        rng.random_range(5.0..9.0),
                     )
                 };
             indoor_idx += 1;
@@ -539,7 +539,7 @@ pub fn build_scenario(
                 x_m: x,
                 y_m: y,
                 elev_m: terrain.elevation_at(x, y),
-                mast_m: rng.gen_range(1.5..4.0),
+                mast_m: rng.random_range(1.5..4.0),
                 tx_power_dbm: 20,
                 antenna_gain_dbi: gain_dbi,
                 noise_floor_offset_db: nf_off,
@@ -602,15 +602,15 @@ pub fn build_scenario(
             .collect();
 
         for _ in 0..num_app_events {
-            let t_ms = rng.gen_range(2_000..duration_ms.saturating_sub(5_000).max(3_000));
-            let roll: f64 = rng.gen();
+            let t_ms = rng.random_range(2_000..duration_ms.saturating_sub(5_000).max(3_000));
+            let roll: f64 = rng.random();
             let (origin_idx, dest_idx, priority, portnum, payload_bytes, is_pli) = if roll < 0.03 {
-                let o = rng.gen_range(rep_count..nodes.len());
+                let o = rng.random_range(rep_count..nodes.len());
                 (o, None, AppPriority::P0, "SOS_ALERT".to_string(), 64, false)
             } else if roll < 0.38 {
-                let o = rng.gen_range(rep_count..nodes.len());
-                let d = if rng.gen_bool(0.45) {
-                    let mut cand = rng.gen_range(rep_count..nodes.len());
+                let o = rng.random_range(rep_count..nodes.len());
+                let d = if rng.random_bool(0.45) {
+                    let mut cand = rng.random_range(rep_count..nodes.len());
                     if cand == o {
                         cand = (cand + 1) % nodes.len();
                     }
@@ -623,35 +623,35 @@ pub fn build_scenario(
                     d,
                     AppPriority::P1,
                     "TEXT_MESSAGE_APP".to_string(),
-                    rng.gen_range(28..120),
+                    rng.random_range(28..120),
                     false,
                 )
             } else if roll < 0.60 {
-                let o = if !mobile_ids.is_empty() && rng.gen_bool(0.45) {
-                    mobile_ids[rng.gen_range(0..mobile_ids.len())]
+                let o = if !mobile_ids.is_empty() && rng.random_bool(0.45) {
+                    mobile_ids[rng.random_range(0..mobile_ids.len())]
                 } else {
-                    rng.gen_range(rep_count..nodes.len())
+                    rng.random_range(rep_count..nodes.len())
                 };
                 (
                     o,
                     None,
                     AppPriority::P1,
                     "POSITION_APP".to_string(),
-                    rng.gen_range(28..52),
+                    rng.random_range(28..52),
                     true,
                 )
             } else {
-                let o = rng.gen_range(rep_count..nodes.len());
+                let o = rng.random_range(rep_count..nodes.len());
                 (
                     o,
                     None,
                     AppPriority::P2,
-                    if rng.gen_bool(0.65) {
+                    if rng.random_bool(0.65) {
                         "TELEMETRY_APP".to_string()
                     } else {
                         "NODEINFO_APP".to_string()
                     },
-                    rng.gen_range(38..86),
+                    rng.random_range(38..86),
                     false,
                 )
             };
