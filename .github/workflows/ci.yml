@@ -9,8 +9,33 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
+  proof-plan:
+    runs-on:
+      group: Default
+      labels: [self-hosted, Linux, X64]
+    timeout-minutes: 5
+    outputs:
+      kani: ${{ steps.changes.outputs.kani }}
+      quint: ${{ steps.changes.outputs.quint }}
+      alloy: ${{ steps.changes.outputs.alloy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Identify proof inputs
+        id: changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROOF_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 infra/scripts/proof_changes.py
+
   rust:
     runs-on:
       group: Default
@@ -25,10 +50,7 @@ jobs:
           version: '0.14.1'
           use-cache: false
       - name: Provide C compiler
-        run: |
-          mkdir -p "$RUNNER_TEMP/cc-bin"
-          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
-          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+        run: bash infra/scripts/configure-cc.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
@@ -46,9 +68,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.25'
@@ -57,6 +76,10 @@ jobs:
         with:
           node-version: '22'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Install Python 3.12
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
       - name: Python lint
         run: uvx ruff@0.17.6 check tools/ formal/ infra/
       - name: Python type check
@@ -65,6 +88,7 @@ jobs:
           --with 'meshtastic>=2.3' --with 'protobuf>=4.25' --with 'pyarrow>=15.0'
           --with 'optuna>=4.0' ty@1.3.0 check tools/mqtt-capture/mqtt_capture.py
           tools/optuna/tune_meshanthrope.py formal/verify_formal_sync.py
+          infra/scripts/proof_changes.py
       - name: Python tests and CI policy
         run: |
           python -m unittest discover -s tools/mqtt-capture -p 'test_*.py'
@@ -76,6 +100,8 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/ci.yml
 
   formal:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.quint == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, fast]
@@ -102,9 +128,11 @@ jobs:
           mkdir -p "$HOME/.quint/apalache-dist-0.62.4"
           tar -xzf "$RUNNER_TEMP/apalache.tgz" -C "$HOME/.quint/apalache-dist-0.62.4"
       - name: Check Quint invariant and temporal model
-        run: formal/quint/node_modules/.bin/quint verify --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
+        run: formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=12 --invariant=inv_all formal/quint/lora_reconcile.qnt
 
   quint-sim:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.quint == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, fast]
@@ -119,9 +147,11 @@ jobs:
       - name: Simulate Quint invariant
         run: formal/quint/node_modules/.bin/quint run --backend=typescript --max-samples=2000 --max-steps=20 --verbosity=0 --invariant=inv_all formal/quint/lora_reconcile.qnt
   alloy:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.alloy == 'true'
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, fast]
+      labels: [self-hosted, Linux, ARM64, fast]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,6 +169,8 @@ jobs:
         run: python3 formal/verify_formal_sync.py
 
   kani:
+    needs: proof-plan
+    if: needs.proof-plan.outputs.kani == 'true'
     runs-on:
       group: Default
       labels: [self-hosted, Linux, X64, fast]
@@ -152,14 +184,11 @@ jobs:
           version: '0.14.1'
           use-cache: false
       - name: Provide C compiler
-        run: |
-          mkdir -p "$RUNNER_TEMP/cc-bin"
-          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
-          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+        run: bash infra/scripts/configure-cc.sh
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
           kani-version: '0.68.0'
-          args: -p meshanthrope-core -j 2 --output-format=terse
+          args: -p meshanthrope-core -j 4 --output-format=terse
 
   security:
     runs-on:
@@ -184,10 +213,7 @@ jobs:
           version: '0.14.1'
           use-cache: false
       - name: Provide C compiler
-        run: |
-          mkdir -p "$RUNNER_TEMP/cc-bin"
-          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
-          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+        run: bash infra/scripts/configure-cc.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Scan Git history for secrets
         run: |
@@ -206,7 +232,7 @@ jobs:
           uv pip compile tools/optuna/pyproject.toml -o "$RUNNER_TEMP/optuna-requirements.txt"
           uvx pip-audit -r "$RUNNER_TEMP/mqtt-requirements.txt" -r "$RUNNER_TEMP/optuna-requirements.txt"
       - name: Scan source with Semgrep
-        run: uvx semgrep@1.155.0 scan --config p/security-audit --config p/secrets --error .
+        run: uvx --python 3.12 semgrep@1.155.0 scan --config p/security-audit --config p/secrets --error .
 
   codeql:
     runs-on:

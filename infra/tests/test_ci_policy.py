@@ -1,5 +1,6 @@
 """Protect the repository's verification and CI trust boundaries."""
 
+import json
 import lzma
 import os
 import re
@@ -14,6 +15,15 @@ WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
 
 class CiPolicyTests(unittest.TestCase):
+    def test_new_runs_cancel_older_runs_for_same_source_branch(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-"
+            "${{ github.head_ref || github.ref_name }}",
+            workflow,
+        )
+        self.assertRegex(workflow, r"(?m)^concurrency:\n(?:  .+\n)*  cancel-in-progress: true$")
+
     def test_required_checks_are_enforced(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         for command in (
@@ -56,24 +66,34 @@ class CiPolicyTests(unittest.TestCase):
             re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs_section, re.MULTILINE | re.DOTALL)
         )
         self.assertEqual(
-            set(jobs), {"rust", "python-and-web", "formal", "quint-sim", "alloy", "kani", "security", "codeql"}
+            set(jobs), {"proof-plan", "rust", "python-and-web", "formal", "quint-sim", "alloy", "kani", "security", "codeql"}
         )
         for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertRegex(job, r"runs-on:\s*\n\s+group: Default\s*\n\s+labels: \[self-hosted, Linux,")
-                if name in {"formal", "quint-sim", "alloy"}:
+                if name in {"formal", "quint-sim"}:
                     self.assertIn("labels: [self-hosted, Linux, fast]", job)
+                if name == "alloy":
+                    self.assertIn("labels: [self-hosted, Linux, ARM64, fast]", job)
                 if name == "kani":
                     self.assertIn("labels: [self-hosted, Linux, X64, fast]", job)
         for name in ("rust", "kani", "security"):
             self.assertIn("mlugg/setup-zig@", jobs[name])
             self.assertIn("bash infra/scripts/ensure-xz.sh", jobs[name])
-            self.assertIn('echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"', jobs[name])
+            self.assertIn("bash infra/scripts/configure-cc.sh", jobs[name])
         for name in ("formal", "alloy"):
             self.assertIn("actions/setup-java@", jobs[name])
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
-        self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
+        self.assertIn("-p meshanthrope-core -j 4", jobs["kani"])
+        self.assertIn("uvx --python 3.12 semgrep@", jobs["security"])
+        self.assertIn("--apalache-config=formal/quint/apalache-ci.json", jobs["formal"])
+        config = json.loads((ROOT / "formal/quint/apalache-ci.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["checker"]["tuning"]["z3.smt.threads"], "16")
+        self.assertIn("python3 infra/scripts/proof_changes.py", jobs["proof-plan"])
+        for name, output in (("formal", "quint"), ("quint-sim", "quint"), ("alloy", "alloy"), ("kani", "kani")):
+            self.assertIn("needs: proof-plan", jobs[name])
+            self.assertIn(f"if: needs.proof-plan.outputs.{output} == 'true'", jobs[name])
 
     def test_xz_bootstrap_decompresses_on_minimal_runner(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -81,7 +101,9 @@ class CiPolicyTests(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             for name in ("python3", "mkdir", "chmod", "cat"):
-                (bin_dir / name).symlink_to(shutil.which(name))
+                target = shutil.which(name)
+                assert target is not None
+                (bin_dir / name).symlink_to(target)
             path_file = root / "github-path"
             path_file.touch()
             env = {**os.environ, "PATH": str(bin_dir), "RUNNER_TEMP": temp, "GITHUB_PATH": str(path_file)}
@@ -106,6 +128,43 @@ class CiPolicyTests(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(result.stdout.splitlines(), ["cc", "-target", "x86_64-linux-gnu", "-c", "a.c"])
+
+    def test_native_compiler_is_preferred_and_missing_compiler_gets_zig(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("mkdir", "ln"):
+                target = shutil.which(name)
+                assert target is not None
+                (bin_dir / name).symlink_to(target)
+            path_file = root / "github-path"
+            path_file.touch()
+            env = {
+                **os.environ,
+                "PATH": str(bin_dir),
+                "RUNNER_TEMP": temp,
+                "GITHUB_PATH": str(path_file),
+                "GITHUB_WORKSPACE": str(ROOT),
+            }
+            script = ["/bin/bash", str(ROOT / "infra/scripts/configure-cc.sh")]
+            native_cc = bin_dir / "cc"
+            native_gcc = bin_dir / "gcc"
+            native_cc.touch(mode=0o755)
+            native_gcc.touch(mode=0o755)
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text(), "")
+            native_gcc.unlink()
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text().strip(), str(root / "cc-bin"))
+            self.assertFalse((root / "cc-bin/cc").exists())
+            self.assertEqual((root / "cc-bin/gcc").resolve(), ROOT / "infra/scripts/zig-cc.py")
+            native_cc.unlink()
+            path_file.write_text("")
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text().strip(), str(root / "cc-bin"))
+            self.assertEqual((root / "cc-bin/cc").resolve(), ROOT / "infra/scripts/zig-cc.py")
+            self.assertEqual((root / "cc-bin/gcc").resolve(), ROOT / "infra/scripts/zig-cc.py")
 
 
 if __name__ == "__main__":

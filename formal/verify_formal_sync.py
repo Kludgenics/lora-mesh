@@ -362,6 +362,21 @@ def find_alloy_jar() -> Path | None:
     return None
 
 
+def parse_alloy_commands(output: str) -> list[tuple[str, str, str]]:
+    commands: list[tuple[str, str, str]] = []
+    for line in output.splitlines():
+        match = re.fullmatch(r"\s*(\d+)\s*\.\s+(Check|Run)\s+(\S+)(?:\s+.*)?", line)
+        if match is None:
+            raise ValueError(f"Unrecognized Alloy command: {line}")
+        index, kind, name = match.groups()
+        if int(index) != len(commands):
+            raise ValueError(f"Missing or duplicate Alloy command index: {line}")
+        commands.append((index, kind.lower(), name))
+    if not commands:
+        raise ValueError("Alloy command listing is empty")
+    return commands
+
+
 def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     errs: list[str] = []
     for cmd in REQUIRED_TOPO_COMMANDS:
@@ -378,37 +393,51 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     if jar is None or java is None:
         return [f"Alloy 6.2.0 jar ({jar}) or java ({java}) not available"]
 
-    def check_model(als: Path) -> list[str]:
-        model_errors: list[str] = []
+    tasks: list[tuple[Path, str, str, str]] = []
+    for als in (ALLOY_TOPO, ALLOY_REG):
+        proc = subprocess.run(
+            [java, "-jar", str(jar), "commands", str(als)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return [f"Alloy command listing failed on {als.name}: {(proc.stdout + proc.stderr).strip()}"]
+        try:
+            tasks.extend((als, index, kind, name) for index, kind, name in parse_alloy_commands(proc.stdout))
+        except ValueError as error:
+            return [f"{als.name}: {error}"]
+
+    def check_command(task: tuple[Path, str, str, str]) -> list[str]:
+        als, index, kind, name = task
         with tempfile.TemporaryDirectory() as td:
             proc = subprocess.run(
-                [java, "-jar", str(jar), "exec", "-q", "-f", "-o", td, str(als)],
+                [java, "-jar", str(jar), "exec", "-q", "-f", "-c", index, "-o", td, str(als)],
                 capture_output=True,
                 text=True,
                 timeout=240,
                 check=False,
             )
             if proc.returncode != 0:
-                return [f"Alloy exec failed on {als.name}: {(proc.stdout + proc.stderr).strip()}"]
+                return [f"Alloy exec failed on {als.name} command {name}: {(proc.stdout + proc.stderr).strip()}"]
             receipt_path = Path(td) / "receipt.json"
             if not receipt_path.exists():
                 return [f"Alloy receipt.json missing for {als.name}"]
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             commands = receipt.get("commands", {})
-            if not commands:
-                return [f"Alloy receipt has zero commands for {als.name}"]
-            for name, info in commands.items():
-                kind = info.get("type")
-                has_sol = bool(info.get("solution"))
-                if kind == "check" and has_sol:
-                    model_errors.append(f"Alloy check `{name}` in {als.name} returned SAT (counterexample found!)")
-                if kind == "run" and not has_sol:
-                    model_errors.append(f"Alloy witness `{name}` in {als.name} returned UNSAT (vacuous model!)")
-        return model_errors
+            if set(commands) != {name} or commands[name].get("type") != kind:
+                return [f"Alloy receipt does not match {kind} `{name}` in {als.name}"]
+            has_sol = bool(commands[name].get("solution"))
+            if kind == "check" and has_sol:
+                return [f"Alloy check `{name}` in {als.name} returned SAT (counterexample found!)"]
+            if kind == "run" and not has_sol:
+                return [f"Alloy witness `{name}` in {als.name} returned UNSAT (vacuous model!)"]
+        return []
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        for model_errors in executor.map(check_model, (ALLOY_TOPO, ALLOY_REG)):
-            errs.extend(model_errors)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for command_errors in executor.map(check_command, tasks):
+            errs.extend(command_errors)
     return errs
 
 

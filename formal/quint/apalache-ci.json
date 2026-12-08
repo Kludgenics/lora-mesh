@@ -1,0 +1,7 @@
+{
+  "checker": {
+    "tuning": {
+      "z3.smt.threads": "16"
+    }
+  }
+}
