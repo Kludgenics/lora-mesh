@@ -163,15 +163,29 @@ When `recipient_tag` is formed from a 32-bit `node_uid as u64` (`protocols.rs:26
 ## 3. Reproducing All Formal & Executable Proofs
 
 ```bash
-# 1. Run all 7 constructive Rust witness proofs against live meshanthrope-core
+# 1. Run all 7 positive regression & fix-verification proofs against live meshanthrope-core
 cargo test -p meshanthrope-core --test wire_sync_flaw_witnesses -- --nocapture
 
-# 2. Run all 7 Quint formal counterexample & model tests
+# 2. Run all 7 Quint formal counterexample & positive fix verification suites
 npx @informalsystems/quint test formal/quint/wire_sync_flaw_proofs.qnt
+npx @informalsystems/quint test formal/quint/wire_sync_fix_proofs.qnt
 
-# 3. Run all 3 universally quantified Kani CBMC symbolic proofs (2^32 domains)
-cargo kani -p meshanthrope-core --tests \
-  --harness kani_universal_flaw_1_unhashed_fingerprint_cancellation \
-  --harness kani_universal_flaw_6_bloom64_adjacent_uid_100pct_fp \
-  --harness kani_universal_flaw_5_and_7_nonce_fold_and_varint_domain
+# 3. Run Kani CBMC universal symbolic fix proofs (`kani_fix_5_*`, `kani_fix_7_*` + all 19 core harnesses)
+cargo kani -p meshanthrope-core --tests
 ```
+
+---
+
+## 4. Applied Remediations & Positive Verification Results (`F1`–`F7` Fixed)
+
+All 7 wire-protocol and reconciliation math defects (`F1`–`F7`) have been fixed across `crates/meshanthrope-core` and `crates/mesh-sim` (`#![no_std]`, zero `alloc`, `#![forbid(unsafe_code)]`, all `sram.rs` compile-time budgets passing):
+
+| Fix | Module & Changes Applied | Positive Proof |
+|---|---|---|
+| **Fix F1** | `reconcile.rs::commutative_fingerprint` now pre-hashes `("MSH-NEG-V1" \|\| ts_delta_ms \|\| id)` with SHA-256 before modular $2^{128}$ accumulation and finalizes with `MSH-NEG-FIN1` SHA-256. | `proof_fix_1_sha256_prehashed_commutative_fingerprint_and_msb_avalanche` · `fix1_*_Test` |
+| **Fix F2** | `reconcile.rs::reconcile_step` and `protocols.rs::encode_neg_mode1_split` use exact half-open `(hi_ts, [0; 4])` instead of `[0xFF; 4]`. | `proof_fix_2_reconcile_step_exact_half_open_no_boundary_bleed` · `fix2_*_Test` |
+| **Fix F3** | Added `encode_neg_mode1_with_skip`, `decode_neg_mode1_with_skip` (`NegMode::Skip`), `diff_mode2_bounded`, and `reconcile_step_k_bounded` (`7`-way sub-range splits + non-truncating `ub`); `protocols.rs` decodes `Mode 0 Skip` bounds directly from wire bytes. | `proof_fix_3_self_describing_mode0_skip_kway_split_and_bounded_mode2_tie_diff` · `fix3_*_Test` |
+| **Fix F4** | Raised `MAX_PEAKS = 64` in `MmrLog`, replaced FNV with domain-separated `CryptoHash::sha256` (`0x00` leaf / `0x01` merge / `0x02 \|\| cell_id \|\| total_appends` bag, backed by RustCrypto `sha2` via `meshanthrope-crypto::RustCryptoProvider`), enabled post-reboot `deltas_since` validation (`total_appends <= N`), and returned `Err(MmrError::BufferTooSmall)` on buffer overflow. | `proof_fix_4_sha256_mmr_64peaks_post_reboot_escalation_and_buffer_too_small` · `fix4_*_Test` |
+| **Fix F5** | Replaced placeholder `compute_aead_tag` with trait-injected `AeadCipher` (`seal_frame_header` / `open_frame_header` backed by audited `#![no_std]` RustCrypto `chacha20poly1305` / `chacha20` / `poly1305` in `meshanthrope-crypto::RustCryptoProvider`) and replaced XOR-golden-ratio `compact_wire_nonce_4b` folding with bijective `(u16 epoch, u16 counter)` failing closed via `NonceExhausted` on overflow. | `proof_fix_5_bijective_compact_nonce_fail_closed_and_scoped_aead_injectivity` · `kani_fix_5_bijective_compact_nonce` · `fix5_*_Test` |
+| **Fix F6** | Added bijective 6-round 32-bit Speck-style ARX mixing (`arx_mix64`) in `RecipientBloom64` and `RecipientBloom640` with $\gcd(h_2, 640) = 1$, eliminating adjacent `u32` UID false-positive clustering. | `proof_fix_6_splitmix64_bloom64_and_640_no_adjacent_uid_clustering` · `fix6_*_Test` |
+| **Fix F7** | Enforced canonical minimal 4-byte `[0, 2^28 - 1]` domain (`PayloadExceedsMtu` on `>= 2^28`, `NonCanonicalVarint` on overlong zeros) in `varint_u32`; added `with_item_count` to `DataBundleChunker` and bound `(cell_id, base_seq, item_count, bundle_id, total_chunks)` in `DataBundleReassembler`. | `proof_fix_7_canonical_varint_and_databundle_cross_cell_splice_rejected` · `kani_fix_7_canonical_varint_roundtrip` · `fix7_*_Test` |

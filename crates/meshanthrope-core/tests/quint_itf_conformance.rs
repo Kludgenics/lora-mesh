@@ -671,7 +671,7 @@ fn quint_itf_trace_replays_step_for_step_with_zero_wildcards() {
             );
         }
         cluster
-            .step(action)
+            .step(action, &meshanthrope_crypto::RustCryptoProvider)
             .unwrap_or_else(|err| panic!("step {idx} ({action_tag}) failed in core: {err}"));
 
         assert_state_matches_quint(&cluster, st_obj, idx);

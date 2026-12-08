@@ -419,7 +419,7 @@ impl SimNodeConformanceHarness {
 
     fn step(&mut self, action: ConformanceAction, step_idx: usize) {
         self.cluster
-            .step(action)
+            .step(action, &meshanthrope_crypto::RustCryptoProvider)
             .unwrap_or_else(|e| panic!("step {step_idx} core failed: {e}"));
 
         match action {

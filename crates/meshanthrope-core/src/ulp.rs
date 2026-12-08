@@ -36,6 +36,7 @@ pub enum UlpWakeReason {
     MailboxBloomHit = 2,
     DriftGuardExceeded = 3,
     EpochMismatch = 4,
+    InvalidBeaconMac = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,51 @@ pub enum UlpWakeDecision {
 
 /// Pure, deterministic ULP vs. main-core wake decision over a received `24 B` / `32 B` beacon.
 pub fn evaluate_ulp_beacon_check(
+    cache: &mut RtcBeaconCache,
+    beacon: &BeaconFrame,
+    expected_epoch: u16,
+    local_recipient_tag: Option<u64>,
+    drift_ms: u32,
+    max_guard_ms: u32,
+) -> UlpWakeDecision {
+    evaluate_ulp_beacon_check_inner(
+        cache,
+        beacon,
+        expected_epoch,
+        local_recipient_tag,
+        drift_ms,
+        max_guard_ms,
+    )
+}
+
+/// Authenticated ULP beacon check verifying `BeaconFrame.mac_trunc` when `cell_key` is provided.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_ulp_beacon_check_authenticated(
+    cache: &mut RtcBeaconCache,
+    beacon: &BeaconFrame,
+    expected_epoch: u16,
+    local_recipient_tag: Option<u64>,
+    cell_key: Option<&[u8; 32]>,
+    drift_ms: u32,
+    max_guard_ms: u32,
+    hasher: &impl crate::identity::CryptoHash,
+) -> UlpWakeDecision {
+    if let Some(key) = cell_key {
+        if !beacon.verify_mac(key, hasher) {
+            return UlpWakeDecision::WakeMainCore(UlpWakeReason::InvalidBeaconMac);
+        }
+    }
+    evaluate_ulp_beacon_check_inner(
+        cache,
+        beacon,
+        expected_epoch,
+        local_recipient_tag,
+        drift_ms,
+        max_guard_ms,
+    )
+}
+
+fn evaluate_ulp_beacon_check_inner(
     cache: &mut RtcBeaconCache,
     beacon: &BeaconFrame,
     expected_epoch: u16,

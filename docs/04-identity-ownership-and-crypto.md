@@ -48,6 +48,17 @@ Meshanthrope strictly separates **hardware device identities** from **human user
   - `0x10` = `HybridX25519MlKem768` (post-quantum handshake only via `KemHandshakeChunker` `MsgType::KemHandshake = 0x0D`: `KEM_INIT` = `1,280 B` [`1,184 B` ML-KEM pk + `32 B` X25519 + `64 B` Ed25519] across `7–8` frames; `KEM_RESP` = `1,184 B` [`1,088 B` ct + `32 B` X25519 + `64 B` Ed25519] across `6–7` frames).
   - `authorize_crypto_envelope` & `validate_suite_negotiation` fail closed on unknown suite IDs, mismatched `scope_id`, or downgrade attempts.
 
+### 1.3 Forward-Safe Post-Quantum Transition Plan (NIST Dec 3, 2026 / NISTIR 8547)
+
+To keep Meshanthrope forward-safe under NIST's accelerated PQC deprecation timeline (**FIPS 203 ML-KEM**, **FIPS 204 ML-DSA**, **FIPS 205 SLH-DSA**), the wire architecture decouples per-packet LoRa framing from public-key algorithm sizes:
+
+| Phase & Layer | Mechanism & Wire Impact | PQC Readiness & Target |
+|---|---|---|
+| **Phase A — Hash & AEAD (`Done`)** | Zero hand-rolled crypto in `meshanthrope-core`: `CryptoHash`, `CryptoVerifier`, and `AeadCipher` traits backed by audited `#![no_std]` RustCrypto (`sha2`, `chacha20poly1305`, `chacha20`, `poly1305`) in `meshanthrope-crypto::RustCryptoProvider`; `ChaCha20-Poly1305` payload encryption & `BeaconFrame.mac_trunc` verification. | **`128-bit` PQ-safe** (256-bit symmetric keys & digests remain Grover-safe; `0 B` header growth). |
+| **Phase B — Key Exchange (`FIPS 203`)** | Wire `#![no_std]` `ML-KEM-768` into `KemHandshakeChunker` (`1,280 B` / `1,184 B`) and raise default `ColdState.min_allowed_suite` floor from `0x01` to **`0x10` (`HybridX25519MlKem768`)**. | **Defeats Harvest-Now-Decrypt-Later**; blocks downgrade to classical X25519. |
+| **Phase C — Hash-Indirected Identity (`Immutable 32 B`)** | Keep `DeviceId` / `OwnerId` as `32 B` `SHA256("PK-ID-V2" \|\| sig_suite \|\| raw_pubkey)` commitments (`node_uid = Trunc32(...)`). | **Zero header breakage:** `237 B` AAD & `DeviceOwnerAcl` stay `32 B`/principal even when rotating to `1,312 B` `ML-DSA-44` keys. |
+| **Phase D — Chunked PQ Signatures (`FIPS 204 / 205`)** | Version `CryptoVerifier` with `SigSuite`: `0x10` `MlDsa44` (`2,420 B` sig in ~13 LoRa chunks for `DeviceCert` / `OwnerControlCmd` / `ConfigEpoch`), `0x11` Hybrid, `0x20` `SlhDsa` (offline root CAs / IP/HaLow). | **Full classical-signature retirement:** data packets still pay only `16 B` Poly1305 tag on air. |
+
 ---
 
 ## 2. How It Fits Together
@@ -91,4 +102,4 @@ flowchart TB
 | **Part 2a — Alloy 6.2.0** | `formal/alloy/lora_topology_and_bridge.als` | `check DeviceIdDistinctFromOwnerId`, `check SpoofedOwnerOrUnboundDeviceNeverControls`, `check MultiOwnerThresholdEnforced`, `check RevokedOwnerOrStaleEpochRejected`, `check OpaqueRepeaterIsolation`, `run witness_multi_device_and_shared_owner` |
 | **Part 2b — Quint + ITF** | `formal/quint/lora_reconcile.qnt` | `ownerAclEpoch`, `lastOwnerCmdSeq`, `deviceVerified`, action `execOwnerControl`, invariant `inv_owner_device_identity_integrity` |
 | **Part 2c — Kani (`#![no_std]`)** | `crates/meshanthrope-core/src/kani_proofs.rs` | `proof_crypto_scope_and_suite_boundaries`, `proof_identity_user_device_separation_and_anti_spoofing`, `proof_multi_owner_acl_monotonic_cmd_and_threshold` |
-| **Part 3 — Rust Core & Sim** | `crates/meshanthrope-core/src/{identity,crypto,codec,conformance}.rs` | `authorize_owner_command`, `build_scoped_aad`, `seal_frame_header`, `open_frame_header`, `RebootNonceGuard`, `validate_suite_negotiation`, `KemHandshakeChunker`, `quint_itf_conformance.rs` (`AuthorizeOwnerCmd`) |
+| **Part 3 — Rust Core, Crypto & Sim** | `crates/meshanthrope-core/src/{identity,crypto,codec,ulp,conformance}.rs`, `crates/meshanthrope-crypto/src/lib.rs` | `CryptoHash` / `CryptoVerifier` / `AeadCipher` traits (`meshanthrope-core`), `RustCryptoProvider` (`sha2`, `chacha20poly1305`, `chacha20`, `poly1305`, `ed25519-dalek`), `HybridKemInitiatorState` / `hybrid_kem_respond` (`ML-KEM-768` + `X25519` + `HKDF-SHA256`), `authorize_owner_command`, `build_scoped_aad`, `seal_frame_header` / `open_frame_header`, `ReplayWindow`, `RebootNonceGuard`, `BeaconFrame::compute_mac_trunc`, `validate_suite_negotiation`, `KemHandshakeChunker` |

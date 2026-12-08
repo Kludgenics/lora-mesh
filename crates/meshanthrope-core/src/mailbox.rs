@@ -132,6 +132,19 @@ pub fn insert_mailbox(
     insert_mailbox_generic(slots, sender_hash, 0, is_p0, tier)
 }
 
+#[inline]
+const fn arx_mix64(x: u64) -> u64 {
+    let mut a = (x as u32).wrapping_add(0x9E37_79B9);
+    let mut b = ((x >> 32) as u32).wrapping_add(0x7F4A_7C15);
+    let mut r = 0u32;
+    while r < 6 {
+        a = a.rotate_right(8).wrapping_add(b) ^ 0x9E37_79B9u32.wrapping_mul(r + 1);
+        b = b.rotate_left(3) ^ a;
+        r += 1;
+    }
+    (a as u64) | ((b as u64) << 32)
+}
+
 /// 64-bit (`8 B`) inline `recipient_hint` Bloom filter (`k = 5` probes) for `32 B` Extended Beacons.
 /// False-positive rate `~2.17%` at `n = 8` recipients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -145,24 +158,27 @@ impl RecipientBloom64 {
     }
 
     #[inline]
-    const fn bit_pos(tag: u64, i: u32) -> u32 {
-        let h1 = (tag & 0xFFFF_FFFF) as u32;
-        let h2 = ((tag >> 32) as u32) | 1;
-        h1.wrapping_add(i.wrapping_mul(h2)) & 63
+    const fn hash_pair(tag: u64) -> (u32, u32) {
+        let z = arx_mix64(tag);
+        ((z & 0xFFFF_FFFF) as u32, ((z >> 32) as u32) | 1)
     }
 
     pub fn insert(&mut self, recipient_tag: u64) {
+        let (h1, h2) = Self::hash_pair(recipient_tag);
         let mut i = 0;
         while i < Self::K_PROBES {
-            self.0 |= 1u64 << Self::bit_pos(recipient_tag, i);
+            let pos = h1.wrapping_add(i.wrapping_mul(h2)) & 63;
+            self.0 |= 1u64 << pos;
             i += 1;
         }
     }
 
     pub const fn may_contain(&self, recipient_tag: u64) -> bool {
+        let (h1, h2) = Self::hash_pair(recipient_tag);
         let mut i = 0;
         while i < Self::K_PROBES {
-            if (self.0 & (1u64 << Self::bit_pos(recipient_tag, i))) == 0 {
+            let pos = h1.wrapping_add(i.wrapping_mul(h2)) & 63;
+            if (self.0 & (1u64 << pos)) == 0 {
                 return false;
             }
             i += 1;
@@ -186,25 +202,31 @@ impl RecipientBloom640 {
     }
 
     #[inline]
-    const fn bit_pos(tag: u64, i: u32) -> usize {
-        let h1 = (tag & 0xFFFF_FFFF) as u32;
-        let h2 = ((tag >> 32) as u32) | 1;
-        (h1.wrapping_add(i.wrapping_mul(h2)) % Self::M_BITS) as usize
+    const fn hash_pair(tag: u64) -> (u32, u32) {
+        let z = arx_mix64(tag);
+        let h1 = (z & 0xFFFF_FFFF) as u32;
+        let mut h2 = ((z >> 32) as u32) | 1;
+        if h2.is_multiple_of(5) {
+            h2 = h2.wrapping_add(2);
+        }
+        (h1, h2)
     }
 
     pub fn insert(&mut self, recipient_tag: u64) {
+        let (h1, h2) = Self::hash_pair(recipient_tag);
         let mut i = 0;
         while i < Self::K_PROBES {
-            let pos = Self::bit_pos(recipient_tag, i);
+            let pos = (h1.wrapping_add(i.wrapping_mul(h2)) % Self::M_BITS) as usize;
             self.bits[pos / 8] |= 1u8 << (pos % 8);
             i += 1;
         }
     }
 
     pub const fn may_contain(&self, recipient_tag: u64) -> bool {
+        let (h1, h2) = Self::hash_pair(recipient_tag);
         let mut i = 0;
         while i < Self::K_PROBES {
-            let pos = Self::bit_pos(recipient_tag, i);
+            let pos = (h1.wrapping_add(i.wrapping_mul(h2)) % Self::M_BITS) as usize;
             if (self.bits[pos / 8] & (1u8 << (pos % 8))) == 0 {
                 return false;
             }

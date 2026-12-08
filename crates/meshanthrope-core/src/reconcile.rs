@@ -14,11 +14,12 @@ use crate::codec::{
     decode_varint_u32, encode_varint_u32, CodecError, HeaderProfile, MsgType, SyncCursorReq,
     MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
+use crate::identity::CryptoHash;
 
 /// Fits in <= 4 B LEB128 varint (~74.5 h per epoch in ms).
 pub const MAX_EPOCH_TS_DELTA_MS: u32 = (1 << 28) - 1;
-/// Maximum bagged MMR peaks for `u32` sequence numbers.
-pub const MAX_PEAKS: usize = 32;
+/// Maximum bagged MMR peaks for `u64` append counts (`F4` fix: prevents 2^32 peak wrap collapse).
+pub const MAX_PEAKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmrError {
@@ -89,34 +90,34 @@ impl SyncItem {
 }
 
 #[inline]
-fn mmr_hash_leaf(seq: u32, item: &SyncItem) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (seq as u64);
-    h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    h ^= item.ts_delta_ms as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    let lo = u64::from_le_bytes([
-        item.id[0], item.id[1], item.id[2], item.id[3], item.id[4], item.id[5], item.id[6],
-        item.id[7],
-    ]);
-    let hi = u64::from_le_bytes([
-        item.id[8],
-        item.id[9],
-        item.id[10],
-        item.id[11],
-        item.id[12],
-        item.id[13],
-        item.id[14],
-        item.id[15],
-    ]);
-    h ^= lo ^ hi.rotate_left(17);
-    h.wrapping_mul(0x0000_0100_0000_01B3)
+fn mmr_hash_leaf(seq: u32, item: &SyncItem, hasher: &impl CryptoHash) -> u64 {
+    let mut pre = [0u8; 25];
+    pre[0] = 0x00; // Leaf domain tag (F4 fix)
+    pre[1..5].copy_from_slice(&seq.to_le_bytes());
+    pre[5..9].copy_from_slice(&item.ts_delta_ms.to_le_bytes());
+    pre[9..25].copy_from_slice(&item.id);
+    let d = hasher.sha256(&pre);
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
 #[inline]
-fn mmr_merge_peaks(left: u64, right: u64) -> u64 {
-    let mut h = left ^ right.rotate_left(23);
-    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^ (h >> 29)
+fn mmr_merge_peaks(left: u64, right: u64, hasher: &impl CryptoHash) -> u64 {
+    let mut pre = [0u8; 17];
+    pre[0] = 0x01; // Internal node domain tag (F4 fix)
+    pre[1..9].copy_from_slice(&left.to_le_bytes());
+    pre[9..17].copy_from_slice(&right.to_le_bytes());
+    let d = hasher.sha256(&pre);
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+#[inline]
+fn mmr_bag_init(cell_id: u32, total_appends: u64, hasher: &impl CryptoHash) -> u64 {
+    let mut pre = [0u8; 13];
+    pre[0] = 0x02; // Bag-size domain tag binding cell_id and total_appends (F4 fix)
+    pre[1..5].copy_from_slice(&cell_id.to_le_bytes());
+    pre[5..13].copy_from_slice(&total_appends.to_le_bytes());
+    let d = hasher.sha256(&pre);
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
 /// Stage 1 append-only per-cell MMR cursor log (single writer per cell) with `MAX_PEAKS = 32`
@@ -164,15 +165,15 @@ impl<const N: usize> MmrLog<N> {
 
     /// Append a new cell event; updates monotonic `head_seq`, MMR bagged `peaks`, and `state_fp`.
     /// Never underflows even when `head_seq` wraps `u32::MAX -> 0`.
-    pub fn append(&mut self, item: SyncItem) -> u32 {
+    pub fn append(&mut self, item: SyncItem, hasher: &impl CryptoHash) -> u32 {
         let write_idx = self.total_appends;
         self.head_seq = self.head_seq.wrapping_add(1);
 
         // True MMR peak merge along binary carry of `write_idx`
-        let mut cur = mmr_hash_leaf(self.head_seq, &item);
+        let mut cur = mmr_hash_leaf(self.head_seq, &item, hasher);
         let mut h = 0usize;
         while h + 1 < MAX_PEAKS && ((write_idx >> h) & 1) == 1 {
-            cur = mmr_merge_peaks(self.peaks[h], cur);
+            cur = mmr_merge_peaks(self.peaks[h], cur, hasher);
             self.peaks[h] = 0;
             h += 1;
         }
@@ -182,13 +183,13 @@ impl<const N: usize> MmrLog<N> {
 
         self.total_appends = write_idx.saturating_add(1);
 
-        // Bag all active peaks from highest to lowest for `state_fp`
-        let mut bagged: u64 = 0xCBF2_9CE4_8422_2325 ^ (self.cell_id as u64);
-        let mut ph = MAX_PEAKS;
+        // Bag all active peaks from highest to lowest for `state_fp`, binding `total_appends`
+        let mut bagged: u64 = mmr_bag_init(self.cell_id, self.total_appends, hasher);
+        let mut ph = (64 - self.total_appends.leading_zeros()) as usize;
         while ph > 0 {
             ph -= 1;
-            if ph < 64 && ((self.total_appends >> ph) & 1) == 1 {
-                bagged = mmr_merge_peaks(bagged, self.peaks[ph]);
+            if ((self.total_appends >> ph) & 1) == 1 {
+                bagged = mmr_merge_peaks(bagged, self.peaks[ph], hasher);
             }
         }
         self.state_fp = bagged;
@@ -230,25 +231,27 @@ impl<const N: usize> MmrLog<N> {
             return Ok(0);
         }
         let start_write_idx = self.total_appends.saturating_sub(self.len as u64);
-        if self.total_appends > (self.len as u64) {
-            let oldest_slot = (start_write_idx % (N as u64)) as usize;
-            let oldest_seq = self.seqs[oldest_slot];
-            // Modular eviction check works identically across both wrapped and non-wrapped windows
-            let span = self.head_seq.wrapping_sub(oldest_seq);
-            let dist_from_head = self.head_seq.wrapping_sub(since_seq);
-            if dist_from_head > span && since_seq != oldest_seq.wrapping_sub(1) {
-                return Err(MmrError::HistoryEvicted);
-            }
+        let oldest_slot = (start_write_idx % (N as u64)) as usize;
+        let oldest_seq = self.seqs[oldest_slot];
+        // Modular window check works identically across wrapped windows and post-reboot logs (`total_appends <= N`):
+        // if `since_seq` predates oldest retained entry or lies ahead of `head_seq` after reboot, escalate!
+        let span = self.head_seq.wrapping_sub(oldest_seq);
+        let dist_from_head = self.head_seq.wrapping_sub(since_seq);
+        if dist_from_head > span && since_seq != oldest_seq.wrapping_sub(1) {
+            return Err(MmrError::HistoryEvicted);
         }
 
         let mut count = 0usize;
         let mut offset = 0usize;
-        while offset < self.len && count < out.len() {
+        while offset < self.len {
             let slot = ((start_write_idx + offset as u64) % (N as u64)) as usize;
             let seq = self.seqs[slot];
             // Strictly newer in modular/monotonic sequence order within window
             let rel_since = seq.wrapping_sub(since_seq);
             if rel_since > 0 && rel_since <= self.len as u32 {
+                if count >= out.len() {
+                    return Err(MmrError::BufferTooSmall);
+                }
                 out[count] = self.items[slot];
                 count += 1;
             }
@@ -283,28 +286,37 @@ impl NegRangeFp {
     };
 }
 
-/// Compute a 16-byte commutative fingerprint over a slice of `SyncItem`s.
-/// Uses 128-bit modular addition + item-count mixing (order-independent, multi-writer safe).
-pub fn commutative_fingerprint(items: &[SyncItem]) -> [u8; 16] {
+/// Compute a 16-byte SHA-256 pre-hashed commutative fingerprint over a slice of `SyncItem`s (`F1` fix).
+/// Pre-hashing `("MSH-NEG-V1" || ts_delta_ms || id)` prevents algebraic cancellation (`{1,4} == {2,3}`).
+pub fn commutative_fingerprint(items: &[SyncItem], hasher: &impl CryptoHash) -> [u8; 16] {
+    if items.is_empty() {
+        return [0u8; 16];
+    }
     let mut sum_lo: u64 = 0;
     let mut sum_hi: u64 = 0;
     let mut i = 0;
     while i < items.len() {
-        let id = &items[i].id;
-        let lo = u64::from_le_bytes([id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]]);
-        let hi = u64::from_le_bytes([id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]]);
+        let mut msg = [0u8; 30];
+        msg[0..10].copy_from_slice(b"MSH-NEG-V1");
+        msg[10..14].copy_from_slice(&items[i].ts_delta_ms.to_le_bytes());
+        msg[14..30].copy_from_slice(&items[i].id);
+        let h = hasher.sha256(&msg);
+        let lo = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+        let hi = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
         let (new_lo, carry) = sum_lo.overflowing_add(lo);
         sum_lo = new_lo;
         sum_hi = sum_hi.wrapping_add(hi).wrapping_add(carry as u64);
         i += 1;
     }
     let count = items.len() as u64;
-    let mixed_lo =
-        (sum_lo ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let mixed_hi = (sum_hi ^ count.rotate_left(31)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut fin = [0u8; 36];
+    fin[0..12].copy_from_slice(b"MSH-NEG-FIN1");
+    fin[12..20].copy_from_slice(&sum_lo.to_le_bytes());
+    fin[20..28].copy_from_slice(&sum_hi.to_le_bytes());
+    fin[28..36].copy_from_slice(&count.to_le_bytes());
+    let d = hasher.sha256(&fin);
     let mut fp = [0u8; 16];
-    fp[0..8].copy_from_slice(&mixed_lo.to_le_bytes());
-    fp[8..16].copy_from_slice(&mixed_hi.to_le_bytes());
+    fp.copy_from_slice(&d[0..16]);
     fp
 }
 
@@ -312,6 +324,17 @@ pub fn commutative_fingerprint(items: &[SyncItem]) -> [u8; 16] {
 /// Enforces canonical `(upper_ts_delta_ms, id_prefix)` monotonicity on timestamp ties.
 pub fn encode_neg_mode1(
     profile: HeaderProfile,
+    ranges: &[NegRangeFp],
+    out: &mut [u8],
+) -> Result<usize, CodecError> {
+    encode_neg_mode1_with_skip(profile, 0, [0; 4], ranges, out)
+}
+
+/// Self-describing Mode-1 encoder with optional leading `NegMode::Skip (0)` lower bound (`F3` fix).
+pub fn encode_neg_mode1_with_skip(
+    profile: HeaderProfile,
+    skip_lo_ts: u32,
+    skip_lo_prefix: [u8; 4],
     ranges: &[NegRangeFp],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
@@ -326,12 +349,29 @@ pub fn encode_neg_mode1(
     let mut pos = 1;
     let mut prev_ts: u32 = 0;
     let mut prev_prefix: [u8; 4] = [0; 4];
+
+    if skip_lo_ts > 0 || skip_lo_prefix != [0; 4] {
+        if skip_lo_ts > MAX_EPOCH_TS_DELTA_MS {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
+        let vn = encode_varint_u32(skip_lo_ts, &mut out[pos..max_body])?;
+        pos += vn;
+        if pos + 5 > max_body {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
+        out[pos..pos + 4].copy_from_slice(&skip_lo_prefix);
+        pos += 4;
+        out[pos] = NegMode::Skip as u8;
+        pos += 1;
+        prev_ts = skip_lo_ts;
+        prev_prefix = skip_lo_prefix;
+    }
+
     let mut i = 0;
     while i < ranges.len() {
         let r = &ranges[i];
-        if i > 0
-            && (r.upper_ts_delta_ms < prev_ts
-                || (r.upper_ts_delta_ms == prev_ts && r.id_prefix < prev_prefix))
+        if r.upper_ts_delta_ms < prev_ts
+            || (r.upper_ts_delta_ms == prev_ts && r.id_prefix < prev_prefix)
         {
             return Err(CodecError::NonMonotonicRange);
         }
@@ -357,8 +397,17 @@ pub fn encode_neg_mode1(
     Ok(pos)
 }
 
-/// Decode Mode-1 Negentropy-LoRa (`0x61`) ranges from a frame body.
+/// Decode Mode-1 Negentropy-LoRa (`0x61`) ranges from a frame body, supporting `NegMode::Skip`.
 pub fn decode_neg_mode1(buf: &[u8], out: &mut [NegRangeFp]) -> Result<usize, CodecError> {
+    let (_, _, count) = decode_neg_mode1_with_skip(buf, out)?;
+    Ok(count)
+}
+
+/// Self-describing Mode-1 decoder returning `(skip_lo_ts, skip_lo_prefix, range_count)` (`F3` fix).
+pub fn decode_neg_mode1_with_skip(
+    buf: &[u8],
+    out: &mut [NegRangeFp],
+) -> Result<(u32, [u8; 4], usize), CodecError> {
     if buf.is_empty() || buf.len() > MAX_INNER_MTU {
         return Err(CodecError::TruncatedInput);
     }
@@ -369,28 +418,45 @@ pub fn decode_neg_mode1(buf: &[u8], out: &mut [NegRangeFp]) -> Result<usize, Cod
     let mut count = 0;
     let mut acc_ts: u32 = 0;
     let mut prev_prefix: [u8; 4] = [0; 4];
+    let mut skip_lo_ts: u32 = 0;
+    let mut skip_lo_prefix: [u8; 4] = [0; 4];
+    let mut seen_entry = false;
+
     while pos < buf.len() {
-        if count >= out.len() {
-            return Err(CodecError::BufferTooSmall);
-        }
         let (delta, vn) = decode_varint_u32(&buf[pos..])?;
         pos += vn;
         acc_ts = acc_ts
             .checked_add(delta)
             .ok_or(CodecError::NonMonotonicRange)?;
-        if pos + 21 > buf.len() {
+        if pos + 5 > buf.len() {
             return Err(CodecError::TruncatedInput);
         }
         let id_prefix = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
-        if count > 0 && delta == 0 && id_prefix < prev_prefix {
+        if seen_entry && delta == 0 && id_prefix < prev_prefix {
             return Err(CodecError::NonMonotonicRange);
         }
         prev_prefix = id_prefix;
         pos += 4;
-        if buf[pos] != NegMode::Fingerprint as u8 {
+        let mode = buf[pos];
+        pos += 1;
+        seen_entry = true;
+
+        if mode == NegMode::Skip as u8 {
+            if count == 0 {
+                skip_lo_ts = acc_ts;
+                skip_lo_prefix = id_prefix;
+            }
+            continue;
+        }
+        if mode != NegMode::Fingerprint as u8 {
             return Err(CodecError::InvalidNegMode);
         }
-        pos += 1;
+        if count >= out.len() {
+            return Err(CodecError::BufferTooSmall);
+        }
+        if pos + 16 > buf.len() {
+            return Err(CodecError::TruncatedInput);
+        }
         let mut fp = [0u8; 16];
         fp.copy_from_slice(&buf[pos..pos + 16]);
         pos += 16;
@@ -401,7 +467,7 @@ pub fn decode_neg_mode1(buf: &[u8], out: &mut [NegRangeFp]) -> Result<usize, Cod
         };
         count += 1;
     }
-    Ok(count)
+    Ok((skip_lo_ts, skip_lo_prefix, count))
 }
 
 /// Encode a Mode-2 Negentropy-LoRa (`0x61`) IdList frame body (`<= 12` or `<= 11` 16B IDs).
@@ -576,9 +642,9 @@ impl<const N: usize> NegentropyStore<N> {
         (start, end)
     }
 
-    pub fn fingerprint_range(&self, lo_ts: u32, hi_ts: u32) -> [u8; 16] {
+    pub fn fingerprint_range(&self, lo_ts: u32, hi_ts: u32, hasher: &impl CryptoHash) -> [u8; 16] {
         let (start, end) = self.bounds_slice(lo_ts, hi_ts);
-        commutative_fingerprint(&self.items[start..end])
+        commutative_fingerprint(&self.items[start..end], hasher)
     }
 
     pub fn fingerprint_range_bound(
@@ -587,9 +653,10 @@ impl<const N: usize> NegentropyStore<N> {
         lo_prefix: [u8; 4],
         hi_ts: u32,
         hi_prefix: [u8; 4],
+        hasher: &impl CryptoHash,
     ) -> [u8; 16] {
         let (start, end) = self.bounds_slice_with_prefix(lo_ts, lo_prefix, hi_ts, hi_prefix);
-        commutative_fingerprint(&self.items[start..end])
+        commutative_fingerprint(&self.items[start..end], hasher)
     }
 
     pub fn contains_id(&self, id: &[u8; 16]) -> bool {
@@ -603,7 +670,7 @@ impl<const N: usize> NegentropyStore<N> {
         false
     }
 
-    /// Compare a peer's Mode-2 `IdList` within `[lo_ts, hi_ts)` against local store items,
+    /// Compare a peer's Mode-2 `IdList` within exact half-open `[lo_ts, hi_ts)` against local store items,
     /// returning `(missing_from_local_count, needed_by_peer_count)`.
     pub fn diff_mode2_ids(
         &self,
@@ -613,7 +680,31 @@ impl<const N: usize> NegentropyStore<N> {
         missing_from_local: &mut [[u8; 16]],
         needed_by_peer: &mut [[u8; 16]],
     ) -> (usize, usize) {
-        let (start, end) = self.bounds_slice(lo_ts, hi_ts);
+        self.diff_mode2_bounded(
+            lo_ts,
+            [0; 4],
+            hi_ts,
+            [0; 4],
+            peer_ids,
+            missing_from_local,
+            needed_by_peer,
+        )
+    }
+
+    /// Compare a peer's Mode-2 `IdList` within exact half-open lexicographic bounds
+    /// `[(lo_ts, lo_prefix), (hi_ts, hi_prefix))` (`F3` fix for timestamp-tie prefix ranges).
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_mode2_bounded(
+        &self,
+        lo_ts: u32,
+        lo_prefix: [u8; 4],
+        hi_ts: u32,
+        hi_prefix: [u8; 4],
+        peer_ids: &[[u8; 16]],
+        missing_from_local: &mut [[u8; 16]],
+        needed_by_peer: &mut [[u8; 16]],
+    ) -> (usize, usize) {
+        let (start, end) = self.bounds_slice_with_prefix(lo_ts, lo_prefix, hi_ts, hi_prefix);
         let local_slice = &self.items[start..end];
 
         let mut miss_cnt = 0usize;
@@ -658,8 +749,8 @@ impl<const N: usize> NegentropyStore<N> {
         (miss_cnt, need_cnt)
     }
 
-    /// Execute one Negentropy reconciliation step over `[lo_ts, hi_ts)`.
-    /// Delegates to `reconcile_step_bounded` with full `[0; 4]..=[0xFF; 4]` prefix bounds.
+    /// Execute one Negentropy reconciliation step over exact half-open `[lo_ts, hi_ts)` (`F2` fix).
+    /// Delegates to `reconcile_step_bounded` with `[(lo_ts, [0; 4]), (hi_ts, [0; 4]))`.
     pub fn reconcile_step(
         &self,
         profile: HeaderProfile,
@@ -667,8 +758,131 @@ impl<const N: usize> NegentropyStore<N> {
         hi_ts: u32,
         peer_fp: &[u8; 16],
         out_frame: &mut [u8],
+        hasher: &impl CryptoHash,
     ) -> Result<NegStepAction, CodecError> {
-        self.reconcile_step_bounded(profile, lo_ts, hi_ts, [0; 4], [0xFF; 4], peer_fp, out_frame)
+        self.reconcile_step_bounded(
+            profile, lo_ts, hi_ts, [0; 4], [0; 4], peer_fp, out_frame, hasher,
+        )
+    }
+
+    /// Self-describing k-way Negentropy reconciliation step (`F2` + `F3` fix):
+    /// emits leading `Mode 0 Skip` on non-zero lower bounds, splits into up to `max_mode1_ranges(profile) - 1`
+    /// (`7` @ `Baseline`) sub-ranges, and avoids silent atomic tie drops by advancing `Mode 2` upper bound
+    /// strictly to the next un-emitted item's `(ts, id_prefix)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_step_k_bounded(
+        &self,
+        profile: HeaderProfile,
+        lo_ts: u32,
+        hi_ts: u32,
+        lo_prefix: [u8; 4],
+        hi_prefix: [u8; 4],
+        peer_fp: &[u8; 16],
+        out_frame: &mut [u8],
+        hasher: &impl CryptoHash,
+    ) -> Result<(NegStepAction, usize), CodecError> {
+        let local_fp = self.fingerprint_range_bound(lo_ts, lo_prefix, hi_ts, hi_prefix, hasher);
+        if local_fp == *peer_fp {
+            return Ok((NegStepAction::Converged, 0));
+        }
+        let (start, end) = self.bounds_slice_with_prefix(lo_ts, lo_prefix, hi_ts, hi_prefix);
+        let count = end - start;
+        let max_ids = max_mode2_ids(profile);
+        if count <= max_ids {
+            let mut ids = [[0u8; 16]; 12];
+            let mut i = 0;
+            while i < count {
+                ids[i] = self.items[start + i].id;
+                i += 1;
+            }
+            let written = encode_neg_mode2(profile, hi_ts as u64, &ids[..count], out_frame)?;
+            return Ok((NegStepAction::EmitMode2Ids { count }, written));
+        }
+
+        let has_skip = lo_ts > 0 || lo_prefix != [0; 4];
+        let max_k = max_mode1_ranges(profile)
+            .saturating_sub(if has_skip { 1 } else { 0 })
+            .max(2);
+        let span = hi_ts.saturating_sub(lo_ts);
+        if span > 1 && lo_prefix == [0; 4] && hi_prefix == [0; 4] {
+            let k = max_k.min(span as usize).max(2);
+            let mut ranges = [NegRangeFp::ZERO; 8];
+            let mut prev_t = lo_ts;
+            let mut i = 1usize;
+            while i <= k {
+                let up_t = if i == k {
+                    hi_ts
+                } else {
+                    let cand = lo_ts + ((span as u64 * i as u64) / (k as u64)) as u32;
+                    cand.max(prev_t + 1).min(hi_ts - (k - i) as u32)
+                };
+                ranges[i - 1] = NegRangeFp {
+                    upper_ts_delta_ms: up_t,
+                    id_prefix: [0; 4],
+                    fingerprint: self.fingerprint_range_bound(prev_t, [0; 4], up_t, [0; 4], hasher),
+                };
+                prev_t = up_t;
+                i += 1;
+            }
+            let written =
+                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges[..k], out_frame)?;
+            return Ok((NegStepAction::EmitMode1Ranges { count: k }, written));
+        }
+
+        if let Some(mid_ts) = split_range_mid(lo_ts, hi_ts) {
+            let ranges = [
+                NegRangeFp {
+                    upper_ts_delta_ms: mid_ts,
+                    id_prefix: [0; 4],
+                    fingerprint: self
+                        .fingerprint_range_bound(lo_ts, lo_prefix, mid_ts, [0; 4], hasher),
+                },
+                NegRangeFp {
+                    upper_ts_delta_ms: hi_ts,
+                    id_prefix: hi_prefix,
+                    fingerprint: self
+                        .fingerprint_range_bound(mid_ts, [0; 4], hi_ts, hi_prefix, hasher),
+                },
+            ];
+            let written =
+                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges, out_frame)?;
+            return Ok((NegStepAction::EmitMode1Ranges { count: 2 }, written));
+        }
+
+        let mid_opt = if lo_ts < hi_ts {
+            split_prefix_mid(lo_prefix, [0xFF; 4])
+        } else {
+            split_prefix_mid(lo_prefix, hi_prefix)
+        };
+        if let Some(mid_p) = mid_opt {
+            let ranges = [
+                NegRangeFp {
+                    upper_ts_delta_ms: lo_ts,
+                    id_prefix: mid_p,
+                    fingerprint: self
+                        .fingerprint_range_bound(lo_ts, lo_prefix, lo_ts, mid_p, hasher),
+                },
+                NegRangeFp {
+                    upper_ts_delta_ms: hi_ts,
+                    id_prefix: hi_prefix,
+                    fingerprint: self
+                        .fingerprint_range_bound(lo_ts, mid_p, hi_ts, hi_prefix, hasher),
+                },
+            ];
+            let written =
+                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges, out_frame)?;
+            return Ok((NegStepAction::EmitMode1Ranges { count: 2 }, written));
+        }
+
+        let mut ids = [[0u8; 16]; 12];
+        let mut i = 0;
+        while i < max_ids {
+            ids[i] = self.items[start + i].id;
+            i += 1;
+        }
+        let next_ub = self.items[start + max_ids].ts_delta_ms as u64;
+        let written = encode_neg_mode2(profile, next_ub, &ids[..max_ids], out_frame)?;
+        Ok((NegStepAction::EmitMode2Ids { count: max_ids }, written))
     }
 
     /// Execute one Negentropy reconciliation step over bounded `[(lo_ts, lo_prefix), (hi_ts, hi_prefix))`:
@@ -685,8 +899,9 @@ impl<const N: usize> NegentropyStore<N> {
         hi_prefix: [u8; 4],
         peer_fp: &[u8; 16],
         out_frame: &mut [u8],
+        hasher: &impl CryptoHash,
     ) -> Result<NegStepAction, CodecError> {
-        let local_fp = self.fingerprint_range_bound(lo_ts, lo_prefix, hi_ts, hi_prefix);
+        let local_fp = self.fingerprint_range_bound(lo_ts, lo_prefix, hi_ts, hi_prefix, hasher);
         if local_fp == *peer_fp {
             return Ok(NegStepAction::Converged);
         }
@@ -706,8 +921,8 @@ impl<const N: usize> NegentropyStore<N> {
 
         // Split by timestamp when span > 1 ms
         if let Some(mid_ts) = split_range_mid(lo_ts, hi_ts) {
-            let fp_lo = self.fingerprint_range_bound(lo_ts, lo_prefix, mid_ts, [0; 4]);
-            let fp_hi = self.fingerprint_range_bound(mid_ts, [0; 4], hi_ts, hi_prefix);
+            let fp_lo = self.fingerprint_range_bound(lo_ts, lo_prefix, mid_ts, [0; 4], hasher);
+            let fp_hi = self.fingerprint_range_bound(mid_ts, [0; 4], hi_ts, hi_prefix, hasher);
             let ranges = [
                 NegRangeFp {
                     upper_ts_delta_ms: mid_ts,
@@ -731,8 +946,8 @@ impl<const N: usize> NegentropyStore<N> {
             split_prefix_mid(lo_prefix, hi_prefix)
         };
         if let Some(mid_p) = mid_opt {
-            let fp_lo = self.fingerprint_range_bound(lo_ts, lo_prefix, lo_ts, mid_p);
-            let fp_hi = self.fingerprint_range_bound(lo_ts, mid_p, hi_ts, hi_prefix);
+            let fp_lo = self.fingerprint_range_bound(lo_ts, lo_prefix, lo_ts, mid_p, hasher);
+            let fp_hi = self.fingerprint_range_bound(lo_ts, mid_p, hi_ts, hi_prefix, hasher);
             let ranges = [
                 NegRangeFp {
                     upper_ts_delta_ms: lo_ts,
@@ -902,7 +1117,7 @@ mod tests {
                 ts_delta_ms: i * 100,
                 id: [i as u8; 16],
             };
-            mmr.append(item);
+            mmr.append(item, &crate::identity::DeterministicTestHash);
         }
         // Items 1 and 2 were evicted; 3..=6 remain in ascending seq order
         let mut out = [SyncItem::EMPTY; 4];
@@ -915,10 +1130,13 @@ mod tests {
 
         // Simulate u32 wraparound at head_seq == u32::MAX without panic
         mmr.head_seq = u32::MAX;
-        let wrapped = mmr.append(SyncItem {
-            ts_delta_ms: 700,
-            id: [7; 16],
-        });
+        let wrapped = mmr.append(
+            SyncItem {
+                ts_delta_ms: 700,
+                id: [7; 16],
+            },
+            &crate::identity::DeterministicTestHash,
+        );
         assert_eq!(wrapped, 0);
     }
 
@@ -927,10 +1145,13 @@ mod tests {
         // Non-wrapped: [3, 4, 5, 6]
         let mut mmr = MmrLog::<4>::new(1);
         for i in 1..=6u32 {
-            mmr.append(SyncItem {
-                ts_delta_ms: i * 10,
-                id: [i as u8; 16],
-            });
+            mmr.append(
+                SyncItem {
+                    ts_delta_ms: i * 10,
+                    id: [i as u8; 16],
+                },
+                &crate::identity::DeterministicTestHash,
+            );
         }
         let mut out = [SyncItem::EMPTY; 4];
         let oldest = mmr.oldest_retained_seq().unwrap();
@@ -945,10 +1166,13 @@ mod tests {
         let mut w_mmr = MmrLog::<4>::new(1);
         w_mmr.head_seq = u32::MAX - 2;
         for i in 1..=5u32 {
-            w_mmr.append(SyncItem {
-                ts_delta_ms: i * 10,
-                id: [i as u8; 16],
-            });
+            w_mmr.append(
+                SyncItem {
+                    ts_delta_ms: i * 10,
+                    id: [i as u8; 16],
+                },
+                &crate::identity::DeterministicTestHash,
+            );
         }
         let w_oldest = w_mmr.oldest_retained_seq().unwrap();
         assert_eq!(w_oldest, u32::MAX);
@@ -979,7 +1203,14 @@ mod tests {
 
         // Top-level split on [100, 101) produces Mode 1 ranges
         let act1 = store
-            .reconcile_step(HeaderProfile::Baseline, 100, 101, &empty_fp, &mut out_frame)
+            .reconcile_step(
+                HeaderProfile::Baseline,
+                100,
+                101,
+                &empty_fp,
+                &mut out_frame,
+                &crate::identity::DeterministicTestHash,
+            )
             .unwrap();
         assert_eq!(act1, NegStepAction::EmitMode1Ranges { count: 2 });
 
@@ -993,6 +1224,7 @@ mod tests {
                 [0x80, 0, 0, 0],
                 &empty_fp,
                 &mut out_frame,
+                &crate::identity::DeterministicTestHash,
             )
             .unwrap();
         assert_eq!(act2, NegStepAction::EmitMode1Ranges { count: 2 });
@@ -1012,6 +1244,7 @@ mod tests {
                 ranges[0].id_prefix,
                 &empty_fp,
                 &mut out_frame,
+                &crate::identity::DeterministicTestHash,
             )
             .unwrap();
         assert_eq!(act3, NegStepAction::EmitMode1Ranges { count: 2 });
@@ -1029,6 +1262,7 @@ mod tests {
                 ranges2[0].id_prefix,
                 &empty_fp,
                 &mut out_frame,
+                &crate::identity::DeterministicTestHash,
             )
             .unwrap();
         assert_eq!(act4, NegStepAction::EmitMode2Ids { count: 8 });
