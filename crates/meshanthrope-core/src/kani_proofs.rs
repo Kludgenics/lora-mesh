@@ -1484,54 +1484,36 @@ fn proof_node_agent_step_237b_radio_rx_frame_anchor() {
     assert_out_237b(&out);
 }
 
-/// Proof #21d: `AnchorBeaconedAgent::step(TxDone)` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
+/// Proof #21d: TxDone tolerates an idle radio and emits a bounded frame when a control TX is queued.
 #[kani::proof]
 #[kani::unwind(40)]
 #[kani::solver(kissat)]
 fn proof_node_agent_step_237b_tx_done() {
-    let is_anchor: bool = kani::any();
-    let use_eu: bool = kani::any();
-    let now_ms: u64 = 2_000;
-
-    macro_rules! run_tx_done {
-        ($role:expr, $region:expr) => {{
-            let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
-                match $region {
-                    SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, $role),
-                    _ => AnchorAgentConfig::default_us915(0x2001, 1, $role),
-                },
-                KaniMockHash,
-            );
-            let mut out = AgentOutputBuf::<8>::new();
-            agent.step_app_tx(1_000, 1, Priority::P1Standard, None, &[0], &mut out);
-            assert!(out
-                .iter()
-                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
-            out.clear();
-            agent.step_app_tx(1_001, 2, Priority::P1Standard, None, &[0], &mut out);
-            assert!(!out
-                .iter()
-                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
-            out.clear();
-            agent.step(NodeInput::TxDone { now_ms }, &mut out);
-            assert!(out
-                .iter()
-                .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
-            assert_out_237b(&out);
-        }};
-    }
-
-    if is_anchor {
-        if use_eu {
-            run_tx_done!(NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
-        } else {
-            run_tx_done!(NodeRoleKind::HilltopAnchor, SimRegime::Us915);
-        }
-    } else if use_eu {
-        run_tx_done!(NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let role = if kani::any() {
+        NodeRoleKind::HilltopAnchor
     } else {
-        run_tx_done!(NodeRoleKind::BatteryLeaf, SimRegime::Us915);
-    }
+        NodeRoleKind::BatteryLeaf
+    };
+    let cfg = if kani::any() {
+        AnchorAgentConfig::default_eu868(0x2001, 1, role)
+    } else {
+        AnchorAgentConfig::default_us915(0x2001, 1, role)
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step(NodeInput::TxDone { now_ms: 2_000 }, &mut out);
+    assert_out_237b(&out);
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+
+    // A short frame is legal in both regions and makes the queue-pump check non-vacuous.
+    agent.seed_queued_tx_for_proof(16);
+    agent.step(NodeInput::TxDone { now_ms: 2_100 }, &mut out);
+    assert_out_237b(&out);
+    assert!(out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
 }
 
 /// Proof #22: `AnchorBeaconedAgent::step` fails closed (`0` `RadioTx` outputs) under

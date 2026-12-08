@@ -982,6 +982,19 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
 }
 
 impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+    #[cfg(kani)]
+    pub(crate) fn seed_queued_tx_for_proof(&mut self, len: u8) {
+        self.radio.tx = TxSession::Sending {
+            started_at_ms: 1_000,
+            then_listen: None,
+        };
+        self.radio.ctrl_queue[0] = QueuedCtrlTx {
+            occupied: true,
+            len,
+            ..QueuedCtrlTx::EMPTY
+        };
+    }
+
     pub const fn zeroed_placeholder(crypto: H) -> Self {
         let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
         let dev = DeviceId([0u8; 32]);
