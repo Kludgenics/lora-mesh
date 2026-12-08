@@ -230,7 +230,7 @@ Every `MB` package carries a `req_perms: u32` bitmask covered by its outer crypt
   - `TrustTier::MeshCommunity` (valid group/channel signature) → max `PERM_SYNC_READ | PERM_SYNC_HINT | PERM_UI_EMIT`.
   - `TrustTier::OwnerSigned` (device's own `OwnerId` Ed25519 key) → full requested bits, still intersected with `BoardHalPolicy` and hook context.
 
-### 3.2 Host Helper ID Table (`1..=24`)
+### 3.2 Host Helper ID Table (`1..=26`)
 | ID | Name | Signature (via `r1..r5` + `VmMemory`) | Required `PermFlag` & Safety Contract |
 |---|---|---|---|
 | `1` | `ring_head_seq` | `(ring_id) -> u64` | `PERM_SYNC_READ`: read-only current monotonic `head_seq` for `ring_id`. |
@@ -257,13 +257,15 @@ Every `MB` package carries a `req_perms: u32` bitmask covered by its outer crypt
 | `22` | `ble_adv_emit` | `(adv_type, payload_ptr, len) -> i64` | `PERM_BLE_ADV`: queues a rate-limited `<= 20 B` BLE service / **BTHome v2** / SAR beacon advertisement. |
 | `23` | `display_blit_1bit` | `(x, y, w, h, buf_ptr) -> i64` | `PERM_DISPLAY_BLIT`: clipped 1-bit/2-bit framebuffer blit for QR codes, compasses, sparklines, and custom icons on OpenDisplay/OLED. |
 | `24` | `schedule_next_wake_ms` | `(delay_ms) -> i64` | `PERM_SCHED_WAKE`: host-clamped adaptive poll cadence (e.g. `30 min` calm → `30 s` rapid-rise), clamped to `[min_poll_ms, max_poll_ms]`. |
+| `25` | `fp32_op` | `(op_id, a_bits, b_bits) -> u64` | Pure (`u32` IEEE-754 bit patterns, canonical NaN/`0` on invalid): `0=add, 1=sub, 2=mul, 3=div, 4=sqrt, 5=log2, 6=exp2, 7=i32_to_f32, 8=f32_to_i32, 9=f32_to_q16, 10=q16_to_f32`. Uses MCU hardware FPU without bloating bytecode with soft-float; `meshanthrope-ebpf` VM remains 100% zero-float. |
+| `26` | `q16_math` | `(op_id, a_q16, b_q16) -> i64` | Pure **100% integer** Q16.16 fixed-point math (`0=mul, 1=div, 2=sqrt, 3=log2, 4=exp2, 5=sin, 6=cos, 7=atan2`) for barometric altitude, dew point, compass heading, and battery SoC curves with zero floats anywhere. |
 
 ### 3.3 Capability Profiles (`CapabilityProfile`)
 Every invocation picks a strict `allowed_helpers` slice intersected with `PermFlags`:
-- **`UiMapper`:** `&[1, 2, 3, 4, 5, 7, 8, 9, 10, 23]` — read-only sync + advisory page hints + UI emit (plus optional `display_blit_1bit` when `PERM_DISPLAY_BLIT` granted); **NO** bus/pin I/O or `emit_tx_record`.
-- **`SensorDecoder`:** `&[5, 8, 9]` — pure payload decode only; **NO** sync store or hardware access.
-- **`SensorDriver` (`OwnerSigned` only):** `&[5, 8, 9, 10, 11..=24]` — user expansion I2C/GPIO/ADC/user-SPI/UART/PWM/RMT/PCNT/BLE-adv/display-blit/adaptive-wake + RTC scratch + `emit_field`.
-- **`BorderGatewayIngress` (`OwnerSigned`):** `&[1, 2, 3, 6, 7, 8, 9, 10]` — gated ingress emission; **NO** UI emit or MCU pin access.
+- **`UiMapper`:** `&[1, 2, 3, 4, 5, 7, 8, 9, 10, 23, 25, 26]` — read-only sync + advisory page hints + pure math + UI emit (plus optional `display_blit_1bit` when `PERM_DISPLAY_BLIT` granted); **NO** bus/pin I/O or `emit_tx_record`.
+- **`SensorDecoder`:** `&[5, 8, 9, 25, 26]` — pure payload decode + math only; **NO** sync store or hardware access.
+- **`SensorDriver` (`OwnerSigned` only):** `&[5, 8, 9, 10, 11..=26]` — user expansion I2C/GPIO/ADC/user-SPI/UART/PWM/RMT/PCNT/BLE-adv/display-blit/adaptive-wake + RTC scratch + pure math + `emit_field`.
+- **`BorderGatewayIngress` (`OwnerSigned`):** `&[1, 2, 3, 6, 7, 8, 9, 10, 25, 26]` — gated ingress emission + pure math; **NO** UI emit or MCU pin access.
 
 ### 3.4 Host Toolchain & Packaging (`meshanthrope-ebpf-pack`)
 ```bash
@@ -298,6 +300,18 @@ With zero bit-banging and zero firmware reflashes, the ABI enables three clean E
 1. **Zero-Wire BLE BTHome v2 → ESPHome Bluetooth Proxy (`ble_adv_emit` `22`):** A Meshanthrope gateway or local node replays remote LoRa sensor readings as standard `<= 20 B` **BTHome v2** BLE advertisements — any stock ESPHome Bluetooth Proxy + Home Assistant auto-discovers remote off-grid sensors with zero custom HA code.
 2. **Serial UART ESPHome Co-Processor (`uart_tx_rx` `18`):** Plug any off-the-shelf ESPHome board into the user expansion UART so a tiny `SensorDriver` eBPF script bridges ESPHome's entire sensor ecosystem into `<= 237 B` LoRa telemetry/alerts.
 3. **Border Gateway MQTT Auto-Discovery (`BorderGatewayIngress`):** Maps synced `RingLog` telemetry directly onto Home Assistant / ESPHome MQTT Discovery topics and maps HA button/switch actions back into `OwnerId`-signed `OwnerControlCmd` frames.
+
+### 3.8 Rust-to-eBPF (`ebpf-hal`) Driver Gotchas & MCU Latency
+- **`ebpf-hal` Shim (~80 LOC):** Implements `embedded_hal::{i2c::I2c, spi::SpiDevice, digital::{InputPin, OutputPin}, delay::DelayNs}` over helpers `11..=17`, allowing `#![no_std]` Rust drivers compiled with `--target bpfel-unknown-none` to run inside the sandbox.
+- **3 Authoring Gotchas for `crates.io` Drivers:**
+  1. **No eBPF FPU Registers:** Drivers using `f32`/`f64` math either fail to compile or pull in bulky soft-float routines that blow past `2 KB`. Use integer/fixed-point drivers or call `fp32_op` (`25`) / `q16_math` (`26`) instead of inline floating-point.
+  2. **Panic / `core::fmt` Bloat:** Compile with `panic_immediate_abort` + `-C opt-level=z` + LTO and avoid `unwrap()` / `core::fmt` formatting strings.
+  3. **`256`-Insn (`2 KB`) Cap:** Lean integer drivers compile to ~60–200 instructions and drop right in; heavy multi-register calibration drivers should offload math to `fp32_op`/`q16_math` or use thin custom wrappers.
+- **Real MCU Interpreter Latency (~20–40 native cycles/insn):**
+  - `ESP32-S3` (240 MHz): ~0.12 µs/insn → **~35–50 µs** for a typical 300-fuel run (`~0.15 ms` max `1024` fuel).
+  - `nRF52840` (64 MHz): ~0.5 µs/insn → **~150–200 µs** for a typical 300-fuel run (`~0.5 ms` max `1024` fuel).
+  - `ESP32-S3` ULP (17.5 MHz): ~2 µs/insn → **~60 µs** for a `<= 32`-insn `ulp` DAG wake filter.
+  - Because I2C reads take `1–10 ms`, `SF7` LoRa frames take `30–100 ms`, and e-ink refreshes take `300+ ms`, interpreter overhead is `< 1%` noise. *(Heavy DSP such as Codec2/Opus, AVIF decode, and Ed25519/AEAD crypto stay strictly in native Rust.)*
 
 ---
 
