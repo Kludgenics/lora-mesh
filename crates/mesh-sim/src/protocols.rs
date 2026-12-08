@@ -63,6 +63,10 @@ pub struct LeafHandheldBatteryProfile {
     pub uplink_retry_limit: u8,
     pub p2_defer_backoff_ms: u64,
     pub direct_p2p_snr_margin_db: f32,
+    #[serde(default)]
+    pub cad_wake_window_ms: u64,
+    #[serde(default)]
+    pub cad_wake_cooldown_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +111,8 @@ impl RoleTuningProfileSet {
                     uplink_retry_limit: 2,
                     p2_defer_backoff_ms: 2_000,
                     direct_p2p_snr_margin_db: 7.0,
+                    cad_wake_window_ms: 40,
+                    cad_wake_cooldown_ms: 750,
                 },
             },
             RegionConfig::Eu868 => Self {
@@ -134,6 +140,8 @@ impl RoleTuningProfileSet {
                     uplink_retry_limit: 3,
                     p2_defer_backoff_ms: 2_500,
                     direct_p2p_snr_margin_db: 7.0,
+                    cad_wake_window_ms: 220,
+                    cad_wake_cooldown_ms: 2_250,
                 },
             },
         }

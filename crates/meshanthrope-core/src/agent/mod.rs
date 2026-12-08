@@ -391,6 +391,8 @@ pub struct AnchorAgentConfig {
     pub enable_adaptive_phy: bool,
     pub enable_fsk_local: bool,
     pub enable_cad_wake: bool,
+    pub cad_wake_window_ms: u64,
+    pub cad_wake_cooldown_ms: u64,
     pub cursor_backoff_base_ms: u64,
     pub cursor_backoff_snr_scale_ms: u64,
     pub anchor_hyst_db_x4: i16,
@@ -453,6 +455,8 @@ impl AnchorAgentConfig {
             enable_adaptive_phy: false,
             enable_fsk_local: false,
             enable_cad_wake: false,
+            cad_wake_window_ms: 0,
+            cad_wake_cooldown_ms: 0,
             cursor_backoff_base_ms: 80,
             cursor_backoff_snr_scale_ms: 20,
             anchor_hyst_db_x4: 18, // 4.5 dB
@@ -498,6 +502,8 @@ impl AnchorAgentConfig {
             enable_adaptive_phy: true,
             enable_fsk_local: false,
             enable_cad_wake: false,
+            cad_wake_window_ms: 0,
+            cad_wake_cooldown_ms: 0,
             cursor_backoff_base_ms: 100,
             cursor_backoff_snr_scale_ms: 45,
             anchor_hyst_db_x4: 20, // 5.0 dB
@@ -965,6 +971,7 @@ struct VolatileRadioState {
     pending_burst: PendingBurst,
     pending_coalesce: Option<(u32, u32)>,
     post_beacon: Option<PostBeaconState>,
+    last_cad_wake_ms: Option<u64>,
     sleep_locks: SleepLockTable<8>,
 }
 
@@ -980,6 +987,7 @@ impl VolatileRadioState {
             pending_burst: PendingBurst::EMPTY,
             pending_coalesce: None,
             post_beacon: None,
+            last_cad_wake_ms: None,
             sleep_locks: SleepLockTable::new(),
         }
     }
@@ -1989,10 +1997,22 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         phy: PhyModulation,
         out: &mut dyn OutputSink,
     ) {
+        if self
+            .radio
+            .last_cad_wake_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) < self.cfg.cad_wake_cooldown_ms)
+        {
+            return;
+        }
         self.advance_time(now_ms);
-        let window_ms = (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80);
+        let window_ms = if self.cfg.cad_wake_window_ms > 0 {
+            self.cfg.cad_wake_window_ms
+        } else {
+            (phy_toa_ms_ceil(phy, MAX_INNER_MTU) as u64).saturating_add(80)
+        };
         let until_ms = now_ms.saturating_add(window_ms);
         if self.open_rx_listen(now_ms, freq_hz, phy, until_ms, false, out) {
+            self.radio.last_cad_wake_ms = Some(now_ms);
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: until_ms,
                 timer_id: TimerId::CadPoll {
