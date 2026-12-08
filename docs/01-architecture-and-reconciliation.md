@@ -103,7 +103,7 @@ sequenceDiagram
     HA-->>MA: 24 B Beacon (cell_state_fp advanced)
     MA->>HA: SYNC_CURSOR_REQ / NEG_SYNC_FRAME (Unicast Pull)
     HA-->>MA: Chunked DATA_BUNDLE (Opaque Ciphertext)
-    Note over MA: Emits 0 Beacons & 0 Flood Relays;<br/>Rejects Micro-Anchor Chaining
+    Note over MA: Emits 0 Beacons & 0 Flood Relays<br/>Rejects Micro-Anchor Chaining
     SL->>MA: Targeted 1-Hop Unicast SYNC_CURSOR_REQ / NEG_SYNC_FRAME
     MA-->>SL: Chunked DATA_BUNDLE (Max +1 Hop from Anchor)
 ```

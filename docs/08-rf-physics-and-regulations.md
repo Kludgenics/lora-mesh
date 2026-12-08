@@ -16,10 +16,10 @@ All three benchmarked protocols (`ManagedFlooding`, `MeshCore`, `AnchorBeaconed`
 1. **Variable SNR-Margin Capture & Preamble/Payload Overlap:**
    - Interferer overlapping during the 8-symbol preamble (`t < start_ms + t_pre_ms`): requires **`6.0 dB` SIR** to capture/survive.
    - Interferer arriving *after* preamble lock (`t >= start_ms + t_pre_ms`): required capture SIR scales smoothly with target SNR margin above the demodulation floor:
-     $$\text{req\_sir} = \max\!\big(3.0,\; 6.0 - 0.15 \cdot \operatorname{clamp}(\text{snr\_margin}, 0.0, 20.0)\big)\text{ dB}$$
+     $$\text{req\\_sir} = \max\big(3.0,\\; 6.0 - 0.15 \cdot \operatorname{clamp}(\text{snr\\_margin}, 0.0, 20.0)\big)\text{ dB}$$
    - Imperfect inter-SF cross-correlation rejection follows the Croce et al. SIR matrix (`-8 dB` to `-25 dB`).
 2. **Length-Dependent BER / PER (`packet_error_probability`):**
-   - Given SNR margin $m = \text{snr\_sig} - \text{phy.demod\_snr\_db}()$, symbol error probability $p_{\text{sym}}(m) = 0.5 \cdot \operatorname{erfc}(\sqrt{10^{(m + \Delta_{\text{coding}})/10}})$ yields payload-length-dependent packet loss:
+   - Given SNR margin $`m = \text{snr\_sig} - \text{phy.demod\_snr\_db}()`$, symbol error probability $p_{\text{sym}}(m) = 0.5 \cdot \operatorname{erfc}(\sqrt{10^{(m + \Delta_{\text{coding}})/10}})$ yields payload-length-dependent packet loss:
      $$P_{\text{loss}}(\text{SNR}, L) = 1 - \big(1 - p_{\text{sym}}(m)\big)^{N_{\text{sym}}(L)}$$
    - Deterministically seeded per `(tx_id, rx_idx)` so `237 B` `DATA_BUNDLE` frames naturally suffer higher loss on marginal links than `24 B` beacons.
 3. **Crystal & Temperature Drift Across Sleep Intervals:**

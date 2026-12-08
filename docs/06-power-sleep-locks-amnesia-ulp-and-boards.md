@@ -86,13 +86,13 @@ Every supported target declares a `BoardProfile` (`sram_total_bytes`, `sram_prot
 ```mermaid
 stateDiagram-v2
     [*] --> PowerDown : Cold Boot (rtc_valid=false)
-    PowerDown --> Active : Power-On / Wake Pin -> UnkeyedDiscovery
+    PowerDown --> Active : Power-On / Wake Pin → UnkeyedDiscovery
     Active --> WarmSleep : Only SramSessionRetention / CadWorArmed Locks Held
     Active --> DeepSleep : Zero >= WarmSleep Locks & RTC Timer Armed (Amnesia!)
     Active --> PowerDown : Zero Locks & No Timer Needed
     WarmSleep --> Active : DIO1 IRQ / ULP FP Mismatch / Scheduled Slot
-    DeepSleep --> WarmSleep : RTC Wake -> restore_after_wake(rtc_valid=true)
-    DeepSleep --> Active : ULP Escalation / Expired Warm TTL -> Discovery
+    DeepSleep --> WarmSleep : RTC Wake → restore_after_wake(rtc_valid=true)
+    DeepSleep --> Active : ULP Escalation / Expired Warm TTL → Discovery
 ```
 
 ```mermaid

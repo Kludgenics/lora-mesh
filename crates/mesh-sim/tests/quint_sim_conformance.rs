@@ -1,4 +1,4 @@
-//! Strict Zero-Wildcard `winery-pos`-Style Quint-to-Simulator ITF Conformance Test.
+//! Strict Zero-Wildcard Quint-to-Simulator ITF Conformance Test.
 //!
 //! Replays `formal/quint/traces/lora_reconcile.itf.json` step-by-step with zero-wildcard
 //! `vars` and `lastAction` decoding across BOTH `meshanthrope_core::conformance::MeshConformanceCluster`

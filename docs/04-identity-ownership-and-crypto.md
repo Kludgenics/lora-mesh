@@ -19,7 +19,7 @@ Meshanthrope strictly separates **hardware device identities** from **human user
 - **Multi-Device per Owner (`OwnerDeviceBinding`):**
   - `{ owner_id: OwnerId, device_id: DeviceId, role: OwnerRole (Admin | Operator | Viewer), valid_until_s: u64, binding_sig: [u8; 64] }` — a single `OwnerId` may bind arbitrarily many `DeviceId`s across a fleet.
 - **Multi-Owner Shared Control (`DeviceOwnerAcl<const MAX_OWNERS: usize>`):**
-  - Persisted in **Cold** storage (`owners: [Option<OwnerAclEntry>; MAX_OWNERS]`, `required_threshold: u8` supporting `1`-of-$N$ shared control or $M$-of-$N$ multi-sig control, and strictly monotonic `acl_epoch: u64`).
+  - Persisted in **Cold** storage (`owners: [Option<OwnerAclEntry>; MAX_OWNERS]`, `required_threshold: u8` supporting $1\text{-of-}N$ shared control or $M\text{-of-}N$ multi-sig control, and strictly monotonic `acl_epoch: u64`).
 - **Authorized Remote Owner Control (`OwnerControlCmd`, `MsgType = 0x0C`):**
   - `{ target_device: DeviceId, owner_id: OwnerId, acl_epoch: u64, cmd_seq: u64, scope_id: u32, issued_at_s: u64, ttl_s: u32, action: ControlAction, sig: [u8; 64] }`.
   - `authorize_owner_command(cmd, device_state, now_s, verifier) -> Result<(), IdentityError>` **fails closed** on:

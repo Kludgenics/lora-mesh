@@ -34,9 +34,9 @@ Hybrid deployments bridge RF-only hilltop anchors with internet-connected MQTT g
 stateDiagram-v2
     [*] --> ActiveEpoch
     ActiveEpoch --> ActiveEpoch : Invalid Sig / Illegal check_tx_legal() Rejected
-    ActiveEpoch --> Staged : Signed ConfigEpoch Propose (next_epoch = cur + 1)\nPasses check_tx_legal Pre-Stage Gate
-    Staged --> Trial : Reach apply_at_ms\nPersist prev_plan, Start grace_deadline_ms (e.g. 300 s)
-    Trial --> ActiveEpoch : Signed CONFIG_CONFIRM on New Channel\n(Commit next_epoch)
+    ActiveEpoch --> Staged : Signed ConfigEpoch Propose (next_epoch = cur + 1)<br/>Passes check_tx_legal Pre-Stage Gate
+    Staged --> Trial : Reach apply_at_ms<br/>Persist prev_plan, Start grace_deadline_ms (e.g. 300 s)
+    Trial --> ActiveEpoch : Signed CONFIG_CONFIRM on New Channel<br/>(Commit next_epoch)
     Trial --> RollbackRecovery : grace_deadline_ms Expires Without CONFIRM
     RollbackRecovery --> ActiveEpoch : Atomically Restore prev_plan & Beacon Recovery
 ```

@@ -1,4 +1,4 @@
-//! Strict Zero-Wildcard `winery-pos`-Style Quint-to-Core ITF Conformance Test.
+//! Strict Zero-Wildcard Quint-to-Core ITF Conformance Test.
 //!
 //! Three-Part Feature Rule Cross-References:
 //! - Part 1 (Human Spec): `docs/09-formal-verification-and-quint-bridge.md`

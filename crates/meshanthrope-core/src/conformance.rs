@@ -1,4 +1,4 @@
-//! `winery-pos`-Style Quint-to-Core Deterministic Conformance Driver (`#![no_std]`, zero heap).
+//! Zero-Wildcard Quint-to-Core Deterministic Conformance Driver (`#![no_std]`, zero heap).
 //!
 //! Exposes `MeshNodeModel` wrapping real `meshanthrope-core` components (`MmrLog`,
 //! `NegentropyStore`, `AirtimeBucket`, `AirtimeTokenBucket`, `SleepLockTable`, `WarmState`,
