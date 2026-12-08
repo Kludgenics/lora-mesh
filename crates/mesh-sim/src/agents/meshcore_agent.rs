@@ -20,6 +20,7 @@ use meshanthrope_core::codec::{
 use meshanthrope_core::dtn::Priority;
 use meshanthrope_core::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
 use meshanthrope_core::toa::PhyModulation;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const FLAG_MC_SENDER_REPEATER: u8 = 0x20;
@@ -209,7 +210,7 @@ impl MeshCoreAgent {
         self.repeater_snrs
             .iter()
             .filter(|(_, &(snr, ts))| now_ms.saturating_sub(ts) <= 180_000 && snr >= demod_x4)
-            .max_by_key(|(_, &(snr, _))| snr)
+            .max_by_key(|(&uid, &(snr, _))| (snr, Reverse(uid)))
             .map(|(&uid, _)| uid)
             .or(self.cached_repeater_uid)
     }
@@ -555,6 +556,96 @@ impl SimProtocolAgent for MeshCoreAgent {
                     },
                 });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshanthrope_core::agent::AgentOutputBuf;
+
+    #[test]
+    fn room_poll_uses_highest_snr_then_lowest_uid() {
+        let cfg = SimConfig::default();
+        let node = SimNode {
+            id: 0,
+            node_uid: 100,
+            label: String::new(),
+            role: NodeRole::NewClient,
+            is_micro_anchor: false,
+            board: Default::default(),
+            x_m: 0.0,
+            y_m: 0.0,
+            elev_m: 0.0,
+            mast_m: 0.0,
+            tx_power_dbm: 14,
+            antenna_gain_dbi: 0.0,
+            noise_floor_offset_db: 0.0,
+            join_time_ms: 0,
+            waypoints: Vec::new(),
+        };
+
+        for (repeaters, expected_uid) in [
+            ([(10, 32), (20, 32)], 10),
+            ([(20, 32), (10, 32)], 10),
+            ([(20, 36), (10, 32)], 20),
+        ] {
+            let mut agent = MeshCoreAgent::for_node(&node, 60_000, &cfg);
+            let mut out = AgentOutputBuf::<4>::new();
+
+            for (uid, snr_db_x4) in repeaters {
+                let hdr = FrameHeader {
+                    msg_type: MsgType::SyncCursorReq as u8,
+                    proto_ver: 1,
+                    src_node: uid,
+                    dst_node: node.node_uid,
+                    epoch: 1,
+                    flags_suite: FLAG_MC_SENDER_REPEATER,
+                    scope_id: None,
+                };
+                let mut frame = [0u8; MAX_INNER_MTU];
+                let len = encode_frame(
+                    HeaderProfile::Baseline,
+                    &hdr,
+                    &[MC_SUBTYPE_ROOM_POLL_RESP, 0],
+                    &mut frame,
+                )
+                .unwrap();
+                agent.step(
+                    NodeInput::RadioRx {
+                        now_ms: 1_000,
+                        freq_hz: agent.working_freq_hz,
+                        phy: agent.base_phy,
+                        rssi_dbm: -80,
+                        snr_db_x4,
+                        bytes: &frame[..len],
+                    },
+                    &mut out,
+                );
+            }
+
+            out.clear();
+            agent.step(
+                NodeInput::Timer {
+                    now_ms: 30_000,
+                    timer_id: TimerId::Custom {
+                        tag: TAG_MC_ROOM_POLL,
+                        arg: 0,
+                    },
+                },
+                &mut out,
+            );
+
+            let poll = out.iter().find_map(|output| match output {
+                NodeOutput::RadioTx { bytes, len, .. } => {
+                    Some(decode_frame(HeaderProfile::Baseline, &bytes[..*len]).unwrap())
+                }
+                _ => None,
+            });
+            let (header, body) = poll.expect("room poll transmitted");
+            assert_eq!(body[0], MC_SUBTYPE_ROOM_POLL_REQ);
+            assert_eq!(header.dst_node, expected_uid);
         }
     }
 }

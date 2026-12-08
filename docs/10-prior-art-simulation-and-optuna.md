@@ -22,6 +22,8 @@
 | **Identity & Auth** | `NodeNum` + shared AES-CTR (`0 B` MAC on PSK) | `Ed25519` adverts + `X25519` + `2 B` truncated HMAC | Separated `DeviceId`/`DeviceCert` vs. `OwnerId`/`DeviceOwnerAcl` + `41 B` scoped AEAD + `0x10` PQC |
 | **Battery (`nRF52840`)** | `~146.4 mAh/day` (always-RX) | `~146.4 mAh/day` (always-RX) | **`~0.22–0.30 mAh/day`** (`Slotted RX` / `WoR CAD`) via `SleepLockTable` |
 
+The simulated MeshCore room poll selects the eligible repeater with the highest measured SNR. If eligible repeaters have equal SNR, it selects the lowest node UID so the poll destination is independent of hash-table iteration order.
+
 ### 1.2 MQTT Trace Capture & Anonymization Pipeline (`tools/mqtt-capture/`)
 
 Captures `msh/<Region>/2/e/#` `ServiceEnvelope` protobufs from `mqtt.meshtastic.org`, deduplicates multi-gateway observations over a `15 s` `(from, packet_id)` window, extracts direct-link SNR edges strictly when `hop_start == hop_limit`, hashes node IDs with ephemeral HMAC-SHA256, centers/rotates GPS coordinates into local meters with `50 m` jitter, and strips control-plane `ROUTING_APP`/`TRACEROUTE_APP` so every simulator protocol generates its own authentic control overhead.
