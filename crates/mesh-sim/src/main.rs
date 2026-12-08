@@ -229,4 +229,34 @@ mod tests {
         assert!(anchor.leaf_mah_per_day * 5.0 < meshcore.leaf_mah_per_day);
         assert!(anchor.collisions < flood.collisions);
     }
+
+    #[test]
+    fn anchor_beaconed_us915_200node_300s_pdr_regression() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let opts = ScenarioOptions {
+            num_nodes: 200,
+            num_repeaters: 8,
+            duration_s: 300,
+            seed: 42,
+            inject_new_client: true,
+            inject_spammer: false,
+            custom_repeaters: None,
+        };
+        let cfg = SimConfig::default();
+        let scenario = build_scenario(&terrain, &opts, None);
+        let res = run_head_to_head(&terrain, &scenario, &cfg);
+        let anchor = &res.runs[2].summary;
+        assert!(
+            anchor.delivery_ratio_pct >= 88.0,
+            "Anchor-Beaconed PDR regressed: {}",
+            anchor.delivery_ratio_pct
+        );
+        assert!(
+            anchor.rooftop_min_pct >= 70.0,
+            "Anchor-Beaconed rooftop_min_pct regressed: {}",
+            anchor.rooftop_min_pct
+        );
+        assert_eq!(anchor.legal_tx_violations, 0);
+        assert_eq!(anchor.rf_compliance_violations, 0);
+    }
 }

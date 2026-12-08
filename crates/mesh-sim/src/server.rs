@@ -90,7 +90,7 @@ pub fn serve_web(
                             .as_ref()
                             .map(|v| v.len())
                             .unwrap_or(8),
-                        duration_s: sim_req.duration_s.unwrap_or(180).clamp(60, 600),
+                        duration_s: sim_req.duration_s.unwrap_or(600).clamp(60, 1800),
                         seed: sim_req.seed.unwrap_or(42),
                         inject_new_client: sim_req.inject_new_client,
                         inject_spammer: sim_req.inject_spammer,
