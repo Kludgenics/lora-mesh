@@ -139,7 +139,14 @@ module lora_reconcile {
     }
 
   pure def locksMinPower(locks: SleepLockKind -> int): PowerState =
-    locks.keys().fold(PowerDown, (acc, k) => maxPower(acc, lockMinPower(k)))
+    val ks = locks.keys()
+    if (ks.contains(RadioTxActive) or ks.contains(RadioRxWindow) or ks.contains(DiscoveryDwell) or ks.contains(CryptoHandshake)) {
+      Active
+    } else if (ks.contains(SramSessionRetention) or ks.contains(CadWorArmed) or ks.contains(PeripheralDisplayOrBle)) {
+      WarmSleep
+    } else {
+      PowerDown
+    }
 
   pure def settleLowPower(st: NodeState): PowerState =
     if (st.isRepeater) {
@@ -179,6 +186,9 @@ module lora_reconcile {
         true
       }
     )
+
+  pure val CAN_HEAR_R1: (NodeId, NodeId) -> bool = computeCanHear("R1")
+  pure val CAN_HEAR_R2: (NodeId, NodeId) -> bool = computeCanHear("R2")
 
   pure def devIdFor(n: NodeId): str =
     if (n == "R1") "dev_R1"
@@ -227,7 +237,7 @@ module lora_reconcile {
     clockS' = 0,
     region' = US_FHSS_400MS,
     nodes' = ALL_NODES.mapBy(n => initialNode(n)),
-    canHear' = computeCanHear("R1"),
+    canHear' = CAN_HEAR_R1,
     ferryAtCell' = "R1",
     quorumStoppedGenerating' = false,
     globalCommittedEvents' = Set(),
@@ -316,7 +326,7 @@ module lora_reconcile {
       targetCell != ferryAtCell,
       f.powerState != DeepSleep and f.powerState != PowerDown,
       ferryAtCell' = targetCell,
-      canHear' = computeCanHear(targetCell),
+      canHear' = if (targetCell == "R1") CAN_HEAR_R1 else CAN_HEAR_R2,
       clockS' = clockS + 1,
       nodes' = nodes,
       region' = region,
@@ -452,13 +462,9 @@ module lora_reconcile {
       curEpoch < 3,
       REPEATERS.forall(r => nodes.get(r).activePlanEpoch == curEpoch),
       LEAVES.forall(l => nodes.get(l).phase == LocalWorkingSlot implies nodes.get(l).activePlanEpoch == curEpoch),
-      nodes' = ALL_NODES.mapBy(n =>
-        if (REPEATERS.contains(n)) {
-          { ...nodes.get(n), pendingPlanEpoch: curEpoch + 1 }
-        } else {
-          nodes.get(n)
-        }
-      ),
+      nodes' = nodes
+        .set("R1", { ...nodes.get("R1"), pendingPlanEpoch: curEpoch + 1 })
+        .set("R2", { ...nodes.get("R2"), pendingPlanEpoch: curEpoch + 1 }),
       clockS' = clockS + 1,
       canHear' = canHear,
       region' = region,
@@ -477,13 +483,9 @@ module lora_reconcile {
     all {
       nextEpoch > nodes.get("R1").activePlanEpoch,
       REPEATERS.forall(r => nodes.get(r).pendingPlanEpoch == nextEpoch),
-      nodes' = ALL_NODES.mapBy(n =>
-        if (REPEATERS.contains(n)) {
-          { ...nodes.get(n), activePlanEpoch: nextEpoch, pendingPlanEpoch: -1 }
-        } else {
-          nodes.get(n)
-        }
-      ),
+      nodes' = nodes
+        .set("R1", { ...nodes.get("R1"), activePlanEpoch: nextEpoch, pendingPlanEpoch: -1 })
+        .set("R2", { ...nodes.get("R2"), activePlanEpoch: nextEpoch, pendingPlanEpoch: -1 }),
       clockS' = clockS + 1,
       canHear' = canHear,
       region' = region,

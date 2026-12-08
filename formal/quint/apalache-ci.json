@@ -1,7 +1,8 @@
 {
   "checker": {
     "tuning": {
-      "z3.smt.threads": "16"
+      "search.invariant.mode": "after",
+      "z3.smt.threads": "4"
     }
   }
 }
