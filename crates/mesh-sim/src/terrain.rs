@@ -51,6 +51,14 @@ pub struct ProfileSample {
     pub fresnel_r1_m: f64,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct LinkMetrics {
+    pub rssi_a_to_b_dbm: f64,
+    pub snr_a_to_b_db: f64,
+    pub rssi_b_to_a_dbm: f64,
+    pub snr_b_to_a_db: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkProfile {
     pub distance_m: f64,
@@ -291,6 +299,50 @@ impl TerrainGrid {
         chosen
     }
 
+    /// Compute only endpoint RSSI/SNR link metrics without allocating `ProfileSample` vectors.
+    /// Executes the exact same floating-point operations in the exact same order as `compute_link_profile`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_link_metrics(
+        &self,
+        ax: f64,
+        ay: f64,
+        a_mast_m: f64,
+        a_tx_dbm: f64,
+        a_gain_dbi: f64,
+        a_noise_floor_dbm: f64,
+        bx: f64,
+        by: f64,
+        b_mast_m: f64,
+        b_tx_dbm: f64,
+        b_gain_dbi: f64,
+        b_noise_floor_dbm: f64,
+        freq_mhz: f64,
+        seed_salt: u64,
+    ) -> LinkMetrics {
+        let lp = self.compute_link_inner::<false>(
+            ax,
+            ay,
+            a_mast_m,
+            a_tx_dbm,
+            a_gain_dbi,
+            a_noise_floor_dbm,
+            bx,
+            by,
+            b_mast_m,
+            b_tx_dbm,
+            b_gain_dbi,
+            b_noise_floor_dbm,
+            freq_mhz,
+            seed_salt,
+        );
+        LinkMetrics {
+            rssi_a_to_b_dbm: lp.rssi_a_to_b_dbm,
+            snr_a_to_b_db: lp.snr_a_to_b_db,
+            rssi_b_to_a_dbm: lp.rssi_b_to_a_dbm,
+            snr_b_to_a_db: lp.snr_b_to_a_db,
+        }
+    }
+
     /// Compute full point-to-point RF propagation profile including:
     /// - FSPL
     /// - Bullington/Deygout knife-edge diffraction (ITU-R P.526)
@@ -299,6 +351,42 @@ impl TerrainGrid {
     /// - Deterministic link shadowing + asymmetric forward/reverse RSSI & SNR.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_link_profile(
+        &self,
+        ax: f64,
+        ay: f64,
+        a_mast_m: f64,
+        a_tx_dbm: f64,
+        a_gain_dbi: f64,
+        a_noise_floor_dbm: f64,
+        bx: f64,
+        by: f64,
+        b_mast_m: f64,
+        b_tx_dbm: f64,
+        b_gain_dbi: f64,
+        b_noise_floor_dbm: f64,
+        freq_mhz: f64,
+        seed_salt: u64,
+    ) -> LinkProfile {
+        self.compute_link_inner::<true>(
+            ax,
+            ay,
+            a_mast_m,
+            a_tx_dbm,
+            a_gain_dbi,
+            a_noise_floor_dbm,
+            bx,
+            by,
+            b_mast_m,
+            b_tx_dbm,
+            b_gain_dbi,
+            b_noise_floor_dbm,
+            freq_mhz,
+            seed_salt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_link_inner<const COLLECT_SAMPLES: bool>(
         &self,
         ax: f64,
         ay: f64,
@@ -325,7 +413,11 @@ impl TerrainGrid {
         let elev_b = self.elevation_at(bx, by) + b_mast_m;
 
         let n_samples = 48usize;
-        let mut samples = Vec::with_capacity(n_samples + 1);
+        let mut samples = if COLLECT_SAMPLES {
+            Vec::with_capacity(n_samples + 1)
+        } else {
+            Vec::new()
+        };
         let mut max_nu = -10.0f64;
         let mut min_clearance_ratio = 10.0f64;
         let mut obstructed_samples = 0usize;
@@ -364,14 +456,16 @@ impl TerrainGrid {
                 }
             }
 
-            samples.push(ProfileSample {
-                dist_m: d1,
-                terrain_m,
-                los_m,
-                fresnel_60_lo_m: los_m - 0.6 * r1,
-                fresnel_60_hi_m: los_m + 0.6 * r1,
-                fresnel_r1_m: r1,
-            });
+            if COLLECT_SAMPLES {
+                samples.push(ProfileSample {
+                    dist_m: d1,
+                    terrain_m,
+                    los_m,
+                    fresnel_60_lo_m: los_m - 0.6 * r1,
+                    fresnel_60_hi_m: los_m + 0.6 * r1,
+                    fresnel_r1_m: r1,
+                });
+            }
         }
 
         // FSPL (Note 08 §6.1)

@@ -16,13 +16,15 @@
 //! Formal: `formal/alloy/lora_topology_and_bridge.als`, `formal/quint/lora_reconcile.qnt`,
 //!         `crates/meshanthrope-core/src/kani_proofs.rs`
 
-use crate::radio::{evaluate_reception, AirTransmission, NodeRadioState, PhyPreset, RegionConfig};
+use crate::radio::{
+    evaluate_reception_flat_mw, AirTransmission, NodeRadioState, PhyPreset, RegionConfig,
+};
 use crate::terrain::TerrainGrid;
 use crate::workload::{AppEvent, AppPriority, NodeRole, Scenario};
 use meshanthrope_core::codec::{
     decode_frame, encode_frame, BeaconFrame, ChunkHeader, DataBundleChunker, DataBundleHeader,
     DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq, TransportAdapter,
-    BEACON_EXT_LEN, DATA_BUNDLE_HDR_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
+    BEACON_EXT_LEN, BEACON_MIN_LEN, DATA_BUNDLE_HDR_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use meshanthrope_core::discovery::{
     RendezvousPhase, SignedDiscoveryAdvert, SIGNED_DISCOVERY_ADVERT_LEN,
@@ -37,9 +39,11 @@ use meshanthrope_core::reconcile::{
     NegRangeFp, NegStepAction, NegentropyStore, NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use meshanthrope_core::ulp::{evaluate_ulp_beacon_check, UlpWakeDecision};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
 /// Shared MMR log ring-buffer capacity for hilltop/micro-anchors and `SyncCursorReq` delta pulls.
 pub const ANCHOR_MMR_CAPACITY: usize = 512;
@@ -105,7 +109,7 @@ impl RoleTuningProfileSet {
                     beacon_interval_s: 55,
                     inter_anchor_sync_interval_s: 8,
                     bundle_max_items_per_frame: 12,
-                    bundle_burst_cap: 48,
+                    bundle_burst_cap: 128,
                     disc_dwell_ms: 600,
                     p2_suppress_util_pct: 37,
                     neg_mode1_split_k: 4,
@@ -114,7 +118,7 @@ impl RoleTuningProfileSet {
                     upstream_sync_interval_s: 10,
                     pull_backoff_ms: 300,
                     max_cached_items: 256,
-                    max_bundle_burst: 24,
+                    max_bundle_burst: 32,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_000,
@@ -158,6 +162,14 @@ impl RoleTuningProfileSet {
     }
 }
 
+fn default_tdma_overlap() -> u8 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SimConfig {
     pub region: RegionConfig,
@@ -165,6 +177,12 @@ pub struct SimConfig {
     pub enable_fsk_local: bool,
     #[serde(default)]
     pub enable_adaptive_phy: bool,
+    #[serde(default = "default_true")]
+    pub enable_uplink_ack: bool,
+    #[serde(default = "default_true")]
+    pub enable_cell_tdma: bool,
+    #[serde(default = "default_tdma_overlap")]
+    pub tdma_overlap_beacons: u8,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
@@ -177,6 +195,9 @@ impl Default for SimConfig {
             phy: PhyPreset::ShortFast,
             enable_fsk_local: false,
             enable_adaptive_phy: false,
+            enable_uplink_ack: true,
+            enable_cell_tdma: true,
+            tdma_overlap_beacons: 2,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
         }
@@ -286,6 +307,9 @@ enum AirAction {
         repeater_idx: usize,
         beacon_seq: u16,
         head_seq: u32,
+        mmr_fp: u64,
+        bloom_val: u64,
+        bcast_base_seq: Option<u32>,
     },
     DiscoveryAdvert {
         repeater_idx: usize,
@@ -331,18 +355,30 @@ enum AirAction {
         repeater_idx: usize,
     },
     MeshCoreRoomPollResp {
+        repeater_idx: usize,
         leaf_idx: usize,
         ev_indices: Vec<usize>,
     },
     LinkAck {
         dst_idx: usize,
         ev_idx: usize,
+        head_seq: u32,
+        is_direct_p2p: bool,
     },
 }
 
 #[derive(Clone, Debug)]
 enum DesEventKind {
     AppOrigin(usize),
+    AppOriginRetry {
+        ev_idx: usize,
+        attempt: u8,
+    },
+    UplinkAckCheck {
+        src_idx: usize,
+        ev_idx: usize,
+        attempt: u8,
+    },
     FloodRelay {
         event_idx: usize,
         node_idx: usize,
@@ -352,6 +388,15 @@ enum DesEventKind {
         repeater_idx: usize,
         beacon_seq: u16,
     },
+    PostBeaconBroadcast {
+        repeater_idx: usize,
+        base_seq: u32,
+        end_seq: u32,
+        is_micro_anchor: bool,
+    },
+    FlushCoalescedSync {
+        repeater_idx: usize,
+    },
     DiscoveryBeacon {
         repeater_idx: usize,
     },
@@ -360,12 +405,20 @@ enum DesEventKind {
         repeater_idx: usize,
         target_seq: u32,
         attempt: u8,
-        is_cell_first_poller: bool,
+    },
+    CursorSyncTimeout {
+        leaf_idx: usize,
+        repeater_idx: usize,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+        sent_at_ms: u64,
     },
     MicroAnchorPull {
         leaf_idx: usize,
         micro_anchor_idx: usize,
         attempt: u8,
+        is_periodic: bool,
     },
     MicroAnchorUpstreamSync {
         micro_anchor_idx: usize,
@@ -386,6 +439,9 @@ enum DesEventKind {
     ReleaseSleepLock {
         node_idx: usize,
         lock_kind: SleepLockKind,
+    },
+    ReapSleepLocks {
+        node_idx: usize,
     },
     DtnDrain {
         node_idx: usize,
@@ -411,7 +467,7 @@ enum DesEventKind {
     AirEnd {
         tx: AirTransmission,
         action: AirAction,
-        flash_kind: String,
+        flash_kind: &'static str,
         flash_radius_m: f32,
     },
 }
@@ -436,6 +492,72 @@ impl Ord for DesEvent {
     }
 }
 
+/// Precompute directional flattened RSSI & SNR matrices (`n * n`, row-major) at `t_ms` using `rayon`.
+pub fn compute_rf_matrices_flat(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    t_ms: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = scenario.nodes.len();
+    let mut rssi = vec![-160.0f32; n * n];
+    let mut snr = vec![-40.0f32; n * n];
+    let freq_mhz = (cfg.region.default_freq_hz() as f64) / 1_000_000.0;
+    let base_nf = cfg.phy.noise_floor_dbm(6.0);
+
+    let positions: Vec<(f64, f64)> = scenario.nodes.iter().map(|nd| nd.pos_at(t_ms)).collect();
+
+    let rows: Vec<Vec<(f32, f32, f32, f32)>> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let a = &scenario.nodes[i];
+            let (ax, ay) = positions[i];
+            let nf_a = base_nf + a.noise_floor_offset_db;
+            let mut row = Vec::with_capacity(n - i - 1);
+            for j in (i + 1)..n {
+                let b = &scenario.nodes[j];
+                let (bx, by) = positions[j];
+                let nf_b = base_nf + b.noise_floor_offset_db;
+
+                let lm = terrain.compute_link_metrics(
+                    ax,
+                    ay,
+                    a.mast_m,
+                    a.tx_power_dbm as f64,
+                    a.antenna_gain_dbi,
+                    nf_a,
+                    bx,
+                    by,
+                    b.mast_m,
+                    b.tx_power_dbm as f64,
+                    b.antenna_gain_dbi,
+                    nf_b,
+                    freq_mhz,
+                    (i as u64) * 1009 + (j as u64),
+                );
+                row.push((
+                    lm.rssi_a_to_b_dbm as f32,
+                    lm.snr_a_to_b_db as f32,
+                    lm.rssi_b_to_a_dbm as f32,
+                    lm.snr_b_to_a_db as f32,
+                ));
+            }
+            row
+        })
+        .collect();
+
+    for (i, row) in rows.into_iter().enumerate() {
+        for (off, (r_ab, s_ab, r_ba, s_ba)) in row.into_iter().enumerate() {
+            let j = i + 1 + off;
+            rssi[i * n + j] = r_ab;
+            snr[i * n + j] = s_ab;
+            rssi[j * n + i] = r_ba;
+            snr[j * n + i] = s_ba;
+        }
+    }
+    (rssi, snr)
+}
+
 /// Precompute directional RSSI & SNR matrices at a given simulation time `t_ms`.
 pub fn compute_rf_matrices(
     terrain: &TerrainGrid,
@@ -444,45 +566,108 @@ pub fn compute_rf_matrices(
     t_ms: u64,
 ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
     let n = scenario.nodes.len();
-    let mut rssi = vec![vec![-160.0f32; n]; n];
-    let mut snr = vec![vec![-40.0f32; n]; n];
+    let (flat_rssi, flat_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, t_ms);
+    let rssi = flat_rssi.chunks(n).map(|c| c.to_vec()).collect();
+    let snr = flat_snr.chunks(n).map(|c| c.to_vec()).collect();
+    (rssi, snr)
+}
+
+/// Precomputed mobile-link row/col patch for a single 5-second mobility bucket (`bucket >= 1`).
+struct MobileBucketPatch {
+    rows_rssi: Vec<f32>,
+    rows_snr: Vec<f32>,
+    cols_rssi: Vec<f32>,
+    cols_snr: Vec<f32>,
+}
+
+fn precompute_mobile_buckets(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    mobile_indices: &[usize],
+) -> Vec<MobileBucketPatch> {
+    if mobile_indices.is_empty() {
+        return Vec::new();
+    }
+    let n = scenario.nodes.len();
+    let m_len = mobile_indices.len();
+    let max_bucket = (scenario.duration_ms / 5_000) as usize;
+    if max_bucket == 0 {
+        return Vec::new();
+    }
     let freq_mhz = (cfg.region.default_freq_hz() as f64) / 1_000_000.0;
     let base_nf = cfg.phy.noise_floor_dbm(6.0);
 
-    let positions: Vec<(f64, f64)> = scenario.nodes.iter().map(|nd| nd.pos_at(t_ms)).collect();
-
-    for i in 0..n {
-        let a = &scenario.nodes[i];
-        let (ax, ay) = positions[i];
-        let nf_a = base_nf + a.noise_floor_offset_db;
-        for j in (i + 1)..n {
-            let b = &scenario.nodes[j];
-            let (bx, by) = positions[j];
-            let nf_b = base_nf + b.noise_floor_offset_db;
-
-            let lp = terrain.compute_link_profile(
-                ax,
-                ay,
-                a.mast_m,
-                a.tx_power_dbm as f64,
-                a.antenna_gain_dbi,
-                nf_a,
-                bx,
-                by,
-                b.mast_m,
-                b.tx_power_dbm as f64,
-                b.antenna_gain_dbi,
-                nf_b,
-                freq_mhz,
-                (i as u64) * 1009 + (j as u64),
-            );
-            rssi[i][j] = lp.rssi_a_to_b_dbm as f32;
-            snr[i][j] = lp.snr_a_to_b_db as f32;
-            rssi[j][i] = lp.rssi_b_to_a_dbm as f32;
-            snr[j][i] = lp.snr_b_to_a_db as f32;
-        }
+    let mut mobile_pos = vec![None; n];
+    for (mi, &m_idx) in mobile_indices.iter().enumerate() {
+        mobile_pos[m_idx] = Some(mi);
     }
-    (rssi, snr)
+
+    (1..=max_bucket)
+        .into_par_iter()
+        .map(|bucket| {
+            let eval_ms = (bucket as u64) * 5_000 + 2_500;
+            let positions: Vec<(f64, f64)> =
+                scenario.nodes.iter().map(|nd| nd.pos_at(eval_ms)).collect();
+            let mut rows_rssi = vec![-160.0f32; m_len * n];
+            let mut rows_snr = vec![-40.0f32; m_len * n];
+            let mut cols_rssi = vec![-160.0f32; m_len * n];
+            let mut cols_snr = vec![-40.0f32; m_len * n];
+
+            // Apply in `mobile_indices` order so any `(m1, m2)` pair preserves `m2 > m1` overwrite precedence.
+            for (mi, &m_idx) in mobile_indices.iter().enumerate() {
+                let a = &scenario.nodes[m_idx];
+                let (ax, ay) = positions[m_idx];
+                let nf_a = base_nf + a.noise_floor_offset_db;
+                for j in 0..n {
+                    if j == m_idx {
+                        continue;
+                    }
+                    let b = &scenario.nodes[j];
+                    let (bx, by) = positions[j];
+                    let nf_b = base_nf + b.noise_floor_offset_db;
+                    let (lo, hi) = if m_idx < j { (m_idx, j) } else { (j, m_idx) };
+                    let lm = terrain.compute_link_metrics(
+                        ax,
+                        ay,
+                        a.mast_m,
+                        a.tx_power_dbm as f64,
+                        a.antenna_gain_dbi,
+                        nf_a,
+                        bx,
+                        by,
+                        b.mast_m,
+                        b.tx_power_dbm as f64,
+                        b.antenna_gain_dbi,
+                        nf_b,
+                        freq_mhz,
+                        (lo as u64) * 1009 + (hi as u64),
+                    );
+                    let r_ab = lm.rssi_a_to_b_dbm as f32;
+                    let s_ab = lm.snr_a_to_b_db as f32;
+                    let r_ba = lm.rssi_b_to_a_dbm as f32;
+                    let s_ba = lm.snr_b_to_a_db as f32;
+                    rows_rssi[mi * n + j] = r_ab;
+                    rows_snr[mi * n + j] = s_ab;
+                    cols_rssi[mi * n + j] = r_ba;
+                    cols_snr[mi * n + j] = s_ba;
+                    if let Some(mj) = mobile_pos[j] {
+                        rows_rssi[mj * n + m_idx] = r_ba;
+                        rows_snr[mj * n + m_idx] = s_ba;
+                        cols_rssi[mj * n + m_idx] = r_ab;
+                        cols_snr[mj * n + m_idx] = s_ab;
+                    }
+                }
+            }
+
+            MobileBucketPatch {
+                rows_rssi,
+                rows_snr,
+                cols_rssi,
+                cols_snr,
+            }
+        })
+        .collect()
 }
 
 /// Continuously-updated 5-second-bucket RF matrix cache so moving vehicles update smoothly
@@ -491,9 +676,14 @@ struct DynamicRfField<'a> {
     terrain: &'a TerrainGrid,
     scenario: &'a Scenario,
     cfg: &'a SimConfig,
-    rssi: Vec<Vec<f32>>,
-    snr: Vec<Vec<f32>>,
+    n_nodes: usize,
+    rssi: Vec<f32>,
+    rssi_mw: Vec<f64>,
+    snr: Vec<f32>,
+    audible: Vec<Vec<usize>>,
+    min_audible_snr: f32,
     mobile_indices: Vec<usize>,
+    mobile_patches: Arc<Vec<MobileBucketPatch>>,
     last_bucket_5s: u64,
 }
 
@@ -502,23 +692,51 @@ impl<'a> DynamicRfField<'a> {
         terrain: &'a TerrainGrid,
         scenario: &'a Scenario,
         cfg: &'a SimConfig,
-        base_rssi: Vec<Vec<f32>>,
-        base_snr: Vec<Vec<f32>>,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
     ) -> Self {
-        let mobile_indices: Vec<usize> = scenario
-            .nodes
+        let n_nodes = scenario.nodes.len();
+        let rssi_mw: Vec<f64> = base_rssi
             .iter()
-            .filter(|nd| !nd.waypoints.is_empty())
-            .map(|nd| nd.id)
+            .map(|&r| 10.0_f64.powf((r as f64) / 10.0))
             .collect();
-        Self {
+        let min_audible_snr = if !cfg.enable_adaptive_phy && !cfg.enable_fsk_local {
+            (cfg.phy.demod_snr_db().min(-7.5) - 7.0) as f32
+        } else {
+            -25.0f32
+        };
+        let mut field = Self {
             terrain,
             scenario,
             cfg,
+            n_nodes,
             rssi: base_rssi,
+            rssi_mw,
             snr: base_snr,
+            audible: (0..n_nodes).map(|_| Vec::with_capacity(n_nodes)).collect(),
+            min_audible_snr,
             mobile_indices,
+            mobile_patches,
             last_bucket_5s: 0,
+        };
+        field.rebuild_audible();
+        field
+    }
+
+    fn rebuild_audible(&mut self) {
+        let n = self.n_nodes;
+        let thresh = self.min_audible_snr;
+        for src in 0..n {
+            let list = &mut self.audible[src];
+            list.clear();
+            let row = &self.snr[src * n..(src + 1) * n];
+            for (rx, &s) in row.iter().enumerate() {
+                if rx != src && s >= thresh {
+                    list.push(rx);
+                }
+            }
         }
     }
 
@@ -528,10 +746,37 @@ impl<'a> DynamicRfField<'a> {
             return;
         }
         self.last_bucket_5s = bucket;
+        let n = self.n_nodes;
+        if bucket >= 1 {
+            if let Some(patch) = self.mobile_patches.get((bucket - 1) as usize) {
+                for (mi, &m_idx) in self.mobile_indices.iter().enumerate() {
+                    let row_off = m_idx * n;
+                    let p_off = mi * n;
+                    self.rssi[row_off..row_off + n]
+                        .copy_from_slice(&patch.rows_rssi[p_off..p_off + n]);
+                    for j in 0..n {
+                        self.rssi_mw[row_off + j] =
+                            10.0_f64.powf((self.rssi[row_off + j] as f64) / 10.0);
+                    }
+                    self.snr[row_off..row_off + n]
+                        .copy_from_slice(&patch.rows_snr[p_off..p_off + n]);
+                    for j in 0..n {
+                        if j != m_idx {
+                            let r = patch.cols_rssi[p_off + j];
+                            self.rssi[j * n + m_idx] = r;
+                            self.rssi_mw[j * n + m_idx] = 10.0_f64.powf((r as f64) / 10.0);
+                            self.snr[j * n + m_idx] = patch.cols_snr[p_off + j];
+                        }
+                    }
+                }
+                self.rebuild_audible();
+                return;
+            }
+        }
+
         let eval_ms = bucket * 5_000 + 2_500;
         let freq_mhz = (self.cfg.region.default_freq_hz() as f64) / 1_000_000.0;
         let base_nf = self.cfg.phy.noise_floor_dbm(6.0);
-        let n = self.scenario.nodes.len();
 
         for &m_idx in &self.mobile_indices {
             let a = &self.scenario.nodes[m_idx];
@@ -545,7 +790,7 @@ impl<'a> DynamicRfField<'a> {
                 let (bx, by) = b.pos_at(eval_ms);
                 let nf_b = base_nf + b.noise_floor_offset_db;
                 let (lo, hi) = if m_idx < j { (m_idx, j) } else { (j, m_idx) };
-                let lp = self.terrain.compute_link_profile(
+                let lm = self.terrain.compute_link_metrics(
                     ax,
                     ay,
                     a.mast_m,
@@ -561,12 +806,17 @@ impl<'a> DynamicRfField<'a> {
                     freq_mhz,
                     (lo as u64) * 1009 + (hi as u64),
                 );
-                self.rssi[m_idx][j] = lp.rssi_a_to_b_dbm as f32;
-                self.snr[m_idx][j] = lp.snr_a_to_b_db as f32;
-                self.rssi[j][m_idx] = lp.rssi_b_to_a_dbm as f32;
-                self.snr[j][m_idx] = lp.snr_b_to_a_db as f32;
+                let r_ab = lm.rssi_a_to_b_dbm as f32;
+                let r_ba = lm.rssi_b_to_a_dbm as f32;
+                self.rssi[m_idx * n + j] = r_ab;
+                self.rssi_mw[m_idx * n + j] = 10.0_f64.powf((r_ab as f64) / 10.0);
+                self.snr[m_idx * n + j] = lm.snr_a_to_b_db as f32;
+                self.rssi[j * n + m_idx] = r_ba;
+                self.rssi_mw[j * n + m_idx] = 10.0_f64.powf((r_ba as f64) / 10.0);
+                self.snr[j * n + m_idx] = lm.snr_b_to_a_db as f32;
             }
         }
+        self.rebuild_audible();
     }
 }
 
@@ -576,34 +826,39 @@ pub fn run_head_to_head(
     scenario: &Scenario,
     cfg: &SimConfig,
 ) -> HeadToHeadResult {
-    let (base_rssi, base_snr) = compute_rf_matrices(terrain, scenario, cfg, 0);
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
 
-    let runs = vec![
+    let runs: Vec<ProtocolRunResult> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| {
         run_single_protocol(
-            ProtocolKind::ManagedFlooding,
+            proto,
             terrain,
             scenario,
             cfg,
             base_rssi.clone(),
             base_snr.clone(),
-        ),
-        run_single_protocol(
-            ProtocolKind::MeshCore,
-            terrain,
-            scenario,
-            cfg,
-            base_rssi.clone(),
-            base_snr.clone(),
-        ),
-        run_single_protocol(
-            ProtocolKind::AnchorBeaconed,
-            terrain,
-            scenario,
-            cfg,
-            base_rssi,
-            base_snr,
-        ),
-    ];
+            mobile_indices.clone(),
+            Arc::clone(&mobile_patches),
+        )
+    })
+    .collect();
 
     HeadToHeadResult {
         config: cfg.clone(),
@@ -621,6 +876,37 @@ fn make_sync_item(scenario: &Scenario, ev_idx: usize) -> SyncItem {
     SyncItem {
         ts_delta_ms: (app.tx_time_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1)),
         id: id16,
+    }
+}
+
+/// Unified RX-window lock owner for battery leaves so ACK checks / early releases
+/// never clobber an active post-beacon broadcast or coalesced bundle window.
+#[allow(clippy::too_many_arguments)]
+fn extend_rx_window(
+    node_idx: usize,
+    now_ms: u64,
+    until_ms: u64,
+    leaf_snoop_until_ms: &mut [u64],
+    radios: &mut [NodeRadioState],
+    next_seq: &mut u64,
+    heap: &mut BinaryHeap<DesEvent>,
+) {
+    if until_ms <= now_ms {
+        return;
+    }
+    if until_ms > leaf_snoop_until_ms[node_idx] {
+        leaf_snoop_until_ms[node_idx] = until_ms;
+    }
+    let target_until = leaf_snoop_until_ms[node_idx];
+    let dur_ms = target_until.saturating_sub(now_ms).min(u32::MAX as u64) as u32;
+    if dur_ms > 0 {
+        radios[node_idx].acquire_lock(SleepLockKind::RadioRxWindow, now_ms, dur_ms, false);
+        *next_seq += 1;
+        heap.push(DesEvent {
+            time_ms: target_until + 1,
+            seq: *next_seq,
+            kind: DesEventKind::ReapSleepLocks { node_idx },
+        });
     }
 }
 
@@ -890,17 +1176,62 @@ struct LiveTickSnapshot {
     collisions_total: u64,
 }
 
+const ZERO_APP_PAYLOAD: [u8; 216] = [0u8; 216];
+
+#[inline]
+fn bit_mark(bits: &mut [u64], words: usize, node: usize, ev_idx: usize) -> bool {
+    let w = node * words + (ev_idx >> 6);
+    let mask = 1u64 << (ev_idx & 63);
+    if (bits[w] & mask) == 0 {
+        bits[w] |= mask;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn bit_has(bits: &[u64], words: usize, node: usize, ev_idx: usize) -> bool {
+    (bits[node * words + (ev_idx >> 6)] & (1u64 << (ev_idx & 63))) != 0
+}
+
+#[inline]
+fn mark_rx(
+    bits: &mut [u64],
+    counts: &mut [usize],
+    words: usize,
+    node: usize,
+    ev_idx: usize,
+) -> bool {
+    if bit_mark(bits, words, node, ev_idx) {
+        counts[node] += 1;
+        true
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_protocol(
     proto: ProtocolKind,
     terrain: &TerrainGrid,
     scenario: &Scenario,
     cfg: &SimConfig,
-    base_rssi: Vec<Vec<f32>>,
-    base_snr: Vec<Vec<f32>>,
+    base_rssi: Vec<f32>,
+    base_snr: Vec<f32>,
+    mobile_indices: Vec<usize>,
+    mobile_patches: Arc<Vec<MobileBucketPatch>>,
 ) -> ProtocolRunResult {
     let n = scenario.nodes.len();
-    let mut rf = DynamicRfField::new(terrain, scenario, cfg, base_rssi, base_snr);
+    let mut rf = DynamicRfField::new(
+        terrain,
+        scenario,
+        cfg,
+        base_rssi,
+        base_snr,
+        mobile_indices,
+        mobile_patches,
+    );
 
     let rep_indices: Vec<usize> = scenario
         .nodes
@@ -941,81 +1272,47 @@ fn run_single_protocol(
     let mut next_seq = 1u64;
     let mut next_bundle_id = 1u16;
 
-    // Per-node received application event IDs and first delivery latency
-    let mut node_received: Vec<HashSet<u32>> = (0..n).map(|_| HashSet::new()).collect();
-    let mut event_latencies: HashMap<u32, u64> = HashMap::new();
-    let mut event_delivered_nodes: HashMap<u32, usize> = HashMap::new();
-    let mut event_rx_times: HashMap<u32, Vec<u64>> = HashMap::new();
+    // Per-node received application events (dense bitset) and first delivery latency
+    let num_events = scenario.events.len();
+    let ev_words = num_events.div_ceil(64).max(1);
+    let mut node_rx_bits: Vec<u64> = vec![0u64; n * ev_words];
+    let mut node_rx_counts: Vec<usize> = vec![0usize; n];
+    let mut event_latencies: Vec<Option<u64>> = vec![None; num_events];
+    let mut event_delivered_nodes: Vec<usize> = vec![0usize; num_events];
+    let mut event_rx_times: Vec<Vec<u64>> = vec![Vec::new(); num_events];
 
     // Protocol-specific state
     // (A) ManagedFlooding: rebroadcast dedup
-    let mut flood_relayed: HashSet<(usize, u32)> = HashSet::new();
+    let mut flood_relayed_bits: Vec<u64> = vec![0u64; n * ev_words];
 
     // (B) MeshCore: cached best repeater per leaf + repeater room server mailbox
     let mut meshcore_route: Vec<Option<usize>> = vec![None; n];
-    let mut meshcore_room_store: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut meshcore_seen_polls: HashSet<(usize, usize)> = HashSet::new();
+    let mut meshcore_room_store: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut meshcore_seen_bits: Vec<u64> = vec![0u64; n * ev_words];
 
     // (C) Anchor-Beaconed: directly backed by `meshanthrope-core`
-    let mut anchor_mmr: HashMap<usize, MmrLog<ANCHOR_MMR_CAPACITY>> = rep_indices
-        .iter()
-        .chain(ma_indices.iter())
-        .map(|&r| (r, MmrLog::new(r as u32 + 1)))
-        .collect();
-    let mut anchor_neg: HashMap<usize, NegentropyStore<512>> = rep_indices
-        .iter()
-        .chain(ma_indices.iter())
-        .map(|&r| (r, NegentropyStore::new()))
-        .collect();
-    let mut anchor_mailbox: HashMap<usize, [MailboxSlot; 64]> = rep_indices
-        .iter()
-        .map(|&r| (r, [MailboxSlot::EMPTY; 64]))
-        .collect();
-    let mut anchor_bloom: HashMap<usize, RecipientBloom64> = rep_indices
-        .iter()
-        .map(|&r| (r, RecipientBloom64::new()))
-        .collect();
-    let mut anchor_events: HashMap<usize, Vec<usize>> = rep_indices
-        .iter()
-        .chain(ma_indices.iter())
-        .map(|&r| (r, Vec::new()))
-        .collect();
+    let mut anchor_mmr: Vec<Option<Box<MmrLog<ANCHOR_MMR_CAPACITY>>>> = (0..n).map(|_| None).collect();
+    let mut anchor_neg: Vec<Option<Box<NegentropyStore<512>>>> = (0..n).map(|_| None).collect();
+    let mut anchor_events: Vec<Option<Vec<usize>>> = vec![None; n];
+    for &r in rep_indices.iter().chain(ma_indices.iter()) {
+        anchor_mmr[r] = Some(Box::new(MmrLog::new(r as u32 + 1)));
+        anchor_neg[r] = Some(Box::new(NegentropyStore::new()));
+        anchor_events[r] = Some(Vec::new());
+    }
+    let mut anchor_mailbox: Vec<Option<Box<[MailboxSlot; 64]>>> = (0..n).map(|_| None).collect();
+    let mut anchor_bloom: Vec<Option<RecipientBloom64>> = vec![None; n];
+    for &r in &rep_indices {
+        anchor_mailbox[r] = Some(Box::new([MailboxSlot::EMPTY; 64]));
+        anchor_bloom[r] = Some(RecipientBloom64::new());
+    }
     // Map event_id -> scenario ev_idx for Negentropy lookup
     let mut ev_id_to_idx: HashMap<u32, usize> = HashMap::with_capacity(scenario.events.len());
     for (idx, ev) in scenario.events.iter().enumerate() {
         ev_id_to_idx.insert(ev.event_id, idx);
     }
 
-    let mut micro_policies: HashMap<usize, MicroAnchorProxyPolicy> = HashMap::new();
-    let mut micro_upstream: HashMap<usize, usize> = HashMap::new();
-    for &ma in &ma_indices {
-        let best_up = rep_indices
-            .iter()
-            .copied()
-            .filter(|&r| rf.snr[ma][r] >= demod_floor && rf.snr[r][ma] >= demod_floor)
-            .max_by(|&a, &b| {
-                (rf.snr[ma][a] + rf.snr[a][ma])
-                    .partial_cmp(&(rf.snr[ma][b] + rf.snr[b][ma]))
-                    .unwrap_or(Ordering::Equal)
-            })
-            .or_else(|| {
-                rep_indices.iter().copied().max_by(|&a, &b| {
-                    rf.snr[a][ma]
-                        .partial_cmp(&rf.snr[b][ma])
-                        .unwrap_or(Ordering::Equal)
-                })
-            });
-        if let Some(up) = best_up {
-            micro_upstream.insert(ma, up);
-            micro_policies.insert(
-                ma,
-                MicroAnchorProxyPolicy::new_micro_anchor(
-                    scenario.nodes[ma].node_uid,
-                    scenario.nodes[up].node_uid,
-                ),
-            );
-        }
-    }
+    let mut micro_policies: Vec<Option<MicroAnchorProxyPolicy>> = vec![None; n];
+    let mut micro_upstream: Vec<Option<usize>> = vec![None; n];
 
     // Track per-anchor latest PLI event index for coalescing
     let mut anchor_latest_pli: HashMap<(usize, usize), usize> = HashMap::new();
@@ -1034,6 +1331,11 @@ fn run_single_protocol(
     let mut last_bucket_refill_ms = 0u64;
 
     let mut leaf_cursor: Vec<HashMap<usize, u32>> = (0..n).map(|_| HashMap::new()).collect();
+    // Bounded post-beacon snooping window per battery leaf (`now_ms <= until` -> awake & listening)
+    let mut leaf_snoop_until_ms: Vec<u64> = vec![0; n];
+    // Last beacon `(head_seq, state_fp)` actually received over RF per `(leaf, anchor)`
+    let mut leaf_seen_beacon_state: Vec<HashMap<usize, (u32, u64)>> =
+        (0..n).map(|_| HashMap::new()).collect();
     // Single-radio RX PHY lease `(tuned_phy, expires_ms)` per node (`None` => `cfg.phy`)
     let mut rx_phy_lease: Vec<Option<(PhyPreset, u64)>> = vec![None; n];
     // Receiver-measured SNR cache `(snr_db, timestamp_ms)` per `(rx, peer)` (non-oracle)
@@ -1043,45 +1345,29 @@ fn run_single_protocol(
     let mut completed_cursor_batches: HashMap<(usize, usize), Vec<(u32, u32)>> = HashMap::new();
     let mut leaf_best_anchor: Vec<Option<(usize, f32)>> = vec![None; n];
     let mut leaf_best_micro: Vec<Option<usize>> = vec![None; n];
+    let mut micro_pull_scheduled_for: Vec<Option<usize>> = vec![None; n];
     // Bidirectional uplink EWMA (`0.0..=1.0`, initialized optimistic `0.75`)
     let mut uplink_ok_ewma: Vec<HashMap<usize, f32>> = (0..n).map(|_| HashMap::new()).collect();
     // Multi-bundle reassemblers per receiver `(bundle_id, DataBundleReassembler)` so interleaved senders never clobber
     let mut reassemblers: Vec<Vec<(u16, DataBundleReassembler<2048, 32>)>> =
         (0..n).map(|_| Vec::new()).collect();
-    // Track DirectP2p ACK state
-    let mut p2p_acked: HashSet<usize> = HashSet::new();
+    // Track DirectP2p and 1-hop uplink ACK state
+    let mut p2p_acked: Vec<bool> = vec![false; num_events];
+    let mut uplink_acked: Vec<bool> = vec![false; num_events];
+    let mut last_ma_sync_sched_ms: Vec<u64> = vec![0; n];
     let mut direct_p2p_recent_link: HashMap<(usize, usize), u64> = HashMap::new();
-    let mut last_inter_anchor_sync_ms: HashMap<usize, u64> = HashMap::new();
+    let mut last_inter_anchor_sync_ms: Vec<u64> = vec![0; n];
+    let mut inter_anchor_rr: Vec<usize> = vec![0; n];
     let mut anchor_peer_fp: HashMap<(usize, usize), [u8; 16]> = HashMap::new();
-    let mut beacon_first_poller: HashSet<(usize, u16)> = HashSet::new();
     let mut sync_retry_count: HashMap<(usize, usize), u8> = HashMap::new();
-    let mut ferry_neg: HashMap<usize, NegentropyStore<512>> = scenario
-        .nodes
-        .iter()
-        .filter(|nd| nd.role == NodeRole::MobileVehicle)
-        .map(|nd| (nd.id, NegentropyStore::new()))
-        .collect();
-
-    // Pre-assign nearest bidirectional Micro-Anchor for shadowed indoor leaves
+    let mut pending_cursor_req_ms: Vec<HashMap<usize, u64>> =
+        (0..n).map(|_| HashMap::new()).collect();
+    let mut anchor_bcast_hist: Vec<[u32; 4]> = vec![[0; 4]; n];
+    let mut pending_fallback_coalesce: Vec<Option<(u32, usize)>> = vec![None; n];
+    let mut ferry_neg: Vec<Option<Box<NegentropyStore<512>>>> = (0..n).map(|_| None).collect();
     for nd in &scenario.nodes {
-        if nd.role == NodeRole::IndoorNode && !ma_indices.is_empty() {
-            let can_reach_hilltop = rep_indices
-                .iter()
-                .any(|&r| rf.snr[nd.id][r] >= demod_floor && rf.snr[r][nd.id] >= demod_floor);
-            if !can_reach_hilltop {
-                let best_ma = ma_indices
-                    .iter()
-                    .copied()
-                    .filter(|&ma| {
-                        rf.snr[nd.id][ma] >= demod_floor && rf.snr[ma][nd.id] >= demod_floor
-                    })
-                    .max_by(|&a, &b| {
-                        (rf.snr[nd.id][a] + rf.snr[a][nd.id])
-                            .partial_cmp(&(rf.snr[nd.id][b] + rf.snr[b][nd.id]))
-                            .unwrap_or(Ordering::Equal)
-                    });
-                leaf_best_micro[nd.id] = best_ma;
-            }
+        if nd.role == NodeRole::MobileVehicle {
+            ferry_neg[nd.id] = Some(Box::new(NegentropyStore::new()));
         }
     }
 
@@ -1128,30 +1414,46 @@ fn run_single_protocol(
     if proto == ProtocolKind::AnchorBeaconed {
         let num_reps = rep_indices.len().max(1);
         let max_bcn_toa_ms = (cfg.phy.toa_us(BEACON_EXT_LEN) / 1000).max(1);
+        let total_budget_ms = (scenario.duration_ms * 48) / 10_000;
+        let rep_budget_ms = if ma_indices.is_empty() {
+            total_budget_ms
+        } else {
+            (total_budget_ms * 75) / 100
+        };
         // Enforce `< 0.5%` total mesh beacon airtime across ALL PHYs (including slower 125 kHz presets like `eu_def_fast`)
-        let min_interval_half_pct_s = ((num_reps as u64) * max_bcn_toa_ms * 225)
-            .div_ceil(1_000)
-            .max(30);
+        let min_interval_half_pct_s = if ma_indices.is_empty() {
+            ((num_reps as u64) * max_bcn_toa_ms * 225)
+                .div_ceil(1_000)
+                .max(30)
+        } else {
+            ((num_reps as u64) * max_bcn_toa_ms * 300)
+                .div_ceil(1_000)
+                .max(30)
+        };
         let effective_beacon_interval_s = prof
             .anchor_always_on
             .beacon_interval_s
             .clamp(30, 600)
             .max(min_interval_half_pct_s);
         let interval_ms = effective_beacon_interval_s * 1000;
+        let mut scheduled_rep_beacons = 0u64;
         for (slot_i, &r_idx) in rep_indices.iter().enumerate() {
             let phase_offset = (slot_i as u64 * interval_ms) / (num_reps as u64);
             let mut t = 1_000 + phase_offset;
             let mut bseq = 1u16;
             while t < scenario.duration_ms {
-                next_seq += 1;
-                heap.push(DesEvent {
-                    time_ms: t,
-                    seq: next_seq,
-                    kind: DesEventKind::AnchorBeacon {
-                        repeater_idx: r_idx,
-                        beacon_seq: bseq,
-                    },
-                });
+                if (scheduled_rep_beacons + 1) * max_bcn_toa_ms <= rep_budget_ms {
+                    scheduled_rep_beacons += 1;
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: t,
+                        seq: next_seq,
+                        kind: DesEventKind::AnchorBeacon {
+                            repeater_idx: r_idx,
+                            beacon_seq: bseq,
+                        },
+                    });
+                }
                 t += interval_ms;
                 bseq = bseq.wrapping_add(1);
             }
@@ -1167,6 +1469,58 @@ fn run_single_protocol(
                     },
                 });
                 td += interval_ms;
+            }
+        }
+
+        // Staggered 16 B MicroAnchor beacons strictly within remaining `< 0.5%` total beacon airtime budget
+        if !ma_indices.is_empty() {
+            let ma_budget_ms =
+                total_budget_ms.saturating_sub(scheduled_rep_beacons * max_bcn_toa_ms);
+            let ma_bcn_toa_ms = (cfg.phy.toa_us(BEACON_MIN_LEN) / 1000).max(1);
+            let max_ma_slots_in_sim = (ma_budget_ms / ma_bcn_toa_ms) as usize;
+            if max_ma_slots_in_sim > 0 {
+                let ma_len = ma_indices.len();
+                let round0_span_ms = (scenario.duration_ms / 6).clamp(1_000, 25_000);
+                let ma_interval_ms = (scenario.duration_ms * ma_len as u64)
+                    .div_ceil(max_ma_slots_in_sim as u64)
+                    .max(effective_beacon_interval_s * 1000);
+                let mut emitted_ma = 0usize;
+                let mut round = 0u64;
+                let mut ma_bseq = 1u16;
+                'ma_sched: loop {
+                    let mut any_in_round = false;
+                    for (slot_i, &ma_idx) in ma_indices.iter().enumerate() {
+                        if emitted_ma >= max_ma_slots_in_sim {
+                            break 'ma_sched;
+                        }
+                        let t = if round == 0 {
+                            1_500 + ((slot_i as u64 * round0_span_ms) / (ma_len as u64))
+                        } else {
+                            1_500
+                                + round0_span_ms
+                                + (round - 1) * ma_interval_ms
+                                + ((slot_i as u64 * ma_interval_ms) / (ma_len as u64))
+                        };
+                        if t < scenario.duration_ms {
+                            any_in_round = true;
+                            emitted_ma += 1;
+                            next_seq += 1;
+                            heap.push(DesEvent {
+                                time_ms: t,
+                                seq: next_seq,
+                                kind: DesEventKind::AnchorBeacon {
+                                    repeater_idx: ma_idx,
+                                    beacon_seq: ma_bseq,
+                                },
+                            });
+                        }
+                    }
+                    if !any_in_round {
+                        break;
+                    }
+                    round += 1;
+                    ma_bseq = ma_bseq.wrapping_add(1);
+                }
             }
         }
 
@@ -1189,32 +1543,6 @@ fn run_single_protocol(
                     },
                 });
                 t += inter_ms;
-            }
-        }
-
-        // Shadowed indoor unicast pulls via 1-hop Micro-Anchors (Micro-Anchors themselves
-        // passively snoop their upstream HilltopAnchor's DATA_BUNDLEs & beacon-sync!)
-        let ma_ms = prof
-            .micro_anchor_proxy
-            .upstream_sync_interval_s
-            .clamp(5, 60)
-            * 1000;
-        for nd in &scenario.nodes {
-            if let Some(ma_idx) = leaf_best_micro[nd.id] {
-                let mut t = 7_500 + ((nd.id as u64 * 430) % ma_ms);
-                while t < scenario.duration_ms {
-                    next_seq += 1;
-                    heap.push(DesEvent {
-                        time_ms: t,
-                        seq: next_seq,
-                        kind: DesEventKind::MicroAnchorPull {
-                            leaf_idx: nd.id,
-                            micro_anchor_idx: ma_idx,
-                            attempt: 0,
-                        },
-                    });
-                    t += ma_ms;
-                }
             }
         }
 
@@ -1278,10 +1606,34 @@ fn run_single_protocol(
         ((sum_ms * 100) / (span_s * 1000 * num_ch)).min(100) as u8
     };
 
+    let is_leaf_node: Vec<bool> = scenario
+        .nodes
+        .iter()
+        .map(|nd| !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer))
+        .collect();
+    let is_spammer_node: Vec<bool> = scenario
+        .nodes
+        .iter()
+        .map(|nd| nd.role == NodeRole::Spammer)
+        .collect();
+    let legit_event_times: Vec<u64> = scenario
+        .events
+        .iter()
+        .filter(|e| !is_spammer_node[e.origin_idx])
+        .map(|e| e.tx_time_ms)
+        .collect();
+    let legit_times_sorted = legit_event_times.windows(2).all(|w| w[0] <= w[1]);
+    let mut issued_events_scratch: Vec<(usize, bool)> = Vec::with_capacity(num_events);
+    let mut active_leaf_scratch: Vec<usize> = Vec::with_capacity(n);
+    let mut sync_out = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
+    let mut overlapping_air: Vec<AirTransmission> = Vec::with_capacity(32);
+
     let record_live_snapshots_up_to = |up_to_s: usize,
                                        next_s: &mut usize,
                                        snaps: &mut [Option<LiveTickSnapshot>],
-                                       node_rx: &[HashSet<u32>],
+                                       node_rx_bits: &[u64],
+                                       issued_events: &mut Vec<(usize, bool)>,
+                                       active_leaves: &mut Vec<usize>,
                                        a_p0: u64,
                                        a_p1: u64,
                                        a_p2: u64,
@@ -1290,50 +1642,47 @@ fn run_single_protocol(
         let limit = up_to_s.min(snaps.len().saturating_sub(1));
         while *next_s <= limit {
             let t_ms = (*next_s as u64 + 1) * 1000;
-            let issued_events: Vec<&AppEvent> = scenario
-                .events
-                .iter()
-                .filter(|e| {
-                    e.tx_time_ms < t_ms && scenario.nodes[e.origin_idx].role != NodeRole::Spammer
-                })
-                .collect();
+            issued_events.clear();
+            for (ev_idx, e) in scenario.events.iter().enumerate() {
+                if e.tx_time_ms < t_ms && !is_spammer_node[e.origin_idx] {
+                    issued_events.push((ev_idx, e.dest_idx.is_some()));
+                }
+            }
+            active_leaves.clear();
+            for (i, nd) in scenario.nodes.iter().enumerate() {
+                if is_leaf_node[i] && nd.join_time_ms < t_ms {
+                    active_leaves.push(i);
+                }
+            }
             let (delivery_ratio_pct, avg_convergence_pct) = if issued_events.is_empty() {
                 (100.0f32, 100.0f32)
             } else {
                 let mut sum_pdr = 0.0f64;
-                for ev in &issued_events {
-                    let target = if ev.dest_idx.is_some() {
+                for &(ev_idx, has_dest) in issued_events.iter() {
+                    let target = if has_dest {
                         1.0
                     } else {
                         leaf_total_denom as f64
                     };
-                    let got = node_rx
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, set)| {
-                            !matches!(
-                                scenario.nodes[i].role,
-                                NodeRole::RepeaterHilltop | NodeRole::Spammer
-                            ) && scenario.nodes[i].join_time_ms < t_ms
-                                && set.contains(&ev.event_id)
-                        })
-                        .count() as f64;
-                    sum_pdr += (got / target).min(1.0);
+                    let mut got = 0usize;
+                    for &i in active_leaves.iter() {
+                        if bit_has(node_rx_bits, ev_words, i, ev_idx) {
+                            got += 1;
+                        }
+                    }
+                    sum_pdr += (got as f64 / target).min(1.0);
                 }
                 let pdr = ((sum_pdr / issued_events.len() as f64) * 100.0) as f32;
                 let mut leaf_conv_sum = 0.0f64;
-                let mut active_leaf_cnt = 0usize;
-                for (i, nd) in scenario.nodes.iter().enumerate() {
-                    if !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
-                        && nd.join_time_ms < t_ms
-                    {
-                        let got = issued_events
-                            .iter()
-                            .filter(|e| node_rx[i].contains(&e.event_id))
-                            .count();
-                        leaf_conv_sum += got as f64 / issued_events.len() as f64;
-                        active_leaf_cnt += 1;
+                let active_leaf_cnt = active_leaves.len();
+                for &i in active_leaves.iter() {
+                    let mut got = 0usize;
+                    for &(ev_idx, _) in issued_events.iter() {
+                        if bit_has(node_rx_bits, ev_words, i, ev_idx) {
+                            got += 1;
+                        }
                     }
+                    leaf_conv_sum += got as f64 / issued_events.len() as f64;
                 }
                 let avg_c = ((leaf_conv_sum / active_leaf_cnt.max(1) as f64) * 100.0) as f32;
                 (pdr, avg_c)
@@ -1344,10 +1693,12 @@ fn run_single_protocol(
                 if t_ms <= join_ms || issued_events.is_empty() {
                     0.0
                 } else {
-                    let got = issued_events
-                        .iter()
-                        .filter(|e| node_rx[nc].contains(&e.event_id))
-                        .count();
+                    let mut got = 0usize;
+                    for &(ev_idx, _) in issued_events.iter() {
+                        if bit_has(node_rx_bits, ev_words, nc, ev_idx) {
+                            got += 1;
+                        }
+                    }
                     ((got as f32 / issued_events.len() as f32) * 100.0).min(100.0)
                 }
             } else {
@@ -1379,7 +1730,7 @@ fn run_single_protocol(
                        is_discovery: bool,
                        util_pct: u8,
                        action: AirAction,
-                       flash_kind: String,
+                       flash_kind: &'static str,
                        flash_radius_m: f32,
                        prio_tag: Option<AppPriority>,
                        radios: &mut [NodeRadioState],
@@ -1534,7 +1885,9 @@ fn run_single_protocol(
                 cur_s - 1,
                 &mut next_snapshot_s,
                 &mut tick_snapshots,
-                &node_received,
+                &node_rx_bits,
+                &mut issued_events_scratch,
+                &mut active_leaf_scratch,
                 airtime_p0_ms,
                 airtime_p1_ms,
                 airtime_p2_ms,
@@ -1560,10 +1913,32 @@ fn run_single_protocol(
         let tick_i = cur_s.min(tick_txs.len() - 1);
 
         match ev.kind {
-            DesEventKind::AppOrigin(ev_idx) => {
+            DesEventKind::AppOrigin(ev_idx) | DesEventKind::AppOriginRetry { ev_idx, .. } => {
+                let attempt = match ev.kind {
+                    DesEventKind::AppOriginRetry { attempt, .. } => attempt,
+                    _ => 0,
+                };
                 let app = &scenario.events[ev_idx];
                 let src = app.origin_idx;
                 let nd = &scenario.nodes[src];
+
+                if proto == ProtocolKind::AnchorBeaconed
+                    && cfg.enable_cell_tdma
+                    && !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+                    && !nd.is_micro_anchor
+                    && now_ms < leaf_snoop_until_ms[src]
+                {
+                    let defer_at = leaf_snoop_until_ms[src]
+                        + 40
+                        + ((src as u64 * 43 + attempt as u64 * 97) % 240);
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: defer_at,
+                        seq: next_seq,
+                        kind: DesEventKind::AppOriginRetry { ev_idx, attempt },
+                    });
+                    continue;
+                }
 
                 if proto == ProtocolKind::AnchorBeaconed {
                     // Latest-wins PLI coalescing before TX if an updated PLI supersedes an older queued one
@@ -1618,10 +1993,16 @@ fn run_single_protocol(
                                 .get(&(src, d))
                                 .map(|&t| now_ms.saturating_sub(t) <= 180_000)
                                 .unwrap_or(true);
-                            recent_ok
-                                && rf.snr[src][d]
-                                    >= demod_floor
-                                        + prof.leaf_handheld_battery.direct_p2p_snr_margin_db
+                            let measured_ok = measured_rx_snr[src]
+                                .get(&d)
+                                .map(|&(snr, ts)| {
+                                    now_ms.saturating_sub(ts) <= 180_000
+                                        && snr
+                                            >= demod_floor
+                                                + prof.leaf_handheld_battery.direct_p2p_snr_margin_db
+                                })
+                                .unwrap_or(false);
+                            recent_ok && measured_ok
                         })
                         .unwrap_or(false);
 
@@ -1642,11 +2023,11 @@ fn run_single_protocol(
                     flags_suite: 0x01,
                     scope_id: None,
                 };
-                let dummy_payload = vec![0u8; app.payload_bytes.min(216)];
+                let dummy_payload = &ZERO_APP_PAYLOAD[..app.payload_bytes.min(216)];
                 let wire_len = encode_frame(
                     HeaderProfile::Baseline,
                     &hdr,
-                    &dummy_payload,
+                    dummy_payload,
                     &mut frame_buf,
                 )
                 .unwrap_or(MAX_INNER_MTU);
@@ -1659,13 +2040,6 @@ fn run_single_protocol(
                             leaf_best_anchor[src]
                                 .map(|(r, _)| r)
                                 .or(leaf_best_micro[src])
-                                .or_else(|| {
-                                    rep_indices.iter().copied().max_by(|&a, &b| {
-                                        rf.snr[src][a]
-                                            .partial_cmp(&rf.snr[src][b])
-                                            .unwrap_or(Ordering::Equal)
-                                    })
-                                })
                         }
                     }
                     ProtocolKind::MeshCore => meshcore_route[src],
@@ -1673,9 +2047,9 @@ fn run_single_protocol(
                 };
 
                 let flash_kind = match app.priority {
-                    AppPriority::P0 => "p0".to_string(),
-                    AppPriority::P1 => "p1".to_string(),
-                    AppPriority::P2 => "p2".to_string(),
+                    AppPriority::P0 => "p0",
+                    AppPriority::P1 => "p1",
+                    AppPriority::P2 => "p2",
                 };
                 let flash_rad = if nd.role == NodeRole::RepeaterHilltop {
                     2200.0
@@ -1716,11 +2090,11 @@ fn run_single_protocol(
                     &mut legal_tx_violations,
                     &mut spam_rejected,
                 ) {
-                    node_received[src].insert(app.event_id);
+                    mark_rx(&mut node_rx_bits, &mut node_rx_counts, ev_words, src, ev_idx);
                     if proto == ProtocolKind::AnchorBeaconed
                         && scenario.nodes[src].role == NodeRole::MobileVehicle
                     {
-                        if let Some(fn_store) = ferry_neg.get_mut(&src) {
+                        if let Some(fn_store) = ferry_neg[src].as_deref_mut() {
                             fn_store.insert(make_sync_item(scenario, ev_idx));
                         }
                     }
@@ -1738,6 +2112,51 @@ fn run_single_protocol(
                             kind: DesEventKind::P2pFallbackCheck {
                                 src_idx: src,
                                 ev_idx,
+                            },
+                        });
+                    } else if proto == ProtocolKind::AnchorBeaconed
+                        && cfg.enable_uplink_ack
+                        && matches!(app.priority, AppPriority::P0 | AppPriority::P1)
+                        && !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+                    {
+                        extend_rx_window(
+                            src,
+                            now_ms,
+                            now_ms + toa_ms + 250,
+                            &mut leaf_snoop_until_ms,
+                            &mut radios,
+                            &mut next_seq,
+                            &mut heap,
+                        );
+                        next_seq += 1;
+                        heap.push(DesEvent {
+                            time_ms: now_ms + toa_ms + 250,
+                            seq: next_seq,
+                            kind: DesEventKind::UplinkAckCheck {
+                                src_idx: src,
+                                ev_idx,
+                                attempt,
+                            },
+                        });
+                    }
+                } else if proto == ProtocolKind::AnchorBeaconed
+                    && cfg.enable_uplink_ack
+                    && !is_direct_p2p
+                    && matches!(app.priority, AppPriority::P0 | AppPriority::P1)
+                    && !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+                {
+                    let max_retries = match app.priority {
+                        AppPriority::P0 | AppPriority::P1 => 2,
+                        AppPriority::P2 => 1,
+                    };
+                    if attempt < max_retries {
+                        next_seq += 1;
+                        heap.push(DesEvent {
+                            time_ms: now_ms + 450 + ((src as u64 * 97) % 900),
+                            seq: next_seq,
+                            kind: DesEventKind::AppOriginRetry {
+                                ev_idx,
+                                attempt: attempt + 1,
                             },
                         });
                     }
@@ -1770,9 +2189,41 @@ fn run_single_protocol(
                 }
             }
 
+            DesEventKind::UplinkAckCheck {
+                src_idx,
+                ev_idx,
+                attempt,
+            } => {
+                if now_ms >= leaf_snoop_until_ms[src_idx] {
+                    radios[src_idx].release_lock(SleepLockKind::RadioRxWindow, now_ms, false);
+                }
+                if uplink_acked[ev_idx] {
+                    continue;
+                }
+                if let Some((cur_r, _)) = leaf_best_anchor[src_idx] {
+                    let e = uplink_ok_ewma[src_idx].entry(cur_r).or_insert(0.75);
+                    *e = (*e * 0.7).max(0.05);
+                }
+                let max_retries = match scenario.events[ev_idx].priority {
+                    AppPriority::P0 | AppPriority::P1 => 2,
+                    AppPriority::P2 => 1,
+                };
+                if attempt < max_retries {
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: now_ms + 350 + ((src_idx as u64 * 131 + attempt as u64 * 257) % 1_100),
+                        seq: next_seq,
+                        kind: DesEventKind::AppOriginRetry {
+                            ev_idx,
+                            attempt: attempt + 1,
+                        },
+                    });
+                }
+            }
+
             DesEventKind::P2pFallbackCheck { src_idx, ev_idx } => {
                 radios[src_idx].release_lock(SleepLockKind::RadioRxWindow, now_ms, false);
-                if p2p_acked.contains(&ev_idx) {
+                if p2p_acked[ev_idx] {
                     continue;
                 }
                 // 1-hop DirectP2p ACK missed -> fallback upload to highest-SNR anchor
@@ -1794,7 +2245,7 @@ fn run_single_protocol(
                 let wire_len = encode_frame(
                     HeaderProfile::Baseline,
                     &hdr,
-                    &vec![0u8; app.payload_bytes.min(216)],
+                    &ZERO_APP_PAYLOAD[..app.payload_bytes.min(216)],
                     &mut frame_buf,
                 )
                 .unwrap_or(MAX_INNER_MTU);
@@ -1814,7 +2265,7 @@ fn run_single_protocol(
                         ev_idx,
                         is_direct_p2p: false,
                     },
-                    "p1".to_string(),
+                    "p1",
                     950.0,
                     Some(app.priority),
                     &mut radios,
@@ -1856,7 +2307,7 @@ fn run_single_protocol(
                         event_idx,
                         hops_left,
                     },
-                    "flood".to_string(),
+                    "flood",
                     if scenario.nodes[node_idx].role == NodeRole::RepeaterHilltop {
                         2100.0
                     } else {
@@ -1886,10 +2337,11 @@ fn run_single_protocol(
                 repeater_idx,
                 beacon_seq,
             } => {
-                let mmr = anchor_mmr.get(&repeater_idx);
+                let mmr = anchor_mmr[repeater_idx].as_deref();
                 let fp = mmr.map(|m| m.state_fp).unwrap_or(0);
                 let head_seq = mmr.map(|m| m.head_seq).unwrap_or(0);
-                let bloom_val = anchor_bloom.get(&repeater_idx).map(|b| b.0).unwrap_or(0);
+                let bloom_val = anchor_bloom[repeater_idx].as_ref().map(|b| b.0).unwrap_or(0);
+                let is_ma = scenario.nodes[repeater_idx].is_micro_anchor;
                 let beacon = BeaconFrame {
                     ver_flags: 0x10,
                     cell_id: repeater_idx as u32 + 1,
@@ -1899,15 +2351,45 @@ fn run_single_protocol(
                     active_cnt: (n / rep_indices.len().max(1)) as u16,
                     cell_state_fp: fp,
                     mac_trunc: 0xA5A5_5A5A,
-                    ext_mailbox_bloom: if bloom_val != 0 {
+                    ext_mailbox_bloom: if !is_ma && bloom_val != 0 {
                         Some(bloom_val)
                     } else {
                         None
                     },
                 };
-                let mut bbuf = [0u8; BEACON_EXT_LEN];
-                let blen = beacon.encode(&mut bbuf);
-                let _ = schedule_tx(
+                let blen = if is_ma {
+                    let mut bbuf_min = [0u8; BEACON_MIN_LEN];
+                    beacon.encode_minimal(&mut bbuf_min)
+                } else {
+                    let mut bbuf = [0u8; BEACON_EXT_LEN];
+                    beacon.encode(&mut bbuf)
+                };
+                let burst_cap_u32 = if is_ma {
+                    prof.micro_anchor_proxy.max_bundle_burst as u32
+                } else {
+                    prof.anchor_always_on.bundle_burst_cap as u32
+                };
+                let allow_overlap = match cfg.region {
+                    RegionConfig::Us915 => true,
+                    RegionConfig::Eu868 => util_pct < 25,
+                };
+                let overlap_idx = if allow_overlap {
+                    (cfg.tdma_overlap_beacons.clamp(1, 3) - 1) as usize
+                } else {
+                    0
+                };
+                let hist = anchor_bcast_hist[repeater_idx];
+                let latest_bcast = hist[0];
+                let raw_base = hist[overlap_idx];
+                let bcast_base_seq = if cfg.enable_cell_tdma
+                    && (head_seq > latest_bcast || (allow_overlap && latest_bcast > raw_base))
+                {
+                    // Never starve newest items: always reach `head_seq` within `burst_cap`
+                    Some(raw_base.max(head_seq.saturating_sub(burst_cap_u32)))
+                } else {
+                    None
+                };
+                if let Some(bcn_toa) = schedule_tx(
                     now_ms,
                     repeater_idx,
                     None,
@@ -1920,9 +2402,12 @@ fn run_single_protocol(
                         repeater_idx,
                         beacon_seq,
                         head_seq,
+                        mmr_fp: fp,
+                        bloom_val: if is_ma { 0 } else { bloom_val },
+                        bcast_base_seq,
                     },
-                    "beacon".to_string(),
-                    2400.0,
+                    "beacon",
+                    if is_ma { 1000.0 } else { 2400.0 },
                     None,
                     &mut radios,
                     &mut last_tx_start_ms,
@@ -1940,7 +2425,300 @@ fn run_single_protocol(
                     &mut beacon_airtime_ms,
                     &mut legal_tx_violations,
                     &mut spam_rejected,
-                );
+                ) {
+                    if let Some(base_seq) = bcast_base_seq {
+                        next_seq += 1;
+                        heap.push(DesEvent {
+                            time_ms: now_ms + bcn_toa + 80,
+                            seq: next_seq,
+                            kind: DesEventKind::PostBeaconBroadcast {
+                                repeater_idx,
+                                base_seq,
+                                end_seq: head_seq,
+                                is_micro_anchor: is_ma,
+                            },
+                        });
+                    }
+                }
+            }
+
+            DesEventKind::PostBeaconBroadcast {
+                repeater_idx,
+                base_seq,
+                end_seq,
+                is_micro_anchor,
+            } => {
+                let Some(ev_list) = anchor_events[repeater_idx].as_ref() else {
+                    continue;
+                };
+                let burst_cap = if is_micro_anchor {
+                    prof.micro_anchor_proxy.max_bundle_burst
+                } else {
+                    prof.anchor_always_on.bundle_burst_cap
+                };
+                let mut to_send: Vec<(usize, u32)> = Vec::new();
+                let mut is_sparse_fallback = false;
+                if let Some(mmr) = anchor_mmr[repeater_idx].as_deref() {
+                    match mmr.deltas_since(base_seq, &mut sync_out) {
+                        Ok(cnt) => {
+                            for (offset_i, item) in sync_out[..cnt].iter().enumerate() {
+                                let item_seq = base_seq.wrapping_add(offset_i as u32 + 1);
+                                let eid = u32::from_le_bytes([
+                                    item.id[0], item.id[1], item.id[2], item.id[3],
+                                ]);
+                                if let Some(&e_idx) = ev_id_to_idx.get(&eid) {
+                                    to_send.push((e_idx, item_seq));
+                                }
+                            }
+                        }
+                        Err(MmrError::HistoryEvicted) => {
+                            is_sparse_fallback = true;
+                            let start = ev_list.len().saturating_sub(burst_cap);
+                            for (i, &e_idx) in ev_list.iter().enumerate().skip(start) {
+                                to_send.push((e_idx, (i + 1) as u32));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if to_send.is_empty() {
+                    let new_head = anchor_bcast_hist[repeater_idx][0].max(end_seq);
+                    anchor_bcast_hist[repeater_idx].rotate_right(1);
+                    anchor_bcast_hist[repeater_idx][0] = new_head;
+                    continue;
+                }
+                let more_remain = to_send.len() > burst_cap;
+                if more_remain {
+                    to_send.truncate(burst_cap);
+                }
+                let head_seq = anchor_mmr[repeater_idx]
+                    .as_deref()
+                    .map(|m| m.head_seq)
+                    .unwrap_or(end_seq);
+                let max_per_frame = prof
+                    .anchor_always_on
+                    .bundle_max_items_per_frame
+                    .clamp(4, 24);
+                let chunks: Vec<&[(usize, u32)]> = to_send.chunks(max_per_frame).collect();
+                let num_chunks = chunks.len();
+                let mut cur_batch_base = base_seq;
+                let mut t_off = 0u64;
+                for (ci, chunk_items) in chunks.into_iter().enumerate() {
+                    let is_last_batch = ci + 1 == num_chunks;
+                    let batch_end_seq = if is_last_batch && !more_remain {
+                        head_seq.max(
+                            chunk_items
+                                .last()
+                                .map(|&(_, s)| s)
+                                .unwrap_or(cur_batch_base),
+                        )
+                    } else {
+                        chunk_items
+                            .last()
+                            .map(|&(_, s)| s)
+                            .unwrap_or(cur_batch_base)
+                            .max(cur_batch_base)
+                    };
+                    let batch_eids: Vec<u32> = chunk_items
+                        .iter()
+                        .map(|&(idx, _)| scenario.events[idx].event_id)
+                        .collect();
+                    let payload = pack_bundle_payload(batch_end_seq, &batch_eids, 6);
+                    let bid = next_bundle_id;
+                    next_bundle_id = next_bundle_id.wrapping_add(1);
+                    if let Ok(mut chunker) = DataBundleChunker::new(
+                        HeaderProfile::Baseline,
+                        TransportAdapter::NativeLora,
+                        repeater_idx as u32 + 1,
+                        cur_batch_base,
+                        bid,
+                        &payload,
+                    ) {
+                        let mut fbuf = [0u8; MAX_INNER_MTU];
+                        while let Ok(Some(flen)) = chunker.next_frame(
+                            scenario.nodes[repeater_idx].node_uid,
+                            u32::MAX,
+                            1,
+                            0x01,
+                            None,
+                            &mut fbuf,
+                        ) {
+                            let c_toa = (cfg.phy.toa_us(flen) / 1000).max(1);
+                            next_seq += 1;
+                            heap.push(DesEvent {
+                                time_ms: now_ms + t_off,
+                                seq: next_seq,
+                                kind: DesEventKind::DataBundleChunkTx {
+                                    sender_idx: repeater_idx,
+                                    target_idx: None,
+                                    is_inter_anchor: false,
+                                    is_micro_anchor_pull: is_micro_anchor,
+                                    is_sparse_fallback,
+                                    frame_bytes: fbuf[..flen].to_vec(),
+                                    phy: cfg.phy,
+                                },
+                            });
+                            t_off += c_toa + 8;
+                        }
+                    }
+                    cur_batch_base = batch_end_seq;
+                }
+                let new_head = anchor_bcast_hist[repeater_idx][0].max(cur_batch_base);
+                anchor_bcast_hist[repeater_idx].rotate_right(1);
+                anchor_bcast_hist[repeater_idx][0] = new_head;
+            }
+
+            DesEventKind::FlushCoalescedSync { repeater_idx } => {
+                let Some((min_seq, first_leaf)) = pending_fallback_coalesce[repeater_idx].take()
+                else {
+                    continue;
+                };
+                let Some(ev_list) = anchor_events[repeater_idx].as_ref() else {
+                    continue;
+                };
+                let burst_cap = prof.anchor_always_on.bundle_burst_cap;
+                let mut to_send: Vec<(usize, u32)> = Vec::new();
+                let mut is_sparse_fallback = false;
+                if let Some(mmr) = anchor_mmr[repeater_idx].as_deref() {
+                    match mmr.deltas_since(min_seq, &mut sync_out) {
+                        Ok(cnt) => {
+                            for (offset_i, item) in sync_out[..cnt].iter().enumerate() {
+                                let item_seq = min_seq.wrapping_add(offset_i as u32 + 1);
+                                let eid = u32::from_le_bytes([
+                                    item.id[0], item.id[1], item.id[2], item.id[3],
+                                ]);
+                                if let Some(&e_idx) = ev_id_to_idx.get(&eid) {
+                                    to_send.push((e_idx, item_seq));
+                                }
+                            }
+                        }
+                        Err(MmrError::HistoryEvicted) => {
+                            is_sparse_fallback = true;
+                            let start = ev_list.len().saturating_sub(burst_cap);
+                            for (i, &e_idx) in ev_list.iter().enumerate().skip(start) {
+                                to_send.push((e_idx, (i + 1) as u32));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let head_seq = anchor_mmr[repeater_idx]
+                    .as_deref()
+                    .map(|m| m.head_seq)
+                    .unwrap_or(0);
+                if to_send.is_empty() {
+                    if head_seq > min_seq {
+                        let payload = pack_bundle_payload(head_seq, &[], 0);
+                        let bid = next_bundle_id;
+                        next_bundle_id = next_bundle_id.wrapping_add(1);
+                        if let Ok(mut chunker) = DataBundleChunker::new(
+                            HeaderProfile::Baseline,
+                            TransportAdapter::NativeLora,
+                            repeater_idx as u32 + 1,
+                            min_seq,
+                            bid,
+                            &payload,
+                        ) {
+                            let mut fbuf = [0u8; MAX_INNER_MTU];
+                            if let Ok(Some(flen)) = chunker.next_frame(
+                                scenario.nodes[repeater_idx].node_uid,
+                                scenario.nodes[first_leaf].node_uid,
+                                1,
+                                0x01,
+                                None,
+                                &mut fbuf,
+                            ) {
+                                next_seq += 1;
+                                heap.push(DesEvent {
+                                    time_ms: now_ms + 6,
+                                    seq: next_seq,
+                                    kind: DesEventKind::DataBundleChunkTx {
+                                        sender_idx: repeater_idx,
+                                        target_idx: None,
+                                        is_inter_anchor: false,
+                                        is_micro_anchor_pull: false,
+                                        is_sparse_fallback: false,
+                                        frame_bytes: fbuf[..flen].to_vec(),
+                                        phy: cfg.phy,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let more_remain = to_send.len() > burst_cap;
+                if more_remain {
+                    to_send.truncate(burst_cap);
+                }
+                let max_per_frame = prof
+                    .anchor_always_on
+                    .bundle_max_items_per_frame
+                    .clamp(4, 24);
+                let chunks: Vec<&[(usize, u32)]> = to_send.chunks(max_per_frame).collect();
+                let num_chunks = chunks.len();
+                let mut cur_batch_base = min_seq;
+                let mut t_off = 6u64;
+                for (ci, chunk_items) in chunks.into_iter().enumerate() {
+                    let is_last_batch = ci + 1 == num_chunks;
+                    let batch_end_seq = if is_last_batch && !more_remain {
+                        head_seq.max(
+                            chunk_items
+                                .last()
+                                .map(|&(_, s)| s)
+                                .unwrap_or(cur_batch_base),
+                        )
+                    } else {
+                        chunk_items
+                            .last()
+                            .map(|&(_, s)| s)
+                            .unwrap_or(cur_batch_base)
+                            .max(cur_batch_base)
+                    };
+                    let batch_eids: Vec<u32> = chunk_items
+                        .iter()
+                        .map(|&(idx, _)| scenario.events[idx].event_id)
+                        .collect();
+                    let payload = pack_bundle_payload(batch_end_seq, &batch_eids, 6);
+                    let bid = next_bundle_id;
+                    next_bundle_id = next_bundle_id.wrapping_add(1);
+                    if let Ok(mut chunker) = DataBundleChunker::new(
+                        HeaderProfile::Baseline,
+                        TransportAdapter::NativeLora,
+                        repeater_idx as u32 + 1,
+                        cur_batch_base,
+                        bid,
+                        &payload,
+                    ) {
+                        let mut fbuf = [0u8; MAX_INNER_MTU];
+                        while let Ok(Some(flen)) = chunker.next_frame(
+                            scenario.nodes[repeater_idx].node_uid,
+                            u32::MAX,
+                            1,
+                            0x01,
+                            None,
+                            &mut fbuf,
+                        ) {
+                            let c_toa = (cfg.phy.toa_us(flen) / 1000).max(1);
+                            next_seq += 1;
+                            heap.push(DesEvent {
+                                time_ms: now_ms + t_off,
+                                seq: next_seq,
+                                kind: DesEventKind::DataBundleChunkTx {
+                                    sender_idx: repeater_idx,
+                                    target_idx: None,
+                                    is_inter_anchor: false,
+                                    is_micro_anchor_pull: false,
+                                    is_sparse_fallback,
+                                    frame_bytes: fbuf[..flen].to_vec(),
+                                    phy: cfg.phy,
+                                },
+                            });
+                            t_off += c_toa + 8;
+                        }
+                    }
+                    cur_batch_base = batch_end_seq;
+                }
             }
 
             DesEventKind::DiscoveryBeacon { repeater_idx } => {
@@ -1973,7 +2751,7 @@ fn run_single_protocol(
                     true,
                     util_pct,
                     AirAction::DiscoveryAdvert { repeater_idx },
-                    "beacon".to_string(),
+                    "beacon",
                     2100.0,
                     None,
                     &mut radios,
@@ -2010,10 +2788,7 @@ fn run_single_protocol(
                 heap.push(DesEvent {
                     time_ms: now_ms + dwell_ms as u64 + 1,
                     seq: next_seq,
-                    kind: DesEventKind::ReleaseSleepLock {
-                        node_idx,
-                        lock_kind: SleepLockKind::DiscoveryDwell,
-                    },
+                    kind: DesEventKind::ReapSleepLocks { node_idx },
                 });
                 radios[node_idx].rendezvous.force_discovery_reset();
             }
@@ -2025,7 +2800,18 @@ fn run_single_protocol(
                 let is_infra = scenario.nodes[node_idx].role == NodeRole::RepeaterHilltop
                     || (proto == ProtocolKind::AnchorBeaconed
                         && scenario.nodes[node_idx].is_micro_anchor);
-                radios[node_idx].release_lock(lock_kind, now_ms, is_infra);
+                if lock_kind != SleepLockKind::RadioRxWindow
+                    || now_ms >= leaf_snoop_until_ms[node_idx]
+                {
+                    radios[node_idx].release_lock(lock_kind, now_ms, is_infra);
+                }
+            }
+
+            DesEventKind::ReapSleepLocks { node_idx } => {
+                let is_infra = scenario.nodes[node_idx].role == NodeRole::RepeaterHilltop
+                    || (proto == ProtocolKind::AnchorBeaconed
+                        && scenario.nodes[node_idx].is_micro_anchor);
+                radios[node_idx].advance_sleep_timers(now_ms, is_infra);
             }
 
             DesEventKind::LeafCursorSync {
@@ -2033,25 +2819,20 @@ fn run_single_protocol(
                 repeater_idx,
                 target_seq,
                 attempt,
-                is_cell_first_poller,
             } => {
                 let known_seq = *leaf_cursor[leaf_idx].get(&repeater_idx).unwrap_or(&0);
-                let head_seq = anchor_mmr
-                    .get(&repeater_idx)
-                    .map(|m| m.head_seq)
-                    .unwrap_or(0);
-                if known_seq >= target_seq || head_seq <= known_seq {
+                if known_seq >= target_seq {
                     continue;
                 }
-                let _ = is_cell_first_poller;
                 let requested_phy = cfg.phy;
+                let mmr_tip_trunc = leaf_seen_beacon_state[leaf_idx]
+                    .get(&repeater_idx)
+                    .map(|&(_, fp)| (fp & 0xFFFF) as u16)
+                    .unwrap_or(0);
                 let req = SyncCursorReq {
                     cell_id: repeater_idx as u32 + 1,
                     last_seq: known_seq,
-                    mmr_tip_trunc: anchor_mmr
-                        .get(&repeater_idx)
-                        .map(|m| m.mmr_tip_trunc())
-                        .unwrap_or(0),
+                    mmr_tip_trunc,
                 };
                 let mut req_buf = [0u8; MAX_INNER_MTU];
                 let req_len = req
@@ -2066,16 +2847,16 @@ fn run_single_protocol(
                 let mut c = radios[leaf_idx].cold;
                 radios[leaf_idx].wake_from_sleep(&mut c, now_ms, false);
                 radios[leaf_idx].cold = c;
-                radios[leaf_idx].acquire_lock(SleepLockKind::RadioRxWindow, now_ms, 1_500, false);
-                next_seq += 1;
-                heap.push(DesEvent {
-                    time_ms: now_ms + 1_501,
-                    seq: next_seq,
-                    kind: DesEventKind::ReleaseSleepLock {
-                        node_idx: leaf_idx,
-                        lock_kind: SleepLockKind::RadioRxWindow,
-                    },
-                });
+                let rx_win_ms: u32 = if cfg.enable_cell_tdma { 2_000 } else { 1_500 };
+                extend_rx_window(
+                    leaf_idx,
+                    now_ms,
+                    now_ms + rx_win_ms as u64,
+                    &mut leaf_snoop_until_ms,
+                    &mut radios,
+                    &mut next_seq,
+                    &mut heap,
+                );
                 if let Some(req_toa) = schedule_tx(
                     now_ms,
                     leaf_idx,
@@ -2092,7 +2873,7 @@ fn run_single_protocol(
                         is_micro_anchor_pull: false,
                         requested_phy,
                     },
-                    "sync".to_string(),
+                    "sync",
                     1200.0,
                     None,
                     &mut radios,
@@ -2112,6 +2893,21 @@ fn run_single_protocol(
                     &mut legal_tx_violations,
                     &mut spam_rejected,
                 ) {
+                    pending_cursor_req_ms[leaf_idx].insert(repeater_idx, now_ms);
+                    let timeout_ms: u64 = if cfg.enable_cell_tdma { 1_800 } else { 1_200 };
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: now_ms + timeout_ms,
+                        seq: next_seq,
+                        kind: DesEventKind::CursorSyncTimeout {
+                            leaf_idx,
+                            repeater_idx,
+                            target_seq,
+                            attempt,
+                            is_micro_anchor_pull: false,
+                            sent_at_ms: now_ms,
+                        },
+                    });
                     if requested_phy != cfg.phy {
                         let chunk_ms = (requested_phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
                         rx_phy_lease[leaf_idx] =
@@ -2127,28 +2923,72 @@ fn run_single_protocol(
                             repeater_idx,
                             target_seq,
                             attempt: attempt + 1,
-                            is_cell_first_poller: false,
+                        },
+                    });
+                }
+            }
+
+            DesEventKind::CursorSyncTimeout {
+                leaf_idx,
+                repeater_idx,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+                sent_at_ms,
+            } => {
+                if pending_cursor_req_ms[leaf_idx].get(&repeater_idx) != Some(&sent_at_ms) {
+                    continue;
+                }
+                pending_cursor_req_ms[leaf_idx].remove(&repeater_idx);
+                let known_seq = *leaf_cursor[leaf_idx].get(&repeater_idx).unwrap_or(&0);
+                let seen_head = leaf_seen_beacon_state[leaf_idx]
+                    .get(&repeater_idx)
+                    .map(|&(h, _)| h)
+                    .unwrap_or(0);
+                if is_micro_anchor_pull && seen_head <= known_seq {
+                    continue;
+                }
+                let e = uplink_ok_ewma[leaf_idx].entry(repeater_idx).or_insert(0.75);
+                *e *= 0.5;
+                if !is_micro_anchor_pull
+                    && !scenario.nodes[leaf_idx].is_micro_anchor
+                    && known_seq < target_seq
+                    && attempt < prof.leaf_handheld_battery.uplink_retry_limit
+                {
+                    let next_attempt = attempt + 1;
+                    sync_retry_count.insert((leaf_idx, repeater_idx), next_attempt);
+                    let r_backoff = 900 + ((leaf_idx as u64 * 173 + now_ms) % 1_600);
+                    let latest_target = if seen_head > 0 { seen_head } else { target_seq };
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: now_ms + r_backoff,
+                        seq: next_seq,
+                        kind: DesEventKind::LeafCursorSync {
+                            leaf_idx,
+                            repeater_idx,
+                            target_seq: latest_target,
+                            attempt: next_attempt,
                         },
                     });
                 }
             }
 
             DesEventKind::MicroAnchorUpstreamSync { micro_anchor_idx } => {
-                let Some(&up_rep) = micro_upstream.get(&micro_anchor_idx) else {
+                let Some(up_rep) = micro_upstream[micro_anchor_idx] else {
                     continue;
                 };
                 let known_seq = *leaf_cursor[micro_anchor_idx].get(&up_rep).unwrap_or(&0);
-                let head_seq = anchor_mmr.get(&up_rep).map(|m| m.head_seq).unwrap_or(0);
+                let (head_seq, mmr_fp) = leaf_seen_beacon_state[micro_anchor_idx]
+                    .get(&up_rep)
+                    .copied()
+                    .unwrap_or((0, 0));
                 if head_seq <= known_seq {
                     continue;
                 }
                 let req = SyncCursorReq {
                     cell_id: up_rep as u32 + 1,
                     last_seq: known_seq,
-                    mmr_tip_trunc: anchor_mmr
-                        .get(&up_rep)
-                        .map(|m| m.mmr_tip_trunc())
-                        .unwrap_or(0),
+                    mmr_tip_trunc: (mmr_fp & 0xFFFF) as u16,
                 };
                 let mut req_buf = [0u8; MAX_INNER_MTU];
                 let req_len = req
@@ -2177,7 +3017,7 @@ fn run_single_protocol(
                         is_micro_anchor_pull: false,
                         requested_phy,
                     },
-                    "sync".to_string(),
+                    "sync",
                     1000.0,
                     None,
                     &mut radios,
@@ -2199,6 +3039,20 @@ fn run_single_protocol(
                 )
                 .is_some()
                 {
+                    pending_cursor_req_ms[micro_anchor_idx].insert(up_rep, now_ms);
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: now_ms + 1_200,
+                        seq: next_seq,
+                        kind: DesEventKind::CursorSyncTimeout {
+                            leaf_idx: micro_anchor_idx,
+                            repeater_idx: up_rep,
+                            target_seq: head_seq,
+                            attempt: 0,
+                            is_micro_anchor_pull: false,
+                            sent_at_ms: now_ms,
+                        },
+                    });
                     let _ = requested_phy;
                 }
             }
@@ -2207,39 +3061,48 @@ fn run_single_protocol(
                 leaf_idx,
                 micro_anchor_idx,
                 attempt,
+                is_periodic,
             } => {
                 // 1-hop Micro-Anchor unicast pull for permanently shadowed indoor leaves
-                let known_seq = *leaf_cursor[leaf_idx].get(&micro_anchor_idx).unwrap_or(&0);
-                let head_seq = anchor_mmr
-                    .get(&micro_anchor_idx)
-                    .map(|m| m.head_seq)
-                    .unwrap_or(0);
-                if head_seq <= known_seq {
+                if leaf_best_micro[leaf_idx] != Some(micro_anchor_idx) {
                     continue;
                 }
-                let Some(policy) = micro_policies.get(&micro_anchor_idx) else {
+                if is_periodic {
+                    let ma_ms = prof
+                        .micro_anchor_proxy
+                        .upstream_sync_interval_s
+                        .clamp(5, 60)
+                        * 1000;
+                    if now_ms + ma_ms < scenario.duration_ms {
+                        next_seq += 1;
+                        heap.push(DesEvent {
+                            time_ms: now_ms + ma_ms,
+                            seq: next_seq,
+                            kind: DesEventKind::MicroAnchorPull {
+                                leaf_idx,
+                                micro_anchor_idx,
+                                attempt: 0,
+                                is_periodic: true,
+                            },
+                        });
+                    }
+                }
+                let has_healthy_hilltop = leaf_best_anchor[leaf_idx]
+                    .map(|(r, _)| *uplink_ok_ewma[leaf_idx].get(&r).unwrap_or(&0.75) >= 0.45)
+                    .unwrap_or(false);
+                if has_healthy_hilltop {
                     continue;
-                };
+                }
+                let known_seq = *leaf_cursor[leaf_idx].get(&micro_anchor_idx).unwrap_or(&0);
+                let (seen_head, mmr_fp) = leaf_seen_beacon_state[leaf_idx]
+                    .get(&micro_anchor_idx)
+                    .copied()
+                    .unwrap_or((0, 0));
                 let req = SyncCursorReq {
                     cell_id: micro_anchor_idx as u32 + 1,
                     last_seq: known_seq,
-                    mmr_tip_trunc: anchor_mmr
-                        .get(&micro_anchor_idx)
-                        .map(|m| m.mmr_tip_trunc())
-                        .unwrap_or(0),
+                    mmr_tip_trunc: (mmr_fp & 0xFFFF) as u16,
                 };
-                if policy
-                    .validate_unicast_pull(
-                        NodeRoleKind::BatteryLeaf,
-                        0,
-                        MsgType::SyncCursorReq,
-                        false,
-                        Some(&req),
-                    )
-                    .is_err()
-                {
-                    continue;
-                }
                 let mut req_buf = [0u8; MAX_INNER_MTU];
                 let req_len = req
                     .encode_full(
@@ -2253,16 +3116,16 @@ fn run_single_protocol(
                 let mut c = radios[leaf_idx].cold;
                 radios[leaf_idx].wake_from_sleep(&mut c, now_ms, false);
                 radios[leaf_idx].cold = c;
-                radios[leaf_idx].acquire_lock(SleepLockKind::RadioRxWindow, now_ms, 1_500, false);
-                next_seq += 1;
-                heap.push(DesEvent {
-                    time_ms: now_ms + 1_501,
-                    seq: next_seq,
-                    kind: DesEventKind::ReleaseSleepLock {
-                        node_idx: leaf_idx,
-                        lock_kind: SleepLockKind::RadioRxWindow,
-                    },
-                });
+                let rx_win_ms: u32 = if cfg.enable_cell_tdma { 2_000 } else { 1_500 };
+                extend_rx_window(
+                    leaf_idx,
+                    now_ms,
+                    now_ms + rx_win_ms as u64,
+                    &mut leaf_snoop_until_ms,
+                    &mut radios,
+                    &mut next_seq,
+                    &mut heap,
+                );
                 let requested_phy = if let Some(snr) = lookup_measured_snr(
                     &measured_rx_snr,
                     leaf_idx,
@@ -2296,7 +3159,7 @@ fn run_single_protocol(
                         is_micro_anchor_pull: true,
                         requested_phy,
                     },
-                    "sync".to_string(),
+                    "sync",
                     650.0,
                     None,
                     &mut radios,
@@ -2316,6 +3179,20 @@ fn run_single_protocol(
                     &mut legal_tx_violations,
                     &mut spam_rejected,
                 ) {
+                    pending_cursor_req_ms[leaf_idx].insert(micro_anchor_idx, now_ms);
+                    next_seq += 1;
+                    heap.push(DesEvent {
+                        time_ms: now_ms + 1_200,
+                        seq: next_seq,
+                        kind: DesEventKind::CursorSyncTimeout {
+                            leaf_idx,
+                            repeater_idx: micro_anchor_idx,
+                            target_seq: seen_head,
+                            attempt,
+                            is_micro_anchor_pull: true,
+                            sent_at_ms: now_ms,
+                        },
+                    });
                     if requested_phy != cfg.phy {
                         let chunk_ms = (requested_phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
                         rx_phy_lease[leaf_idx] =
@@ -2330,6 +3207,7 @@ fn run_single_protocol(
                             leaf_idx,
                             micro_anchor_idx,
                             attempt: attempt + 1,
+                            is_periodic: false,
                         },
                     });
                 }
@@ -2345,14 +3223,18 @@ fn run_single_protocol(
                     .copied()
                     .filter(|&r| {
                         r != src_anchor
-                            && rf.snr[src_anchor][r] >= demod_floor
-                            && rf.snr[r][src_anchor] >= demod_floor
+                            && measured_rx_snr[src_anchor]
+                                .get(&r)
+                                .map(|&(snr, ts)| {
+                                    now_ms.saturating_sub(ts) <= 240_000 && snr >= demod_floor
+                                })
+                                .unwrap_or(false)
                     })
                     .collect();
                 if audible_peers.is_empty() {
                     continue;
                 }
-                let Some(src_store) = anchor_neg.get(&src_anchor) else {
+                let Some(src_store) = anchor_neg[src_anchor].as_deref() else {
                     continue;
                 };
                 if src_store.is_empty() {
@@ -2366,17 +3248,26 @@ fn run_single_protocol(
                 let target_r = match dst_anchor {
                     Some(d) if audible_peers.contains(&d) => d,
                     _ => {
-                        if let Some(&unsynced) = audible_peers.iter().find(|&&r| {
-                            anchor_peer_fp
-                                .get(&(src_anchor, r))
+                        let len = audible_peers.len();
+                        let start = inter_anchor_rr[src_anchor] % len;
+                        let mut chosen = None;
+                        for offset in 0..len {
+                            let cand = audible_peers[(start + offset) % len];
+                            if anchor_peer_fp
+                                .get(&(src_anchor, cand))
                                 .copied()
                                 .unwrap_or([0u8; 16])
                                 != src_full_fp
-                        }) {
-                            unsynced
-                        } else {
-                            continue;
+                            {
+                                chosen = Some(cand);
+                                inter_anchor_rr[src_anchor] = (start + offset + 1) % len;
+                                break;
+                            }
                         }
+                        let Some(c) = chosen else {
+                            continue;
+                        };
+                        c
                     }
                 };
                 let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
@@ -2414,7 +3305,7 @@ fn run_single_protocol(
                         depth: 0,
                         requested_bundle_phy,
                     },
-                    "sync".to_string(),
+                    "sync",
                     2200.0,
                     None,
                     &mut radios,
@@ -2440,7 +3331,7 @@ fn run_single_protocol(
                         }
                     }
                 }
-                last_inter_anchor_sync_ms.insert(src_anchor, now_ms);
+                last_inter_anchor_sync_ms[src_anchor] = now_ms;
             }
 
             DesEventKind::DataBundleChunkTx {
@@ -2469,7 +3360,7 @@ fn run_single_protocol(
                         is_sparse_fallback,
                         frame_bytes,
                     },
-                    "sync".to_string(),
+                    "sync",
                     if is_inter_anchor { 2200.0 } else { 1400.0 },
                     Some(AppPriority::P1),
                     &mut radios,
@@ -2495,17 +3386,22 @@ fn run_single_protocol(
                 let best_r = rep_indices
                     .iter()
                     .copied()
-                    .filter(|&r| {
-                        rf.snr[ferry_idx][r] >= demod_floor && rf.snr[r][ferry_idx] >= demod_floor
+                    .filter_map(|r| {
+                        measured_rx_snr[ferry_idx]
+                            .get(&r)
+                            .and_then(|&(snr, ts)| {
+                                if now_ms.saturating_sub(ts) <= 60_000 && snr >= demod_floor {
+                                    Some((r, snr))
+                                } else {
+                                    None
+                                }
+                            })
                     })
-                    .max_by(|&a, &b| {
-                        rf.snr[ferry_idx][a]
-                            .partial_cmp(&rf.snr[ferry_idx][b])
-                            .unwrap_or(Ordering::Equal)
-                    });
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+                    .map(|(r, _)| r);
                 if let Some(r_idx) = best_r {
                     let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
-                    let Some(f_store) = ferry_neg.get(&ferry_idx) else {
+                    let Some(f_store) = ferry_neg[ferry_idx].as_deref() else {
                         continue;
                     };
                     // Encode real `NEG_SYNC_FRAME` from ferry's own `NegentropyStore`
@@ -2541,9 +3437,8 @@ fn run_single_protocol(
                     heap.push(DesEvent {
                         time_ms: now_ms + 1_501,
                         seq: next_seq,
-                        kind: DesEventKind::ReleaseSleepLock {
+                        kind: DesEventKind::ReapSleepLocks {
                             node_idx: ferry_idx,
-                            lock_kind: SleepLockKind::RadioRxWindow,
                         },
                     });
                     let requested_bundle_phy: Option<PhyPreset> = None;
@@ -2564,7 +3459,7 @@ fn run_single_protocol(
                             depth: 0,
                             requested_bundle_phy,
                         },
-                        "ferry".to_string(),
+                        "ferry",
                         1500.0,
                         None,
                         &mut radios,
@@ -2597,12 +3492,20 @@ fn run_single_protocol(
                 let best_r = rep_indices
                     .iter()
                     .copied()
-                    .filter(|&r| rf.snr[leaf_idx][r] >= demod_floor)
-                    .max_by(|&a, &b| {
-                        rf.snr[leaf_idx][a]
-                            .partial_cmp(&rf.snr[leaf_idx][b])
-                            .unwrap_or(Ordering::Equal)
-                    });
+                    .filter_map(|r| {
+                        measured_rx_snr[leaf_idx]
+                            .get(&r)
+                            .and_then(|&(snr, ts)| {
+                                if now_ms.saturating_sub(ts) <= 180_000 && snr >= demod_floor {
+                                    Some((r, snr))
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+                    .map(|(r, _)| r)
+                    .or(meshcore_route[leaf_idx]);
                 if let Some(r_idx) = best_r {
                     // Non-cheating RF: MeshCore poll request MUST go through authorize_tx + active_air + AirEnd!
                     let _ = schedule_tx(
@@ -2618,7 +3521,7 @@ fn run_single_protocol(
                             leaf_idx,
                             repeater_idx: r_idx,
                         },
-                        "sync".to_string(),
+                        "sync",
                         1100.0,
                         None,
                         &mut radios,
@@ -2660,10 +3563,11 @@ fn run_single_protocol(
                     false,
                     util_pct,
                     AirAction::MeshCoreRoomPollResp {
+                        repeater_idx,
                         leaf_idx,
                         ev_indices,
                     },
-                    "sync".to_string(),
+                    "sync",
                     1600.0,
                     Some(AppPriority::P1),
                     &mut radios,
@@ -2700,8 +3604,10 @@ fn run_single_protocol(
                 let eval_rx = |rx: usize,
                                radios: &[NodeRadioState],
                                last_tx_start: &[u64],
-                               rssi_m: &[Vec<f32>],
-                               snr_m: &[Vec<f32>],
+                               n_nodes: usize,
+                               rssi_m: &[f32],
+                               rssi_mw_m: &[f64],
+                               snr_m: &[f32],
                                air: &[AirTransmission],
                                rx_leases: &[Option<(PhyPreset, u64)>]|
                  -> Result<f32, &'static str> {
@@ -2716,7 +3622,18 @@ fn run_single_protocol(
                     } else {
                         0
                     };
-                    evaluate_reception(&tx, rx, rx_busy, rssi_m, snr_m, air, tuned_phy, cfg.phy)
+                    evaluate_reception_flat_mw(
+                        &tx,
+                        rx,
+                        rx_busy,
+                        n_nodes,
+                        rssi_m,
+                        rssi_mw_m,
+                        snr_m,
+                        air,
+                        tuned_phy,
+                        cfg.phy,
+                    )
                 };
 
                 let mut any_collision = false;
@@ -2728,15 +3645,24 @@ fn run_single_protocol(
                     } => {
                         let app = &scenario.events[ev_idx];
                         let nd = &scenario.nodes[src];
-                        for rx in 0..n {
-                            if rx == src || scenario.nodes[rx].join_time_ms > now_ms {
+                        overlapping_air.clear();
+                        for other in &active_air {
+                            if other.tx_id != tx.tx_id
+                                && other.freq_hz == tx.freq_hz
+                                && other.start_ms < tx.end_ms
+                                && other.end_ms > tx.start_ms
+                            {
+                                overlapping_air.push(other.clone());
+                            }
+                        }
+                        for &rx in &rf.audible[src] {
+                            if scenario.nodes[rx].join_time_ms > now_ms {
                                 continue;
                             }
                             if proto == ProtocolKind::AnchorBeaconed {
                                 let rx_nd = &scenario.nodes[rx];
                                 let listening = rx_nd.role == NodeRole::RepeaterHilltop
                                     || rx_nd.is_micro_anchor
-                                    || (is_direct_p2p && app.dest_idx == Some(rx))
                                     || radios[rx].power_state == PowerState::Active;
                                 if !listening {
                                     continue;
@@ -2746,30 +3672,41 @@ fn run_single_protocol(
                                 rx,
                                 &radios,
                                 &last_tx_start_ms,
+                                n,
                                 &rf.rssi,
+                                &rf.rssi_mw,
                                 &rf.snr,
-                                &active_air,
+                                &overlapping_air,
                                 &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
                                     record_rx_snr(&mut measured_rx_snr, rx, src, rx_snr, now_ms);
                                     radios[rx].total_rx_ms += toa_ms;
-                                    let newly_rx = node_received[rx].insert(app.event_id);
+                                    let newly_rx = mark_rx(
+                                        &mut node_rx_bits,
+                                        &mut node_rx_counts,
+                                        ev_words,
+                                        rx,
+                                        ev_idx,
+                                    );
                                     if newly_rx {
-                                        event_latencies
-                                            .entry(app.event_id)
-                                            .or_insert(now_ms.saturating_sub(app.tx_time_ms));
-                                        *event_delivered_nodes.entry(app.event_id).or_insert(0) +=
-                                            1;
-                                        event_rx_times
-                                            .entry(app.event_id)
-                                            .or_default()
-                                            .push(now_ms);
+                                        if event_latencies[ev_idx].is_none() {
+                                            event_latencies[ev_idx] =
+                                                Some(now_ms.saturating_sub(app.tx_time_ms));
+                                        }
+                                        event_delivered_nodes[ev_idx] += 1;
+                                        event_rx_times[ev_idx].push(now_ms);
                                     }
 
                                     match proto {
                                         ProtocolKind::ManagedFlooding => {
-                                            if newly_rx && flood_relayed.insert((rx, app.event_id))
+                                            if newly_rx
+                                                && bit_mark(
+                                                    &mut flood_relayed_bits,
+                                                    ev_words,
+                                                    rx,
+                                                    ev_idx,
+                                                )
                                             {
                                                 let snr_norm = ((20.0 - rx_snr.clamp(-20.0, 20.0))
                                                     / 40.0)
@@ -2788,15 +3725,20 @@ fn run_single_protocol(
                                             }
                                         }
                                         ProtocolKind::MeshCore => {
+                                            if scenario.nodes[src].role == NodeRole::RepeaterHilltop
+                                            {
+                                                meshcore_route[rx] = Some(src);
+                                            }
                                             if scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                                             {
-                                                meshcore_route[src] = Some(rx);
-                                                meshcore_room_store
-                                                    .entry(rx)
-                                                    .or_default()
-                                                    .push(ev_idx);
+                                                meshcore_room_store[rx].push(ev_idx);
                                                 if newly_rx
-                                                    && flood_relayed.insert((rx, app.event_id))
+                                                    && bit_mark(
+                                                        &mut flood_relayed_bits,
+                                                        ev_words,
+                                                        rx,
+                                                        ev_idx,
+                                                    )
                                                 {
                                                     let delay_ms = 60 + ((rx as u64 * 37) % 180);
                                                     next_seq += 1;
@@ -2814,7 +3756,6 @@ fn run_single_protocol(
                                         }
                                         ProtocolKind::AnchorBeaconed => {
                                             if is_direct_p2p && app.dest_idx == Some(rx) {
-                                                direct_p2p_recent_link.insert((src, rx), now_ms);
                                                 let _ = schedule_tx(
                                                     now_ms + 8,
                                                     rx,
@@ -2827,8 +3768,10 @@ fn run_single_protocol(
                                                     AirAction::LinkAck {
                                                         dst_idx: src,
                                                         ev_idx,
+                                                        head_seq: 0,
+                                                        is_direct_p2p: true,
                                                     },
-                                                    "sync".to_string(),
+                                                    "sync",
                                                     700.0,
                                                     None,
                                                     &mut radios,
@@ -2868,7 +3811,7 @@ fn run_single_protocol(
                                                         || recipient_tag != 0
                                                     {
                                                         let accepted = if let Some(slots) =
-                                                            anchor_mailbox.get_mut(&rx)
+                                                            anchor_mailbox[rx].as_deref_mut()
                                                         {
                                                             insert_mailbox_generic(
                                                                 slots,
@@ -2886,7 +3829,7 @@ fn run_single_protocol(
                                                         }
                                                         if recipient_tag != 0 {
                                                             if let Some(bloom) =
-                                                                anchor_bloom.get_mut(&rx)
+                                                                anchor_bloom[rx].as_mut()
                                                             {
                                                                 bloom.insert(recipient_tag);
                                                             }
@@ -2900,7 +3843,7 @@ fn run_single_protocol(
                                                         anchor_latest_pli.get(&(rx, src))
                                                     {
                                                         if let Some(list) =
-                                                            anchor_events.get_mut(&rx)
+                                                            anchor_events[rx].as_mut()
                                                         {
                                                             list.retain(|&x| x != old_ev);
                                                         }
@@ -2909,36 +3852,85 @@ fn run_single_protocol(
                                                 }
 
                                                 let item = make_sync_item(scenario, ev_idx);
-                                                if let Some(mmr) = anchor_mmr.get_mut(&rx) {
+                                                if let Some(mmr) = anchor_mmr[rx].as_deref_mut() {
                                                     mmr.append(
                                                         item,
                                                         &meshanthrope_crypto::RustCryptoProvider,
                                                     );
                                                 }
-                                                if let Some(neg) = anchor_neg.get_mut(&rx) {
+                                                if let Some(neg) = anchor_neg[rx].as_deref_mut() {
                                                     neg.insert(item);
                                                 }
-                                                let list = anchor_events.entry(rx).or_default();
+                                                let list =
+                                                    anchor_events[rx].get_or_insert_with(Vec::new);
                                                 if !list.contains(&ev_idx) {
                                                     list.push(ev_idx);
+                                                }
+                                                if cfg.enable_uplink_ack
+                                                    && tx.dst_idx == Some(rx)
+                                                    && matches!(
+                                                        app.priority,
+                                                        AppPriority::P0 | AppPriority::P1
+                                                    )
+                                                    && !matches!(
+                                                        nd.role,
+                                                        NodeRole::RepeaterHilltop
+                                                            | NodeRole::Spammer
+                                                    )
+                                                {
+                                                    let ack_head_seq = anchor_mmr[rx]
+                                                        .as_deref()
+                                                        .map(|m| m.head_seq)
+                                                        .unwrap_or(0);
+                                                    let _ = schedule_tx(
+                                                        now_ms + 8,
+                                                        rx,
+                                                        Some(src),
+                                                        cfg.phy,
+                                                        29,
+                                                        false,
+                                                        false,
+                                                        util_pct,
+                                                        AirAction::LinkAck {
+                                                            dst_idx: src,
+                                                            ev_idx,
+                                                            head_seq: ack_head_seq,
+                                                            is_direct_p2p: false,
+                                                        },
+                                                        "sync",
+                                                        1400.0,
+                                                        None,
+                                                        &mut radios,
+                                                        &mut last_tx_start_ms,
+                                                        &mut active_air,
+                                                        &mut next_tx_id,
+                                                        &mut next_seq,
+                                                        &mut heap,
+                                                        &mut total_tx_count,
+                                                        &mut dbg_counts,
+                                                        &mut tick_airtime_ms,
+                                                        &mut airtime_p0_ms,
+                                                        &mut airtime_p1_ms,
+                                                        &mut airtime_p2_ms,
+                                                        &mut airtime_ctrl_ms,
+                                                        &mut beacon_airtime_ms,
+                                                        &mut legal_tx_violations,
+                                                        &mut spam_rejected,
+                                                    );
                                                 }
 
                                                 // Trigger staggered RF inter-anchor Negentropy sync (zero teleportation!)
                                                 if scenario.nodes[rx].role
                                                     == NodeRole::RepeaterHilltop
                                                 {
-                                                    let last_s = last_inter_anchor_sync_ms
-                                                        .get(&rx)
-                                                        .copied()
-                                                        .unwrap_or(0);
+                                                    let last_s = last_inter_anchor_sync_ms[rx];
                                                     let min_gap = prof
                                                         .anchor_always_on
                                                         .inter_anchor_sync_interval_s
                                                         .saturating_mul(1_000)
                                                         .max(6_000);
                                                     if now_ms.saturating_sub(last_s) >= min_gap {
-                                                        last_inter_anchor_sync_ms
-                                                            .insert(rx, now_ms);
+                                                        last_inter_anchor_sync_ms[rx] = now_ms;
                                                         next_seq += 1;
                                                         heap.push(DesEvent {
                                                             time_ms: now_ms
@@ -2952,10 +3944,13 @@ fn run_single_protocol(
                                                         });
                                                     }
                                                 } else if scenario.nodes[rx].is_micro_anchor
-                                                    && leaf_best_micro[src] == Some(rx)
+                                                    && tx.dst_idx == Some(rx)
+                                                    && !scenario.nodes[src].is_micro_anchor
+                                                    && scenario.nodes[src].role
+                                                        != NodeRole::RepeaterHilltop
                                                 {
                                                     // Micro-Anchor forwards opaque uplink 1-hop only for its shadowed leaves
-                                                    if let Some(&up_rep) = micro_upstream.get(&rx) {
+                                                    if let Some(up_rep) = micro_upstream[rx] {
                                                         let payload = pack_bundle_payload(
                                                             0,
                                                             &[app.event_id],
@@ -3005,7 +4000,9 @@ fn run_single_protocol(
                                             } else if scenario.nodes[rx].role
                                                 == NodeRole::MobileVehicle
                                             {
-                                                if let Some(fn_store) = ferry_neg.get_mut(&rx) {
+                                                if let Some(fn_store) =
+                                                    ferry_neg[rx].as_deref_mut()
+                                                {
                                                     fn_store
                                                         .insert(make_sync_item(scenario, ev_idx));
                                                 }
@@ -3027,33 +4024,53 @@ fn run_single_protocol(
                         hops_left,
                     } => {
                         let app = &scenario.events[event_idx];
-                        for rx in 0..n {
-                            if rx == src || scenario.nodes[rx].join_time_ms > now_ms {
+                        overlapping_air.clear();
+                        for other in &active_air {
+                            if other.tx_id != tx.tx_id
+                                && other.freq_hz == tx.freq_hz
+                                && other.start_ms < tx.end_ms
+                                && other.end_ms > tx.start_ms
+                            {
+                                overlapping_air.push(other.clone());
+                            }
+                        }
+                        for &rx in &rf.audible[src] {
+                            if scenario.nodes[rx].join_time_ms > now_ms {
                                 continue;
                             }
                             match eval_rx(
                                 rx,
                                 &radios,
                                 &last_tx_start_ms,
+                                n,
                                 &rf.rssi,
+                                &rf.rssi_mw,
                                 &rf.snr,
-                                &active_air,
+                                &overlapping_air,
                                 &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
                                     record_rx_snr(&mut measured_rx_snr, rx, src, rx_snr, now_ms);
                                     radios[rx].total_rx_ms += toa_ms;
-                                    let newly_rx = node_received[rx].insert(app.event_id);
+                                    let newly_rx = mark_rx(
+                                        &mut node_rx_bits,
+                                        &mut node_rx_counts,
+                                        ev_words,
+                                        rx,
+                                        event_idx,
+                                    );
+                                    if proto == ProtocolKind::MeshCore
+                                        && scenario.nodes[src].role == NodeRole::RepeaterHilltop
+                                    {
+                                        meshcore_route[rx] = Some(src);
+                                    }
                                     if newly_rx {
-                                        event_latencies
-                                            .entry(app.event_id)
-                                            .or_insert(now_ms.saturating_sub(app.tx_time_ms));
-                                        *event_delivered_nodes.entry(app.event_id).or_insert(0) +=
-                                            1;
-                                        event_rx_times
-                                            .entry(app.event_id)
-                                            .or_default()
-                                            .push(now_ms);
+                                        if event_latencies[event_idx].is_none() {
+                                            event_latencies[event_idx] =
+                                                Some(now_ms.saturating_sub(app.tx_time_ms));
+                                        }
+                                        event_delivered_nodes[event_idx] += 1;
+                                        event_rx_times[event_idx].push(now_ms);
                                         if hops_left > 1 {
                                             let should_relay = match proto {
                                                 ProtocolKind::ManagedFlooding => true,
@@ -3064,7 +4081,12 @@ fn run_single_protocol(
                                                 ProtocolKind::AnchorBeaconed => false,
                                             };
                                             if should_relay
-                                                && flood_relayed.insert((rx, app.event_id))
+                                                && bit_mark(
+                                                    &mut flood_relayed_bits,
+                                                    ev_words,
+                                                    rx,
+                                                    event_idx,
+                                                )
                                             {
                                                 let snr_norm = ((20.0 - rx_snr.clamp(-20.0, 20.0))
                                                     / 40.0)
@@ -3097,12 +4119,11 @@ fn run_single_protocol(
                         repeater_idx,
                         beacon_seq,
                         head_seq,
+                        mmr_fp,
+                        bloom_val,
+                        bcast_base_seq,
                     } => {
-                        let mmr_fp = anchor_mmr
-                            .get(&repeater_idx)
-                            .map(|m| m.state_fp)
-                            .unwrap_or(0);
-                        let bloom_val = anchor_bloom.get(&repeater_idx).map(|b| b.0).unwrap_or(0);
+                        let tx_is_ma = scenario.nodes[repeater_idx].is_micro_anchor;
                         let beacon = BeaconFrame {
                             ver_flags: 0x10,
                             cell_id: repeater_idx as u32 + 1,
@@ -3112,30 +4133,59 @@ fn run_single_protocol(
                             active_cnt: 25,
                             cell_state_fp: mmr_fp,
                             mac_trunc: 0xA5A5_5A5A,
-                            ext_mailbox_bloom: if bloom_val != 0 {
+                            ext_mailbox_bloom: if !tx_is_ma && bloom_val != 0 {
                                 Some(bloom_val)
                             } else {
                                 None
                             },
                         };
 
-                        for rx in 0..n {
-                            if rx == repeater_idx
-                                || scenario.nodes[rx].role == NodeRole::RepeaterHilltop
-                                || scenario.nodes[rx].join_time_ms > now_ms
+                        overlapping_air.clear();
+                        for other in &active_air {
+                            if other.tx_id != tx.tx_id
+                                && other.freq_hz == tx.freq_hz
+                                && other.start_ms < tx.end_ms
+                                && other.end_ms > tx.start_ms
                             {
+                                overlapping_air.push(other.clone());
+                            }
+                        }
+                        for &rx in &rf.audible[repeater_idx] {
+                            if scenario.nodes[rx].join_time_ms > now_ms {
+                                continue;
+                            }
+                            let rx_is_rep = scenario.nodes[rx].role == NodeRole::RepeaterHilltop;
+                            let rx_is_ma = scenario.nodes[rx].is_micro_anchor;
+                            if tx_is_ma && (rx_is_rep || rx_is_ma) {
                                 continue;
                             }
                             match eval_rx(
                                 rx,
                                 &radios,
                                 &last_tx_start_ms,
+                                n,
                                 &rf.rssi,
+                                &rf.rssi_mw,
                                 &rf.snr,
-                                &active_air,
+                                &overlapping_air,
                                 &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
+                                    // 1. RepeaterHilltop receiver hearing RepeaterHilltop beacon (R2-7)
+                                    if rx_is_rep {
+                                        if !tx_is_ma {
+                                            record_rx_snr(
+                                                &mut measured_rx_snr,
+                                                rx,
+                                                repeater_idx,
+                                                rx_snr,
+                                                now_ms,
+                                            );
+                                        }
+                                        radios[rx].total_rx_ms += toa_ms;
+                                        continue;
+                                    }
+
                                     record_rx_snr(
                                         &mut measured_rx_snr,
                                         rx,
@@ -3143,26 +4193,166 @@ fn run_single_protocol(
                                         rx_snr,
                                         now_ms,
                                     );
-                                    let rx_is_ma = scenario.nodes[rx].is_micro_anchor;
-                                    radios[rx].integrate_power_to(now_ms, rx_is_ma);
-                                    if !rx_is_ma
-                                        && matches!(
-                                            radios[rx].power_state,
-                                            PowerState::DeepSleep | PowerState::PowerDown
-                                        )
-                                    {
+                                    leaf_seen_beacon_state[rx]
+                                        .insert(repeater_idx, (head_seq, mmr_fp));
+                                    radios[rx].total_rx_ms += toa_ms;
+
+                                    // 2. MicroAnchor sender -> battery leaf (bypass hilltop ULP / leaf_best_anchor)
+                                    if tx_is_ma {
+                                        let rx_best_ewma = leaf_best_anchor[rx]
+                                            .and_then(|(cur_r, _)| {
+                                                uplink_ok_ewma[rx].get(&cur_r).copied()
+                                            })
+                                            .unwrap_or(0.75);
+                                        let eligible_for_ma =
+                                            scenario.nodes[rx].role == NodeRole::IndoorNode
+                                                || (now_ms >= 30_000
+                                                    && leaf_best_anchor[rx].is_none())
+                                                || rx_best_ewma < 0.45;
+                                        if eligible_for_ma {
+                                            let update_ma = match leaf_best_micro[rx] {
+                                                None => true,
+                                                Some(cur_ma) => {
+                                                    if cur_ma == repeater_idx {
+                                                        false
+                                                    } else {
+                                                        let cur_snr = measured_rx_snr[rx]
+                                                            .get(&cur_ma)
+                                                            .map(|&(s, _)| s)
+                                                            .unwrap_or(-100.0);
+                                                        rx_snr
+                                                            >= cur_snr
+                                                                + prof
+                                                                    .leaf_handheld_battery
+                                                                    .anchor_hyst_db
+                                                    }
+                                                }
+                                            };
+                                            if update_ma {
+                                                leaf_best_micro[rx] = Some(repeater_idx);
+                                                if micro_pull_scheduled_for[rx]
+                                                    != Some(repeater_idx)
+                                                {
+                                                    micro_pull_scheduled_for[rx] =
+                                                        Some(repeater_idx);
+                                                    let pull_delay = if cfg.enable_cell_tdma
+                                                        && bcast_base_seq.is_some()
+                                                    {
+                                                        let snoop_ms = 1_800u64;
+                                                        extend_rx_window(
+                                                            rx,
+                                                            now_ms,
+                                                            now_ms + snoop_ms,
+                                                            &mut leaf_snoop_until_ms,
+                                                            &mut radios,
+                                                            &mut next_seq,
+                                                            &mut heap,
+                                                        );
+                                                        let slot_hash = (scenario.nodes[rx].node_uid
+                                                            as u64)
+                                                            .wrapping_mul(2_654_435_761)
+                                                            ^ (beacon_seq as u64)
+                                                                .wrapping_mul(40_503);
+                                                        2_000 + (slot_hash % 16) * 80
+                                                    } else {
+                                                        300 + ((rx as u64 * 173) % 1_200)
+                                                    };
+                                                    next_seq += 1;
+                                                    heap.push(DesEvent {
+                                                        time_ms: now_ms + pull_delay,
+                                                        seq: next_seq,
+                                                        kind: DesEventKind::MicroAnchorPull {
+                                                            leaf_idx: rx,
+                                                            micro_anchor_idx: repeater_idx,
+                                                            attempt: 0,
+                                                            is_periodic: true,
+                                                        },
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+
+                                    // 3. MicroAnchor receiver hearing RepeaterHilltop beacon (always-on, skip ULP/drift)
+                                    if rx_is_ma {
+                                        radios[rx].integrate_power_to(now_ms, true);
+                                        let up_ewma =
+                                            *uplink_ok_ewma[rx].get(&repeater_idx).unwrap_or(&0.75);
+                                        let score = rx_snr + 12.0 * (up_ewma - 0.5);
+                                        let update_up = match micro_upstream[rx] {
+                                            None => true,
+                                            Some(cur_up) => {
+                                                if cur_up == repeater_idx {
+                                                    false
+                                                } else {
+                                                    let cur_snr = measured_rx_snr[rx]
+                                                        .get(&cur_up)
+                                                        .map(|&(s, _)| s)
+                                                        .unwrap_or(-100.0);
+                                                    let cur_ewma = *uplink_ok_ewma[rx]
+                                                        .get(&cur_up)
+                                                        .unwrap_or(&0.75);
+                                                    let cur_score =
+                                                        cur_snr + 12.0 * (cur_ewma - 0.5);
+                                                    (cur_ewma < 0.35 && up_ewma > cur_ewma + 0.15)
+                                                        || score
+                                                            >= cur_score
+                                                                + prof
+                                                                    .leaf_handheld_battery
+                                                                    .anchor_hyst_db
+                                                }
+                                            }
+                                        };
+                                        if update_up {
+                                            micro_upstream[rx] = Some(repeater_idx);
+                                            micro_policies[rx] =
+                                                Some(MicroAnchorProxyPolicy::new_micro_anchor(
+                                                    scenario.nodes[rx].node_uid,
+                                                    scenario.nodes[repeater_idx].node_uid,
+                                                ));
+                                        }
+                                        if micro_upstream[rx] == Some(repeater_idx) {
+                                            let known_seq =
+                                                *leaf_cursor[rx].get(&repeater_idx).unwrap_or(&0);
+                                            if head_seq > known_seq {
+                                                let ma_sync_delay = if cfg.enable_cell_tdma
+                                                    && bcast_base_seq
+                                                        .is_some_and(|b| known_seq >= b)
+                                                {
+                                                    4_500 + ((rx as u64 * 271) % 6_000)
+                                                } else {
+                                                    3_500 + ((rx as u64 * 271) % 6_000)
+                                                };
+                                                next_seq += 1;
+                                                heap.push(DesEvent {
+                                                    time_ms: now_ms + ma_sync_delay,
+                                                    seq: next_seq,
+                                                    kind: DesEventKind::MicroAnchorUpstreamSync {
+                                                        micro_anchor_idx: rx,
+                                                    },
+                                                });
+                                            }
+                                        }
+                                        continue;
+                                    }
+
+                                    // 4. Battery leaf hearing RepeaterHilltop beacon
+                                    radios[rx].integrate_power_to(now_ms, false);
+                                    if matches!(
+                                        radios[rx].power_state,
+                                        PowerState::DeepSleep | PowerState::PowerDown
+                                    ) {
                                         let mut c = radios[rx].cold;
                                         radios[rx].wake_from_sleep(&mut c, now_ms, false);
                                         radios[rx].cold = c;
                                     }
-                                    radios[rx].total_rx_ms += toa_ms;
                                     // Crystal/temp drift check across sleep interval
                                     let elapsed_s = (now_ms.saturating_sub(radios[rx].last_sync_ms)
                                         / 1000)
                                         as u32;
-                                    if !rx_is_ma
-                                        && radios[rx].rendezvous.phase
-                                            == RendezvousPhase::LocalWorkingSlot
+                                    if radios[rx].rendezvous.phase
+                                        == RendezvousPhase::LocalWorkingSlot
                                         && elapsed_s > 0
                                         && radios[rx]
                                             .advance_drift_and_sleep(now_ms, false, elapsed_s)
@@ -3209,7 +4399,7 @@ fn run_single_protocol(
                                             ttl_s: MAX_WORKING_CELL_TTL_S,
                                         },
                                     });
-                                    radios[rx].advance_sleep_timers(now_ms, rx_is_ma);
+                                    radios[rx].advance_sleep_timers(now_ms, false);
 
                                     // Bidirectional anchor selection: combine downlink SNR with uplink_ok_ewma
                                     let up_ewma =
@@ -3240,43 +4430,61 @@ fn run_single_protocol(
                                         *leaf_cursor[rx].get(&repeater_idx).unwrap_or(&0);
                                     if head_seq > known_seq {
                                         sync_retry_count.insert((rx, repeater_idx), 0);
-                                        if scenario.nodes[rx].is_micro_anchor {
-                                            // Stagger MicroAnchor fallback sync past cell DATA_BUNDLE snooping window
-                                            next_seq += 1;
-                                            heap.push(DesEvent {
-                                                time_ms: now_ms
-                                                    + 3_500
-                                                    + ((rx as u64 * 271) % 6_000),
-                                                seq: next_seq,
-                                                kind: DesEventKind::MicroAnchorUpstreamSync {
-                                                    micro_anchor_idx: rx,
-                                                },
-                                            });
-                                        } else {
-                                            // Staggered cell polling: first high-SNR leaf triggers cell DATA_BUNDLE at +80 ms;
-                                            // sibling leaves passively snoop and only send fallback SYNC_CURSOR_REQ
-                                            // spread across 2.5..12.5 s if still missing!
-                                            let is_first_poller = rx_snr >= demod_floor + 3.0
-                                                && beacon_first_poller
-                                                    .insert((repeater_idx, beacon_seq));
-                                            let jitter_ms = if is_first_poller {
-                                                prof.leaf_handheld_battery.cursor_backoff_base_ms
+                                        let (snoop_ms, jitter_ms) = if cfg.enable_cell_tdma {
+                                            let slot_hash = (scenario.nodes[rx].node_uid as u64)
+                                                .wrapping_mul(2_654_435_761)
+                                                ^ (beacon_seq as u64).wrapping_mul(40_503);
+                                            let slot_idx = slot_hash % 32;
+                                            if let Some(bcast_base) = bcast_base_seq {
+                                                let delay = if known_seq >= bcast_base {
+                                                    2_400 + slot_idx * 120
+                                                } else {
+                                                    2_200 + slot_idx * 60
+                                                };
+                                                (2_200u64, delay)
                                             } else {
-                                                2_500 + ((rx as u64 * 317 + now_ms) % 10_000)
+                                                (1_500u64, 100 + slot_idx * 60)
+                                            }
+                                        } else {
+                                            // Pure local SNR-weighted deterministic backoff + bounded snooping window
+                                            let snr_excess = (rx_snr - demod_floor).clamp(0.0, 55.0);
+                                            let scale = prof
+                                                .leaf_handheld_battery
+                                                .cursor_backoff_snr_scale_ms
+                                                as f32;
+                                            let delay = if snr_excess >= 43.0 {
+                                                prof.leaf_handheld_battery.cursor_backoff_base_ms
+                                                    + (((55.0 - snr_excess) * scale * 2.0) as u64)
+                                                    + ((rx as u64 * 173 + beacon_seq as u64 * 43)
+                                                        % 700)
+                                            } else {
+                                                2_500
+                                                    + (((43.0 - snr_excess) * scale * 8.0) as u64)
+                                                    + ((rx as u64 * 317 + beacon_seq as u64 * 41)
+                                                        % 9_000)
                                             };
-                                            next_seq += 1;
-                                            heap.push(DesEvent {
-                                                time_ms: now_ms + jitter_ms,
-                                                seq: next_seq,
-                                                kind: DesEventKind::LeafCursorSync {
-                                                    leaf_idx: rx,
-                                                    repeater_idx,
-                                                    target_seq: head_seq,
-                                                    attempt: 0,
-                                                    is_cell_first_poller: is_first_poller,
-                                                },
-                                            });
-                                        }
+                                            (1_200u64, delay)
+                                        };
+                                        extend_rx_window(
+                                            rx,
+                                            now_ms,
+                                            now_ms + snoop_ms,
+                                            &mut leaf_snoop_until_ms,
+                                            &mut radios,
+                                            &mut next_seq,
+                                            &mut heap,
+                                        );
+                                        next_seq += 1;
+                                        heap.push(DesEvent {
+                                            time_ms: now_ms + jitter_ms,
+                                            seq: next_seq,
+                                            kind: DesEventKind::LeafCursorSync {
+                                                leaf_idx: rx,
+                                                repeater_idx,
+                                                target_seq: head_seq,
+                                                attempt: 0,
+                                            },
+                                        });
                                     } else {
                                         radios[rx].ulp_cache.inner.cached_state_fp = mmr_fp;
                                     }
@@ -3291,9 +4499,18 @@ fn run_single_protocol(
                     }
 
                     AirAction::DiscoveryAdvert { repeater_idx } => {
-                        for rx in 0..n {
-                            if rx == repeater_idx
-                                || scenario.nodes[rx].role == NodeRole::RepeaterHilltop
+                        overlapping_air.clear();
+                        for other in &active_air {
+                            if other.tx_id != tx.tx_id
+                                && other.freq_hz == tx.freq_hz
+                                && other.start_ms < tx.end_ms
+                                && other.end_ms > tx.start_ms
+                            {
+                                overlapping_air.push(other.clone());
+                            }
+                        }
+                        for &rx in &rf.audible[repeater_idx] {
+                            if scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                                 || scenario.nodes[rx].join_time_ms > now_ms
                             {
                                 continue;
@@ -3303,10 +4520,12 @@ fn run_single_protocol(
                                     rx,
                                     &radios,
                                     &last_tx_start_ms,
+                                    n,
                                     &rf.rssi,
+                                    &rf.rssi_mw,
                                     &rf.snr,
-                                    &active_air,
-                                &rx_phy_lease,
+                                    &overlapping_air,
+                                    &rx_phy_lease,
                                 ) {
                                     radios[rx].total_rx_ms += toa_ms;
                                     radios[rx].last_sync_ms = now_ms;
@@ -3328,13 +4547,20 @@ fn run_single_protocol(
                                         now_ms,
                                         false,
                                     );
-                                    let head_seq = anchor_mmr
+                                    let seen_head = leaf_seen_beacon_state[rx]
                                         .get(&repeater_idx)
-                                        .map(|m| m.head_seq)
+                                        .map(|&(h, _)| h)
                                         .unwrap_or(0);
                                     let known_seq =
                                         *leaf_cursor[rx].get(&repeater_idx).unwrap_or(&0);
-                                    if head_seq > known_seq {
+                                    let target_seq = if seen_head > known_seq {
+                                        Some(seen_head)
+                                    } else if known_seq == 0 {
+                                        Some(1)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(t_seq) = target_seq {
                                         sync_retry_count.insert((rx, repeater_idx), 0);
                                         next_seq += 1;
                                         heap.push(DesEvent {
@@ -3343,9 +4569,8 @@ fn run_single_protocol(
                                             kind: DesEventKind::LeafCursorSync {
                                                 leaf_idx: rx,
                                                 repeater_idx,
-                                                target_seq: head_seq,
+                                                target_seq: t_seq,
                                                 attempt: 0,
-                                                is_cell_first_poller: false,
                                             },
                                         });
                                     }
@@ -3365,7 +4590,9 @@ fn run_single_protocol(
                             repeater_idx,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
@@ -3379,19 +4606,60 @@ fn run_single_protocol(
                                     req_snr,
                                     now_ms,
                                 );
-                                let known_seq = decode_frame(HeaderProfile::Baseline, &req_bytes)
+                                let decoded_req = decode_frame(HeaderProfile::Baseline, &req_bytes)
                                     .ok()
-                                    .and_then(|(_, b)| SyncCursorReq::decode_body(b).ok())
-                                    .map(|r| r.last_seq)
-                                    .unwrap_or(0);
-                                sync_retry_count.insert((leaf_idx, repeater_idx), 0);
+                                    .and_then(|(_, b)| SyncCursorReq::decode_body(b).ok());
+                                let known_seq = decoded_req.as_ref().map(|r| r.last_seq).unwrap_or(0);
                                 radios[repeater_idx].total_rx_ms += toa_ms;
-                                let e =
-                                    uplink_ok_ewma[leaf_idx].entry(repeater_idx).or_insert(0.75);
-                                *e = (*e * 0.7) + 0.3;
+                                if is_micro_anchor_pull {
+                                    let Some(policy) = micro_policies[repeater_idx].as_ref() else {
+                                        continue;
+                                    };
+                                    let sender_role = if scenario.nodes[leaf_idx].is_micro_anchor {
+                                        NodeRoleKind::MicroAnchor
+                                    } else {
+                                        NodeRoleKind::BatteryLeaf
+                                    };
+                                    if policy
+                                        .validate_unicast_pull(
+                                            sender_role,
+                                            0,
+                                            MsgType::SyncCursorReq,
+                                            false,
+                                            decoded_req.as_ref(),
+                                        )
+                                        .is_err()
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                if cfg.enable_cell_tdma
+                                    && !is_micro_anchor_pull
+                                    && requested_phy == cfg.phy
+                                {
+                                    match &mut pending_fallback_coalesce[repeater_idx] {
+                                        None => {
+                                            pending_fallback_coalesce[repeater_idx] =
+                                                Some((known_seq, leaf_idx));
+                                            next_seq += 1;
+                                            heap.push(DesEvent {
+                                                time_ms: now_ms + 350,
+                                                seq: next_seq,
+                                                kind: DesEventKind::FlushCoalescedSync {
+                                                    repeater_idx,
+                                                },
+                                            });
+                                        }
+                                        Some((min_seq, _)) => {
+                                            *min_seq = (*min_seq).min(known_seq);
+                                        }
+                                    }
+                                    continue;
+                                }
 
                                 // Gather missing deltas via `MmrLog::deltas_since` or fallback to `anchor_events`
-                                let Some(ev_list) = anchor_events.get(&repeater_idx) else {
+                                let Some(ev_list) = anchor_events[repeater_idx].as_ref() else {
                                     continue;
                                 };
                                 let burst_cap = if is_micro_anchor_pull {
@@ -3401,8 +4669,7 @@ fn run_single_protocol(
                                 };
                                 let mut to_send: Vec<(usize, u32)> = Vec::new();
                                 let mut is_sparse_fallback = false;
-                                if let Some(mmr) = anchor_mmr.get(&repeater_idx) {
-                                    let mut sync_out = vec![SyncItem::EMPTY; ANCHOR_MMR_CAPACITY];
+                                if let Some(mmr) = anchor_mmr[repeater_idx].as_deref() {
                                     match mmr.deltas_since(known_seq, &mut sync_out) {
                                         Ok(cnt) => {
                                             for (offset_i, item) in
@@ -3420,27 +4687,17 @@ fn run_single_protocol(
                                         }
                                         Err(MmrError::HistoryEvicted) => {
                                             is_sparse_fallback = true;
-                                            for (i, &e_idx) in ev_list.iter().enumerate() {
-                                                let eid = scenario.events[e_idx].event_id;
-                                                if !node_received[leaf_idx].contains(&eid) {
-                                                    to_send.push((e_idx, (i + 1) as u32));
-                                                }
+                                            let start = ev_list.len().saturating_sub(burst_cap);
+                                            for (i, &e_idx) in ev_list.iter().enumerate().skip(start)
+                                            {
+                                                to_send.push((e_idx, (i + 1) as u32));
                                             }
                                         }
                                         Err(_) => {}
                                     }
                                 }
-                                if to_send.is_empty() {
-                                    is_sparse_fallback = true;
-                                    for (i, &e_idx) in ev_list.iter().enumerate() {
-                                        let eid = scenario.events[e_idx].event_id;
-                                        if !node_received[leaf_idx].contains(&eid) {
-                                            to_send.push((e_idx, (i + 1) as u32));
-                                        }
-                                    }
-                                }
-                                let head_seq = anchor_mmr
-                                    .get(&repeater_idx)
+                                let head_seq = anchor_mmr[repeater_idx]
+                                    .as_deref()
                                     .map(|m| m.head_seq)
                                     .unwrap_or(0);
                                 if to_send.is_empty() {
@@ -3572,6 +4829,7 @@ fn run_single_protocol(
                                                 leaf_idx,
                                                 micro_anchor_idx: repeater_idx,
                                                 attempt: 0,
+                                                is_periodic: false,
                                             }
                                         } else {
                                             DesEventKind::LeafCursorSync {
@@ -3579,7 +4837,6 @@ fn run_single_protocol(
                                                 repeater_idx,
                                                 target_seq: head_seq,
                                                 attempt: 0,
-                                                is_cell_first_poller: false,
                                             }
                                         },
                                     });
@@ -3589,38 +4846,6 @@ fn run_single_protocol(
                                 if reason == "co_sf_collision" || reason == "inter_sf_collision" {
                                     collisions += 1;
                                     any_collision = true;
-                                }
-                                let e =
-                                    uplink_ok_ewma[leaf_idx].entry(repeater_idx).or_insert(0.75);
-                                *e *= 0.5;
-                                // Bounded retry if SyncCursorReq was lost to collision/half-duplex deafness
-                                if reason != "below_sensitivity"
-                                    && !is_micro_anchor_pull
-                                    && !scenario.nodes[leaf_idx].is_micro_anchor
-                                {
-                                    let cnt = sync_retry_count
-                                        .entry((leaf_idx, repeater_idx))
-                                        .or_insert(0);
-                                    if *cnt < prof.leaf_handheld_battery.uplink_retry_limit {
-                                        *cnt += 1;
-                                        let r_backoff =
-                                            900 + ((leaf_idx as u64 * 173 + now_ms) % 1_600);
-                                        next_seq += 1;
-                                        heap.push(DesEvent {
-                                            time_ms: now_ms + r_backoff,
-                                            seq: next_seq,
-                                            kind: DesEventKind::LeafCursorSync {
-                                                leaf_idx,
-                                                repeater_idx,
-                                                target_seq: anchor_mmr
-                                                    .get(&repeater_idx)
-                                                    .map(|m| m.head_seq)
-                                                    .unwrap_or(1),
-                                                attempt: *cnt,
-                                                is_cell_first_poller: false,
-                                            },
-                                        });
-                                    }
                                 }
                             }
                         }
@@ -3646,8 +4871,18 @@ fn run_single_protocol(
                             continue;
                         };
                         let bundle_id = ch.bundle_id;
-                        for rx in 0..n {
-                            if rx == sender_idx || scenario.nodes[rx].join_time_ms > now_ms {
+                        overlapping_air.clear();
+                        for other in &active_air {
+                            if other.tx_id != tx.tx_id
+                                && other.freq_hz == tx.freq_hz
+                                && other.start_ms < tx.end_ms
+                                && other.end_ms > tx.start_ms
+                            {
+                                overlapping_air.push(other.clone());
+                            }
+                        }
+                        for &rx in &rf.audible[sender_idx] {
+                            if scenario.nodes[rx].join_time_ms > now_ms {
                                 continue;
                             }
                             let is_target = target_idx == Some(rx);
@@ -3655,14 +4890,19 @@ fn run_single_protocol(
                                 scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                             } else if is_micro_anchor_pull {
                                 is_target
+                                    || (target_idx.is_none()
+                                        && scenario.nodes[rx].role != NodeRole::RepeaterHilltop
+                                        && (radios[rx].power_state == PowerState::Active
+                                            || (leaf_best_micro[rx] == Some(sender_idx)
+                                                && now_ms <= leaf_snoop_until_ms[rx])))
                             } else {
                                 is_target
                                     || (scenario.nodes[rx].role != NodeRole::RepeaterHilltop
-                                        && (leaf_best_anchor[rx].map(|(r, _)| r)
-                                            == Some(sender_idx)
-                                            || micro_upstream.get(&rx).copied()
+                                        && (scenario.nodes[rx].is_micro_anchor
+                                            || radios[rx].power_state == PowerState::Active
+                                            || (leaf_best_anchor[rx].map(|(r, _)| r)
                                                 == Some(sender_idx)
-                                            || radios[rx].power_state == PowerState::Active))
+                                                && now_ms <= leaf_snoop_until_ms[rx])))
                             };
                             if !eligible_snooper {
                                 continue;
@@ -3672,9 +4912,11 @@ fn run_single_protocol(
                                 rx,
                                 &radios,
                                 &last_tx_start_ms,
+                                n,
                                 &rf.rssi,
+                                &rf.rssi_mw,
                                 &rf.snr,
-                                &active_air,
+                                &overlapping_air,
                                 &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
@@ -3686,11 +4928,34 @@ fn run_single_protocol(
                                         now_ms,
                                     );
                                     radios[rx].total_rx_ms += toa_ms;
+                                    if (is_target || target_idx.is_none())
+                                        && !is_inter_anchor
+                                        && pending_cursor_req_ms[rx].remove(&sender_idx).is_some()
+                                    {
+                                        let e = uplink_ok_ewma[rx].entry(sender_idx).or_insert(0.75);
+                                        *e = (*e * 0.7) + 0.3;
+                                        sync_retry_count.insert((rx, sender_idx), 0);
+                                    }
                                     if is_target && tx.phy != cfg.phy {
                                         let chunk_ms =
                                             (tx.phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
                                         rx_phy_lease[rx] =
                                             Some((tx.phy, now_ms + chunk_ms + 80));
+                                    }
+                                    if cfg.enable_cell_tdma
+                                        && !is_inter_anchor
+                                        && scenario.nodes[rx].role != NodeRole::RepeaterHilltop
+                                        && !scenario.nodes[rx].is_micro_anchor
+                                    {
+                                        extend_rx_window(
+                                            rx,
+                                            now_ms,
+                                            now_ms + 450,
+                                            &mut leaf_snoop_until_ms,
+                                            &mut radios,
+                                            &mut next_seq,
+                                            &mut heap,
+                                        );
                                     }
                                     // Find or allocate per-(rx, bundle_id) `DataBundleReassembler`
                                     let reasm = if let Some(pos) =
@@ -3746,10 +5011,12 @@ fn run_single_protocol(
                                         }
                                         batches.retain(|&(_, b_end)| b_end > cur);
                                         leaf_cursor[rx].insert(sender_idx, cur);
-                                        if let Some(mmr) = anchor_mmr.get(&sender_idx) {
-                                            if cur >= mmr.head_seq {
+                                        if let Some(&(seen_head, seen_fp)) =
+                                            leaf_seen_beacon_state[rx].get(&sender_idx)
+                                        {
+                                            if cur >= seen_head {
                                                 radios[rx].ulp_cache.inner.cached_state_fp =
-                                                    mmr.state_fp;
+                                                    seen_fp;
                                             }
                                         }
                                         if is_target && !scenario.nodes[rx].is_micro_anchor {
@@ -3770,38 +5037,41 @@ fn run_single_protocol(
                                             continue;
                                         };
                                         let app = &scenario.events[e_idx];
-                                        if node_received[rx].insert(app.event_id) {
-                                            event_latencies
-                                                .entry(app.event_id)
-                                                .or_insert(now_ms.saturating_sub(app.tx_time_ms));
-                                            *event_delivered_nodes
-                                                .entry(app.event_id)
-                                                .or_insert(0) += 1;
-                                            event_rx_times
-                                                .entry(app.event_id)
-                                                .or_default()
-                                                .push(now_ms);
+                                        if mark_rx(
+                                            &mut node_rx_bits,
+                                            &mut node_rx_counts,
+                                            ev_words,
+                                            rx,
+                                            e_idx,
+                                        ) {
+                                            if event_latencies[e_idx].is_none() {
+                                                event_latencies[e_idx] =
+                                                    Some(now_ms.saturating_sub(app.tx_time_ms));
+                                            }
+                                            event_delivered_nodes[e_idx] += 1;
+                                            event_rx_times[e_idx].push(now_ms);
                                         }
                                         if scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                                             || scenario.nodes[rx].is_micro_anchor
                                         {
                                             let item = make_sync_item(scenario, e_idx);
-                                            if let Some(mmr) = anchor_mmr.get_mut(&rx) {
+                                            if let Some(mmr) = anchor_mmr[rx].as_deref_mut() {
                                                 mmr.append(
                                                     item,
                                                     &meshanthrope_crypto::RustCryptoProvider,
                                                 );
                                             }
-                                            if let Some(neg) = anchor_neg.get_mut(&rx) {
+                                            if let Some(neg) = anchor_neg[rx].as_deref_mut() {
                                                 neg.insert(item);
                                             }
-                                            let list = anchor_events.entry(rx).or_default();
+                                            let list =
+                                                anchor_events[rx].get_or_insert_with(Vec::new);
                                             if !list.contains(&e_idx) {
                                                 list.push(e_idx);
                                             }
                                         }
                                         if scenario.nodes[rx].role == NodeRole::MobileVehicle {
-                                            if let Some(fn_store) = ferry_neg.get_mut(&rx) {
+                                            if let Some(fn_store) = ferry_neg[rx].as_deref_mut() {
                                                 fn_store.insert(make_sync_item(scenario, e_idx));
                                             }
                                         }
@@ -3814,7 +5084,7 @@ fn run_single_protocol(
                                         && batch_end_seq == 1
                                         && scenario.nodes[rx].role == NodeRole::RepeaterHilltop
                                     {
-                                        if let Some(rx_store) = anchor_neg.get(&rx) {
+                                        if let Some(rx_store) = anchor_neg[rx].as_deref() {
                                             let ack_fp = rx_store.fingerprint_range(
                                                 0,
                                                 u32::MAX,
@@ -3834,7 +5104,7 @@ fn run_single_protocol(
                                                     dst_anchor: sender_idx,
                                                     fp: ack_fp,
                                                 },
-                                                "sync".to_string(),
+                                                "sync",
                                                 1800.0,
                                                 None,
                                                 &mut radios,
@@ -3878,7 +5148,9 @@ fn run_single_protocol(
                             dst_anchor,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
@@ -3903,7 +5175,7 @@ fn run_single_protocol(
                                 {
                                     continue;
                                 }
-                                let Some(dst_store) = anchor_neg.get(&dst_anchor) else {
+                                let Some(dst_store) = anchor_neg[dst_anchor].as_deref() else {
                                     continue;
                                 };
 
@@ -4017,7 +5289,7 @@ fn run_single_protocol(
                                                     depth: depth.saturating_add(1),
                                                     requested_bundle_phy: None,
                                                 },
-                                                "sync".to_string(),
+                                                "sync",
                                                 2200.0,
                                                 None,
                                                 &mut radios,
@@ -4058,7 +5330,7 @@ fn run_single_protocol(
                                                 dst_anchor: src_anchor,
                                                 fp: ack_fp,
                                             },
-                                            "sync".to_string(),
+                                            "sync",
                                             1800.0,
                                             None,
                                             &mut radios,
@@ -4173,7 +5445,7 @@ fn run_single_protocol(
                                                         depth: depth.saturating_add(1),
                                                         requested_bundle_phy: None,
                                                     },
-                                                    "sync".to_string(),
+                                                    "sync",
                                                     2200.0,
                                                     None,
                                                     &mut radios,
@@ -4221,7 +5493,7 @@ fn run_single_protocol(
                                                 dst_anchor: src_anchor,
                                                 fp: ack_fp,
                                             },
-                                            "sync".to_string(),
+                                            "sync",
                                             1800.0,
                                             None,
                                             &mut radios,
@@ -4261,7 +5533,9 @@ fn run_single_protocol(
                             dst_anchor,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
@@ -4290,7 +5564,9 @@ fn run_single_protocol(
                             dst_idx,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
@@ -4317,9 +5593,9 @@ fn run_single_protocol(
                                 }
                                 let dst_store =
                                     if scenario.nodes[dst_idx].role == NodeRole::MobileVehicle {
-                                        ferry_neg.get(&dst_idx)
+                                        ferry_neg[dst_idx].as_deref()
                                     } else {
-                                        anchor_neg.get(&dst_idx)
+                                        anchor_neg[dst_idx].as_deref()
                                     };
                                 let Some(dst_store) = dst_store else {
                                     continue;
@@ -4429,7 +5705,7 @@ fn run_single_protocol(
                                                     depth: depth.saturating_add(1),
                                                     requested_bundle_phy: None,
                                                 },
-                                                "ferry".to_string(),
+                                                "ferry",
                                                 1500.0,
                                                 None,
                                                 &mut radios,
@@ -4543,7 +5819,7 @@ fn run_single_protocol(
                                                         depth: depth.saturating_add(1),
                                                         requested_bundle_phy: None,
                                                     },
-                                                    "ferry".to_string(),
+                                                    "ferry",
                                                     1500.0,
                                                     None,
                                                     &mut radios,
@@ -4589,21 +5865,28 @@ fn run_single_protocol(
                             repeater_idx,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
                         ) {
                             Ok(_) => {
-                                sync_retry_count.insert((leaf_idx, repeater_idx), 0);
                                 radios[repeater_idx].total_rx_ms += toa_ms;
-                                if let Some(stored) = meshcore_room_store.get(&repeater_idx) {
+                                let stored = &meshcore_room_store[repeater_idx];
+                                if !stored.is_empty() {
                                     let missing: Vec<usize> = stored
                                         .iter()
                                         .rev()
                                         .copied()
                                         .filter(|&e_idx| {
-                                            !meshcore_seen_polls.contains(&(leaf_idx, e_idx))
+                                            !bit_has(
+                                                &meshcore_seen_bits,
+                                                ev_words,
+                                                leaf_idx,
+                                                e_idx,
+                                            )
                                         })
                                         .take(12)
                                         .collect();
@@ -4630,6 +5913,7 @@ fn run_single_protocol(
                     }
 
                     AirAction::MeshCoreRoomPollResp {
+                        repeater_idx,
                         leaf_idx,
                         ev_indices,
                     } => {
@@ -4637,19 +5921,34 @@ fn run_single_protocol(
                             leaf_idx,
                             &radios,
                             &last_tx_start_ms,
+                            n,
                             &rf.rssi,
+                            &rf.rssi_mw,
                             &rf.snr,
                             &active_air,
                             &rx_phy_lease,
                         ) {
-                            Ok(_) => {
+                            Ok(rx_snr) => {
+                                record_rx_snr(
+                                    &mut measured_rx_snr,
+                                    leaf_idx,
+                                    repeater_idx,
+                                    rx_snr,
+                                    now_ms,
+                                );
+                                meshcore_route[leaf_idx] = Some(repeater_idx);
                                 radios[leaf_idx].total_rx_ms += toa_ms;
                                 for &e_idx in &ev_indices {
-                                    meshcore_seen_polls.insert((leaf_idx, e_idx));
-                                    let eid = scenario.events[e_idx].event_id;
-                                    if node_received[leaf_idx].insert(eid) {
-                                        *event_delivered_nodes.entry(eid).or_insert(0) += 1;
-                                        event_rx_times.entry(eid).or_default().push(now_ms);
+                                    bit_mark(&mut meshcore_seen_bits, ev_words, leaf_idx, e_idx);
+                                    if mark_rx(
+                                        &mut node_rx_bits,
+                                        &mut node_rx_counts,
+                                        ev_words,
+                                        leaf_idx,
+                                        e_idx,
+                                    ) {
+                                        event_delivered_nodes[e_idx] += 1;
+                                        event_rx_times[e_idx].push(now_ms);
                                     }
                                 }
                             }
@@ -4661,20 +5960,114 @@ fn run_single_protocol(
                         }
                     }
 
-                    AirAction::LinkAck { dst_idx, ev_idx } => {
-                        if eval_rx(
-                            dst_idx,
-                            &radios,
-                            &last_tx_start_ms,
-                            &rf.rssi,
-                            &rf.snr,
-                            &active_air,
-                            &rx_phy_lease,
-                        )
-                        .is_ok()
-                        {
-                            radios[dst_idx].total_rx_ms += toa_ms;
-                            p2p_acked.insert(ev_idx);
+                    AirAction::LinkAck {
+                        dst_idx,
+                        ev_idx,
+                        head_seq,
+                        is_direct_p2p,
+                    } => {
+                        let dst_nd = &scenario.nodes[dst_idx];
+                        let dst_listening = dst_nd.join_time_ms <= now_ms
+                            && (dst_nd.role == NodeRole::RepeaterHilltop
+                                || dst_nd.is_micro_anchor
+                                || radios[dst_idx].power_state == PowerState::Active);
+                        if dst_listening {
+                            if let Ok(ack_snr) = eval_rx(
+                                dst_idx,
+                                &radios,
+                                &last_tx_start_ms,
+                                n,
+                                &rf.rssi,
+                                &rf.rssi_mw,
+                                &rf.snr,
+                                &active_air,
+                                &rx_phy_lease,
+                            ) {
+                                record_rx_snr(&mut measured_rx_snr, dst_idx, src, ack_snr, now_ms);
+                                radios[dst_idx].total_rx_ms += toa_ms;
+                                p2p_acked[ev_idx] = true;
+                                uplink_acked[ev_idx] = true;
+                                if is_direct_p2p {
+                                    direct_p2p_recent_link.insert((dst_idx, src), now_ms);
+                                }
+                                if now_ms >= leaf_snoop_until_ms[dst_idx] {
+                                    radios[dst_idx].release_lock(
+                                        SleepLockKind::RadioRxWindow,
+                                        now_ms,
+                                        false,
+                                    );
+                                }
+                                let e = uplink_ok_ewma[dst_idx].entry(src).or_insert(0.75);
+                                *e = (*e * 0.7) + 0.3;
+                                if head_seq > 0 {
+                                    let prev_fp = leaf_seen_beacon_state[dst_idx]
+                                        .get(&src)
+                                        .map(|&(_, fp)| fp)
+                                        .unwrap_or(0);
+                                    leaf_seen_beacon_state[dst_idx]
+                                        .entry(src)
+                                        .and_modify(|(h, _)| {
+                                            if head_seq > *h {
+                                                *h = head_seq;
+                                            }
+                                        })
+                                        .or_insert((head_seq, prev_fp));
+                                    let known = leaf_cursor[dst_idx].get(&src).copied().unwrap_or(0);
+                                    if head_seq == known + 1 {
+                                        // Exact self-echo suppression: skip pulling our own message back
+                                        leaf_cursor[dst_idx].insert(src, head_seq);
+                                    }
+                                }
+                            }
+                        }
+                        if head_seq > 0 && scenario.nodes[src].role == NodeRole::RepeaterHilltop {
+                            for &ma in &ma_indices {
+                                if ma == dst_idx
+                                    || scenario.nodes[ma].join_time_ms > now_ms
+                                    || micro_upstream[ma] != Some(src)
+                                {
+                                    continue;
+                                }
+                                if let Ok(ma_snr) = eval_rx(
+                                    ma,
+                                    &radios,
+                                    &last_tx_start_ms,
+                                    n,
+                                    &rf.rssi,
+                                    &rf.rssi_mw,
+                                    &rf.snr,
+                                    &active_air,
+                                    &rx_phy_lease,
+                                ) {
+                                    record_rx_snr(&mut measured_rx_snr, ma, src, ma_snr, now_ms);
+                                    let prev_fp = leaf_seen_beacon_state[ma]
+                                        .get(&src)
+                                        .map(|&(_, fp)| fp)
+                                        .unwrap_or(0);
+                                    leaf_seen_beacon_state[ma]
+                                        .entry(src)
+                                        .and_modify(|(h, _)| {
+                                            if head_seq > *h {
+                                                *h = head_seq;
+                                            }
+                                        })
+                                        .or_insert((head_seq, prev_fp));
+                                    let ma_known = leaf_cursor[ma].get(&src).copied().unwrap_or(0);
+                                    let last_sched = last_ma_sync_sched_ms[ma];
+                                    if head_seq > ma_known && now_ms.saturating_sub(last_sched) >= 3_000
+                                    {
+                                        last_ma_sync_sched_ms[ma] = now_ms;
+                                        next_seq += 1;
+                                        heap.push(DesEvent {
+                                            time_ms: now_ms + 1_200 + ((ma as u64 * 173) % 2_500),
+                                            seq: next_seq,
+                                            kind: DesEventKind::MicroAnchorUpstreamSync {
+                                                micro_anchor_idx: ma,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4683,7 +6076,7 @@ fn run_single_protocol(
                     tick_txs[tick_i].push(TxFlash {
                         src,
                         dst: tx.dst_idx,
-                        kind: flash_kind,
+                        kind: flash_kind.to_string(),
                         collided: any_collision,
                         radius_m: flash_radius_m,
                     });
@@ -4692,24 +6085,23 @@ fn run_single_protocol(
         }
 
         // Check NewClient 70% and 95% catch-up milestones
-        if let Some(nc) = new_client_idx {
-            let join_ms = scenario.nodes[nc].join_time_ms;
-            if now_ms > join_ms {
-                let issued_so_far = scenario
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        e.tx_time_ms <= now_ms
-                            && scenario.nodes[e.origin_idx].role != NodeRole::Spammer
-                    })
-                    .count();
-                if issued_so_far >= 10 {
-                    let ratio = node_received[nc].len() as f64 / issued_so_far as f64;
-                    if new_client_catchup_ms.is_none() && ratio >= 0.70 {
-                        new_client_catchup_ms = Some(now_ms - join_ms);
-                    }
-                    if new_client_catchup_95_ms.is_none() && ratio >= 0.95 {
-                        new_client_catchup_95_ms = Some(now_ms - join_ms);
+        if new_client_catchup_ms.is_none() || new_client_catchup_95_ms.is_none() {
+            if let Some(nc) = new_client_idx {
+                let join_ms = scenario.nodes[nc].join_time_ms;
+                if now_ms > join_ms {
+                    let issued_so_far = if legit_times_sorted {
+                        legit_event_times.partition_point(|&t| t <= now_ms)
+                    } else {
+                        legit_event_times.iter().filter(|&&t| t <= now_ms).count()
+                    };
+                    if issued_so_far >= 10 {
+                        let ratio = node_rx_counts[nc] as f64 / issued_so_far as f64;
+                        if new_client_catchup_ms.is_none() && ratio >= 0.70 {
+                            new_client_catchup_ms = Some(now_ms - join_ms);
+                        }
+                        if new_client_catchup_95_ms.is_none() && ratio >= 0.95 {
+                            new_client_catchup_95_ms = Some(now_ms - join_ms);
+                        }
                     }
                 }
             }
@@ -4721,7 +6113,9 @@ fn run_single_protocol(
         total_ticks.saturating_sub(1),
         &mut next_snapshot_s,
         &mut tick_snapshots,
-        &node_received,
+        &node_rx_bits,
+        &mut issued_events_scratch,
+        &mut active_leaf_scratch,
         airtime_p0_ms,
         airtime_p1_ms,
         airtime_p2_ms,
@@ -4746,10 +6140,11 @@ fn run_single_protocol(
     }
 
     // Compute final summary metrics
-    let legit_events: Vec<&AppEvent> = scenario
+    let legit_events: Vec<(usize, &AppEvent)> = scenario
         .events
         .iter()
-        .filter(|e| scenario.nodes[e.origin_idx].role != NodeRole::Spammer)
+        .enumerate()
+        .filter(|&(_, e)| !is_spammer_node[e.origin_idx])
         .collect();
     let total_legit = legit_events.len().max(1);
     let leaf_count = leaf_total_denom;
@@ -4757,11 +6152,11 @@ fn run_single_protocol(
     let calc_class_pdr = |prio: Option<AppPriority>| -> f64 {
         let mut sum_ratio = 0.0;
         let mut cnt = 0usize;
-        for ev in &legit_events {
+        for &(ev_idx, ev) in &legit_events {
             if prio.is_some() && Some(ev.priority) != prio {
                 continue;
             }
-            let got = *event_delivered_nodes.get(&ev.event_id).unwrap_or(&0);
+            let got = event_delivered_nodes[ev_idx];
             let target = if ev.dest_idx.is_some() { 1 } else { leaf_count };
             sum_ratio += (got as f64 / target as f64).min(1.0);
             cnt += 1;
@@ -4778,7 +6173,7 @@ fn run_single_protocol(
     let p1_pdr_pct = calc_class_pdr(Some(AppPriority::P1));
     let p2_pdr_pct = calc_class_pdr(Some(AppPriority::P2));
 
-    let mut lats: Vec<u64> = event_latencies.values().copied().collect();
+    let mut lats: Vec<u64> = event_latencies.iter().filter_map(|&v| v).collect();
     lats.sort_unstable();
     let p95_latency_ms = if lats.is_empty() {
         0
@@ -4792,34 +6187,34 @@ fn run_single_protocol(
         .iter()
         .filter(|nd| {
             !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
-                && (rep_indices
-                    .iter()
-                    .any(|&r| rf.snr[r][nd.id] >= demod_floor || rf.snr[nd.id][r] >= demod_floor)
-                    || ma_indices.iter().any(|&m| {
-                        rf.snr[m][nd.id] >= demod_floor && rf.snr[nd.id][m] >= demod_floor
-                    }))
+                && (rep_indices.iter().any(|&r| {
+                    rf.snr[r * n + nd.id] >= demod_floor || rf.snr[nd.id * n + r] >= demod_floor
+                }) || ma_indices.iter().any(|&m| {
+                    rf.snr[m * n + nd.id] >= demod_floor && rf.snr[nd.id * n + m] >= demod_floor
+                }))
         })
         .count()
         .max(1);
     let ttc_target = ((reachable_leaves as f64) * 0.95).ceil() as usize;
     let mut ttc_samples: Vec<u64> = Vec::new();
-    for ev in &legit_events {
+    for &(ev_idx, ev) in &legit_events {
         if ev.dest_idx.is_some() {
-            let t = event_latencies
-                .get(&ev.event_id)
-                .copied()
+            let t = event_latencies[ev_idx]
                 .unwrap_or_else(|| scenario.duration_ms.saturating_sub(ev.tx_time_ms));
             ttc_samples.push(t);
-        } else if let Some(times) = event_rx_times.get(&ev.event_id) {
-            if times.len() >= ttc_target.max(1) {
-                let t95 = times[ttc_target.saturating_sub(1).min(times.len() - 1)]
-                    .saturating_sub(ev.tx_time_ms);
-                ttc_samples.push(t95);
+        } else {
+            let times = &event_rx_times[ev_idx];
+            if !times.is_empty() {
+                if times.len() >= ttc_target.max(1) {
+                    let t95 = times[ttc_target.saturating_sub(1).min(times.len() - 1)]
+                        .saturating_sub(ev.tx_time_ms);
+                    ttc_samples.push(t95);
+                } else {
+                    ttc_samples.push(scenario.duration_ms.saturating_sub(ev.tx_time_ms));
+                }
             } else {
                 ttc_samples.push(scenario.duration_ms.saturating_sub(ev.tx_time_ms));
             }
-        } else {
-            ttc_samples.push(scenario.duration_ms.saturating_sub(ev.tx_time_ms));
         }
     }
     ttc_samples.sort_unstable();
@@ -4851,7 +6246,7 @@ fn run_single_protocol(
     } else {
         let avg_got: f64 = mobile_nodes
             .iter()
-            .map(|&m| (node_received[m].len() as f64 / total_legit as f64).min(1.0))
+            .map(|&m| (node_rx_counts[m] as f64 / total_legit as f64).min(1.0))
             .sum::<f64>()
             / mobile_nodes.len() as f64;
         avg_got * 100.0
@@ -4929,7 +6324,7 @@ fn run_single_protocol(
 
     // Per-node reconstruction & freshness matrix
     let mut peer_latest_tx_ms: Vec<Option<u64>> = vec![None; n];
-    for ev in &legit_events {
+    for &(_, ev) in &legit_events {
         let entry = &mut peer_latest_tx_ms[ev.origin_idx];
         *entry = Some(entry.map_or(ev.tx_time_ms, |cur| cur.max(ev.tx_time_ms)));
     }
@@ -4940,8 +6335,8 @@ fn run_single_protocol(
     for u in 0..n {
         let mut latest_rx_from: Vec<Option<u64>> = vec![None; n];
         let mut legit_rx_count = 0usize;
-        for ev in &legit_events {
-            if node_received[u].contains(&ev.event_id) {
+        for &(ev_idx, ev) in &legit_events {
+            if bit_has(&node_rx_bits, ev_words, u, ev_idx) {
                 legit_rx_count += 1;
                 let entry = &mut latest_rx_from[ev.origin_idx];
                 *entry = Some(entry.map_or(ev.tx_time_ms, |cur| cur.max(ev.tx_time_ms)));
@@ -4992,9 +6387,9 @@ fn run_single_protocol(
         .iter()
         .filter(|nd| {
             nd.role == NodeRole::IndoorNode
-                && !rep_indices
-                    .iter()
-                    .any(|&r| rf.snr[nd.id][r] >= demod_floor && rf.snr[r][nd.id] >= demod_floor)
+                && !rep_indices.iter().any(|&r| {
+                    rf.snr[nd.id * n + r] >= demod_floor && rf.snr[r * n + nd.id] >= demod_floor
+                })
         })
         .map(|nd| node_reconstructed_f64[nd.id])
         .collect();

@@ -104,6 +104,9 @@ pub fn serve_web(
                         phy: sim_req.phy,
                         enable_fsk_local: sim_req.enable_fsk_local,
                         enable_adaptive_phy: sim_req.enable_adaptive_phy,
+                        enable_uplink_ack: true,
+                        enable_cell_tdma: true,
+                        tdma_overlap_beacons: 2,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };

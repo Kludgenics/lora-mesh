@@ -251,6 +251,9 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             phy,
             enable_fsk_local: false,
             enable_adaptive_phy: false,
+            enable_uplink_ack: false,
+            enable_cell_tdma: false,
+            tdma_overlap_beacons: 2,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         };

@@ -48,6 +48,16 @@ enum Commands {
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
         adaptive_phy: bool,
+        #[arg(long, default_value_t = false)]
+        uplink_ack: bool,
+        #[arg(long, default_value_t = false)]
+        no_uplink_ack: bool,
+        #[arg(long, default_value_t = false)]
+        cell_tdma: bool,
+        #[arg(long, default_value_t = false)]
+        no_cell_tdma: bool,
+        #[arg(long, default_value_t = 2)]
+        tdma_overlap: u8,
     },
     /// Serve the interactive 2D terrain & RF web visualizer.
     Serve {
@@ -120,6 +130,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_json,
             fsk_local,
             adaptive_phy,
+            uplink_ack,
+            no_uplink_ack,
+            cell_tdma,
+            no_cell_tdma,
+            tdma_overlap,
         } => {
             let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
             let opts = ScenarioOptions {
@@ -139,6 +154,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 phy: parse_phy(&phy),
                 enable_fsk_local: fsk_local,
                 enable_adaptive_phy: adaptive_phy,
+                enable_uplink_ack: uplink_ack || !no_uplink_ack,
+                enable_cell_tdma: cell_tdma || !no_cell_tdma,
+                tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
                 beacon_interval_s,
                 profiles,
             };
