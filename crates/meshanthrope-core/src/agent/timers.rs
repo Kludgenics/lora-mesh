@@ -265,7 +265,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             TimerId::BurstPump { burst } => {
-                if self.radio.pending_burst.id == burst {
+                if self
+                    .radio
+                    .pending_burst
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == burst)
+                {
                     self.pump_burst_frame(now_ms, out);
                 }
             }

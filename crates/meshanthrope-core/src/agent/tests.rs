@@ -936,7 +936,18 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
                 until_ms: 3_090,
             }),
         };
-        leaf.radio.pending_burst.active = true;
+        leaf.begin_burst(
+            70,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            BurstProgress::CursorReply {
+                cur_base_seq: 0,
+                target_end_seq: 1,
+                remaining_cap: 1,
+                is_sparse_fallback: false,
+            },
+        );
         leaf.radio.ctrl_queue[0].occupied = true;
         assert!(leaf.dtn_queue.enqueue(Priority::P2Backfill, 30, 33, 500));
         leaf.set_warm_working_lease(20, 0, 100);
@@ -1547,23 +1558,34 @@ fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
 #[test]
 fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
     let mut anchor = make_agent(90, 1, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
-    let burst = PendingBurst {
-        active: true,
-        dst_uid: 70,
-        target_end_seq: 1,
-        remaining_cap: 1,
-        ..PendingBurst::EMPTY
-    };
-    anchor.begin_burst(burst);
-    let old_timer = TimerId::BurstPump {
-        burst: anchor.radio.pending_burst.id,
-    };
+    let old_id = anchor.begin_burst(
+        70,
+        PhyLeaseToken::Base,
+        false,
+        false,
+        BurstProgress::CursorReply {
+            cur_base_seq: 0,
+            target_end_seq: 1,
+            remaining_cap: 1,
+            is_sparse_fallback: false,
+        },
+    );
+    let old_timer = TimerId::BurstPump { burst: old_id };
     anchor.reset_with_config(anchor.cfg, DeterministicTestHash);
     anchor.record_item_in_mmr(31, 90, 500, Priority::P1Standard, false);
-    anchor.begin_burst(burst);
-    let current_timer = TimerId::BurstPump {
-        burst: anchor.radio.pending_burst.id,
-    };
+    let current_id = anchor.begin_burst(
+        70,
+        PhyLeaseToken::Base,
+        false,
+        false,
+        BurstProgress::CursorReply {
+            cur_base_seq: 0,
+            target_end_seq: 1,
+            remaining_cap: 1,
+            is_sparse_fallback: false,
+        },
+    );
+    let current_timer = TimerId::BurstPump { burst: current_id };
     assert_ne!(old_timer, current_timer);
 
     let mut out = AgentOutputBuf::<16>::new();
