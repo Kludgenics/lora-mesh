@@ -90,6 +90,21 @@ class CiPolicyTests(unittest.TestCase):
             self.assertEqual(result.stdout, b"runner archive")
             self.assertEqual(path_file.read_text().strip(), str(root / "xz-bin"))
 
+    def test_zig_compiler_translates_rust_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            zig = Path(temp) / "zig"
+            zig.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            zig.chmod(0o755)
+            env = {**os.environ, "PATH": f"{temp}:{os.environ['PATH']}"}
+            result = subprocess.run(
+                [str(ROOT / "infra/scripts/zig-cc.py"), "--target=x86_64-unknown-linux-gnu", "-c", "a.c"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["cc", "-target", "x86_64-linux-gnu", "-c", "a.c"])
+
 
 if __name__ == "__main__":
     unittest.main()

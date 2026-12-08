@@ -27,8 +27,7 @@ jobs:
       - name: Provide C compiler
         run: |
           mkdir -p "$RUNNER_TEMP/cc-bin"
-          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
-          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -155,8 +154,7 @@ jobs:
       - name: Provide C compiler
         run: |
           mkdir -p "$RUNNER_TEMP/cc-bin"
-          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
-          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
@@ -188,8 +186,7 @@ jobs:
       - name: Provide C compiler
         run: |
           mkdir -p "$RUNNER_TEMP/cc-bin"
-          printf '#!/bin/sh\nexec zig cc "$@"\n' > "$RUNNER_TEMP/cc-bin/cc"
-          chmod +x "$RUNNER_TEMP/cc-bin/cc"
+          ln -sf "$GITHUB_WORKSPACE/infra/scripts/zig-cc.py" "$RUNNER_TEMP/cc-bin/cc"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Scan Git history for secrets
