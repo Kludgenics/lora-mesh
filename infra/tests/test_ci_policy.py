@@ -61,8 +61,10 @@ class CiPolicyTests(unittest.TestCase):
         for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertRegex(job, r"runs-on:\s*\n\s+group: Default\s*\n\s+labels: \[self-hosted, Linux,")
-                if name in {"formal", "quint-sim", "alloy", "kani"}:
+                if name in {"formal", "quint-sim", "alloy"}:
                     self.assertIn("labels: [self-hosted, Linux, fast]", job)
+                if name == "kani":
+                    self.assertIn("labels: [self-hosted, Linux, X64, fast]", job)
         for name in ("rust", "kani", "security"):
             self.assertIn("mlugg/setup-zig@", jobs[name])
             self.assertIn("bash infra/scripts/ensure-xz.sh", jobs[name])
