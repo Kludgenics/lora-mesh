@@ -12,7 +12,8 @@ use crate::protocols::SimConfig;
 use crate::radio::RegionConfig;
 use crate::workload::{NodeRole, SimNode};
 use meshanthrope_core::agent::{
-    NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTelemetry, TxTrafficClass,
+    NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxId, TxTelemetry,
+    TxTrafficClass,
 };
 use meshanthrope_core::codec::{
     decode_frame, encode_frame, FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU,
@@ -64,7 +65,8 @@ pub struct MeshCoreAgent {
     working_freq_hz: u32,
     sim_duration_ms: u64,
     fhss_hop_cursor: usize,
-    tx_in_flight: bool,
+    active_tx: Option<TxId>,
+    next_tx_id: TxId,
     seen_events: HashSet<u32>,
     contiguous_watermark: u32,
     relayed_events: HashSet<u32>,
@@ -93,7 +95,8 @@ impl MeshCoreAgent {
             working_freq_hz: cfg.region.default_freq_hz(),
             sim_duration_ms: duration_ms,
             fhss_hop_cursor: 0,
-            tx_in_flight: false,
+            active_tx: None,
+            next_tx_id: TxId::from_sequence(1),
             seen_events: HashSet::new(),
             contiguous_watermark: 1,
             relayed_events: HashSet::new(),
@@ -143,7 +146,7 @@ impl MeshCoreAgent {
         telemetry: TxTelemetry,
         out: &mut dyn OutputSink,
     ) {
-        if self.tx_in_flight {
+        if self.active_tx.is_some() {
             if self.tx_queue.len() < 32 {
                 self.tx_queue.push_back(QueuedMcTx {
                     bytes: frame,
@@ -154,14 +157,18 @@ impl MeshCoreAgent {
             return;
         }
         let freq_hz = self.next_tx_freq();
-        self.tx_in_flight = true;
-        self.last_telemetry = Some(telemetry);
-        let _ = out.push(NodeOutput::RadioTx {
+        let tx_id = self.next_tx_id;
+        if out.push(NodeOutput::RadioTx {
+            tx_id,
             freq_hz,
             phy: self.base_phy,
             bytes: frame,
             len,
-        });
+        }) {
+            self.active_tx = Some(tx_id);
+            self.next_tx_id = tx_id.next();
+            self.last_telemetry = Some(telemetry);
+        }
     }
 
     fn flags_suite(&self) -> u8 {
@@ -515,18 +522,13 @@ impl NodeAgent for MeshCoreAgent {
                 _ => {}
             },
             NodeInput::Timer { .. } => {}
-            NodeInput::TxDone { .. } => {
-                self.tx_in_flight = false;
+            NodeInput::TxDone { tx_id, .. } => {
+                if self.active_tx != Some(tx_id) {
+                    return;
+                }
+                self.active_tx = None;
                 if let Some(q) = self.tx_queue.pop_front() {
-                    let freq_hz = self.next_tx_freq();
-                    self.tx_in_flight = true;
-                    self.last_telemetry = Some(q.telemetry);
-                    let _ = out.push(NodeOutput::RadioTx {
-                        freq_hz,
-                        phy: self.base_phy,
-                        bytes: q.bytes,
-                        len: q.len,
-                    });
+                    self.emit_or_queue_tx(q.bytes, q.len, q.telemetry, out);
                 }
             }
         }

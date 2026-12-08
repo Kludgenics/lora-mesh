@@ -14,7 +14,7 @@ use core::mem::size_of;
 
 use crate::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    RadioMode, TimerId,
+    RadioMode, TimerId, TxId,
 };
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, ChunkHeader, CodecError, DataBundleChunker,
@@ -1501,7 +1501,13 @@ fn proof_node_agent_step_237b_tx_done() {
     };
     let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
-    agent.step(NodeInput::TxDone { now_ms: 2_000 }, &mut out);
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_000,
+            tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+        },
+        &mut out,
+    );
     assert_out_237b(&out);
     assert!(!out
         .iter()
@@ -1509,7 +1515,23 @@ fn proof_node_agent_step_237b_tx_done() {
 
     // A short frame is legal in both regions and makes the queue-pump check non-vacuous.
     agent.seed_queued_tx_for_proof(16);
-    agent.step(NodeInput::TxDone { now_ms: 2_100 }, &mut out);
+    let tx_id = agent.active_tx_id().unwrap();
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_100,
+            tx_id: tx_id.next(),
+        },
+        &mut out,
+    );
+    assert_eq!(agent.active_tx_id(), Some(tx_id));
+    assert!(out.is_empty());
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_100,
+            tx_id,
+        },
+        &mut out,
+    );
     assert_out_237b(&out);
     assert!(out
         .iter()
@@ -1529,11 +1551,90 @@ fn proof_full_output_sink_does_not_commit_tx() {
     let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
     agent.seed_queued_tx_for_proof(16);
     let mut full = AgentOutputBuf::<0>::new();
-    agent.step(NodeInput::TxDone { now_ms: 2_000 }, &mut full);
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_000,
+            tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+        },
+        &mut full,
+    );
     assert!(full.is_empty());
     assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
     assert!(agent.last_tx_telemetry().is_none());
     assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
+}
+
+/// A queued beacon reserves one follow-up for its own TX ID, even after timer backpressure.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_queued_beacon_schedules_its_post_broadcast() {
+    let cfg = AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.seed_queued_beacon_for_proof(kani::any());
+    let blocking_tx = agent.active_tx_id().unwrap();
+
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_000,
+            tx_id: blocking_tx,
+        },
+        &mut out,
+    );
+    let beacon_tx = out
+        .iter()
+        .find_map(|event| match event {
+            NodeOutput::RadioTx { tx_id, .. } => Some(*tx_id),
+            _ => None,
+        })
+        .expect("queued beacon transmitted");
+    assert_ne!(beacon_tx, blocking_tx);
+    assert!(!out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::PostBeaconBroadcast { .. },
+            ..
+        }
+    )));
+
+    let mut full = AgentOutputBuf::<0>::new();
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_030,
+            tx_id: beacon_tx,
+        },
+        &mut full,
+    );
+    assert!(full.dropped() > 0);
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_031,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    let scheduled = out.iter().filter(|output| matches!(output,
+        NodeOutput::SetTimer { timer_id: TimerId::PostBeaconBroadcast { beacon_tx: scheduled_id }, at_ms }
+            if *scheduled_id == beacon_tx && *at_ms == 2_106
+    )).count();
+    assert_eq!(scheduled, 1);
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_032,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::PostBeaconBroadcast { .. },
+            ..
+        }
+    )));
 }
 
 /// Proof #22: `AnchorBeaconedAgent::step` fails closed (`0` `RadioTx` outputs) under
@@ -1652,7 +1753,13 @@ fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
                 },
                 &mut out,
             ),
-            _ => agent.step(NodeInput::TxDone { now_ms: step_idx }, &mut out),
+            _ => agent.step(
+                NodeInput::TxDone {
+                    now_ms: step_idx,
+                    tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+                },
+                &mut out,
+            ),
         }
 
         let lock_held = agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive)
@@ -1892,7 +1999,13 @@ fn proof_node_agent_bounded_retries() {
         },
         &mut out,
     );
-    agent.step(NodeInput::TxDone { now_ms: 160 }, &mut out);
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 160,
+            tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+        },
+        &mut out,
+    );
 
     let mut cur_attempt = 0u8;
     let mut t = 400u64;

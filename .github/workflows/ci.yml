@@ -20,7 +20,7 @@ jobs:
   proof-plan:
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64]
+      labels: [self-hosted, Linux]
     timeout-minutes: 5
     outputs:
       kani: ${{ steps.changes.outputs.kani }}
@@ -40,7 +40,7 @@ jobs:
   rust:
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64]
+      labels: [self-hosted, Linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +65,7 @@ jobs:
   python-and-web:
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64]
+      labels: [self-hosted, Linux]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,6 +132,7 @@ jobs:
       - name: Check Quint invariant and temporal model
         run: |
           set -euo pipefail
+          mkdir -p _apalache-out/server
           pids=()
           formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
           formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
@@ -186,7 +187,7 @@ jobs:
     if: needs.proof-plan.outputs.kani == 'true'
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64, fast]
+      labels: [self-hosted, Linux, fast]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -206,7 +207,7 @@ jobs:
   security:
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64]
+      labels: [self-hosted, Linux]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -253,7 +254,7 @@ jobs:
   codeql:
     runs-on:
       group: Default
-      labels: [self-hosted, Linux, X64]
+      labels: [self-hosted, Linux]
     timeout-minutes: 30
     permissions:
       contents: read

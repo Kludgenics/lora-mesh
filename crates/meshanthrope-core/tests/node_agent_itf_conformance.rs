@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use meshanthrope_core::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, CellId, NodeAgent, NodeInput,
-    NodeOutput, RadioMode, TimerId, FLAG_BEACON_POST_BCAST,
+    NodeOutput, RadioMode, TimerId, TxId, FLAG_BEACON_POST_BCAST,
 };
 use meshanthrope_core::codec::{
     BeaconFrame, DataBundleChunker, HeaderProfile, TransportAdapter, BEACON_EXT_LEN, MAX_INNER_MTU,
@@ -403,6 +403,8 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
     let mut seen_inputs: BTreeSet<&str> = BTreeSet::new();
     let mut tracked_tx_len: usize = 0;
     let mut synth_bundle_id: u16 = 1;
+    let mut outstanding_tx_id = None;
+    let mut cursor_request_ids = std::collections::HashMap::<CellId, TxId>::new();
 
     for (idx, st_val) in states.iter().enumerate() {
         let st_obj = st_val
@@ -441,7 +443,16 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                 );
             }
             QuintAgentInput::TxDone { at_ms } => {
-                agent.step(NodeInput::TxDone { now_ms: at_ms }, &mut out);
+                let tx_id = outstanding_tx_id
+                    .take()
+                    .expect("model completes an emitted TX");
+                agent.step(
+                    NodeInput::TxDone {
+                        now_ms: at_ms,
+                        tx_id,
+                    },
+                    &mut out,
+                );
             }
             QuintAgentInput::RxBeacon {
                 at_ms,
@@ -534,11 +545,16 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                 anchor_id,
                 attempt,
             } => {
+                let peer_cell = CellId::from_wire(anchor_id);
+                let request_tx = cursor_request_ids
+                    .remove(&peer_cell)
+                    .expect("model times out an emitted cursor request");
                 agent.step(
                     NodeInput::Timer {
                         now_ms: at_ms,
                         timer_id: TimerId::CursorSyncTimeout {
-                            peer_cell: CellId::from_wire(anchor_id),
+                            peer_cell,
+                            request_tx,
                             attempt,
                         },
                     },
@@ -607,6 +623,8 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                 }
             }
             QuintAgentInput::ColdBoot { at_ms } => {
+                outstanding_tx_id = None;
+                cursor_request_ids.clear();
                 agent.cold_boot(at_ms, &mut out);
             }
         }
@@ -617,11 +635,13 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
         for o in out.iter() {
             match o {
                 NodeOutput::RadioTx {
+                    tx_id,
                     freq_hz,
                     phy,
                     bytes: _,
                     len,
                 } => {
+                    outstanding_tx_id = Some(*tx_id);
                     assert!(
                         *len >= 1 && *len <= MAX_INNER_MTU,
                         "step {idx}: RadioTx len {len} out of 1..=237 bounds"
@@ -662,7 +682,15 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     actual_out_tags.insert("OutSetRadioModeSleep");
                 }
                 NodeOutput::SetRadioMode(RadioMode::Cad) => {}
-                NodeOutput::SetTimer { .. } => {
+                NodeOutput::SetTimer { timer_id, .. } => {
+                    if let TimerId::CursorSyncTimeout {
+                        peer_cell,
+                        request_tx,
+                        ..
+                    } = timer_id
+                    {
+                        cursor_request_ids.insert(*peer_cell, *request_tx);
+                    }
                     actual_out_tags.insert("OutSetTimer");
                 }
                 NodeOutput::AppDeliver { event_id } => {

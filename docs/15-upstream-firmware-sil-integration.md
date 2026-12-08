@@ -12,9 +12,9 @@ At the byte-only **`meshanthrope_core::agent::NodeAgent`** boundary (`step(&mut 
   - `Timer { now_ms, timer_id }`
   - `AppTx { now_ms, event_id, priority, dst, payload }`
   - `RadioRx { now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes }` (delivered *only* when `rx` has remained continuously in `RadioMode::RxListen { freq_hz, phy, until_ms }` from `tx.start_ms` through `tx.end_ms` and RF reception succeeds)
-  - `TxDone { now_ms }`
+  - `TxDone { now_ms, tx_id }`
 - **Outputs (`NodeOutput`):**
-  - `RadioTx { freq_hz, phy, bytes: [u8; MAX_INNER_MTU], len }`
+  - `RadioTx { tx_id, freq_hz, phy, bytes: [u8; MAX_INNER_MTU], len }`
   - `SetRadioMode(RadioMode)` (`Sleep | Cad | RxListen { freq_hz, phy, until_ms }`)
   - `SetTimer { at_ms, timer_id }`
   - `AppDeliver { event_id }` (metrics hook only)
@@ -27,6 +27,8 @@ Because `SimEther` never inspects routing tables, SNRs, or peer state across nod
   - `crates/mesh-sil-meshcore` (`--features sil-meshcore`)
   - `crates/mesh-sil-meshtastic` (`--features sil-meshtastic`)
 - Default `cargo build` / `cargo test` in `mesh-sim` stays 100% pure Rust with no external submodule or C++ toolchain requirement.
+
+The driver echoes the node-local `tx_id` from `RadioTx` in `TxDone`. The sequence survives the agent’s in-place cold boot and configuration reset, so an old completion cannot release a new TX lock or arm a new reply lease. SimEther carries this ID with its air-end event alongside its simulator-wide transmission identity. The ID remains host metadata and adds zero bytes to LoRa frames. Reconciliation burst pump timers identify their burst, cursor timeouts identify their request TX, and discovery-window timers carry the deadline they close.
 
 ---
 

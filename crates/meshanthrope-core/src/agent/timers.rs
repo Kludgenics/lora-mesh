@@ -9,7 +9,14 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     ) {
         match timer_id {
             TimerId::BeaconTick => self.on_beacon_tick(now_ms, out),
-            TimerId::PostBeaconBroadcast => self.on_post_beacon_broadcast(now_ms, out),
+            TimerId::PostBeaconBroadcast { beacon_tx } => {
+                if let Some(PostBeaconState::Scheduled(plan)) = self.radio.post_beacon {
+                    if plan.beacon_tx == beacon_tx && now_ms >= plan.at_ms {
+                        self.radio.post_beacon = None;
+                        self.on_post_beacon_broadcast(now_ms, plan.base_seq, out);
+                    }
+                }
+            }
             TimerId::FlushCoalescedSync => self.on_flush_coalesced_sync(now_ms, out),
             TimerId::DiscoveryBeaconTick => self.on_discovery_beacon_tick(now_ms, out),
             TimerId::DiscoveryScan => {
@@ -30,15 +37,16 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     self.send_sync_cursor_req(now_ms, a_idx, target, attempt, false, out);
                 }
             }
-            TimerId::CursorSyncTimeout { peer_cell, attempt } => {
+            TimerId::CursorSyncTimeout {
+                peer_cell,
+                request_tx,
+                attempt,
+            } => {
                 if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
-                    if self.tracked_anchors[a_idx]
-                        .pending_cursor_req_sent_ms
-                        .is_none()
-                    {
+                    if self.tracked_anchors[a_idx].pending_cursor_tx != Some(request_tx) {
                         return;
                     }
-                    self.tracked_anchors[a_idx].pending_cursor_req_sent_ms = None;
+                    self.tracked_anchors[a_idx].pending_cursor_tx = None;
                     let is_ma = self.tracked_anchors[a_idx].is_micro_anchor;
                     let known = self.tracked_anchors[a_idx].leaf_cursor;
                     let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
@@ -254,15 +262,21 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             TimerId::CadPoll => {
                 self.maybe_enter_sleep(now_ms, out);
             }
-            TimerId::Custom { tag, .. } => {
-                if tag == TIMER_TAG_BURST_PUMP {
+            TimerId::BurstPump { burst } => {
+                if self.radio.pending_burst.id == burst {
                     self.pump_burst_frame(now_ms, out);
-                } else if tag == TIMER_TAG_CTRL_PUMP {
-                    self.pump_queues(now_ms, out);
-                } else if tag == TIMER_TAG_END_DISC_WINDOW {
+                }
+            }
+            TimerId::EndDiscoveryWindow { until_ms } => {
+                if self.radio.discovery_until_ms == Some(until_ms) && now_ms >= until_ms {
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
+            TimerId::Custom {
+                tag: TIMER_TAG_CTRL_PUMP,
+                ..
+            } => self.pump_queues(now_ms, out),
+            TimerId::Custom { .. } => {}
         }
     }
 
@@ -358,27 +372,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut bbuf = [0u8; BEACON_EXT_LEN];
         let blen = beacon.encode(&mut bbuf);
 
-        if let Ok(bcn_toa) = self.try_transmit_frame(
-            now_ms,
-            PhyLeaseToken::Base,
-            false,
-            false,
-            TxTrafficClass::Beacon,
-            None,
-            &bbuf[..blen],
-            out,
-        ) {
-            self.beacons_emitted = self.beacons_emitted.saturating_add(1);
-            self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
-            if let Some(base_seq) = bcast_base_seq {
-                self.radio.pending_burst.cur_base_seq = base_seq;
-                self.radio.pending_burst.target_end_seq = head_seq;
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(bcn_toa).saturating_add(80),
-                    timer_id: TimerId::PostBeaconBroadcast,
-                });
-            }
-        }
+        self.send_beacon_frame(now_ms, &bbuf[..blen], bcast_base_seq, out);
     }
 
     fn on_discovery_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
@@ -415,10 +409,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 self.radio.discovery_until_ms = Some(until_ms);
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: until_ms,
-                    timer_id: TimerId::Custom {
-                        tag: TIMER_TAG_END_DISC_WINDOW,
-                        arg: 0,
-                    },
+                    timer_id: TimerId::EndDiscoveryWindow { until_ms },
                 });
             }
         }

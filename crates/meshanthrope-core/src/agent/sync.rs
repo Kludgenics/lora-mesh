@@ -185,21 +185,22 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 reply_phy: requested_phy,
             }
         };
-        if rx_ready
-            && self
-                .try_transmit_frame(
-                    now_ms,
-                    phy_token,
-                    false,
-                    false,
-                    TxTrafficClass::ControlSync,
-                    Some(peer_uid),
-                    &req_buf[..req_len],
-                    out,
-                )
-                .is_ok()
-        {
-            self.tracked_anchors[anchor_idx].pending_cursor_req_sent_ms = Some(now_ms);
+        let sent = if rx_ready {
+            self.try_transmit_frame(
+                now_ms,
+                phy_token,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(peer_uid),
+                &req_buf[..req_len],
+                out,
+            )
+        } else {
+            Err(TxError::Blocked)
+        };
+        if let Ok(receipt) = sent {
+            self.tracked_anchors[anchor_idx].pending_cursor_tx = Some(receipt.tx_id);
             self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
             let timeout_ms = if is_micro_anchor_pull {
                 1_200
@@ -212,6 +213,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 at_ms: now_ms.saturating_add(timeout_ms),
                 timer_id: TimerId::CursorSyncTimeout {
                     peer_cell: CellId(peer_cell_id),
+                    request_tx: receipt.tx_id,
                     attempt,
                 },
             });
@@ -252,7 +254,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.mmr.deltas_since(base_seq, &mut test_items),
             Err(MmrError::HistoryEvicted)
         );
-        self.radio.pending_burst = PendingBurst {
+        self.begin_burst(PendingBurst {
             active: true,
             is_neg_push: false,
             is_inter_anchor: false,
@@ -266,7 +268,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             at_head: false,
             chunk_active: false,
             ..PendingBurst::EMPTY
-        };
+        });
         self.pump_burst_frame(now_ms, out)
     }
 
@@ -564,7 +566,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             Some(self.radio.pending_burst.dst_uid)
         };
         let phy_token = self.radio.pending_burst.phy_token;
-        if let Ok(toa_ms) = self.try_transmit_frame(
+        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_frame(
             now_ms,
             phy_token,
             false,
@@ -597,9 +599,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if self.radio.pending_burst.active {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
-                    timer_id: TimerId::Custom {
-                        tag: TIMER_TAG_BURST_PUMP,
-                        arg: 0,
+                    timer_id: TimerId::BurstPump {
+                        burst: self.radio.pending_burst.id,
                     },
                 });
             }
@@ -609,11 +610,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
-    pub(super) fn on_post_beacon_broadcast(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+    pub(super) fn on_post_beacon_broadcast(
+        &mut self,
+        now_ms: u64,
+        base_seq: u32,
+        out: &mut dyn OutputSink,
+    ) {
         if self.cfg.role != NodeRoleKind::HilltopAnchor {
             return;
         }
-        let base_seq = self.radio.pending_burst.cur_base_seq;
         let end_seq = self.mmr.head_seq;
         if end_seq <= base_seq {
             let new_head = self.bcast_hist[0].max(end_seq);
@@ -652,7 +657,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             return;
         }
         let _ = self.start_bundle_burst(
-            now_ms.saturating_add(6),
+            now_ms,
             min_seq,
             head,
             self.cfg.bundle_burst_cap,

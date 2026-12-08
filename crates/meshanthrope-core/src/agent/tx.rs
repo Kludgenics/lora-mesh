@@ -12,18 +12,39 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         dst_uid: Option<u32>,
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
-    ) -> Result<u64, TxError> {
+    ) -> Result<TxReceipt, TxError> {
         let frame = MtuFrame::new(frame_bytes).map_err(|()| TxError::Blocked)?;
         self.transmit_mtu_frame(
             now_ms,
             phy_token,
             is_discovery,
             is_p2_traffic,
-            class,
+            TxPurpose::Traffic(class),
             dst_uid.map(NodeUid),
             frame,
             out,
         )
+    }
+
+    pub(super) fn send_beacon_frame(
+        &mut self,
+        now_ms: u64,
+        bytes: &[u8],
+        broadcast_base_seq: Option<u32>,
+        out: &mut dyn OutputSink,
+    ) {
+        if let Ok(frame) = MtuFrame::new(bytes) {
+            let _ = self.transmit_mtu_frame(
+                now_ms,
+                PhyLeaseToken::Base,
+                false,
+                false,
+                TxPurpose::Beacon { broadcast_base_seq },
+                None,
+                frame,
+                out,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -33,11 +54,11 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         phy_token: PhyLeaseToken,
         is_discovery: bool,
         is_p2_traffic: bool,
-        class: TxTrafficClass,
+        purpose: TxPurpose,
         dst_uid: Option<NodeUid>,
         frame: MtuFrame<'_>,
         out: &mut dyn OutputSink,
-    ) -> Result<u64, TxError> {
+    ) -> Result<TxReceipt, TxError> {
         let phy = match (phy_token, is_discovery) {
             (PhyLeaseToken::Base, false) => Some(self.cfg.base_phy),
             (PhyLeaseToken::Pull { peer, .. }, false) if dst_uid == Some(peer) => {
@@ -59,7 +80,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 phy_token,
                 is_discovery,
                 is_p2_traffic,
-                class,
+                purpose,
                 dst_uid,
             );
             return Err(TxError::Blocked);
@@ -157,7 +178,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         let mut bytes = [0u8; MAX_INNER_MTU];
         bytes[..len].copy_from_slice(frame_bytes);
+        let tx_id = self.next_tx_id;
         if !out.push(NodeOutput::RadioTx {
+            tx_id,
             freq_hz: phys_freq_hz,
             phy,
             bytes,
@@ -200,7 +223,25 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 .sleep_locks
                 .acquire(SleepLockKind::RadioTxActive, now_ms, lock_ttl, false);
         self.reap_and_eval_power(now_ms);
+        let (class, post_beacon) = match purpose {
+            TxPurpose::Traffic(class) => (class, None),
+            TxPurpose::Beacon { broadcast_base_seq } => {
+                self.beacons_emitted = self.beacons_emitted.saturating_add(1);
+                self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
+                (
+                    TxTrafficClass::Beacon,
+                    broadcast_base_seq.map(|base_seq| PostBeaconPlan {
+                        beacon_tx: tx_id,
+                        base_seq,
+                        at_ms: now_ms.saturating_add(toa_ms).saturating_add(80),
+                    }),
+                )
+            }
+        };
+        self.next_tx_id = tx_id.next();
         self.radio.tx = TxSession::Sending {
+            post_beacon,
+            tx_id,
             started_at_ms: self.now_ms,
             then_listen: match phy_token {
                 PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
@@ -222,7 +263,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             self.record_airtime_for_util(now_ms, toa_ms);
         }
 
-        Ok(toa_ms)
+        Ok(TxReceipt { tx_id, toa_ms })
     }
 
     fn enqueue_ctrl_tx(
@@ -231,7 +272,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         phy_token: PhyLeaseToken,
         is_discovery: bool,
         is_p2: bool,
-        class: TxTrafficClass,
+        purpose: TxPurpose,
         dst_uid: Option<NodeUid>,
     ) {
         let frame_bytes = frame.0;
@@ -246,7 +287,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     phy_token,
                     is_discovery,
                     is_p2,
-                    class,
+                    purpose,
                     dst_uid,
                     bytes,
                 };
@@ -267,17 +308,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if self.radio.ctrl_queue[i].occupied {
                 let item = self.radio.ctrl_queue[i];
                 let len = item.len as usize;
-                let result = self.try_transmit_frame(
+                let frame = MtuFrame(&item.bytes[..len]);
+                let result = self.transmit_mtu_frame(
                     now_ms,
                     item.phy_token,
                     item.is_discovery,
                     item.is_p2,
-                    item.class,
-                    item.dst_uid.map(|uid| uid.0),
-                    &item.bytes[..len],
+                    item.purpose,
+                    item.dst_uid,
+                    frame,
                     out,
                 );
-                if result != Err(TxError::OutputRejected) {
+                if !matches!(result, Err(TxError::OutputRejected)) {
                     self.radio.ctrl_queue[i].occupied = false;
                 }
                 return;
@@ -515,10 +557,13 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             &frame[..tx_len],
             out,
         );
-        if tx_result == Err(TxError::OutputRejected) {
+        if matches!(tx_result, Err(TxError::OutputRejected)) {
             self.dtn_bucket = dtn_before_tx;
         }
-        if let Ok(actual_toa) = tx_result {
+        if let Ok(TxReceipt {
+            toa_ms: actual_toa, ..
+        }) = tx_result
+        {
             self.emit_app_deliver_once(event_id, out);
             if self.is_always_on() || self.cfg.role == NodeRoleKind::MobileFerry {
                 let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
