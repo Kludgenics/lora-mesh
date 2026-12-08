@@ -1144,3 +1144,117 @@ fn alternate_phy_cursor_request_must_address_the_responder() {
         }
     )));
 }
+
+#[test]
+fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
+    for region in [SimRegime::Eu868, SimRegime::Us915] {
+        let mut agent = make_agent(10, 1, NodeRoleKind::HilltopAnchor, region);
+        let mut out = AgentOutputBuf::<1>::new();
+        let mut full = AgentOutputBuf::<0>::new();
+
+        let transmit = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
+                        out: &mut dyn OutputSink| {
+            agent.try_transmit_frame(
+                1_000,
+                PhyLeaseToken::Base,
+                false,
+                false,
+                TxTrafficClass::P1,
+                None,
+                &[0; 16],
+                out,
+            )
+        };
+        assert!(transmit(&mut agent, &mut out).is_ok());
+        assert_eq!(transmit(&mut agent, &mut out), Err(TxError::Blocked));
+        let hop_cursor = agent.fhss_hop_cursor;
+        let telemetry = agent.last_tx_telemetry();
+        let used_airtime = |agent: &AnchorBeaconedAgent<16, DeterministicTestHash>| {
+            agent
+                .eu_buckets
+                .iter()
+                .chain(agent.us_dwell_buckets.iter())
+                .map(|bucket| bucket.used_airtime_us)
+                .sum::<u64>()
+        };
+        let charged = used_airtime(&agent);
+
+        agent.step(NodeInput::TxDone { now_ms: 1_001 }, &mut full);
+        assert!(!agent.radio.tx_active());
+        assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
+        assert_eq!(agent.last_tx_telemetry(), telemetry);
+        assert_eq!(agent.fhss_hop_cursor, hop_cursor);
+        assert!(used_airtime(&agent) <= charged);
+        assert!(agent.radio.ctrl_queue[0].occupied);
+        assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
+
+        out.clear();
+        agent.pump_queues(1_001, &mut out);
+        assert!(matches!(
+            out.iter().next(),
+            Some(NodeOutput::RadioTx { .. })
+        ));
+        assert!(agent.radio.tx_active());
+        assert!(!agent.radio.ctrl_queue[0].occupied);
+        assert!(used_airtime(&agent) > charged);
+    }
+}
+
+#[test]
+fn rejected_app_tx_does_not_commit_delivery_or_spend_airtime() {
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let airtime = leaf.dtn_bucket;
+    let epoch = leaf.reboot_epoch();
+    let mut full = AgentOutputBuf::<0>::new();
+    leaf.step_app_tx(1_000, 30, Priority::P1Standard, None, &[1], &mut full);
+    assert!(!leaf.radio.tx_active());
+    assert_eq!(leaf.reboot_epoch(), epoch);
+    assert_eq!(leaf.dtn_bucket, airtime);
+    assert!(leaf
+        .eu_buckets
+        .iter()
+        .all(|bucket| bucket.used_airtime_us == 0));
+    assert_eq!(leaf.last_tx_telemetry(), None);
+    assert!(!leaf.is_event_delivered(30));
+    assert_eq!(leaf.telemetry_stats().radio_output_rejected, 1);
+
+    let mut out = AgentOutputBuf::<8>::new();
+    leaf.step_app_tx(1_001, 30, Priority::P1Standard, None, &[1], &mut out);
+    assert!(leaf.radio.tx_active());
+    assert!(out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+    assert!(leaf.is_event_delivered(30));
+}
+
+#[test]
+fn rejected_radio_mode_leaves_rx_state_and_locks_intact() {
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut full = AgentOutputBuf::<0>::new();
+    let mut out = AgentOutputBuf::<8>::new();
+    let freq = leaf.cfg.working_freq_hz;
+    let phy = leaf.cfg.base_phy;
+    assert!(!leaf.open_rx_listen(1_000, freq, phy, 1_400, false, &mut full));
+    assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
+    assert!(!leaf.sleep_locks().has_lock(SleepLockKind::RadioRxWindow));
+
+    assert!(leaf.open_rx_listen(1_000, freq, phy, 1_400, false, &mut out));
+    let accepted_mode = leaf.radio_mode();
+    let accepted_locks = *leaf.sleep_locks();
+    assert!(!leaf.open_rx_listen(1_100, freq, phy, 1_500, false, &mut full));
+    assert_eq!(leaf.radio_mode(), accepted_mode);
+    assert_eq!(*leaf.sleep_locks(), accepted_locks);
+
+    leaf.finish_rx_listen(1_200, &mut full);
+    assert_eq!(leaf.radio_mode(), accepted_mode);
+    assert_eq!(*leaf.sleep_locks(), accepted_locks);
+
+    out.clear();
+    leaf.finish_rx_listen(1_200, &mut out);
+    assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
+    assert_eq!(
+        out.iter().next(),
+        Some(&NodeOutput::SetRadioMode(RadioMode::Sleep))
+    );
+    assert_eq!(leaf.telemetry_stats().radio_output_rejected, 3);
+}

@@ -1516,6 +1516,26 @@ fn proof_node_agent_step_237b_tx_done() {
         .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
 }
 
+/// A full output sink cannot leave a queued TX waiting for a completion.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_full_output_sink_does_not_commit_tx() {
+    let cfg = if kani::any() {
+        AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
+    } else {
+        AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    agent.seed_queued_tx_for_proof(16);
+    let mut full = AgentOutputBuf::<0>::new();
+    agent.step(NodeInput::TxDone { now_ms: 2_000 }, &mut full);
+    assert!(full.is_empty());
+    assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
+    assert!(agent.last_tx_telemetry().is_none());
+    assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
+}
+
 /// Proof #22: `AnchorBeaconedAgent::step` fails closed (`0` `RadioTx` outputs) under
 /// `SimRegime::Unknown`, out-of-band frequencies, excessive TX power, or 1-ch US915 LongFast.
 #[kani::proof]
