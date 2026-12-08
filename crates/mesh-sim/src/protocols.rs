@@ -2709,9 +2709,6 @@ fn run_single_protocol(
                         Some((p, until)) if tx.start_ms < until => p,
                         _ => cfg.phy,
                     };
-                    if tx.phy != tuned_phy {
-                        return Err("phy_mismatch");
-                    }
                     let rx_busy = if last_tx_start[rx] < tx.end_ms
                         && radios[rx].tx_busy_until_ms > tx.start_ms
                     {
@@ -2719,7 +2716,7 @@ fn run_single_protocol(
                     } else {
                         0
                     };
-                    evaluate_reception(&tx, rx, rx_busy, rssi_m, snr_m, air)
+                    evaluate_reception(&tx, rx, rx_busy, rssi_m, snr_m, air, tuned_phy, cfg.phy)
                 };
 
                 let mut any_collision = false;

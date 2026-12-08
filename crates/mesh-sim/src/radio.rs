@@ -844,6 +844,7 @@ impl Default for NodeRadioState {
 /// Evaluate whether `rx_idx` successfully decodes `target` given all concurrent `active`
 /// airframes, half-duplex deafness, demod SNR threshold, preamble-aware variable SNR-margin
 /// capture, Croce et al. inter-SF rejection, and length-dependent BER/PER (`docs/08` §1.1).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_reception(
     target: &AirTransmission,
     rx_idx: usize,
@@ -851,14 +852,22 @@ pub fn evaluate_reception(
     rssi_matrix: &[Vec<f32>],
     snr_matrix: &[Vec<f32>],
     active: &[AirTransmission],
+    rx_tuned_phy: PhyPreset,
+    base_phy: PhyPreset,
 ) -> Result<f32, &'static str> {
     // Half-duplex TX/RX deafness: blind while transmitting
     if rx_tx_busy_until_ms > target.start_ms {
         return Err("half_duplex_deaf");
     }
+    // Single-radio PHY tuning check: receiver only hears frames matching its active PHY
+    if target.phy != rx_tuned_phy {
+        return Err("phy_mismatch");
+    }
 
     let rssi_sig = rssi_matrix[target.src_idx][rx_idx] as f64;
-    let snr_sig = snr_matrix[target.src_idx][rx_idx] as f64;
+    // Adjust precomputed `base_phy` SNR for `target.phy`'s actual thermal noise floor bandwidth
+    let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
+    let snr_sig = (snr_matrix[target.src_idx][rx_idx] as f64) - bw_delta_db;
     let demod_floor = target.phy.demod_snr_db();
 
     if snr_sig < demod_floor {

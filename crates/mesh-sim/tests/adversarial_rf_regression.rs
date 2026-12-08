@@ -62,10 +62,32 @@ fn length_dependent_per_penalizes_237b_over_24b_at_marginal_snr() {
             payload_bytes: 237,
             ..tx24.clone()
         };
-        if evaluate_reception(&tx24, 1, 0, &rssi, &snr, &[]).is_err() {
+        if evaluate_reception(
+            &tx24,
+            1,
+            0,
+            &rssi,
+            &snr,
+            &[],
+            PhyPreset::ShortFast,
+            PhyPreset::ShortFast,
+        )
+        .is_err()
+        {
             loss_24 += 1;
         }
-        if evaluate_reception(&tx237, 1, 0, &rssi, &snr, &[]).is_err() {
+        if evaluate_reception(
+            &tx237,
+            1,
+            0,
+            &rssi,
+            &snr,
+            &[],
+            PhyPreset::ShortFast,
+            PhyPreset::ShortFast,
+        )
+        .is_err()
+        {
             loss_237 += 1;
         }
     }
@@ -116,14 +138,42 @@ fn capture_fhss_orthogonality_and_half_duplex_deafness() {
 
     // Co-SF same-freq overlap -> collision
     assert_eq!(
-        evaluate_reception(&tx_a, 1, 0, &rssi, &snr, &[tx_a.clone(), tx_b_same]),
+        evaluate_reception(
+            &tx_a,
+            1,
+            0,
+            &rssi,
+            &snr,
+            &[tx_a.clone(), tx_b_same],
+            PhyPreset::ShortFast,
+            PhyPreset::ShortFast,
+        ),
         Err("co_sf_collision")
     );
     // Orthogonal US915 FHSS channel -> succeeds
-    assert!(evaluate_reception(&tx_a, 1, 0, &rssi, &snr, &[tx_a.clone(), tx_c_fhss]).is_ok());
+    assert!(evaluate_reception(
+        &tx_a,
+        1,
+        0,
+        &rssi,
+        &snr,
+        &[tx_a.clone(), tx_c_fhss],
+        PhyPreset::ShortFast,
+        PhyPreset::ShortFast,
+    )
+    .is_ok());
     // Half-duplex deafness while rx is transmitting
     assert_eq!(
-        evaluate_reception(&tx_a, 1, 1_050, &rssi, &snr, std::slice::from_ref(&tx_a)),
+        evaluate_reception(
+            &tx_a,
+            1,
+            1_050,
+            &rssi,
+            &snr,
+            std::slice::from_ref(&tx_a),
+            PhyPreset::ShortFast,
+            PhyPreset::ShortFast,
+        ),
         Err("half_duplex_deaf")
     );
 
@@ -155,7 +205,9 @@ fn capture_fhss_orthogonality_and_half_duplex_deafness() {
         0,
         &high_rssi,
         &high_snr,
-        &[tx_a.clone(), tx_late_interferer]
+        &[tx_a.clone(), tx_late_interferer],
+        PhyPreset::ShortFast,
+        PhyPreset::ShortFast,
     )
     .is_ok());
 }
@@ -231,4 +283,89 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             "AnchorBeaconed must experience non-cheating RF collisions"
         );
     }
+}
+
+#[test]
+fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
+    let base_phy = PhyPreset::ShortFast; // 250 kHz (-114.0 dBm noise floor at 6 dB NF)
+    let strong_rssi = vec![vec![-89.0f32; 2]; 2];
+    let strong_snr = vec![vec![25.0f32; 2]; 2];
+
+    for phy in [
+        PhyPreset::Fsk50k,
+        PhyPreset::ShortTurbo,
+        PhyPreset::Sf8_250,
+    ] {
+        let tx = AirTransmission {
+            tx_id: 10,
+            src_idx: 0,
+            dst_idx: Some(1),
+            start_ms: 0,
+            end_ms: 20,
+            freq_hz: 906_875_000,
+            phy,
+            payload_bytes: 24,
+        };
+        assert_eq!(
+            evaluate_reception(&tx, 1, 0, &strong_rssi, &strong_snr, &[], base_phy, base_phy),
+            Err("phy_mismatch"),
+            "receiver tuned to ShortFast must reject {:?}",
+            phy
+        );
+        assert!(
+            evaluate_reception(&tx, 1, 0, &strong_rssi, &strong_snr, &[], phy, base_phy).is_ok(),
+            "receiver tuned to {:?} must decode it",
+            phy
+        );
+    }
+
+    // Marginal SNR at 250 kHz: -4.6 dB (ShortFast demod -7.5 dB, Sf8_250 demod -10 dB).
+    // On ShortTurbo (500 kHz, +3.01 dB thermal noise floor), effective SNR drops to -7.61 dB < -7.5 dB -> below_sensitivity.
+    let marginal_rssi = vec![vec![-118.6f32; 2]; 2];
+    let marginal_snr = vec![vec![-4.6f32; 2]; 2];
+    for (phy, should_pass) in [
+        (PhyPreset::Sf8_250, true),
+        (PhyPreset::ShortFast, true),
+        (PhyPreset::ShortTurbo, false),
+        (PhyPreset::Fsk50k, false),
+    ] {
+        let tx = AirTransmission {
+            tx_id: 20,
+            src_idx: 0,
+            dst_idx: Some(1),
+            start_ms: 0,
+            end_ms: 40,
+            freq_hz: 906_875_000,
+            phy,
+            payload_bytes: 24,
+        };
+        let res = evaluate_reception(&tx, 1, 0, &marginal_rssi, &marginal_snr, &[], phy, base_phy);
+        if should_pass {
+            assert!(res.is_ok(), "{:?} should decode at -4.6 dB base SNR, got {:?}", phy, res);
+        } else {
+            assert_eq!(res, Err("below_sensitivity"), "{:?} should fail below_sensitivity at -4.6 dB base SNR", phy);
+        }
+    }
+
+    // Narrowband Fsk50k (100 kHz BW -> -3.98 dB noise floor vs 250 kHz):
+    // +6.0 dB at 250 kHz becomes +9.98 dB in FSK 100 kHz BW (> +8.0 dB demod floor).
+    let fsk_rssi = vec![vec![-108.0f32; 2]; 2];
+    let fsk_snr = vec![vec![6.0f32; 2]; 2];
+    let fsk_tx = AirTransmission {
+        tx_id: 30,
+        src_idx: 0,
+        dst_idx: Some(1),
+        start_ms: 0,
+        end_ms: 10,
+        freq_hz: 906_875_000,
+        phy: PhyPreset::Fsk50k,
+        payload_bytes: 24,
+    };
+    assert_eq!(
+        evaluate_reception(&fsk_tx, 1, 0, &fsk_rssi, &fsk_snr, &[], PhyPreset::ShortFast, base_phy),
+        Err("phy_mismatch")
+    );
+    assert!(
+        evaluate_reception(&fsk_tx, 1, 0, &fsk_rssi, &fsk_snr, &[], PhyPreset::Fsk50k, base_phy).is_ok()
+    );
 }
