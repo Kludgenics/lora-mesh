@@ -295,6 +295,7 @@ enum AirAction {
         repeater_idx: usize,
         req_bytes: Vec<u8>,
         is_micro_anchor_pull: bool,
+        requested_phy: PhyPreset,
     },
     DataBundleChunk {
         sender_idx: usize,
@@ -310,6 +311,7 @@ enum AirAction {
         lo_ts: u32,
         frame_bytes: Vec<u8>,
         depth: u8,
+        requested_bundle_phy: Option<PhyPreset>,
     },
     InterAnchorAck {
         src_anchor: usize,
@@ -322,6 +324,7 @@ enum AirAction {
         lo_ts: u32,
         frame_bytes: Vec<u8>,
         depth: u8,
+        requested_bundle_phy: Option<PhyPreset>,
     },
     MeshCoreRoomPollReq {
         leaf_idx: usize,
@@ -357,6 +360,7 @@ enum DesEventKind {
         repeater_idx: usize,
         target_seq: u32,
         attempt: u8,
+        is_cell_first_poller: bool,
     },
     MicroAnchorPull {
         leaf_idx: usize,
@@ -657,7 +661,7 @@ fn unpack_bundle_payload(bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
     Some((batch_end_seq, res))
 }
 
-/// Select per-link data-bundle PHY based on measured link SNR and regional compliance rules.
+/// Select per-link data-bundle PHY based on receiver-measured SNR and regional compliance rules.
 /// Control planes (beacons, discovery, `SyncCursorReq`) stay on the common `base_phy`.
 fn select_link_phy(
     region: RegionConfig,
@@ -693,6 +697,42 @@ fn select_link_phy(
             }
         }
     }
+}
+
+#[inline]
+fn record_rx_snr(
+    measured: &mut [HashMap<usize, (f32, u64)>],
+    rx: usize,
+    peer: usize,
+    snr_db: f32,
+    now_ms: u64,
+) {
+    measured[rx]
+        .entry(peer)
+        .and_modify(|(prev, ts)| {
+            if now_ms.saturating_sub(*ts) < 60_000 {
+                *prev = (*prev * 0.5) + (snr_db * 0.5);
+            } else {
+                *prev = snr_db;
+            }
+            *ts = now_ms;
+        })
+        .or_insert((snr_db, now_ms));
+}
+
+#[inline]
+fn lookup_measured_snr(
+    measured: &[HashMap<usize, (f32, u64)>],
+    rx: usize,
+    peer: usize,
+    now_ms: u64,
+    is_mobile: bool,
+) -> Option<f32> {
+    let &(snr, ts) = measured[rx].get(&peer)?;
+    if now_ms.saturating_sub(ts) > 120_000 {
+        return None;
+    }
+    Some(if is_mobile { snr - 2.5 } else { snr })
 }
 
 /// Encode a genuine `<= 237 B` `MsgType::NegSyncFrame` (`Mode 1` k-split or `Mode 2` `IdList`)
@@ -994,6 +1034,11 @@ fn run_single_protocol(
     let mut last_bucket_refill_ms = 0u64;
 
     let mut leaf_cursor: Vec<HashMap<usize, u32>> = (0..n).map(|_| HashMap::new()).collect();
+    // Single-radio RX PHY lease `(tuned_phy, expires_ms)` per node (`None` => `cfg.phy`)
+    let mut rx_phy_lease: Vec<Option<(PhyPreset, u64)>> = vec![None; n];
+    // Receiver-measured SNR cache `(snr_db, timestamp_ms)` per `(rx, peer)` (non-oracle)
+    let mut measured_rx_snr: Vec<HashMap<usize, (f32, u64)>> =
+        (0..n).map(|_| HashMap::new()).collect();
     // Completed `(batch_base_seq, batch_end_seq)` ranges per `(rx, sender)` so cursor advances strictly contiguously
     let mut completed_cursor_batches: HashMap<(usize, usize), Vec<(u32, u32)>> = HashMap::new();
     let mut leaf_best_anchor: Vec<Option<(usize, f32)>> = vec![None; n];
@@ -1988,6 +2033,7 @@ fn run_single_protocol(
                 repeater_idx,
                 target_seq,
                 attempt,
+                is_cell_first_poller,
             } => {
                 let known_seq = *leaf_cursor[leaf_idx].get(&repeater_idx).unwrap_or(&0);
                 let head_seq = anchor_mmr
@@ -1997,6 +2043,8 @@ fn run_single_protocol(
                 if known_seq >= target_seq || head_seq <= known_seq {
                     continue;
                 }
+                let _ = is_cell_first_poller;
+                let requested_phy = cfg.phy;
                 let req = SyncCursorReq {
                     cell_id: repeater_idx as u32 + 1,
                     last_seq: known_seq,
@@ -2028,7 +2076,7 @@ fn run_single_protocol(
                         lock_kind: SleepLockKind::RadioRxWindow,
                     },
                 });
-                if schedule_tx(
+                if let Some(req_toa) = schedule_tx(
                     now_ms,
                     leaf_idx,
                     Some(repeater_idx),
@@ -2042,6 +2090,7 @@ fn run_single_protocol(
                         repeater_idx,
                         req_bytes: req_buf[..req_len].to_vec(),
                         is_micro_anchor_pull: false,
+                        requested_phy,
                     },
                     "sync".to_string(),
                     1200.0,
@@ -2062,10 +2111,13 @@ fn run_single_protocol(
                     &mut beacon_airtime_ms,
                     &mut legal_tx_violations,
                     &mut spam_rejected,
-                )
-                .is_none()
-                    && attempt < prof.leaf_handheld_battery.uplink_retry_limit
-                {
+                ) {
+                    if requested_phy != cfg.phy {
+                        let chunk_ms = (requested_phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
+                        rx_phy_lease[leaf_idx] =
+                            Some((requested_phy, now_ms + req_toa + chunk_ms + 200));
+                    }
+                } else if attempt < prof.leaf_handheld_battery.uplink_retry_limit {
                     next_seq += 1;
                     heap.push(DesEvent {
                         time_ms: now_ms + 800,
@@ -2075,6 +2127,7 @@ fn run_single_protocol(
                             repeater_idx,
                             target_seq,
                             attempt: attempt + 1,
+                            is_cell_first_poller: false,
                         },
                     });
                 }
@@ -2107,7 +2160,8 @@ fn run_single_protocol(
                         &mut req_buf,
                     )
                     .unwrap_or(31);
-                let _ = schedule_tx(
+                let requested_phy = cfg.phy;
+                if schedule_tx(
                     now_ms,
                     micro_anchor_idx,
                     Some(up_rep),
@@ -2121,6 +2175,7 @@ fn run_single_protocol(
                         repeater_idx: up_rep,
                         req_bytes: req_buf[..req_len].to_vec(),
                         is_micro_anchor_pull: false,
+                        requested_phy,
                     },
                     "sync".to_string(),
                     1000.0,
@@ -2141,7 +2196,11 @@ fn run_single_protocol(
                     &mut beacon_airtime_ms,
                     &mut legal_tx_violations,
                     &mut spam_rejected,
-                );
+                )
+                .is_some()
+                {
+                    let _ = requested_phy;
+                }
             }
 
             DesEventKind::MicroAnchorPull {
@@ -2204,7 +2263,24 @@ fn run_single_protocol(
                         lock_kind: SleepLockKind::RadioRxWindow,
                     },
                 });
-                if schedule_tx(
+                let requested_phy = if let Some(snr) = lookup_measured_snr(
+                    &measured_rx_snr,
+                    leaf_idx,
+                    micro_anchor_idx,
+                    now_ms,
+                    scenario.nodes[leaf_idx].role == NodeRole::MobileVehicle,
+                ) {
+                    select_link_phy(
+                        cfg.region,
+                        cfg.phy,
+                        snr,
+                        cfg.enable_fsk_local,
+                        cfg.enable_adaptive_phy,
+                    )
+                } else {
+                    cfg.phy
+                };
+                if let Some(req_toa) = schedule_tx(
                     now_ms,
                     leaf_idx,
                     Some(micro_anchor_idx),
@@ -2218,6 +2294,7 @@ fn run_single_protocol(
                         repeater_idx: micro_anchor_idx,
                         req_bytes: req_buf[..req_len].to_vec(),
                         is_micro_anchor_pull: true,
+                        requested_phy,
                     },
                     "sync".to_string(),
                     650.0,
@@ -2238,10 +2315,13 @@ fn run_single_protocol(
                     &mut beacon_airtime_ms,
                     &mut legal_tx_violations,
                     &mut spam_rejected,
-                )
-                .is_none()
-                    && attempt < prof.leaf_handheld_battery.uplink_retry_limit
-                {
+                ) {
+                    if requested_phy != cfg.phy {
+                        let chunk_ms = (requested_phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
+                        rx_phy_lease[leaf_idx] =
+                            Some((requested_phy, now_ms + req_toa + chunk_ms + 200));
+                    }
+                } else if attempt < prof.leaf_handheld_battery.uplink_retry_limit {
                     next_seq += 1;
                     heap.push(DesEvent {
                         time_ms: now_ms + prof.micro_anchor_proxy.pull_backoff_ms,
@@ -2316,7 +2396,8 @@ fn run_single_protocol(
                 ) else {
                     continue;
                 };
-                let _ = schedule_tx(
+                let requested_bundle_phy: Option<PhyPreset> = None;
+                if let Some(req_toa) = schedule_tx(
                     now_ms,
                     src_anchor,
                     Some(target_r),
@@ -2331,6 +2412,7 @@ fn run_single_protocol(
                         lo_ts: 0,
                         frame_bytes,
                         depth: 0,
+                        requested_bundle_phy,
                     },
                     "sync".to_string(),
                     2200.0,
@@ -2351,7 +2433,13 @@ fn run_single_protocol(
                     &mut beacon_airtime_ms,
                     &mut legal_tx_violations,
                     &mut spam_rejected,
-                );
+                ) {
+                    if let Some(p) = requested_bundle_phy {
+                        if p != cfg.phy {
+                            rx_phy_lease[src_anchor] = Some((p, now_ms + req_toa + 400));
+                        }
+                    }
+                }
                 last_inter_anchor_sync_ms.insert(src_anchor, now_ms);
             }
 
@@ -2458,7 +2546,8 @@ fn run_single_protocol(
                             lock_kind: SleepLockKind::RadioRxWindow,
                         },
                     });
-                    let _ = schedule_tx(
+                    let requested_bundle_phy: Option<PhyPreset> = None;
+                    if let Some(req_toa) = schedule_tx(
                         now_ms,
                         ferry_idx,
                         Some(r_idx),
@@ -2473,6 +2562,7 @@ fn run_single_protocol(
                             lo_ts: 0,
                             frame_bytes,
                             depth: 0,
+                            requested_bundle_phy,
                         },
                         "ferry".to_string(),
                         1500.0,
@@ -2493,7 +2583,13 @@ fn run_single_protocol(
                         &mut beacon_airtime_ms,
                         &mut legal_tx_violations,
                         &mut spam_rejected,
-                    );
+                    ) {
+                        if let Some(p) = requested_bundle_phy {
+                            if p != cfg.phy {
+                                rx_phy_lease[ferry_idx] = Some((p, now_ms + req_toa + 400));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2600,14 +2696,22 @@ fn run_single_protocol(
                 let src_is_rep = scenario.nodes[src].role == NodeRole::RepeaterHilltop;
                 radios[src].release_lock(SleepLockKind::RadioTxActive, now_ms, src_is_rep);
 
-                // Helper to evaluate reception with accurate interval half-duplex deafness check
+                // Helper to evaluate reception with single-radio PHY tuning & half-duplex deafness check
                 let eval_rx = |rx: usize,
                                radios: &[NodeRadioState],
                                last_tx_start: &[u64],
                                rssi_m: &[Vec<f32>],
                                snr_m: &[Vec<f32>],
-                               air: &[AirTransmission]|
+                               air: &[AirTransmission],
+                               rx_leases: &[Option<(PhyPreset, u64)>]|
                  -> Result<f32, &'static str> {
+                    let tuned_phy = match rx_leases[rx] {
+                        Some((p, until)) if tx.start_ms < until => p,
+                        _ => cfg.phy,
+                    };
+                    if tx.phy != tuned_phy {
+                        return Err("phy_mismatch");
+                    }
                     let rx_busy = if last_tx_start[rx] < tx.end_ms
                         && radios[rx].tx_busy_until_ms > tx.start_ms
                     {
@@ -2648,8 +2752,10 @@ fn run_single_protocol(
                                 &rf.rssi,
                                 &rf.snr,
                                 &active_air,
+                                &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
+                                    record_rx_snr(&mut measured_rx_snr, rx, src, rx_snr, now_ms);
                                     radios[rx].total_rx_ms += toa_ms;
                                     let newly_rx = node_received[rx].insert(app.event_id);
                                     if newly_rx {
@@ -2935,8 +3041,10 @@ fn run_single_protocol(
                                 &rf.rssi,
                                 &rf.snr,
                                 &active_air,
+                                &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
+                                    record_rx_snr(&mut measured_rx_snr, rx, src, rx_snr, now_ms);
                                     radios[rx].total_rx_ms += toa_ms;
                                     let newly_rx = node_received[rx].insert(app.event_id);
                                     if newly_rx {
@@ -3028,8 +3136,16 @@ fn run_single_protocol(
                                 &rf.rssi,
                                 &rf.snr,
                                 &active_air,
+                                &rx_phy_lease,
                             ) {
                                 Ok(rx_snr) => {
+                                    record_rx_snr(
+                                        &mut measured_rx_snr,
+                                        rx,
+                                        repeater_idx,
+                                        rx_snr,
+                                        now_ms,
+                                    );
                                     let rx_is_ma = scenario.nodes[rx].is_micro_anchor;
                                     radios[rx].integrate_power_to(now_ms, rx_is_ma);
                                     if !rx_is_ma
@@ -3160,6 +3276,7 @@ fn run_single_protocol(
                                                     repeater_idx,
                                                     target_seq: head_seq,
                                                     attempt: 0,
+                                                    is_cell_first_poller: is_first_poller,
                                                 },
                                             });
                                         }
@@ -3192,6 +3309,7 @@ fn run_single_protocol(
                                     &rf.rssi,
                                     &rf.snr,
                                     &active_air,
+                                &rx_phy_lease,
                                 ) {
                                     radios[rx].total_rx_ms += toa_ms;
                                     radios[rx].last_sync_ms = now_ms;
@@ -3230,6 +3348,7 @@ fn run_single_protocol(
                                                 repeater_idx,
                                                 target_seq: head_seq,
                                                 attempt: 0,
+                                                is_cell_first_poller: false,
                                             },
                                         });
                                     }
@@ -3243,6 +3362,7 @@ fn run_single_protocol(
                         repeater_idx,
                         req_bytes,
                         is_micro_anchor_pull,
+                        requested_phy,
                     } => {
                         let got_req = eval_rx(
                             repeater_idx,
@@ -3251,9 +3371,17 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         );
                         match got_req {
-                            Ok(_) => {
+                            Ok(req_snr) => {
+                                record_rx_snr(
+                                    &mut measured_rx_snr,
+                                    repeater_idx,
+                                    leaf_idx,
+                                    req_snr,
+                                    now_ms,
+                                );
                                 let known_seq = decode_frame(HeaderProfile::Baseline, &req_bytes)
                                     .ok()
                                     .and_then(|(_, b)| SyncCursorReq::decode_body(b).ok())
@@ -3364,13 +3492,7 @@ fn run_single_protocol(
                                 if more_remain {
                                     to_send.truncate(burst_cap);
                                 }
-                                let bundle_phy = select_link_phy(
-                                    cfg.region,
-                                    cfg.phy,
-                                    rf.snr[repeater_idx][leaf_idx],
-                                    cfg.enable_fsk_local,
-                                    cfg.enable_adaptive_phy,
-                                );
+                                let bundle_phy = requested_phy;
 
                                 // Chunk into <= 237 B `DataBundle` frames via `DataBundleChunker`
                                 let max_per_frame = prof
@@ -3460,6 +3582,7 @@ fn run_single_protocol(
                                                 repeater_idx,
                                                 target_seq: head_seq,
                                                 attempt: 0,
+                                                is_cell_first_poller: false,
                                             }
                                         },
                                     });
@@ -3497,6 +3620,7 @@ fn run_single_protocol(
                                                     .map(|m| m.head_seq)
                                                     .unwrap_or(1),
                                                 attempt: *cnt,
+                                                is_cell_first_poller: false,
                                             },
                                         });
                                     }
@@ -3554,9 +3678,23 @@ fn run_single_protocol(
                                 &rf.rssi,
                                 &rf.snr,
                                 &active_air,
+                                &rx_phy_lease,
                             ) {
-                                Ok(_) => {
+                                Ok(rx_snr) => {
+                                    record_rx_snr(
+                                        &mut measured_rx_snr,
+                                        rx,
+                                        sender_idx,
+                                        rx_snr,
+                                        now_ms,
+                                    );
                                     radios[rx].total_rx_ms += toa_ms;
+                                    if is_target && tx.phy != cfg.phy {
+                                        let chunk_ms =
+                                            (tx.phy.toa_us(MAX_INNER_MTU) / 1000).max(20);
+                                        rx_phy_lease[rx] =
+                                            Some((tx.phy, now_ms + chunk_ms + 80));
+                                    }
                                     // Find or allocate per-(rx, bundle_id) `DataBundleReassembler`
                                     let reasm = if let Some(pos) =
                                         reassemblers[rx].iter().position(|(id, _)| *id == bundle_id)
@@ -3737,6 +3875,7 @@ fn run_single_protocol(
                         lo_ts,
                         frame_bytes,
                         depth,
+                        requested_bundle_phy,
                     } => {
                         match eval_rx(
                             dst_anchor,
@@ -3745,8 +3884,16 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         ) {
-                            Ok(_) => {
+                            Ok(rx_snr) => {
+                                record_rx_snr(
+                                    &mut measured_rx_snr,
+                                    dst_anchor,
+                                    src_anchor,
+                                    rx_snr,
+                                    now_ms,
+                                );
                                 radios[dst_anchor].total_rx_ms += toa_ms;
                                 let Ok((hdr, body)) =
                                     decode_frame(HeaderProfile::Baseline, &frame_bytes)
@@ -3813,13 +3960,8 @@ fn run_single_protocol(
                                                 &payload,
                                             ) {
                                                 let mut fbuf = [0u8; MAX_INNER_MTU];
-                                                let ia_bundle_phy = select_link_phy(
-                                                    cfg.region,
-                                                    cfg.phy,
-                                                    rf.snr[dst_anchor][src_anchor],
-                                                    cfg.enable_fsk_local,
-                                                    cfg.enable_adaptive_phy,
-                                                );
+                                                let ia_bundle_phy =
+                                                    requested_bundle_phy.unwrap_or(cfg.phy);
                                                 while let Ok(Some(flen)) = chunker.next_frame(
                                                     scenario.nodes[dst_anchor].node_uid,
                                                     scenario.nodes[src_anchor].node_uid,
@@ -3876,6 +4018,7 @@ fn run_single_protocol(
                                                     lo_ts,
                                                     frame_bytes: reply_wire,
                                                     depth: depth.saturating_add(1),
+                                                    requested_bundle_phy: None,
                                                 },
                                                 "sync".to_string(),
                                                 2200.0,
@@ -4031,6 +4174,7 @@ fn run_single_protocol(
                                                         lo_ts: m_lo,
                                                         frame_bytes: reply_wire,
                                                         depth: depth.saturating_add(1),
+                                                        requested_bundle_phy: None,
                                                     },
                                                     "sync".to_string(),
                                                     2200.0,
@@ -4123,6 +4267,7 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         ) {
                             Ok(_) => {
                                 radios[dst_anchor].total_rx_ms += toa_ms;
@@ -4142,6 +4287,7 @@ fn run_single_protocol(
                         lo_ts,
                         frame_bytes,
                         depth,
+                        requested_bundle_phy,
                     } => {
                         match eval_rx(
                             dst_idx,
@@ -4150,8 +4296,16 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         ) {
-                            Ok(_) => {
+                            Ok(rx_snr) => {
+                                record_rx_snr(
+                                    &mut measured_rx_snr,
+                                    dst_idx,
+                                    src_idx,
+                                    rx_snr,
+                                    now_ms,
+                                );
                                 radios[dst_idx].total_rx_ms += toa_ms;
                                 let Ok((hdr, body)) =
                                     decode_frame(HeaderProfile::Baseline, &frame_bytes)
@@ -4219,13 +4373,8 @@ fn run_single_protocol(
                                                 &payload,
                                             ) {
                                                 let mut fbuf = [0u8; MAX_INNER_MTU];
-                                                let ferry_bundle_phy = select_link_phy(
-                                                    cfg.region,
-                                                    cfg.phy,
-                                                    rf.snr[dst_idx][src_idx],
-                                                    cfg.enable_fsk_local,
-                                                    cfg.enable_adaptive_phy,
-                                                );
+                                                let ferry_bundle_phy =
+                                                    requested_bundle_phy.unwrap_or(cfg.phy);
                                                 while let Ok(Some(flen)) = chunker.next_frame(
                                                     scenario.nodes[dst_idx].node_uid,
                                                     scenario.nodes[src_idx].node_uid,
@@ -4281,6 +4430,7 @@ fn run_single_protocol(
                                                     lo_ts,
                                                     frame_bytes: reply_wire,
                                                     depth: depth.saturating_add(1),
+                                                    requested_bundle_phy: None,
                                                 },
                                                 "ferry".to_string(),
                                                 1500.0,
@@ -4394,6 +4544,7 @@ fn run_single_protocol(
                                                         lo_ts: m_lo,
                                                         frame_bytes: reply_wire,
                                                         depth: depth.saturating_add(1),
+                                                        requested_bundle_phy: None,
                                                     },
                                                     "ferry".to_string(),
                                                     1500.0,
@@ -4444,6 +4595,7 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         ) {
                             Ok(_) => {
                                 sync_retry_count.insert((leaf_idx, repeater_idx), 0);
@@ -4491,6 +4643,7 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         ) {
                             Ok(_) => {
                                 radios[leaf_idx].total_rx_ms += toa_ms;
@@ -4519,6 +4672,7 @@ fn run_single_protocol(
                             &rf.rssi,
                             &rf.snr,
                             &active_air,
+                            &rx_phy_lease,
                         )
                         .is_ok()
                         {
