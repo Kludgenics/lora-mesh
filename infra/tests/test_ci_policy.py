@@ -101,7 +101,9 @@ class CiPolicyTests(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             for name in ("python3", "mkdir", "chmod", "cat"):
-                (bin_dir / name).symlink_to(shutil.which(name))
+                target = shutil.which(name)
+                assert target is not None
+                (bin_dir / name).symlink_to(target)
             path_file = root / "github-path"
             path_file.touch()
             env = {**os.environ, "PATH": str(bin_dir), "RUNNER_TEMP": temp, "GITHUB_PATH": str(path_file)}
@@ -133,7 +135,9 @@ class CiPolicyTests(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             for name in ("mkdir", "ln"):
-                (bin_dir / name).symlink_to(shutil.which(name))
+                target = shutil.which(name)
+                assert target is not None
+                (bin_dir / name).symlink_to(target)
             path_file = root / "github-path"
             path_file.touch()
             env = {
@@ -145,13 +149,22 @@ class CiPolicyTests(unittest.TestCase):
             }
             script = ["/bin/bash", str(ROOT / "infra/scripts/configure-cc.sh")]
             native_cc = bin_dir / "cc"
+            native_gcc = bin_dir / "gcc"
             native_cc.touch(mode=0o755)
+            native_gcc.touch(mode=0o755)
             subprocess.run(script, env=env, check=True)
             self.assertEqual(path_file.read_text(), "")
+            native_gcc.unlink()
+            subprocess.run(script, env=env, check=True)
+            self.assertEqual(path_file.read_text().strip(), str(root / "cc-bin"))
+            self.assertFalse((root / "cc-bin/cc").exists())
+            self.assertEqual((root / "cc-bin/gcc").resolve(), ROOT / "infra/scripts/zig-cc.py")
             native_cc.unlink()
+            path_file.write_text("")
             subprocess.run(script, env=env, check=True)
             self.assertEqual(path_file.read_text().strip(), str(root / "cc-bin"))
             self.assertEqual((root / "cc-bin/cc").resolve(), ROOT / "infra/scripts/zig-cc.py")
+            self.assertEqual((root / "cc-bin/gcc").resolve(), ROOT / "infra/scripts/zig-cc.py")
 
 
 if __name__ == "__main__":
