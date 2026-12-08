@@ -1,6 +1,11 @@
 """Protect the repository's verification and CI trust boundaries."""
 
+import lzma
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -60,12 +65,30 @@ class CiPolicyTests(unittest.TestCase):
                     self.assertIn("labels: [self-hosted, Linux, fast]", job)
         for name in ("rust", "kani", "security"):
             self.assertIn("mlugg/setup-zig@", jobs[name])
+            self.assertIn("bash infra/scripts/ensure-xz.sh", jobs[name])
             self.assertIn('echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"', jobs[name])
         for name in ("formal", "alloy"):
             self.assertIn("actions/setup-java@", jobs[name])
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
         self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
+
+    def test_xz_bootstrap_decompresses_on_minimal_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("python3", "mkdir", "chmod", "cat"):
+                (bin_dir / name).symlink_to(shutil.which(name))
+            path_file = root / "github-path"
+            path_file.touch()
+            env = {**os.environ, "PATH": str(bin_dir), "RUNNER_TEMP": temp, "GITHUB_PATH": str(path_file)}
+            subprocess.run(["/bin/bash", str(ROOT / "infra/scripts/ensure-xz.sh")], env=env, check=True)
+            result = subprocess.run(
+                [str(root / "xz-bin/xz"), "-d"], input=lzma.compress(b"runner archive"), env=env, capture_output=True, check=True
+            )
+            self.assertEqual(result.stdout, b"runner archive")
+            self.assertEqual(path_file.read_text().strip(), str(root / "xz-bin"))
 
 
 if __name__ == "__main__":
