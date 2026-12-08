@@ -83,7 +83,7 @@ class CiPolicyTests(unittest.TestCase):
             self.assertIn("actions/setup-java@", jobs[name])
         for name in ("python-and-web", "security"):
             self.assertIn("actions/setup-go@", jobs[name])
-        self.assertIn("-p meshanthrope-core -j 4", jobs["kani"])
+        self.assertIn("-p meshanthrope-core -j 2", jobs["kani"])
         self.assertIn("uvx --python 3.12 semgrep@", jobs["security"])
         self.assertIn("SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/semgrep-settings.yml", jobs["security"])
         self.assertIn("--apalache-config=formal/quint/apalache-ci.json", jobs["formal"])
