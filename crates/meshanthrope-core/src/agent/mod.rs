@@ -99,7 +99,9 @@ pub struct BurstId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimerId {
     BeaconTick,
-    PostBeaconBroadcast,
+    PostBeaconBroadcast {
+        beacon_tx: TxId,
+    },
     FlushCoalescedSync,
     DiscoveryBeaconTick,
     DiscoveryScan,
@@ -681,13 +683,31 @@ impl<'a> MtuFrame<'a> {
 }
 
 #[derive(Clone, Copy)]
+enum TxPurpose {
+    Traffic(TxTrafficClass),
+    Beacon { broadcast_base_seq: Option<u32> },
+}
+
+#[derive(Clone, Copy)]
+struct PostBeaconPlan {
+    beacon_tx: TxId,
+    base_seq: u32,
+    at_ms: u64,
+}
+
+enum PostBeaconState {
+    AwaitingTimer(PostBeaconPlan),
+    Scheduled(PostBeaconPlan),
+}
+
+#[derive(Clone, Copy)]
 struct QueuedCtrlTx {
     occupied: bool,
     len: u8,
     phy_token: PhyLeaseToken,
     is_discovery: bool,
     is_p2: bool,
-    class: TxTrafficClass,
+    purpose: TxPurpose,
     dst_uid: Option<NodeUid>,
     bytes: [u8; MAX_INNER_MTU],
 }
@@ -699,7 +719,7 @@ impl QueuedCtrlTx {
         phy_token: PhyLeaseToken::Base,
         is_discovery: false,
         is_p2: false,
-        class: TxTrafficClass::ControlSync,
+        purpose: TxPurpose::Traffic(TxTrafficClass::ControlSync),
         dst_uid: None,
         bytes: [0u8; MAX_INNER_MTU],
     };
@@ -888,6 +908,7 @@ enum TxSession {
         tx_id: TxId,
         started_at_ms: u64,
         then_listen: Option<RxPhyLease>,
+        post_beacon: Option<PostBeaconPlan>,
     },
 }
 
@@ -906,6 +927,7 @@ struct VolatileRadioState {
     ctrl_queue: [QueuedCtrlTx; 4],
     pending_burst: PendingBurst,
     pending_coalesce: Option<(u32, u32)>,
+    post_beacon: Option<PostBeaconState>,
     sleep_locks: SleepLockTable<8>,
 }
 
@@ -920,6 +942,7 @@ impl VolatileRadioState {
             ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             pending_burst: PendingBurst::EMPTY,
             pending_coalesce: None,
+            post_beacon: None,
             sleep_locks: SleepLockTable::new(),
         }
     }
@@ -1041,11 +1064,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             tx_id,
             started_at_ms: 1_000,
             then_listen: None,
+            post_beacon: None,
         };
         self.radio.ctrl_queue[0] = QueuedCtrlTx {
             occupied: true,
             len,
             ..QueuedCtrlTx::EMPTY
+        };
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn seed_queued_beacon_for_proof(&mut self, base_seq: u32) {
+        self.seed_queued_tx_for_proof(16);
+        self.radio.ctrl_queue[0].purpose = TxPurpose::Beacon {
+            broadcast_base_seq: Some(base_seq),
         };
     }
 
@@ -1890,6 +1922,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
+    fn schedule_post_beacon_broadcast(&mut self, out: &mut dyn OutputSink) {
+        let Some(PostBeaconState::AwaitingTimer(plan)) = self.radio.post_beacon else {
+            return;
+        };
+        if out.push(NodeOutput::SetTimer {
+            at_ms: plan.at_ms,
+            timer_id: TimerId::PostBeaconBroadcast {
+                beacon_tx: plan.beacon_tx,
+            },
+        }) {
+            self.radio.post_beacon = Some(PostBeaconState::Scheduled(plan));
+        }
+    }
+
     fn finish_rx_listen(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         self.reap_and_eval_power(now_ms);
         let prior_locks = self.radio.sleep_locks;
@@ -2347,8 +2393,11 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                     return;
                 }
                 self.advance_time(now_ms);
-                let TxSession::Sending { then_listen, .. } =
-                    core::mem::replace(&mut self.radio.tx, TxSession::Idle)
+                let TxSession::Sending {
+                    then_listen,
+                    post_beacon,
+                    ..
+                } = core::mem::replace(&mut self.radio.tx, TxSession::Idle)
                 else {
                     unreachable!();
                 };
@@ -2367,9 +2416,16 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 } else {
                     self.maybe_enter_sleep(now_ms, out);
                 }
+                if let Some(mut plan) = post_beacon {
+                    plan.at_ms = plan.at_ms.max(now_ms);
+                    self.radio.post_beacon = Some(PostBeaconState::AwaitingTimer(plan));
+                }
+                self.schedule_post_beacon_broadcast(out);
                 self.pump_queues(now_ms, out);
+                return;
             }
         }
+        self.schedule_post_beacon_broadcast(out);
     }
 
     fn last_tx_telemetry(&self) -> Option<TxTelemetry> {

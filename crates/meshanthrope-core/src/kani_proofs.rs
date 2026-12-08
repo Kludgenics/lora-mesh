@@ -1564,6 +1564,79 @@ fn proof_full_output_sink_does_not_commit_tx() {
     assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
 }
 
+/// A queued beacon reserves one follow-up for its own TX ID, even after timer backpressure.
+#[kani::proof]
+#[kani::unwind(40)]
+#[kani::solver(kissat)]
+fn proof_queued_beacon_schedules_its_post_broadcast() {
+    let cfg = AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.seed_queued_beacon_for_proof(kani::any());
+    let blocking_tx = agent.active_tx_id().unwrap();
+
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_000,
+            tx_id: blocking_tx,
+        },
+        &mut out,
+    );
+    let beacon_tx = out
+        .iter()
+        .find_map(|event| match event {
+            NodeOutput::RadioTx { tx_id, .. } => Some(*tx_id),
+            _ => None,
+        })
+        .expect("queued beacon transmitted");
+    assert_ne!(beacon_tx, blocking_tx);
+    assert!(!out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::PostBeaconBroadcast { .. },
+            ..
+        }
+    )));
+
+    let mut full = AgentOutputBuf::<0>::new();
+    agent.step(
+        NodeInput::TxDone {
+            now_ms: 2_030,
+            tx_id: beacon_tx,
+        },
+        &mut full,
+    );
+    assert!(full.dropped() > 0);
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_031,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    let scheduled = out.iter().filter(|output| matches!(output,
+        NodeOutput::SetTimer { timer_id: TimerId::PostBeaconBroadcast { beacon_tx: scheduled_id }, at_ms }
+            if *scheduled_id == beacon_tx && *at_ms == 2_106
+    )).count();
+    assert_eq!(scheduled, 1);
+    out.clear();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_032,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|event| matches!(
+        event,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::PostBeaconBroadcast { .. },
+            ..
+        }
+    )));
+}
+
 /// Proof #22: `AnchorBeaconedAgent::step` fails closed (`0` `RadioTx` outputs) under
 /// `SimRegime::Unknown`, out-of-band frequencies, excessive TX power, or 1-ch US915 LongFast.
 #[kani::proof]

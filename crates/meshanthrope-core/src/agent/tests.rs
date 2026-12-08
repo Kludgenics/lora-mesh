@@ -176,11 +176,21 @@ fn ulp_silent_skip_and_sibling_overhearing_suppression() {
 
     // Anchor emits PostBeaconBroadcast before LeafCursorSync fires
     complete_tx(&mut anchor, 1_040, &mut out_a);
+    let (at_ms, timer_id) = out_a
+        .iter()
+        .find_map(|event| match *event {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id: timer @ TimerId::PostBeaconBroadcast { .. },
+            } => Some((at_ms, timer)),
+            _ => None,
+        })
+        .expect("the completed beacon schedules its broadcast");
     out_a.clear();
     anchor.step(
         NodeInput::Timer {
-            now_ms: 1_120,
-            timer_id: TimerId::PostBeaconBroadcast,
+            now_ms: at_ms,
+            timer_id,
         },
         &mut out_a,
     );
@@ -917,6 +927,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         let cfg = leaf.cfg;
         let mut out = AgentOutputBuf::<16>::new();
         leaf.radio.tx = TxSession::Sending {
+            post_beacon: None,
             tx_id: TxId::from_sequence(20),
             started_at_ms: 500,
             then_listen: Some(RxPhyLease {
@@ -989,6 +1000,7 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
     let phy = PhyModulation::FSK_50K;
     let freq_hz = leaf.cfg.working_freq_hz;
     leaf.radio.tx = TxSession::Sending {
+        post_beacon: None,
         tx_id: TxId::from_sequence(20),
         started_at_ms: 1_000,
         then_listen: Some(RxPhyLease {
@@ -1086,6 +1098,7 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
     let mut out = AgentOutputBuf::<16>::new();
     leaf.radio.tx = TxSession::Sending {
+        post_beacon: None,
         tx_id: TxId::from_sequence(20),
         started_at_ms: 1_000,
         then_listen: None,
@@ -1567,6 +1580,101 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
         NodeInput::Timer {
             now_ms: 2_000,
             timer_id: current_timer,
+        },
+        &mut out,
+    );
+    assert!(out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+}
+
+#[test]
+fn queued_beacon_advertisement_schedules_a_matching_broadcast_on_completion() {
+    let mut anchor = make_agent(90, 1, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+    anchor.cfg.enable_cell_tdma = true;
+    let mut out = AgentOutputBuf::<16>::new();
+    anchor.step_app_tx(1_000, 1, Priority::P1Standard, None, &[1], &mut out);
+    let blocking_tx = anchor.active_tx_id().unwrap();
+
+    out.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_010,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert!(!out
+        .iter()
+        .any(|event| matches!(event, NodeOutput::RadioTx { .. })));
+    assert_eq!(anchor.beacons_emitted, 0);
+
+    out.clear();
+    anchor.step(
+        NodeInput::TxDone {
+            now_ms: 1_050,
+            tx_id: blocking_tx,
+        },
+        &mut out,
+    );
+    let beacon_tx = out
+        .iter()
+        .find_map(|event| match event {
+            NodeOutput::RadioTx {
+                tx_id, bytes, len, ..
+            } => {
+                let beacon = BeaconFrame::decode(&bytes[..*len]).unwrap();
+                assert_ne!(beacon.ver_flags & FLAG_BEACON_POST_BCAST, 0);
+                Some(*tx_id)
+            }
+            _ => None,
+        })
+        .expect("queued beacon emitted");
+    assert_eq!(anchor.beacons_emitted, 1);
+    assert_eq!(anchor.next_beacon_seq, 2);
+    assert!(anchor.radio.post_beacon.is_none());
+
+    let mut full = AgentOutputBuf::<0>::new();
+    anchor.step(
+        NodeInput::TxDone {
+            now_ms: 1_100,
+            tx_id: beacon_tx,
+        },
+        &mut full,
+    );
+    assert!(matches!(
+        anchor.radio.post_beacon,
+        Some(PostBeaconState::AwaitingTimer(_))
+    ));
+    out.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_101,
+            timer_id: TimerId::CadPoll,
+        },
+        &mut out,
+    );
+    let (at_ms, timer_id) = out
+        .iter()
+        .find_map(|event| match *event {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    timer @ TimerId::PostBeaconBroadcast {
+                        beacon_tx: scheduled,
+                    },
+            } => {
+                assert_eq!(scheduled, beacon_tx);
+                Some((at_ms, timer))
+            }
+            _ => None,
+        })
+        .expect("timer scheduled after sink accepts output");
+    out.clear();
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: at_ms,
+            timer_id,
         },
         &mut out,
     );

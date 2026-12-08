@@ -610,11 +610,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
-    pub(super) fn on_post_beacon_broadcast(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+    pub(super) fn on_post_beacon_broadcast(
+        &mut self,
+        now_ms: u64,
+        base_seq: u32,
+        out: &mut dyn OutputSink,
+    ) {
         if self.cfg.role != NodeRoleKind::HilltopAnchor {
             return;
         }
-        let base_seq = self.radio.pending_burst.cur_base_seq;
         let end_seq = self.mmr.head_seq;
         if end_seq <= base_seq {
             let new_head = self.bcast_hist[0].max(end_seq);
