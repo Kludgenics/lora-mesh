@@ -328,7 +328,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             i += 1;
         }
         // 2. Active DataBundle burst
-        if self.radio.pending_burst.active {
+        if self.radio.pending_burst.is_some() {
             self.pump_burst_frame(now_ms, out);
         }
     }

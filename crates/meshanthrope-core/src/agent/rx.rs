@@ -1260,20 +1260,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     ]);
                     i += 1;
                 }
-                self.begin_burst(PendingBurst {
-                    active: true,
-                    is_neg_push: true,
+                self.begin_burst(
+                    hdr.src_node,
+                    PhyLeaseToken::Base,
                     is_inter_anchor,
-                    is_micro_anchor_pull: !is_inter_anchor
-                        && self.cfg.role == NodeRoleKind::HilltopAnchor,
-                    is_sparse_fallback: false,
-                    dst_uid: hdr.src_node,
-                    phy_token: PhyLeaseToken::Base,
-                    neg_push_eids: eids,
-                    neg_push_count: take as u8,
-                    neg_push_pos: 0,
-                    ..PendingBurst::EMPTY
-                });
+                    !is_inter_anchor && self.cfg.role == NodeRoleKind::HilltopAnchor,
+                    BurstProgress::NegentropyPush {
+                        eids,
+                        count: take as u8,
+                        pos: 0,
+                    },
+                );
                 self.pump_burst_frame(now_ms, out);
             }
             if miss_cnt == 0 && need_cnt == 0 && !self.neg.is_empty() {

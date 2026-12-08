@@ -776,62 +776,42 @@ impl QueuedCtrlTx {
 }
 
 #[derive(Clone, Copy)]
-struct PendingBurst {
-    id: BurstId,
-    active: bool,
-    is_neg_push: bool,
-    is_inter_anchor: bool,
-    is_micro_anchor_pull: bool,
-    is_sparse_fallback: bool,
-    dst_uid: u32,
-    phy_token: PhyLeaseToken,
-    cur_base_seq: u32,
-    target_end_seq: u32,
-    remaining_cap: u16,
-    at_head: bool,
-    // Active multi-chunk payload buffer
-    chunk_active: bool,
-    chunk_bundle_id: u16,
-    chunk_base_seq: u32,
-    chunk_item_count: u8,
-    chunk_idx: u8,
-    chunk_total: u8,
-    chunk_stride: usize,
-    chunk_payload_len: usize,
-    chunk_payload: [u8; 384],
-    // For NegSync pushes (event IDs to transmit)
-    neg_push_eids: [u32; 24],
-    neg_push_count: u8,
-    neg_push_pos: u8,
+enum BurstProgress {
+    CursorReply {
+        cur_base_seq: u32,
+        target_end_seq: u32,
+        remaining_cap: u16,
+        is_sparse_fallback: bool,
+    },
+    NegentropyPush {
+        eids: [u32; 24],
+        count: u8,
+        pos: u8,
+    },
 }
 
-impl PendingBurst {
-    const EMPTY: Self = Self {
-        id: BurstId(0),
-        active: false,
-        is_neg_push: false,
-        is_inter_anchor: false,
-        is_micro_anchor_pull: false,
-        is_sparse_fallback: false,
-        dst_uid: u32::MAX,
-        phy_token: PhyLeaseToken::Base,
-        cur_base_seq: 0,
-        target_end_seq: 0,
-        remaining_cap: 0,
-        at_head: false,
-        chunk_active: false,
-        chunk_bundle_id: 0,
-        chunk_base_seq: 0,
-        chunk_item_count: 0,
-        chunk_idx: 0,
-        chunk_total: 0,
-        chunk_stride: 0,
-        chunk_payload_len: 0,
-        chunk_payload: [0u8; 384],
-        neg_push_eids: [0u32; 24],
-        neg_push_count: 0,
-        neg_push_pos: 0,
-    };
+#[derive(Clone, Copy)]
+struct PreparedChunk {
+    bundle_id: u16,
+    base_seq: u32,
+    item_count: u8,
+    idx: u8,
+    total: u8,
+    stride: usize,
+    payload_len: usize,
+    payload: [u8; 384],
+    at_head: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveBurst {
+    id: BurstId,
+    dst_uid: u32,
+    phy_token: PhyLeaseToken,
+    is_inter_anchor: bool,
+    is_micro_anchor_pull: bool,
+    progress: BurstProgress,
+    chunk: Option<PreparedChunk>,
 }
 
 const fn phy_to_code(phy: PhyModulation) -> u8 {
@@ -968,7 +948,7 @@ struct VolatileRadioState {
     discovery_until_ms: Option<u64>,
     rx_lease: Option<RxPhyLease>,
     ctrl_queue: [QueuedCtrlTx; 4],
-    pending_burst: PendingBurst,
+    pending_burst: Option<ActiveBurst>,
     pending_coalesce: Option<(u32, u32)>,
     post_beacon: Option<PostBeaconState>,
     last_cad_wake_ms: Option<u64>,
@@ -984,7 +964,7 @@ impl VolatileRadioState {
             discovery_until_ms: None,
             rx_lease: None,
             ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
-            pending_burst: PendingBurst::EMPTY,
+            pending_burst: None,
             pending_coalesce: None,
             post_beacon: None,
             last_cad_wake_ms: None,
@@ -1564,10 +1544,26 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         }
     }
 
-    fn begin_burst(&mut self, mut burst: PendingBurst) {
-        burst.id = self.next_burst_id;
-        self.next_burst_id = BurstId(self.next_burst_id.0.wrapping_add(1));
-        self.radio.pending_burst = burst;
+    fn begin_burst(
+        &mut self,
+        dst_uid: u32,
+        phy_token: PhyLeaseToken,
+        is_inter_anchor: bool,
+        is_micro_anchor_pull: bool,
+        progress: BurstProgress,
+    ) -> BurstId {
+        let id = self.next_burst_id;
+        self.next_burst_id = BurstId(id.0.wrapping_add(1));
+        self.radio.pending_burst = Some(ActiveBurst {
+            id,
+            dst_uid,
+            phy_token,
+            is_inter_anchor,
+            is_micro_anchor_pull,
+            progress,
+            chunk: None,
+        });
+        id
     }
 
     pub const fn radio_mode(&self) -> RadioMode {
