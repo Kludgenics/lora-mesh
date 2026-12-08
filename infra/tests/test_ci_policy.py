@@ -44,6 +44,19 @@ class CiPolicyTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertRegex(action, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 
+    def test_jobs_use_self_hosted_runners_and_proofs_use_fast_nodes(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        jobs_section = workflow.split("\njobs:\n", 1)[1]
+        jobs = dict(
+            re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs_section, re.MULTILINE | re.DOTALL)
+        )
+        self.assertEqual(set(jobs), {"rust", "python-and-web", "formal", "kani", "security", "codeql"})
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertRegex(job, r"runs-on:\s*\n\s+group: Default\s*\n\s+labels: \[self-hosted, Linux,")
+                if name in {"formal", "kani"}:
+                    self.assertIn("labels: [self-hosted, Linux, fast]", job)
+
 
 if __name__ == "__main__":
     unittest.main()
