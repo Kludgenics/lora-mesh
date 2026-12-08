@@ -3,7 +3,7 @@
 > **Cardinal Integrity Rule:** Never weaken, skip, `#[ignore]`, loosen assertions in, or delete any Kani proof harness, Quint invariant, ITF conformance replay test, Alloy 6 check, regulatory RF compliance check, or linter to make a build pass. Fix the underlying defect across all affected layers.
 
 ## 1. Authoritative Design Reference
-Read `/home/matthias/SyncThing/SyncThinged/Personal/LoRa Mesh Reconciliation/00 - LoRa Anchor-Beaconed Mesh (MOC).md` and the relevant numbered notes (`01`–`16`) before implementing any module.
+Read [docs/README.md](./docs/README.md) and the relevant numbered design specs (`docs/01-*.md`–`docs/14-*.md`) before implementing any module.
 
 ## 2. Shared `#![no_std]` Core & Single Source of Truth
 1. `crates/meshanthrope-core` MUST remain `#![no_std]` (zero heap/alloc) and `#![forbid(unsafe_code)]`.
