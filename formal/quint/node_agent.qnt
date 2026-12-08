@@ -1,5 +1,5 @@
 // Quint Discrete-Slot State Machine for `meshanthrope_core::agent::AnchorBeaconedAgent`.
-// Models `(State, NodeInput) -> (State', NodeOutput)` 1-to-1 with `crates/meshanthrope-core/src/agent.rs`
+// Models `(State, NodeInput) -> (State', NodeOutput)` 1-to-1 with `crates/meshanthrope-core/src/agent/mod.rs`
 // (US915 BatteryLeaf, `node_uid = 0x1001`, `node_idx = 1`, `uplink_retry_limit = 2`,
 //  `alligator_cooldown_ms = 30000`, `disc_dwell_ms = 600`, `base_phy = ShortFast`).
 module node_agent {
@@ -486,7 +486,7 @@ module node_agent {
     driftAccumMs' = 0,
     leafCursor' = leafCursor,
     deliveredEvents' = deliveredEvents,
-    pendingRetryCount' = pendingRetryCount,
+    pendingRetryCount' = 0,
     alligatorCooldownUntilMs' = alligatorCooldownUntilMs,
     uplinkOkPermille' = uplinkOkPermille,
     bestAnchorId' = 0,
