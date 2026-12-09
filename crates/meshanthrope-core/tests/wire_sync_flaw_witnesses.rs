@@ -61,7 +61,7 @@ fn proof_fix_1_sha256_prehashed_commutative_fingerprint_and_msb_avalanche() {
     let mut out_frame = [0u8; MAX_INNER_MTU];
     let action = store_a
         .reconcile_step(
-            HeaderProfile::Baseline,
+            HeaderProfile::Baseline.max_payload(),
             0,
             MAX_EPOCH_TS_DELTA_MS,
             &fp_b,
@@ -114,7 +114,7 @@ fn proof_fix_2_reconcile_step_exact_half_open_no_boundary_bleed() {
     let mut out = [0u8; MAX_INNER_MTU];
     let step_res = store_b
         .reconcile_step(
-            HeaderProfile::Baseline,
+            HeaderProfile::Baseline.max_payload(),
             0,
             1_000,
             &fp_a_0_1000,
@@ -146,7 +146,7 @@ fn proof_fix_3_self_describing_mode0_skip_kway_split_and_bounded_mode2_tie_diff(
     let mut wire = [0u8; MAX_INNER_MTU];
     let (act, written) = peer_a
         .reconcile_step_k_bounded(
-            HeaderProfile::Baseline,
+            HeaderProfile::Baseline.max_payload(),
             1_000,
             2_000,
             [0; 4],
@@ -187,7 +187,7 @@ fn proof_fix_3_self_describing_mode0_skip_kway_split_and_bounded_mode2_tie_diff(
         fingerprint: [0x12; 16],
     }];
     let wlen =
-        encode_neg_mode1_with_skip(HeaderProfile::Baseline, 1_000, [0; 4], &r1, &mut buf_skip)
+        encode_neg_mode1_with_skip(HeaderProfile::Baseline.max_payload(), 1_000, [0; 4], &r1, &mut buf_skip)
             .unwrap();
     assert_eq!(buf_skip[1 + 2 + 4], NegMode::Skip as u8);
     let (s_ts, _, rc) = decode_neg_mode1_with_skip(&buf_skip[..wlen], &mut dec_ranges).unwrap();
@@ -243,7 +243,7 @@ fn proof_fix_3_self_describing_mode0_skip_kway_split_and_bounded_mode2_tie_diff(
     );
     let act_tie = tie_a
         .reconcile_step_bounded(
-            HeaderProfile::Baseline,
+            HeaderProfile::Baseline.max_payload(),
             100,
             100,
             [0; 4],

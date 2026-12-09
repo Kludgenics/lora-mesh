@@ -470,9 +470,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     ) -> PreparedChunk {
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
-        let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+        let max_body = self.base_body_budget();
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-        let stride = max_body - overhead;
+        let stride = max_body.saturating_sub(overhead).max(1);
         let total = if payload_len == 0 {
             1
         } else {
@@ -813,6 +813,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         out: &mut dyn OutputSink,
     ) {
         let hi_clamped = hi_ts.clamp(lo_ts.saturating_add(1), MAX_EPOCH_TS_DELTA_MS);
+        let neg_budget = self.neg_body_budget();
         let mut neg_buf = [0u8; MAX_INNER_MTU];
         let neg_len = if force_mode2_if_small {
             let mut ids = [[0u8; 16]; 12];
@@ -821,7 +822,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             let mut i = 0;
             while i < items.len() {
                 if items[i].ts_delta_ms >= lo_ts && items[i].ts_delta_ms < hi_clamped {
-                    if cnt < max_mode2_ids(HeaderProfile::Baseline) {
+                    if cnt < max_mode2_ids(neg_budget) {
                         ids[cnt] = items[i].id;
                         cnt += 1;
                     } else {
@@ -831,9 +832,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
                 i += 1;
             }
-            if cnt <= max_mode2_ids(HeaderProfile::Baseline) {
+            if cnt <= max_mode2_ids(neg_budget) {
                 let Ok(n) = encode_neg_mode2(
-                    HeaderProfile::Baseline,
+                    neg_budget,
                     hi_clamped as u64,
                     &ids[..cnt],
                     &mut neg_buf,
@@ -861,7 +862,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
                 i += 1;
             }
-            if in_range <= max_mode2_ids(HeaderProfile::Baseline) {
+            if in_range <= max_mode2_ids(neg_budget) {
                 let mut ids = [[0u8; 16]; 12];
                 let mut c = 0usize;
                 let mut j = 0;
@@ -873,7 +874,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     j += 1;
                 }
                 let Ok(n) = encode_neg_mode2(
-                    HeaderProfile::Baseline,
+                    neg_budget,
                     hi_clamped as u64,
                     &ids[..c],
                     &mut neg_buf,
@@ -889,7 +890,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             }
         };
 
-        if 6 + neg_len > HeaderProfile::Baseline.max_payload() {
+        if 6 + neg_len > self.base_body_budget() {
             return;
         }
         let mut body = [0u8; 216];
@@ -947,7 +948,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         out_buf: &mut [u8; MAX_INNER_MTU],
     ) -> Option<usize> {
         let span = hi_ts.saturating_sub(lo_ts);
-        let max_k = if lo_ts > 0 { 6 } else { 7 };
+        let neg_budget = self.neg_body_budget();
+        let max_k = (if lo_ts > 0 { 6 } else { 7 }).min(max_mode1_ranges(neg_budget).saturating_sub(1));
         let k = self
             .cfg
             .neg_mode1_split_k
@@ -979,7 +981,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 i += 1;
             }
             encode_neg_mode1_with_skip(
-                HeaderProfile::Baseline,
+                neg_budget,
                 lo_ts,
                 [0; 4],
                 &ranges[..k],
@@ -1012,7 +1014,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     ),
                 },
             ];
-            encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_buf)
+            encode_neg_mode1_with_skip(neg_budget, lo_ts, [0; 4], &ranges, out_buf)
                 .ok()
         }
     }

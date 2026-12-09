@@ -336,7 +336,7 @@ fn negentropy_timestamp_tie_bounded_prefix_split_converges() {
         let mut frame = [0u8; MAX_INNER_MTU];
         match store_a
             .reconcile_step_bounded(
-                HeaderProfile::Baseline,
+                HeaderProfile::Baseline.max_payload(),
                 lo_ts,
                 hi_ts,
                 lo_p,

@@ -11,7 +11,7 @@
 //!                           `proof_micro_anchor_one_hop_opaque_no_beacon`)
 
 use crate::codec::{
-    decode_varint_u32, encode_varint_u32, CodecError, HeaderProfile, MsgType, SyncCursorReq,
+    decode_varint_u32, encode_varint_u32, CodecError, MsgType, SyncCursorReq,
     MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::identity::CryptoHash;
@@ -54,19 +54,30 @@ pub const fn negentropy_mode2_wire_bytes(id_count: usize) -> usize {
     1 + 6 + 1 + 1 + id_count * 16
 }
 
-/// Maximum Mode-1 ranges fitting in one `<= 237 B` frame for a given header profile.
-pub const fn max_mode1_ranges(profile: HeaderProfile) -> usize {
-    match profile {
-        HeaderProfile::Baseline | HeaderProfile::FullAead => 8,
-        HeaderProfile::ScopedAead => 7,
+/// Fixed storage bound for Mode-1 range arrays used by encoders/agents.
+pub const MAX_MODE1_RANGES_STORAGE: usize = 8;
+/// Fixed storage bound for Mode-2 ID arrays used by encoders/agents.
+pub const MAX_MODE2_IDS_STORAGE: usize = 12;
+
+/// Maximum Mode-1 ranges fitting in a negentropy body of `max_body` bytes (`1 B` version + `25 B`/range),
+/// capped at the fixed storage bound. `max_body` is the effective payload budget for the PHY/profile.
+pub const fn max_mode1_ranges(max_body: usize) -> usize {
+    let fit = max_body.saturating_sub(1) / 25;
+    if fit < MAX_MODE1_RANGES_STORAGE {
+        fit
+    } else {
+        MAX_MODE1_RANGES_STORAGE
     }
 }
 
-/// Maximum Mode-2 16-byte IDs fitting in one `<= 237 B` frame for a given header profile.
-pub const fn max_mode2_ids(profile: HeaderProfile) -> usize {
-    match profile {
-        HeaderProfile::Baseline | HeaderProfile::FullAead => 12,
-        HeaderProfile::ScopedAead => 11,
+/// Maximum Mode-2 16-byte IDs fitting in a negentropy body of `max_body` bytes (`9 B` fixed + `16 B`/ID),
+/// capped at the fixed storage bound.
+pub const fn max_mode2_ids(max_body: usize) -> usize {
+    let fit = max_body.saturating_sub(9) / 16;
+    if fit < MAX_MODE2_IDS_STORAGE {
+        fit
+    } else {
+        MAX_MODE2_IDS_STORAGE
     }
 }
 
@@ -323,25 +334,24 @@ pub fn commutative_fingerprint(items: &[SyncItem], hasher: &impl CryptoHash) -> 
 /// Encode a Mode-1 Negentropy-LoRa (`0x61`) frame body into `out` (returns bytes written).
 /// Enforces canonical `(upper_ts_delta_ms, id_prefix)` monotonicity on timestamp ties.
 pub fn encode_neg_mode1(
-    profile: HeaderProfile,
+    max_body: usize,
     ranges: &[NegRangeFp],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
-    encode_neg_mode1_with_skip(profile, 0, [0; 4], ranges, out)
+    encode_neg_mode1_with_skip(max_body, 0, [0; 4], ranges, out)
 }
 
 /// Self-describing Mode-1 encoder with optional leading `NegMode::Skip (0)` lower bound (`F3` fix).
 pub fn encode_neg_mode1_with_skip(
-    profile: HeaderProfile,
+    max_body: usize,
     skip_lo_ts: u32,
     skip_lo_prefix: [u8; 4],
     ranges: &[NegRangeFp],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
-    if ranges.len() > max_mode1_ranges(profile) {
+    if ranges.len() > max_mode1_ranges(max_body) {
         return Err(CodecError::PayloadExceedsMtu);
     }
-    let max_body = profile.max_payload();
     if out.len() < max_body {
         return Err(CodecError::BufferTooSmall);
     }
@@ -472,16 +482,16 @@ pub fn decode_neg_mode1_with_skip(
 
 /// Encode a Mode-2 Negentropy-LoRa (`0x61`) IdList frame body (`<= 12` or `<= 11` 16B IDs).
 pub fn encode_neg_mode2(
-    profile: HeaderProfile,
+    max_body: usize,
     upper_bound_u48_ms: u64,
     ids: &[[u8; 16]],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
-    if ids.len() > max_mode2_ids(profile) {
+    if ids.len() > max_mode2_ids(max_body) {
         return Err(CodecError::PayloadExceedsMtu);
     }
     let needed = negentropy_mode2_wire_bytes(ids.len());
-    if needed > profile.max_payload() || out.len() < needed {
+    if needed > max_body || out.len() < needed {
         return Err(CodecError::PayloadExceedsMtu);
     }
     out[0] = NEGENTROPY_VERSION;
@@ -753,7 +763,7 @@ impl<const N: usize> NegentropyStore<N> {
     /// Delegates to `reconcile_step_bounded` with `[(lo_ts, [0; 4]), (hi_ts, [0; 4]))`.
     pub fn reconcile_step(
         &self,
-        profile: HeaderProfile,
+        max_body: usize,
         lo_ts: u32,
         hi_ts: u32,
         peer_fp: &[u8; 16],
@@ -761,18 +771,18 @@ impl<const N: usize> NegentropyStore<N> {
         hasher: &impl CryptoHash,
     ) -> Result<NegStepAction, CodecError> {
         self.reconcile_step_bounded(
-            profile, lo_ts, hi_ts, [0; 4], [0; 4], peer_fp, out_frame, hasher,
+            max_body, lo_ts, hi_ts, [0; 4], [0; 4], peer_fp, out_frame, hasher,
         )
     }
 
     /// Self-describing k-way Negentropy reconciliation step (`F2` + `F3` fix):
-    /// emits leading `Mode 0 Skip` on non-zero lower bounds, splits into up to `max_mode1_ranges(profile) - 1`
+    /// emits leading `Mode 0 Skip` on non-zero lower bounds, splits into up to `max_mode1_ranges(max_body) - 1`
     /// (`7` @ `Baseline`) sub-ranges, and avoids silent atomic tie drops by advancing `Mode 2` upper bound
     /// strictly to the next un-emitted item's `(ts, id_prefix)`.
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_step_k_bounded(
         &self,
-        profile: HeaderProfile,
+        max_body: usize,
         lo_ts: u32,
         hi_ts: u32,
         lo_prefix: [u8; 4],
@@ -787,7 +797,7 @@ impl<const N: usize> NegentropyStore<N> {
         }
         let (start, end) = self.bounds_slice_with_prefix(lo_ts, lo_prefix, hi_ts, hi_prefix);
         let count = end - start;
-        let max_ids = max_mode2_ids(profile);
+        let max_ids = max_mode2_ids(max_body);
         if count <= max_ids {
             let mut ids = [[0u8; 16]; 12];
             let mut i = 0;
@@ -795,12 +805,12 @@ impl<const N: usize> NegentropyStore<N> {
                 ids[i] = self.items[start + i].id;
                 i += 1;
             }
-            let written = encode_neg_mode2(profile, hi_ts as u64, &ids[..count], out_frame)?;
+            let written = encode_neg_mode2(max_body, hi_ts as u64, &ids[..count], out_frame)?;
             return Ok((NegStepAction::EmitMode2Ids { count }, written));
         }
 
         let has_skip = lo_ts > 0 || lo_prefix != [0; 4];
-        let max_k = max_mode1_ranges(profile)
+        let max_k = max_mode1_ranges(max_body)
             .saturating_sub(if has_skip { 1 } else { 0 })
             .max(2);
         let span = hi_ts.saturating_sub(lo_ts);
@@ -825,7 +835,7 @@ impl<const N: usize> NegentropyStore<N> {
                 i += 1;
             }
             let written =
-                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges[..k], out_frame)?;
+                encode_neg_mode1_with_skip(max_body, lo_ts, lo_prefix, &ranges[..k], out_frame)?;
             return Ok((NegStepAction::EmitMode1Ranges { count: k }, written));
         }
 
@@ -845,7 +855,7 @@ impl<const N: usize> NegentropyStore<N> {
                 },
             ];
             let written =
-                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges, out_frame)?;
+                encode_neg_mode1_with_skip(max_body, lo_ts, lo_prefix, &ranges, out_frame)?;
             return Ok((NegStepAction::EmitMode1Ranges { count: 2 }, written));
         }
 
@@ -870,7 +880,7 @@ impl<const N: usize> NegentropyStore<N> {
                 },
             ];
             let written =
-                encode_neg_mode1_with_skip(profile, lo_ts, lo_prefix, &ranges, out_frame)?;
+                encode_neg_mode1_with_skip(max_body, lo_ts, lo_prefix, &ranges, out_frame)?;
             return Ok((NegStepAction::EmitMode1Ranges { count: 2 }, written));
         }
 
@@ -881,18 +891,18 @@ impl<const N: usize> NegentropyStore<N> {
             i += 1;
         }
         let next_ub = self.items[start + max_ids].ts_delta_ms as u64;
-        let written = encode_neg_mode2(profile, next_ub, &ids[..max_ids], out_frame)?;
+        let written = encode_neg_mode2(max_body, next_ub, &ids[..max_ids], out_frame)?;
         Ok((NegStepAction::EmitMode2Ids { count: max_ids }, written))
     }
 
     /// Execute one Negentropy reconciliation step over bounded `[(lo_ts, lo_prefix), (hi_ts, hi_prefix))`:
     /// compares local fingerprint vs. `peer_fp`; if equal -> `Converged`;
-    /// if local count `<= max_mode2_ids(profile)` -> emits `Mode 2` `IdList` into `out_frame`;
+    /// if local count `<= max_mode2_ids(max_body)` -> emits `Mode 2` `IdList` into `out_frame`;
     /// otherwise splits by `ts_delta_ms` or recursively by `id_prefix` via `split_prefix_mid` on ties.
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_step_bounded(
         &self,
-        profile: HeaderProfile,
+        max_body: usize,
         lo_ts: u32,
         hi_ts: u32,
         lo_prefix: [u8; 4],
@@ -907,7 +917,7 @@ impl<const N: usize> NegentropyStore<N> {
         }
         let (start, end) = self.bounds_slice_with_prefix(lo_ts, lo_prefix, hi_ts, hi_prefix);
         let count = end - start;
-        let max_ids = max_mode2_ids(profile);
+        let max_ids = max_mode2_ids(max_body);
         if count <= max_ids {
             let mut ids = [[0u8; 16]; 12];
             let mut i = 0;
@@ -915,7 +925,7 @@ impl<const N: usize> NegentropyStore<N> {
                 ids[i] = self.items[start + i].id;
                 i += 1;
             }
-            let _ = encode_neg_mode2(profile, hi_ts as u64, &ids[..count], out_frame)?;
+            let _ = encode_neg_mode2(max_body, hi_ts as u64, &ids[..count], out_frame)?;
             return Ok(NegStepAction::EmitMode2Ids { count });
         }
 
@@ -935,7 +945,7 @@ impl<const N: usize> NegentropyStore<N> {
                     fingerprint: fp_hi,
                 },
             ];
-            let _ = encode_neg_mode1(profile, &ranges, out_frame)?;
+            let _ = encode_neg_mode1(max_body, &ranges, out_frame)?;
             return Ok(NegStepAction::EmitMode1Ranges { count: 2 });
         }
 
@@ -960,7 +970,7 @@ impl<const N: usize> NegentropyStore<N> {
                     fingerprint: fp_hi,
                 },
             ];
-            let _ = encode_neg_mode1(profile, &ranges, out_frame)?;
+            let _ = encode_neg_mode1(max_body, &ranges, out_frame)?;
             return Ok(NegStepAction::EmitMode1Ranges { count: 2 });
         }
 
@@ -972,7 +982,7 @@ impl<const N: usize> NegentropyStore<N> {
             ids[i] = self.items[start + i].id;
             i += 1;
         }
-        let _ = encode_neg_mode2(profile, hi_ts as u64, &ids[..emit_count], out_frame)?;
+        let _ = encode_neg_mode2(max_body, hi_ts as u64, &ids[..emit_count], out_frame)?;
         Ok(NegStepAction::EmitMode2Ids { count: emit_count })
     }
 
@@ -1107,6 +1117,7 @@ impl MicroAnchorProxyPolicy {
 
 #[cfg(test)]
 mod tests {
+    use crate::codec::HeaderProfile;
     use super::*;
 
     #[test]
@@ -1204,7 +1215,7 @@ mod tests {
         // Top-level split on [100, 101) produces Mode 1 ranges
         let act1 = store
             .reconcile_step(
-                HeaderProfile::Baseline,
+                HeaderProfile::Baseline.max_payload(),
                 100,
                 101,
                 &empty_fp,
@@ -1217,7 +1228,7 @@ mod tests {
         // Recursive bounded split on lower half [0x00.., 0x80..) splits further instead of stalling
         let act2 = store
             .reconcile_step_bounded(
-                HeaderProfile::Baseline,
+                HeaderProfile::Baseline.max_payload(),
                 100,
                 100,
                 [0; 4],
@@ -1237,7 +1248,7 @@ mod tests {
         // Next split [0x00.., 0x40..) still has 16 > 12 items -> splits again into [0x00.., 0x20..) and [0x20.., 0x40..)
         let act3 = store
             .reconcile_step_bounded(
-                HeaderProfile::Baseline,
+                HeaderProfile::Baseline.max_payload(),
                 100,
                 100,
                 [0; 4],
@@ -1255,7 +1266,7 @@ mod tests {
         // Next split [0x00.., 0x20..) has 8 <= 12 items -> Mode 2 IdList
         let act4 = store
             .reconcile_step_bounded(
-                HeaderProfile::Baseline,
+                HeaderProfile::Baseline.max_payload(),
                 100,
                 100,
                 [0; 4],
@@ -1283,7 +1294,7 @@ mod tests {
             },
         ];
         let mut buf = [0u8; crate::codec::MAX_INNER_MTU];
-        let n = encode_neg_mode1(HeaderProfile::Baseline, &ranges, &mut buf).unwrap();
+        let n = encode_neg_mode1(HeaderProfile::Baseline.max_payload(), &ranges, &mut buf).unwrap();
         let mut out = [NegRangeFp::ZERO; 8];
         let dec_n = decode_neg_mode1(&buf[..n], &mut out).unwrap();
         assert_eq!(dec_n, 2);
@@ -1291,7 +1302,7 @@ mod tests {
         assert_eq!(out[1], ranges[1]);
 
         let ids = [[0x11u8; 16], [0x22u8; 16]];
-        let n2 = encode_neg_mode2(HeaderProfile::Baseline, 5000, &ids, &mut buf).unwrap();
+        let n2 = encode_neg_mode2(HeaderProfile::Baseline.max_payload(), 5000, &ids, &mut buf).unwrap();
         let mut dec_ids = [[0u8; 16]; 12];
         let (ub, cnt) = decode_neg_mode2(&buf[..n2], &mut dec_ids).unwrap();
         assert_eq!(ub, 5000);

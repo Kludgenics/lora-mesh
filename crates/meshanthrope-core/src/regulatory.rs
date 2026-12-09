@@ -403,6 +403,42 @@ pub const fn legal_fhss_channels_for_phy(regime: SimRegime, phy: crate::toa::Phy
     }
 }
 
+/// Maximum on-air time of one transmission that can ever be legal for this regime/PHY.
+/// US915 hopping (`bw < 500 kHz`) is bounded by the 400 ms FHSS dwell; US915 DTS (`>= 500 kHz`)
+/// and EU868 have no per-transmission cap here (EU868 is bounded by sub-band duty-cycle
+/// buckets enforced in `check_tx_legal`). `Unknown` fails closed (0).
+pub const fn max_single_tx_toa_us(regime: SimRegime, bw_khz: u16) -> u64 {
+    match regime {
+        SimRegime::Unknown => 0,
+        SimRegime::Eu868 => u64::MAX,
+        SimRegime::Us915 => {
+            if bw_khz >= 500 {
+                u64::MAX
+            } else {
+                MAX_US_FHSS_DWELL_US
+            }
+        }
+    }
+}
+
+/// Largest frame size in bytes (`<= MAX_INNER_MTU`) whose time-on-air for `phy` stays within
+/// `max_single_tx_toa_us`. ToA is monotone in length, so binary search is exact. Returns 0 if
+/// not even a 1-byte frame is legal.
+pub const fn phy_max_frame_bytes(regime: SimRegime, phy: crate::toa::PhyModulation) -> usize {
+    let cap = max_single_tx_toa_us(regime, phy.bw_khz());
+    let mut lo = 0usize;
+    let mut hi = crate::codec::MAX_INNER_MTU;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if crate::toa::phy_toa_us(phy, mid) <= cap {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Deterministic physical channel selection shared between `AnchorBeaconedAgent` and `mesh-sim`.
 pub const fn select_tx_channel(
     regime: SimRegime,
@@ -588,5 +624,20 @@ mod tests {
             subband_or_ch_for_freq(SimRegime::Unknown, 250, 25, 902_500_000),
             None
         );
+    }
+
+    #[test]
+    fn phy_max_frame_bytes_respects_us915_dwell() {
+        use crate::toa::{phy_toa_us, PhyModulation};
+        // 62.5k hopping: bounded by 400 ms dwell, strictly below full MTU.
+        let n = phy_max_frame_bytes(SimRegime::Us915, PhyModulation::MESHCORE_US);
+        assert!(n > 0 && n < crate::codec::MAX_INNER_MTU);
+        assert!(phy_toa_us(PhyModulation::MESHCORE_US, n) <= MAX_US_FHSS_DWELL_US);
+        assert!(phy_toa_us(PhyModulation::MESHCORE_US, n + 1) > MAX_US_FHSS_DWELL_US);
+        // Fast PHYs keep the full MTU; DTS 500 kHz and EU868 are uncapped here; Unknown fails closed.
+        assert_eq!(phy_max_frame_bytes(SimRegime::Us915, PhyModulation::SHORT_FAST), 237);
+        assert_eq!(phy_max_frame_bytes(SimRegime::Us915, PhyModulation::SHORT_TURBO), 237);
+        assert_eq!(phy_max_frame_bytes(SimRegime::Eu868, PhyModulation::MESHCORE_US), 237);
+        assert_eq!(phy_max_frame_bytes(SimRegime::Unknown, PhyModulation::SHORT_FAST), 0);
     }
 }

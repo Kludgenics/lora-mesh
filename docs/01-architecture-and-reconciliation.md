@@ -44,6 +44,16 @@ Meshanthrope separates a ~200-node LoRa deployment into **6–12 always-on Tier 
 - **Multi-Frame `DataBundleChunker` & `DataBundleReassembler<MAX_BUF, MAX_CHUNKS>`:** Splits oversized event bursts (`> 205 B` net body) into `<= 237 B` `DataBundle` chunks tagged with `ChunkHeader`, tracking received chunks via a bounded bitmask for zero-panic, zero-heap reassembly.
 - **Multi-Hop Inter-Anchor Negentropy:** Anchors do **not** teleport events. Neighbor anchors (`R0 <-> R1 <-> R2`) maintain per-neighbor `NegentropyStore` cursors and exchange `NEG_SYNC_FRAME` + chunked `DATA_BUNDLE` frames over real half-duplex RF channels gated by `check_tx_legal` and `evaluate_reception`.
 
+> [!WARNING]
+> **Known gap — app payloads are not stored or synced (to be fixed).** In the current core, an anchor's `MmrLog` / `NegentropyStore` hold only item metadata (`event_id`, `origin_uid`, `ts_delta_ms`, priority/PLI flag; `13 B` per item in burst packing). The `AppUplink` / `DirectP2p` payload is used on the uplink hop and then dropped; cursor, Negentropy and `DATA_BUNDLE` sync move item IDs, not message bodies, so nothing can retrieve what an event said. `AppDeliver` and the simulator's delivery metrics are keyed by `event_id`, i.e. they measure metadata propagation.
+>
+> **Consequences:** (1) Anchor-Beaconed delivery, airtime and leaf-power benchmarks understate the cost of the intended design relative to Managed Flooding and MeshCore, which carry payloads; the three-way comparison should not be treated as like-for-like until fixed. (2) The per-PHY MTU guard (`app_payload_exceeds_mtu`) only bounds the uplink hop. (3) Whether a payload store was originally specified is unconfirmed; the expectation is a bounded anchor dataset that nodes pull deltas from.
+>
+> **Needed work:** define a bounded payload store at anchors (with eviction by the existing `RepTier`/priority policy and PLI latest-wins), a fetch/sync path that carries bodies in MTU-sized chunks (`phy_max_frame_bytes`-aware, with segmentation for payloads larger than one frame), SRAM budget updates in [07](./07-sram-budgets-and-memory-safety.md), simulator metrics that count payload (not just ID) delivery, and Kani/Quint/Alloy coverage for the new store.
+
+> [!WARNING]
+> **Known gap — addressed messages lose their recipient on the anchor path (to be fixed).** In `handle_app_tx`, a non-infrastructure sender emits `AppUplink` with `FrameHeader.dst_node` set to its chosen anchor; the message's intended `dst` is used only for the `DirectP2p` eligibility check and local retry state, and is not encoded in the `AppUplink` body (`event_id`, `ts_prio`, payload) or header. The anchor's mailbox accounting (`insert_mailbox_generic`) and `mailbox_bloom` therefore key on the anchor's own UID instead of the recipient, so `recipient_hint` mailboxes cannot route addressed messages. Fixing this needs a wire decision (recipient field in `AppUplink`, or a recipient hint carried per item/bundle), a version bump, codec/Kani updates, and sim/Quint coverage. Confirmed by code reading only; no test yet.
+
 ### 1.3 Airtime-Aware DTN Priority Queue (`dtn.rs`)
 
 Every node gates transmissions through `AirtimeBucket` (`P0_SOS > P1_Standard > P2_Backfill`):

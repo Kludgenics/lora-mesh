@@ -463,6 +463,23 @@ fn probe_oversized_app_tx_max_event_id_and_cold_boot_mid_tx() {
         },
         &mut out,
     );
+    // Oversized payloads are refused and counted, never truncated or sent.
+    assert!(!leaf.is_event_delivered(u32::MAX));
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert_eq!(leaf.telemetry_stats().app_payload_exceeds_mtu, 1);
+
+    // The same max event_id with a payload that fits is sent as exactly one in-MTU frame.
+    let fitting = [0xABu8; 100];
+    leaf.step(
+        NodeInput::AppTx {
+            now_ms: 0,
+            event_id: u32::MAX,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: &fitting,
+        },
+        &mut out,
+    );
     assert!(leaf.is_event_delivered(u32::MAX));
     let tx_count = out
         .iter()

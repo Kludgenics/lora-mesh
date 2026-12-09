@@ -268,6 +268,10 @@ pub struct ProtocolSummary {
     pub rf_compliance_violations: u64,
     pub legal_tx_blocked: u64,
     pub spam_rejected: u64,
+    /// Sum of every `AgentStats` counter across all agents (self-maintaining; see `agent_stats!`).
+    pub agent_stats: std::collections::BTreeMap<String, u64>,
+    /// Array counters keyed by name, each a map of wire message type -> count (non-zero only).
+    pub agent_stat_arrays: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
     pub airtime_p0_ms: u64,
     pub airtime_p1_ms: u64,
     pub airtime_p2_ms: u64,

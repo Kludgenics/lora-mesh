@@ -84,14 +84,32 @@ fn fail_closed_unknown_region_out_of_band_and_long_fast() {
 fn radio_tx_enforces_237b_mtu_and_valid_us915_fhss_freq() {
     let mut agent = make_agent(100, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let mut out = AgentOutputBuf::<16>::new();
-    let big = [0x5Au8; 237];
+
+    // An app payload that cannot fit one frame is refused and counted, never truncated.
+    let too_big = [0x5Au8; 237];
     agent.step(
         NodeInput::AppTx {
             now_ms: 500,
             event_id: 1,
             priority: Priority::P0Sos,
             dst: None,
-            payload: &big,
+            payload: &too_big,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert_eq!(agent.telemetry_stats().app_payload_exceeds_mtu, 1);
+
+    // A maximal payload that fits is sent as exactly one in-MTU frame on a legal FHSS channel.
+    let mut out = AgentOutputBuf::<16>::new();
+    let fits = [0x5Au8; 200];
+    agent.step(
+        NodeInput::AppTx {
+            now_ms: 600,
+            event_id: 2,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: &fits,
         },
         &mut out,
     );
@@ -1898,4 +1916,19 @@ fn cad_wake_disabled_keeps_battery_node_in_sleep() {
     leaf.bootstrap(0, &mut out);
     assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
     assert!(!leaf.sleep_locks().has_lock(SleepLockKind::CadWorArmed));
+}
+
+#[test]
+fn agent_stats_table_is_complete_and_merges_every_field() {
+    let mut a = AgentStats::new();
+    let mut b = AgentStats::new();
+    let n = AgentStats::FIELD_NAMES.len();
+    assert_eq!(a.fields().count(), n);
+    assert!(a.fields().map(|(k, _)| k).eq(AgentStats::FIELD_NAMES.iter().copied()));
+    // Setting every counter to a distinct non-zero value must survive a merge for every field.
+    b.ulp_silent_skips = 1;
+    b.oversize_for_phy = 2;
+    a.merge(&b);
+    assert_eq!((a.ulp_silent_skips, a.oversize_for_phy), (1, 2));
+    assert!(a.fields().filter(|(_, v)| *v != 0).count() == 2);
 }

@@ -17,7 +17,7 @@ pub use radio_power::{
 use crate::boards::BoardTarget;
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, DataBundleHeader, DataBundleReassembler, FrameHeader,
-    HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
+    HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN,
     BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::crypto::CipherSuite;
@@ -35,12 +35,12 @@ use crate::persistence::{
 use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockKind, SleepLockTable};
 use crate::reconcile::{
     decode_neg_mode1_with_skip, decode_neg_mode2, encode_neg_mode1_with_skip, encode_neg_mode2,
-    max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
+    max_mode1_ranges, max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
     NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use crate::regulatory::{
     check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
-    legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
+    legal_fhss_channels_for_phy, phy_max_frame_bytes, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
     SimRegime,
 };
 use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
@@ -317,30 +317,72 @@ pub struct TxTelemetry {
     pub is_discovery: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AgentStats {
-    pub ulp_silent_skips: u64,
-    pub ulp_main_wakes: u64,
-    pub drift_sync_losses: u64,
-    pub spam_rejected: u64,
-    pub legal_tx_blocked: u64,
-    pub ctrl_queue_full_drops: u64,
-    pub phy_lease_rejected: u64,
-    pub radio_output_rejected: u64,
+/// Declares `AgentStats` once and derives its field table, so counters are added in one place
+/// and surface automatically in simulator output (no per-field plumbing).
+macro_rules! agent_stats {
+    (
+        counters { $( $(#[$doc:meta])* $name:ident ),+ $(,)? }
+        arrays { $( $(#[$adoc:meta])* $aname:ident [$alen:expr] ),+ $(,)? }
+    ) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct AgentStats {
+            $( $(#[$doc])* pub $name: u64, )+
+            $( $(#[$adoc])* pub $aname: [u64; $alen], )+
+        }
+
+        impl AgentStats {
+            /// Every scalar counter name, in declaration order.
+            pub const FIELD_NAMES: &'static [&'static str] = &[$( stringify!($name) ),+];
+            /// Every array counter name, in declaration order.
+            pub const ARRAY_NAMES: &'static [&'static str] = &[$( stringify!($aname) ),+];
+
+            pub const fn new() -> Self {
+                Self { $( $name: 0, )+ $( $aname: [0; $alen], )+ }
+            }
+
+            /// `(name, value)` for every scalar counter, in `FIELD_NAMES` order.
+            pub fn fields(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+                [$( (stringify!($name), self.$name) ),+].into_iter()
+            }
+
+            /// `(name, slice)` for every array counter, in `ARRAY_NAMES` order.
+            pub fn arrays(&self) -> impl Iterator<Item = (&'static str, &[u64])> + '_ {
+                [$( (stringify!($aname), &self.$aname[..]) ),+].into_iter()
+            }
+
+            /// Saturating per-field sum, used to aggregate across nodes.
+            pub fn merge(&mut self, other: &Self) {
+                $( self.$name = self.$name.saturating_add(other.$name); )+
+                $(
+                    let mut i = 0;
+                    while i < $alen {
+                        self.$aname[i] = self.$aname[i].saturating_add(other.$aname[i]);
+                        i += 1;
+                    }
+                )+
+            }
+        }
+    };
 }
 
-impl AgentStats {
-    pub const fn new() -> Self {
-        Self {
-            ulp_silent_skips: 0,
-            ulp_main_wakes: 0,
-            drift_sync_losses: 0,
-            spam_rejected: 0,
-            legal_tx_blocked: 0,
-            ctrl_queue_full_drops: 0,
-            phy_lease_rejected: 0,
-            radio_output_rejected: 0,
-        }
+agent_stats! {
+    counters {
+        ulp_silent_skips,
+        ulp_main_wakes,
+        drift_sync_losses,
+        spam_rejected,
+        legal_tx_blocked,
+        ctrl_queue_full_drops,
+        phy_lease_rejected,
+        radio_output_rejected,
+        /// Frames refused because they exceed the legal per-transmission size for the PHY.
+        oversize_for_phy,
+        /// App payloads refused before framing because they cannot fit one frame at the PHY MTU.
+        app_payload_exceeds_mtu,
+    }
+    arrays {
+        /// `oversize_for_phy` broken down by 5-bit wire `msg_type`.
+        oversize_by_msg_type[32],
     }
 }
 
@@ -1791,6 +1833,22 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     const fn uses_cad_wor(&self) -> bool {
         !self.is_always_on() && self.cfg.enable_cad_wake
+    }
+
+    /// Largest legal frame (bytes) for `phy` in this agent's region (`<= MAX_INNER_MTU`).
+    fn tx_mtu(&self, phy: PhyModulation) -> usize {
+        phy_max_frame_bytes(self.cfg.region, phy)
+    }
+
+    /// Baseline-profile payload budget at the base PHY's effective MTU.
+    fn base_body_budget(&self) -> usize {
+        self.tx_mtu(self.cfg.base_phy)
+            .saturating_sub(HeaderProfile::Baseline.header_len())
+    }
+
+    /// Negentropy body budget: `base_body_budget` minus the 6 B `NegSyncFrame` prefix.
+    fn neg_body_budget(&self) -> usize {
+        self.base_body_budget().saturating_sub(6)
     }
 
     const fn discovery_phy(&self) -> PhyModulation {
