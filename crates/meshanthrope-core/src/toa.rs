@@ -50,6 +50,8 @@ impl SpreadingFactor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum BandwidthKhz {
+    /// 62.5 kHz narrowband LoRa (used by US915/CA MeshCore preset; `as_hz()` = 62,500 Hz, `as_khz()` = 63 ceil).
+    Bw62_5 = 63,
     Bw125 = 125,
     Bw250 = 250,
     Bw500 = 500,
@@ -61,7 +63,12 @@ impl BandwidthKhz {
     }
 
     pub const fn as_hz(self) -> u32 {
-        (self as u32) * 1_000
+        match self {
+            Self::Bw62_5 => 62_500,
+            Self::Bw125 => 125_000,
+            Self::Bw250 => 250_000,
+            Self::Bw500 => 500_000,
+        }
     }
 }
 
@@ -98,6 +105,14 @@ impl PhyModulation {
     pub const EU_DEF_FAST: Self = Self::Lora {
         sf: SpreadingFactor::Sf7,
         bw: BandwidthKhz::Bw125,
+        cr_reg: 1,
+        preamble_syms: 8,
+    };
+
+    /// MeshCore USA/Canada preset: SF7 / 62.5 kHz.
+    pub const MESHCORE_US: Self = Self::Lora {
+        sf: SpreadingFactor::Sf7,
+        bw: BandwidthKhz::Bw62_5,
         cr_reg: 1,
         preamble_syms: 8,
     };
