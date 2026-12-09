@@ -74,7 +74,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
         let frame_bytes = frame.0;
         let len = frame_bytes.len();
-        let phy_cap = phy_max_frame_bytes(self.cfg.region, phy);
+        let phy_cap = self.tx_mtu(phy);
         // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate below.
         if phy_cap > 0 && len > phy_cap {
             // Never emit a frame that can never be legal on this PHY; surface it loudly.

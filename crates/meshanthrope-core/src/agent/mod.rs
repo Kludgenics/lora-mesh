@@ -17,7 +17,7 @@ pub use radio_power::{
 use crate::boards::BoardTarget;
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, DataBundleHeader, DataBundleReassembler, FrameHeader,
-    HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
+    HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN,
     BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::crypto::CipherSuite;
@@ -35,7 +35,7 @@ use crate::persistence::{
 use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockKind, SleepLockTable};
 use crate::reconcile::{
     decode_neg_mode1_with_skip, decode_neg_mode2, encode_neg_mode1_with_skip, encode_neg_mode2,
-    max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
+    max_mode1_ranges, max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
     NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use crate::regulatory::{
@@ -1794,6 +1794,22 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     const fn uses_cad_wor(&self) -> bool {
         !self.is_always_on() && self.cfg.enable_cad_wake
+    }
+
+    /// Largest legal frame (bytes) for `phy` in this agent's region (`<= MAX_INNER_MTU`).
+    fn tx_mtu(&self, phy: PhyModulation) -> usize {
+        phy_max_frame_bytes(self.cfg.region, phy)
+    }
+
+    /// Baseline-profile payload budget at the base PHY's effective MTU.
+    fn base_body_budget(&self) -> usize {
+        self.tx_mtu(self.cfg.base_phy)
+            .saturating_sub(HeaderProfile::Baseline.header_len())
+    }
+
+    /// Negentropy body budget: `base_body_budget` minus the 6 B `NegSyncFrame` prefix.
+    fn neg_body_budget(&self) -> usize {
+        self.base_body_budget().saturating_sub(6)
     }
 
     const fn discovery_phy(&self) -> PhyModulation {

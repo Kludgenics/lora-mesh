@@ -688,7 +688,7 @@ fn proof_negentropy_mode2_roundtrip_and_diff_soundness() {
 
     let mut out = [0u8; 216];
     let written =
-        encode_neg_mode2(HeaderProfile::Baseline, 500, &[id_b], &mut out).expect("encode mode2");
+        encode_neg_mode2(HeaderProfile::Baseline.max_payload(), 500, &[id_b], &mut out).expect("encode mode2");
     assert!(written <= 216);
 
     let mut peer_ids = [[0u8; 16]; 2];
