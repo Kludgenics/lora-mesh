@@ -117,6 +117,7 @@ fn parse_phy(s: &str) -> PhyPreset {
         "short_turbo" => PhyPreset::ShortTurbo,
         "sf8_250" => PhyPreset::Sf8_250,
         "eu_def_fast" => PhyPreset::EuDefFast,
+        "meshcore_us" => PhyPreset::MeshCoreUs,
         "long_fast" => PhyPreset::LongFast,
         "fsk_50k" => PhyPreset::Fsk50k,
         _ => PhyPreset::ShortFast,
