@@ -36,7 +36,7 @@ def build_profile_from_trial(trial: Any, region: str) -> dict[str, Any]:
         inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 6, 28, step=2)
 
     bundle_max_items_per_frame = trial.suggest_int("bundle_max_items_per_frame", 10, 18, step=2)
-    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 24, 64, step=8)
+    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 32, 128, step=8)
     disc_dwell_ms = trial.suggest_int("disc_dwell_ms", 600, 1200, step=100)
     p2_suppress_util_pct = trial.suggest_int("p2_suppress_util_pct", 36, 40)
     neg_mode1_split_k = trial.suggest_int("neg_mode1_split_k", 2, 8)
@@ -91,6 +91,7 @@ def run_mesh_sim(
     profile: dict[str, Any],
     trace_path: Path | None,
     inject_spammer: bool = True,
+    terrain: str = "austin",
 ) -> dict[str, Any]:
     """Execute `mesh-sim benchmark` with a candidate profile and return AnchorBeaconed summary."""
     with tempfile.TemporaryDirectory() as td:
@@ -109,6 +110,8 @@ def run_mesh_sim(
             str(duration_s),
             "--seed",
             str(seed),
+            "--terrain",
+            terrain,
             "--profile-json",
             str(prof_path),
             "--out-json",
@@ -154,13 +157,13 @@ def baseline_params_for_region(region: str) -> dict[str, Any]:
         "beacon_interval_s": 55,
         "inter_anchor_sync_interval_s": 8,
         "bundle_max_items_per_frame": 12,
-        "bundle_burst_cap": 48,
+        "bundle_burst_cap": 128,
         "disc_dwell_ms": 600,
         "p2_suppress_util_pct": 37,
         "neg_mode1_split_k": 4,
         "upstream_sync_interval_s": 10,
         "pull_backoff_ms": 300,
-        "max_bundle_burst": 24,
+        "max_bundle_burst": 32,
         "wor_cad_interval_ms": 3000,
         "cursor_backoff_base_ms": 80,
         "cursor_backoff_snr_scale_ms": 20,
@@ -192,8 +195,11 @@ def score_summary(
     catchup_ms = summary.get("new_client_catchup_ms")
 
     # Enforce hard clean US915 acceptance floor; use smooth hinges elsewhere so TPE keeps gradient.
-    if region == "us915" and not inject_spammer and roof_min < 70.0:
-        return -10_000.0 - 200.0 * (70.0 - roof_min)
+    if region == "us915" and not inject_spammer:
+        if roof_min < 70.0:
+            return -10_000.0 - 200.0 * (70.0 - roof_min)
+        if pdr < 88.0:
+            return -10_000.0 - 200.0 * (88.0 - pdr)
 
     roof_min_target = 60.0 if region == "us915" else 50.0
     roof_min_hinge = 8.0 * max(0.0, roof_min_target - roof_min)
@@ -245,6 +251,19 @@ def tune_region(
             score_summary(s_clean, region, inject_spammer=False),
             score_summary(s_spam, region, inject_spammer=True),
         ]
+        if region == "us915":
+            s_hill = run_mesh_sim(
+                bin_path,
+                region,
+                phy,
+                duration_s,
+                seed,
+                profile,
+                None,
+                inject_spammer=False,
+                terrain="hill",
+            )
+            scores.append(score_summary(s_hill, region, inject_spammer=False))
         if trace_path is not None and trace_path.exists():
             s_tr = run_mesh_sim(
                 bin_path, region, phy, duration_s, seed, profile, trace_path, inject_spammer=True
