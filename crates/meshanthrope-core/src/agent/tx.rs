@@ -455,16 +455,18 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             let mut body = [0u8; 216];
             body[0] = DIRECT_P2P_SUBTYPE_DATA;
             body[1..5].copy_from_slice(&event_id.to_le_bytes());
-            body[5..9].copy_from_slice(&self.cfg.node_uid.to_le_bytes());
             let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
-            body[9..13].copy_from_slice(&ts_d.to_le_bytes());
             let mut pf = priority_to_u8(priority);
             if is_pli {
                 pf |= ITEM_FLAG_IS_PLI;
             }
-            body[13] = pf;
-            let app_copy = payload.len().min(202);
-            body[14..14 + app_copy].copy_from_slice(&payload[..app_copy]);
+            body[5..9].copy_from_slice(&crate::codec::pack_ts_prio(ts_d, pf).to_le_bytes());
+            let app_copy = payload
+                .len()
+                .min(216 - crate::codec::DIRECT_P2P_DATA_HDR_LEN);
+            body[crate::codec::DIRECT_P2P_DATA_HDR_LEN
+                ..crate::codec::DIRECT_P2P_DATA_HDR_LEN + app_copy]
+                .copy_from_slice(&payload[..app_copy]);
             let hdr = FrameHeader {
                 msg_type: MsgType::DirectP2p as u8,
                 proto_ver: 1,
@@ -477,7 +479,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             let Ok(flen) = encode_frame(
                 HeaderProfile::Baseline,
                 &hdr,
-                &body[..14 + app_copy],
+                &body[..crate::codec::DIRECT_P2P_DATA_HDR_LEN + app_copy],
                 &mut frame,
             ) else {
                 return;
@@ -489,46 +491,42 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             } else {
                 self.best_healthy_anchor_uid(now_ms)
             };
-            let mut bpayload = [0u8; 200];
-            bpayload[0..4].copy_from_slice(&0u32.to_le_bytes());
-            bpayload[4..6].copy_from_slice(&1u16.to_le_bytes());
-            bpayload[6] = 9;
-            bpayload[7..11].copy_from_slice(&event_id.to_le_bytes());
-            bpayload[11..15].copy_from_slice(&self.cfg.node_uid.to_le_bytes());
             let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
-            bpayload[15..19].copy_from_slice(&ts_d.to_le_bytes());
             let mut pf = priority_to_u8(priority);
             if is_pli {
                 pf |= ITEM_FLAG_IS_PLI;
             }
-            bpayload[19] = pf;
-            let app_copy = payload.len().min(180);
-            bpayload[20..20 + app_copy].copy_from_slice(&payload[..app_copy]);
+            let mut body = [0u8; 216];
+            let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
+            crate::codec::AppUplinkHeader {
+                event_id,
+                ts_delta_ms: ts_d,
+                prio_flags: pf,
+            }
+            .encode(&mut up_hdr);
+            body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
+            let app_copy = payload.len().min(216 - crate::codec::APP_UPLINK_HDR_LEN);
+            body[crate::codec::APP_UPLINK_HDR_LEN..crate::codec::APP_UPLINK_HDR_LEN + app_copy]
+                .copy_from_slice(&payload[..app_copy]);
 
-            let bid = self.next_bundle_id;
-            self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
-            let Ok(mut chunker) = DataBundleChunker::with_item_count(
-                HeaderProfile::Baseline,
-                TransportAdapter::NativeLora,
-                self.cell_id.0,
-                0,
-                1,
-                bid,
-                &bpayload[..20 + app_copy],
-            ) else {
-                return;
-            };
             let flags_suite = if !self.is_infra_role() {
                 0x01 | FLAG_BUNDLE_UPLINK
             } else {
                 0x01
             };
-            let Ok(Some(flen)) = chunker.next_frame(
-                self.cfg.node_uid,
-                target_uid,
-                self.active_epoch,
+            let hdr = FrameHeader {
+                msg_type: MsgType::AppUplink as u8,
+                proto_ver: 1,
+                src_node: self.cfg.node_uid,
+                dst_node: target_uid,
+                epoch: self.active_epoch,
                 flags_suite,
-                None,
+                scope_id: None,
+            };
+            let Ok(flen) = encode_frame(
+                HeaderProfile::Baseline,
+                &hdr,
+                &body[..crate::codec::APP_UPLINK_HDR_LEN + app_copy],
                 &mut frame,
             ) else {
                 return;

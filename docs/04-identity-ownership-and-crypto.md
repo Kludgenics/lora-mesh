@@ -37,8 +37,8 @@ Meshanthrope strictly separates **hardware device identities** from **human user
 
 ### 1.2 Scoped AEAD, AAD, Reboot Nonce Guard & Crypto Agility (`crypto.rs`)
 
-- **41 B Scoped AEAD Envelope (`196 B` encrypted payload inside `237 B` MTU):**
-  - **25 B Cleartext Authenticated Header (AAD):** `msg_type (1B) || proto_ver (1B) || src_node (4B) || dst_node (4B) || epoch (2B) || flags_suite (1B) || scope_id (4B) || wire_nonce (8B)` built via `build_scoped_aad(hdr, wire_nonce) -> [u8; 25]`.
+- **39 B Scoped AEAD Envelope (`198 B` encrypted payload inside `237 B` MTU; `35 B` / `202 B` for broadcast):**
+  - **25 B Canonical Cleartext Authenticated Header (AAD):** `msg_type (1B) || proto_ver (1B) || src_node (4B) || dst_node (4B) || epoch (2B) || flags_suite (1B) || scope_id (4B) || wire_nonce (8B)` built via `build_scoped_aad(hdr, wire_nonce) -> [u8; 25]` (on wire, `FrameHeader` packs `(proto_ver:2b | is_bcast:1b | msg_type:5b)`, `epoch: u8`, and omits `dst_node == u32::MAX` when broadcast).
   - **16 B AEAD Tag:** Poly1305 (`0x01`) or AES-256-GCM (`0x02`), serialized via `seal_frame_header` / `open_frame_header` (eliminating zeroed `13..hlen` auth fields).
   - **96-bit Nonce & `RebootNonceGuard`:** `nonce_96 = src_node (4B) || wire_nonce (8B)`. `wire_nonce` packs `(reboot_epoch: u32, msg_counter: u32)` where `monotonic_reboot_epoch` persists in **Cold** flash and increments on every `DeepSleep`/`PowerDown` wake — guaranteeing zero nonce reuse across brownouts.
 - **Cipher Suite Registry (`CipherSuite`) & Downgrade Rejection:**
@@ -71,7 +71,7 @@ flowchart TB
     DEV --> ACL
 
     ACL -->|"authorize_owner_command()<br/>(epoch, cmd_seq, ttl, sig, M-of-N)"| CMD["Remote OwnerControlCmd (0x0C)"]
-    DEV -->|"25 B AAD + RebootNonceGuard"| AEAD["41 B Scoped AEAD (0x01/0x02)<br/>or 0x10 Hybrid-MLKEM768"]
+    DEV -->|"25 B AAD + RebootNonceGuard"| AEAD["39 B Scoped AEAD (0x01/0x02)<br/>or 0x10 Hybrid-MLKEM768"]
     AEAD -->|"Ciphertext + 25 B Cleartext AAD"| REP["Opaque Repeater<br/>(0 Payload Keys Held)"]
     REP -->|"Verifies PoW / DeviceCert Only"| LEAF["Target Leaf<br/>Verifies AAD + Sender Binding"]
 ```
@@ -88,7 +88,7 @@ flowchart TB
 
 ## 4. System Impact
 
-- **Wire Overhead:** Scoped AEAD trades `20 B` vs. the `21 B` baseline (`41 B` header $\rightarrow$ `196 B` payload), preserving `7` Negentropy `Mode 1` ranges (`176 B`) or `11` `Mode 2` IDs (`185 B`) inside a single `237 B` frame.
+- **Wire Overhead:** Scoped AEAD trades `20 B` vs. the `19 B` baseline (`39 B` header $\rightarrow$ `198 B` payload; `35 B` / `202 B` broadcast), preserving `7` Negentropy `Mode 1` ranges (`176 B`) or `11` `Mode 2` IDs (`185 B`) inside a single `237 B` frame.
 - **Airtime of PQC Handshake:** `13–14` frames for `Hybrid-X25519-MLKEM768` costs `2.43–2.62 s` at `SF7/250`, or just `84.9–91.4 ms` over an Extension 1 `FSK 300 kbps` lease — amortized over the entire epoch.
 - **SRAM:** `DeviceOwnerAcl<8>` + `ColdState` metadata fits in `< 1 KB` of static RAM/NVS.
 
@@ -98,7 +98,7 @@ flowchart TB
 
 | Verification / Code Layer | Artifact | Exact Targets & Cross-References |
 |---|---|---|
-| **Part 1 — Human Spec** | `docs/04-identity-ownership-and-crypto.md` | `DeviceId`, `DeviceCert`, `OwnerId`, `OwnerDeviceBinding`, `DeviceOwnerAcl`, `OwnerControlCmd`, `41 B` AEAD, `RebootNonceGuard`, `0x10` ML-KEM |
+| **Part 1 — Human Spec** | `docs/04-identity-ownership-and-crypto.md` | `DeviceId`, `DeviceCert`, `OwnerId`, `OwnerDeviceBinding`, `DeviceOwnerAcl`, `OwnerControlCmd`, `39 B` AEAD, `RebootNonceGuard`, `0x10` ML-KEM |
 | **Part 2a — Alloy 6.2.0** | `formal/alloy/lora_topology_and_bridge.als` | `check DeviceIdDistinctFromOwnerId`, `check SpoofedOwnerOrUnboundDeviceNeverControls`, `check MultiOwnerThresholdEnforced`, `check RevokedOwnerOrStaleEpochRejected`, `check OpaqueRepeaterIsolation`, `run witness_multi_device_and_shared_owner` |
 | **Part 2b — Quint + ITF** | `formal/quint/lora_reconcile.qnt` | `ownerAclEpoch`, `lastOwnerCmdSeq`, `deviceVerified`, action `execOwnerControl`, invariant `inv_owner_device_identity_integrity` |
 | **Part 2c — Kani (`#![no_std]`)** | `crates/meshanthrope-core/src/kani_proofs.rs` | `proof_crypto_scope_and_suite_boundaries`, `proof_identity_user_device_separation_and_anti_spoofing`, `proof_multi_owner_acl_monotonic_cmd_and_threshold` |

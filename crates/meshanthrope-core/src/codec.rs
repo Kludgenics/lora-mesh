@@ -11,18 +11,61 @@
 
 pub const MAX_LORA_PAYLOAD_BYTES: usize = 237;
 pub const MAX_INNER_MTU: usize = MAX_LORA_PAYLOAD_BYTES;
-pub const HDR_BASELINE_LEN: usize = 21;
-pub const HDR_FULL_AEAD_LEN: usize = 33;
-pub const HDR_SCOPED_AEAD_LEN: usize = 41;
+pub const HDR_BASELINE_LEN: usize = 19;
+pub const HDR_FULL_AEAD_LEN: usize = 31;
+pub const HDR_SCOPED_AEAD_LEN: usize = 39;
+pub const HDR_BCAST_SAVINGS: usize = 4;
 pub const BEACON_MIN_LEN: usize = 16;
 pub const BEACON_STD_LEN: usize = 24;
 pub const BEACON_EXT_LEN: usize = 32;
-pub const SYNC_CURSOR_REQ_LEN: usize = 31;
+pub const SYNC_CURSOR_REQ_LEN: usize = 29;
 pub const NEGENTROPY_VERSION: u8 = 0x61;
 
-pub const DATA_BUNDLE_HDR_LEN: usize = 10;
+pub const DATA_BUNDLE_HDR_LEN: usize = 9;
 pub const CHUNK_HDR_LEN: usize = 4;
+pub const APP_UPLINK_HDR_LEN: usize = 8;
+pub const DIRECT_P2P_DATA_HDR_LEN: usize = 9;
 pub const FLAG_CHUNKED: u8 = 0x01;
+
+/// Pack 28-bit `ts_delta_ms` (low 28 bits) and 4-bit `prio_flags` (high 4 bits) into one `u32`.
+pub const fn pack_ts_prio(ts_delta_ms: u32, prio_flags: u8) -> u32 {
+    (ts_delta_ms & 0x0FFF_FFFF) | (((prio_flags as u32) & 0x0F) << 28)
+}
+
+/// Unpack `(ts_delta_ms, prio_flags)` from a packed `ts_prio` word.
+pub const fn unpack_ts_prio(word: u32) -> (u32, u8) {
+    (word & 0x0FFF_FFFF, ((word >> 28) & 0x0F) as u8)
+}
+
+/// Compact `8 B` `APP_UPLINK` (`MsgType = 0x0E`) body header.
+/// `origin_uid` is inherited from `FrameHeader.src_node`, and `cell_id` from `dst_node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppUplinkHeader {
+    pub event_id: u32,
+    pub ts_delta_ms: u32,
+    pub prio_flags: u8,
+}
+
+impl AppUplinkHeader {
+    pub fn encode(&self, out: &mut [u8; APP_UPLINK_HDR_LEN]) {
+        out[0..4].copy_from_slice(&self.event_id.to_le_bytes());
+        out[4..8].copy_from_slice(&pack_ts_prio(self.ts_delta_ms, self.prio_flags).to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < APP_UPLINK_HDR_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let event_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let ts_prio = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let (ts_delta_ms, prio_flags) = unpack_ts_prio(ts_prio);
+        Ok(Self {
+            event_id,
+            ts_delta_ms,
+            prio_flags,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -97,6 +140,7 @@ pub enum MsgType {
     PhyLease = 0x0B,
     OwnerControl = 0x0C,
     KemHandshake = 0x0D,
+    AppUplink = 0x0E,
 }
 
 impl MsgType {
@@ -115,6 +159,7 @@ impl MsgType {
             0x0B => Some(Self::PhyLease),
             0x0C => Some(Self::OwnerControl),
             0x0D => Some(Self::KemHandshake),
+            0x0E => Some(Self::AppUplink),
             _ => None,
         }
     }
@@ -197,41 +242,66 @@ fn compute_header_binding_bytes(
     out
 }
 
+/// Pack 2-bit `proto_ver` (bits 6..7), 1-bit `is_broadcast` (bit 5), and 5-bit `msg_type` (bits 0..4).
+pub const fn pack_ver_type(proto_ver: u8, is_bcast: bool, msg_type: u8) -> u8 {
+    ((proto_ver & 0x03) << 6) | (if is_bcast { 0x20 } else { 0 }) | (msg_type & 0x1F)
+}
+
+/// Unpack `(proto_ver, is_broadcast, msg_type)` from byte 0 of `FrameHeader`.
+pub const fn unpack_ver_type(byte: u8) -> (u8, bool, u8) {
+    ((byte >> 6) & 0x03, (byte & 0x20) != 0, byte & 0x1F)
+}
+
+/// Wire header length for a given `(HeaderProfile, dst_node == u32::MAX)`.
+pub const fn wire_header_len(profile: HeaderProfile, is_bcast: bool) -> usize {
+    let base = profile.header_len();
+    if is_bcast {
+        base - HDR_BCAST_SAVINGS
+    } else {
+        base
+    }
+}
+
 /// Encode an inner Anchor protocol frame into a fixed `237 B` MTU buffer.
-/// For authenticated AEAD framing with explicit `RebootNonceGuard` + `25 B` AAD, use
-/// `crypto::seal_frame_header` / `crypto::open_frame_header`.
+/// Broadcast frames (`dst_node == u32::MAX`) omit the 4-byte `dst_node` via bit 5 of byte 0
+/// (`15 B` Baseline / `27 B` FullAead / `35 B` ScopedAead).
 pub fn encode_frame(
     profile: HeaderProfile,
     hdr: &FrameHeader,
     payload: &[u8],
     out: &mut [u8; MAX_INNER_MTU],
 ) -> Result<usize, CodecError> {
-    let hlen = profile.header_len();
+    let is_bcast = hdr.dst_node == u32::MAX;
+    let hlen = wire_header_len(profile, is_bcast);
     if payload.len() > MAX_INNER_MTU - hlen {
         return Err(CodecError::PayloadExceedsMtu);
     }
-    out[0] = hdr.msg_type;
-    out[1] = hdr.proto_ver;
-    out[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
-    out[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
-    out[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
-    out[12] = hdr.flags_suite;
+    out[0] = pack_ver_type(hdr.proto_ver, is_bcast, hdr.msg_type);
+    out[1..5].copy_from_slice(&hdr.src_node.to_le_bytes());
+    let mut off = 5usize;
+    if !is_bcast {
+        out[5..9].copy_from_slice(&hdr.dst_node.to_le_bytes());
+        off = 9;
+    }
+    out[off] = hdr.epoch as u8;
+    out[off + 1] = hdr.flags_suite;
+    off += 2;
 
     let binding = compute_header_binding_bytes(profile, hdr, payload);
     match profile {
         HeaderProfile::Baseline => {
             // 4 B derived nonce_trunc + 4 B mic_trunc
-            out[13..21].copy_from_slice(&binding[0..8]);
+            out[off..off + 8].copy_from_slice(&binding[0..8]);
         }
         HeaderProfile::FullAead => {
             // 4 B derived nonce_trunc + 16 B tag
-            out[13..33].copy_from_slice(&binding[0..20]);
+            out[off..off + 20].copy_from_slice(&binding[0..20]);
         }
         HeaderProfile::ScopedAead => {
             let sid = hdr.scope_id.unwrap_or(0);
-            out[13..17].copy_from_slice(&sid.to_le_bytes());
+            out[off..off + 4].copy_from_slice(&sid.to_le_bytes());
             // 8 B nonce + 16 B tag
-            out[17..41].copy_from_slice(&binding[0..24]);
+            out[off + 4..off + 28].copy_from_slice(&binding[0..24]);
         }
     }
 
@@ -245,28 +315,47 @@ pub fn decode_frame(
     profile: HeaderProfile,
     buf: &[u8],
 ) -> Result<(FrameHeader, &[u8]), CodecError> {
-    let hlen = profile.header_len();
-    if buf.len() < hlen || buf.len() > MAX_INNER_MTU {
+    if buf.is_empty() || buf.len() > MAX_INNER_MTU {
         return Err(CodecError::TruncatedInput);
     }
+    let (proto_ver, is_bcast, msg_type) = unpack_ver_type(buf[0]);
+    let hlen = wire_header_len(profile, is_bcast);
+    if buf.len() < hlen {
+        return Err(CodecError::TruncatedInput);
+    }
+    let src_node = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let (dst_node, off) = if is_bcast {
+        (u32::MAX, 5usize)
+    } else {
+        (u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]), 9usize)
+    };
+    let epoch = buf[off] as u16;
+    let flags_suite = buf[off + 1];
+    let suffix_off = off + 2;
     let scope_id = if matches!(profile, HeaderProfile::ScopedAead) {
-        Some(u32::from_le_bytes([buf[13], buf[14], buf[15], buf[16]]))
+        Some(u32::from_le_bytes([
+            buf[suffix_off],
+            buf[suffix_off + 1],
+            buf[suffix_off + 2],
+            buf[suffix_off + 3],
+        ]))
     } else {
         None
     };
     let hdr = FrameHeader {
-        msg_type: buf[0],
-        proto_ver: buf[1],
-        src_node: u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
-        dst_node: u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]),
-        epoch: u16::from_le_bytes([buf[10], buf[11]]),
-        flags_suite: buf[12],
+        msg_type,
+        proto_ver,
+        src_node,
+        dst_node,
+        epoch,
+        flags_suite,
         scope_id,
     };
     Ok((hdr, &buf[hlen..]))
 }
 
-/// `DATA_BUNDLE` (`MsgType = 0x03`) 10 B metadata header.
+/// `DATA_BUNDLE` (`MsgType = 0x03`) 9 B metadata header.
+/// Packs `FLAG_CHUNKED` in bit 7 of byte 8 and `count` in bits 0..6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataBundleHeader {
     pub cell_id: u32,
@@ -279,19 +368,28 @@ impl DataBundleHeader {
     pub fn encode(&self, out: &mut [u8; DATA_BUNDLE_HDR_LEN]) {
         out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
         out[4..8].copy_from_slice(&self.base_seq.to_le_bytes());
-        out[8] = self.count;
-        out[9] = self.flags;
+        let chunked_bit = if (self.flags & FLAG_CHUNKED) != 0 {
+            0x80
+        } else {
+            0
+        };
+        out[8] = chunked_bit | (self.count & 0x7F);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() < DATA_BUNDLE_HDR_LEN {
             return Err(CodecError::TruncatedInput);
         }
+        let packed = buf[8];
         Ok(Self {
             cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             base_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            count: buf[8],
-            flags: buf[9],
+            count: packed & 0x7F,
+            flags: if (packed & 0x80) != 0 {
+                FLAG_CHUNKED
+            } else {
+                0
+            },
         })
     }
 }
@@ -1128,5 +1226,21 @@ mod tests {
         assert!(!TransportAdapter::MeshtasticOpaquePsk.allows_p2_bulk());
         assert!(!TransportAdapter::MeshtasticPrivateApp.allows_p2_bulk());
         assert!(!TransportAdapter::MeshCoreRawCustom.allows_p2_bulk());
+    }
+
+    #[test]
+    fn app_uplink_header_and_ts_prio_roundtrip() {
+        let up = AppUplinkHeader {
+            event_id: 0xDEAD_BEEF,
+            ts_delta_ms: 0x0ABC_DEF1,
+            prio_flags: 0x07,
+        };
+        let mut buf = [0u8; APP_UPLINK_HDR_LEN];
+        up.encode(&mut buf);
+        assert_eq!(AppUplinkHeader::decode(&buf).unwrap(), up);
+        assert_eq!(
+            AppUplinkHeader::decode(&buf[..APP_UPLINK_HDR_LEN - 1]),
+            Err(CodecError::TruncatedInput)
+        );
     }
 }

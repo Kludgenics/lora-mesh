@@ -18,10 +18,11 @@ use crate::agent::{
 };
 use crate::boards::BoardTarget;
 use crate::codec::{
-    decode_frame, encode_frame, BeaconFrame, ChunkHeader, CodecError, DataBundleChunker,
-    DataBundleHeader, DataBundleReassembler, FrameHeader, HeaderProfile, MsgType, SyncCursorReq,
-    TransportAdapter, BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN,
-    FLAG_CHUNKED, HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
+    decode_frame, encode_frame, pack_ts_prio, unpack_ts_prio, AppUplinkHeader, BeaconFrame,
+    ChunkHeader, CodecError, DataBundleChunker, DataBundleHeader, DataBundleReassembler,
+    FrameHeader, HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, APP_UPLINK_HDR_LEN,
+    BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, FLAG_CHUNKED,
+    HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
 };
 use crate::crypto::{
     authorize_crypto_envelope, build_scoped_aad, open_frame_header, seal_frame_header,
@@ -214,22 +215,29 @@ fn proof_frame_codec_237b_roundtrip_no_panic() {
     } else {
         None
     };
+    let msg_type: u8 = kani::any();
+    kani::assume(msg_type <= 0x1F);
+    let proto_ver: u8 = kani::any();
+    kani::assume(proto_ver <= 0x03);
+    let epoch: u16 = kani::any();
+    kani::assume(epoch <= u8::MAX as u16);
     let hdr = FrameHeader {
-        msg_type: kani::any(),
-        proto_ver: kani::any(),
+        msg_type,
+        proto_ver,
         src_node: kani::any(),
         dst_node: kani::any(),
-        epoch: kani::any(),
+        epoch,
         flags_suite: kani::any(),
         scope_id: scope_val,
     };
 
     let mut out = [0u8; MAX_INNER_MTU];
     let res = encode_frame(profile, &hdr, &raw[..payload_len], &mut out);
-    if payload_len <= profile.max_payload() {
+    let hlen = crate::codec::wire_header_len(profile, hdr.dst_node == u32::MAX);
+    if payload_len <= MAX_INNER_MTU - hlen {
         let written = res.expect("valid payload must encode");
         assert!(written <= MAX_INNER_MTU);
-        assert!(written == profile.header_len() + payload_len);
+        assert!(written == hlen + payload_len);
         let (dec_hdr, dec_payload) =
             decode_frame(profile, &out[..written]).expect("encoded frame must decode");
         assert!(dec_hdr == hdr);
@@ -303,14 +311,14 @@ fn proof_negentropy_range_split_terminates_and_fits_mtu() {
         assert!((hi - mid) < (hi - lo));
     }
 
-    assert!(HDR_BASELINE_LEN + negentropy_mode1_wire_bytes(8) == 222);
-    assert!(222 <= MAX_INNER_MTU);
-    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode1_wire_bytes(7) == 217);
-    assert!(217 <= MAX_INNER_MTU);
+    assert!(HDR_BASELINE_LEN + negentropy_mode1_wire_bytes(8) == 220);
+    assert!(220 <= MAX_INNER_MTU);
+    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode1_wire_bytes(7) == 215);
+    assert!(215 <= MAX_INNER_MTU);
 
-    assert!(HDR_BASELINE_LEN + negentropy_mode2_wire_bytes(12) == 222);
-    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode2_wire_bytes(11) == 226);
-    assert!(226 <= MAX_INNER_MTU);
+    assert!(HDR_BASELINE_LEN + negentropy_mode2_wire_bytes(12) == 220);
+    assert!(HDR_SCOPED_AEAD_LEN + negentropy_mode2_wire_bytes(11) == 224);
+    assert!(224 <= MAX_INNER_MTU);
 }
 
 #[kani::proof]
@@ -2421,4 +2429,34 @@ fn proof_sleep_controller_rail_modes_and_flash_safety() {
     assert!(settled.flash == FlashPowerMode::DeepPowerDown);
     assert!(settled.apply_gpio_holds);
     assert!(settled.apply_amnesia);
+}
+
+/// Proof #38: Compact `AppUplinkHeader` (8 B) and `pack_ts_prio`/`unpack_ts_prio` roundtrip
+/// losslessly over all 28-bit `ts_delta_ms` and 4-bit `prio_flags`, and fail closed on truncation.
+/// Spec: `docs/01-architecture-and-reconciliation.md` §1.1 (`0x0E AppUplink`)
+#[kani::proof]
+fn proof_app_uplink_and_ts_prio_roundtrip() {
+    let event_id: u32 = kani::any();
+    let ts_delta_ms: u32 = kani::any();
+    kani::assume(ts_delta_ms <= 0x0FFF_FFFF);
+    let prio_flags: u8 = kani::any();
+    kani::assume(prio_flags <= 0x0F);
+
+    let packed = pack_ts_prio(ts_delta_ms, prio_flags);
+    let (u_ts, u_pf) = unpack_ts_prio(packed);
+    assert!(u_ts == ts_delta_ms);
+    assert!(u_pf == prio_flags);
+
+    let hdr = AppUplinkHeader {
+        event_id,
+        ts_delta_ms,
+        prio_flags,
+    };
+    let mut buf = [0u8; APP_UPLINK_HDR_LEN];
+    hdr.encode(&mut buf);
+    assert!(AppUplinkHeader::decode(&buf) == Ok(hdr));
+
+    let trunc_len: usize = kani::any();
+    kani::assume(trunc_len < APP_UPLINK_HDR_LEN);
+    assert!(AppUplinkHeader::decode(&buf[..trunc_len]) == Err(CodecError::TruncatedInput));
 }
