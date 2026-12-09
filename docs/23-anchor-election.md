@@ -73,6 +73,36 @@ Consistent with doc 22 §2: the **mechanism** is core, the **policy** is not.
 - **HF / multi-band (doc 21):** score includes which bands/PHYs a node can serve; election runs per band plan.
 - **Doc 22 retention:** a new anchor starts with an empty store and fills by reconciliation and on-demand body pulls; subscriber leases re-register on beacon discovery.
 
+## 4a. Policy defaults (decided 2026-12-09)
+
+- **Automatic, opt-out:** eligible nodes (including battery handhelds) take part in election/rotation by default; users or operators can opt a device out.
+- **Demote-and-forward on battery:** when a serving node's battery falls below the policy threshold it steps down (rule 5 without waiting for a better anchor), hands its store off via reconciliation to the next-ranked neighbor, and keeps acting as a plain forwarding leaf instead of going silent.
+- Policy parameters (thresholds, weights, opt-out) are host/operator policy, not core.
+
+## 4b. Alternative: leaderless duty roster (no election messages)
+
+Instead of electing a standing anchor, neighbors can share the anchor duty window by window:
+
+1. **Locally agreed listening windows.** Nodes in a neighborhood share a window schedule (period, length, channel plan) advertised in beacons/discovery and kept aligned with the existing drift handling ([05](./05-joining-warm-cold-persistence-and-ttls.md), [11](./11-extensions-phy-tdma.md) DESYNC). Everyone wakes briefly at window start.
+2. **Self-selected custodian per window, fair by connectivity.** Each node computes, for window `w` and each candidate `i` in its recent neighbor set, a **weighted rendezvous hash**: `r_i(w) = H(w ‖ uid_i)` mapped to `[0,1)`, ranked by `r_i(w)^(1/weight_i)`. Highest rank is the custodian for `w`. `weight_i` combines connectivity (neighbor count, median link quality), energy and opt-out (weight 0). This rotates duty in proportion to weight with no messages.
+3. **Carrier-detect cascade.** Rank 1 announces in slot 0 of the window. If others' CAD sees no preamble in slot 0, rank 2 takes slot 1, and so on, up to `k` ranks. This tolerates neighbors having slightly different candidate sets or a missing custodian.
+4. **Self-selected start times.** Within the window, nodes with data pick their own TX offsets (jittered, CAD/LBT before TX) and the custodian collects uplinks and serves sync for that window.
+5. **Continuity.** The next custodian reconciles with the previous one at the window boundary (index-first, cheap), so the area's store follows the duty.
+
+Trade-offs vs. election:
+
+| | Standing anchor (election, §2) | Duty roster (§4b) |
+|---|---|---|
+| Messages to choose a leader | Few, only on change | None (deterministic from neighbor set) |
+| Leaf power | Leaves sleep; anchor stays awake | Everyone wakes each window; custodian awake longer only for its window |
+| Fairness / battery spread | Via duty-share decay | Built in, proportional to weight |
+| Needs time alignment | Loose | Window alignment required (drift budget) |
+| Store continuity | Stable at one node | Hand-off every rotation (bounded, index-first) |
+| Inconsistent neighbor views | N/A | Handled by CAD cascade with `k` ranks |
+| Best fit | Areas with mains/rooftop nodes, many sleeping leaves | Peer groups of similar devices with no infrastructure (handhelds, vehicles) |
+
+Proposal: support both, selected per neighborhood by policy. Fixed/pinned anchors take precedence; where none exist, use the duty roster for peer groups and fall back to election when window alignment cannot be maintained.
+
 ## 5. Verification
 
 Quint: liveness (eventually ≥1 anchor per connected component), bounded anchors per neighborhood, no flapping under stable scores, handoff loses no records. Kani: FSM transition legality, score/tie-break determinism, timer bounds. Simulator: zero-infra scenarios (handhelds only), anchor loss, rotation; report anchors over time, election latency, flaps, and data loss across handoff.
@@ -80,6 +110,8 @@ Quint: liveness (eventually ≥1 anchor per connected component), bounded anchor
 ## 6. Open questions
 
 1. Default redundancy `k`: 1 (minimal airtime) or 2 (resilience)?
-2. Can battery handhelds auto-anchor by default, or only with explicit user opt-in?
+2. ~~Battery handhelds auto-anchor?~~ Decided: automatic, opt-out, demote-and-forward on low battery (§4a).
 3. Score inputs: which are mandatory vs. optional (e.g., is height/GNSS used)?
 4. Should election be per scope/channel or per area only?
+5. Duty roster: window period/length defaults, `k` cascade depth, and how the candidate set is agreed (heard in last epoch? beacon-advertised roster?).
+6. Mode selection: when does a neighborhood switch between election and duty roster?
