@@ -13,8 +13,11 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +95,7 @@ def run_mesh_sim(
     trace_path: Path | None,
     inject_spammer: bool = True,
     terrain: str = "austin",
+    rayon_threads: int | None = None,
 ) -> dict[str, Any]:
     """Execute `mesh-sim benchmark` with a candidate profile and return AnchorBeaconed summary."""
     with tempfile.TemporaryDirectory() as td:
@@ -122,7 +126,11 @@ def run_mesh_sim(
         if trace_path is not None and trace_path.exists():
             cmd.extend(["--trace", str(trace_path)])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        env = None
+        if rayon_threads is not None:
+            env = dict(os.environ)
+            env["RAYON_NUM_THREADS"] = str(max(1, rayon_threads))
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
         _ = proc.stdout
         data = json.loads(out_path.read_text(encoding="utf-8"))
         for run in data["runs"]:
@@ -154,23 +162,23 @@ def baseline_params_for_region(region: str) -> dict[str, Any]:
             "direct_p2p_snr_margin_db": 6.0,
         }
     return {
-        "beacon_interval_s": 75,
-        "inter_anchor_sync_interval_s": 22,
+        "beacon_interval_s": 70,
+        "inter_anchor_sync_interval_s": 20,
         "bundle_max_items_per_frame": 10,
-        "bundle_burst_cap": 96,
+        "bundle_burst_cap": 40,
         "disc_dwell_ms": 1100,
-        "p2_suppress_util_pct": 36,
+        "p2_suppress_util_pct": 40,
         "neg_mode1_split_k": 6,
-        "upstream_sync_interval_s": 18,
+        "upstream_sync_interval_s": 26,
         "pull_backoff_ms": 180,
-        "max_bundle_burst": 24,
-        "wor_cad_interval_ms": 3000,
-        "cursor_backoff_base_ms": 100,
+        "max_bundle_burst": 32,
+        "wor_cad_interval_ms": 3500,
+        "cursor_backoff_base_ms": 120,
         "cursor_backoff_snr_scale_ms": 15,
-        "anchor_hyst_db": 2.5,
-        "uplink_retry_limit": 3,
-        "p2_defer_backoff_ms": 1000,
-        "direct_p2p_snr_margin_db": 4.5,
+        "anchor_hyst_db": 5.0,
+        "uplink_retry_limit": 2,
+        "p2_defer_backoff_ms": 2500,
+        "direct_p2p_snr_margin_db": 4.0,
     }
 
 
@@ -231,55 +239,66 @@ def tune_region(
     duration_s: int,
     seed: int,
     trace_path: Path | None,
+    jobs: int = 1,
 ) -> tuple[dict[str, Any], dict[str, Any], float]:
     """Run an Optuna TPE study for one regulatory region and return best profile + summary."""
-    sampler = optuna.samplers.TPESampler(seed=seed)
+    sampler = optuna.samplers.TPESampler(seed=seed, constant_liar=jobs > 1)
     study = optuna.create_study(direction="maximize", sampler=sampler)
     study.enqueue_trial(baseline_params_for_region(region))
 
     best_cache: dict[str, Any] = {}
+    cache_lock = threading.Lock()
+    n_cpus = os.cpu_count() or 4
+    # Each trial fans out 3-4 scenario subprocesses; cap Rayon threads per process to avoid oversubscription.
+    rayon_threads = max(1, n_cpus // max(1, jobs * 3)) if (jobs > 1 or n_cpus >= 6) else None
 
     def objective(trial: Any) -> float:
         profile = build_profile_from_trial(trial, region)
-        s_clean = run_mesh_sim(
-            bin_path, region, phy, duration_s, seed, profile, None, inject_spammer=False
-        )
-        s_spam = run_mesh_sim(
-            bin_path, region, phy, duration_s, seed, profile, None, inject_spammer=True
-        )
-        scores = [
-            score_summary(s_clean, region, inject_spammer=False),
-            score_summary(s_spam, region, inject_spammer=True),
+        tasks: list[tuple[Path | None, bool, str]] = [
+            (None, False, "austin"),
+            (None, True, "austin"),
+            (None, False, "hill"),
         ]
-        s_hill = run_mesh_sim(
-            bin_path,
-            region,
-            phy,
-            duration_s,
-            seed,
-            profile,
-            None,
-            inject_spammer=False,
-            terrain="hill",
-        )
-        scores.append(score_summary(s_hill, region, inject_spammer=False))
         if trace_path is not None and trace_path.exists():
-            s_tr = run_mesh_sim(
-                bin_path, region, phy, duration_s, seed, profile, trace_path, inject_spammer=True
-            )
-            scores.append(score_summary(s_tr, region, inject_spammer=True))
+            tasks.append((trace_path, True, "austin"))
+
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [
+                pool.submit(
+                    run_mesh_sim,
+                    bin_path,
+                    region,
+                    phy,
+                    duration_s,
+                    seed,
+                    profile,
+                    tr,
+                    spam,
+                    terr,
+                    rayon_threads,
+                )
+                for (tr, spam, terr) in tasks
+            ]
+            summaries = [f.result() for f in futs]
+
+        scores = [
+            score_summary(s, region, inject_spammer=spam)
+            for s, (_, spam, _) in zip(summaries, tasks)
+        ]
+        s_spam = summaries[1]
 
         # Weight worst-case scenario heavily so a profile cannot pass one mode while collapsing in another.
         score = 0.4 * min(scores) + 0.6 * (sum(scores) / len(scores))
         eval_summary = s_spam
 
-        if not best_cache or score > float(best_cache["score"]):
-            best_cache["score"] = score
-            best_cache["profile"] = profile
-            best_cache["summary"] = eval_summary
+        with cache_lock:
+            if not best_cache or score > float(best_cache["score"]):
+                best_cache["score"] = score
+                best_cache["profile"] = profile
+                best_cache["summary"] = eval_summary
         return score
 
-    study.optimize(objective, n_trials=trials)
+    study.optimize(objective, n_trials=trials, n_jobs=jobs)
     return (
         dict(best_cache["profile"]),
         dict(best_cache["summary"]),
@@ -294,6 +313,8 @@ def main() -> None:
     parser.add_argument("--duration-s", type=int, default=300)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trace", type=Path, default=DEFAULT_TRACE)
+    default_jobs = max(1, min(6, (os.cpu_count() or 4) // 4))
+    parser.add_argument("--jobs", type=int, default=default_jobs)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
 
@@ -305,10 +326,24 @@ def main() -> None:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     us_prof, us_sum, us_score = tune_region(
-        args.bin, "us915", "short_fast", args.trials, args.duration_s, args.seed, args.trace
+        args.bin,
+        "us915",
+        "short_fast",
+        args.trials,
+        args.duration_s,
+        args.seed,
+        args.trace,
+        jobs=args.jobs,
     )
     eu_prof, eu_sum, eu_score = tune_region(
-        args.bin, "eu868", "short_fast", args.trials, args.duration_s, args.seed, None
+        args.bin,
+        "eu868",
+        "short_fast",
+        args.trials,
+        args.duration_s,
+        args.seed,
+        None,
+        jobs=args.jobs,
     )
 
     payload = {
