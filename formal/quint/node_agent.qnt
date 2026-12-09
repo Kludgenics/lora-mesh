@@ -557,7 +557,8 @@ module node_agent {
 
   val inv_agent_radio_mode_power_valid =
     (radioMode == RmRxListen implies powerState == Active) and
-    (powerState == PowerDown implies radioMode == RmSleep)
+    (radioMode == RmCad implies (powerState == WarmSleep or powerState == Active)) and
+    ((powerState == DeepSleep or powerState == PowerDown) implies radioMode == RmSleep)
 
   val inv_agent_monotonic_cursor =
     leafCursor >= 0

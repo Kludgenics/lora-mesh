@@ -202,7 +202,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
         if !self.is_always_on()
             && matches!(
-                self.power_state,
+                self.power_state(),
                 PowerState::DeepSleep | PowerState::PowerDown
             )
         {
@@ -215,15 +215,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             );
             self.rendezvous.phase = rec.next_phase;
         }
-        let lock_ttl = (toa_ms as u32)
-            .saturating_add(2)
-            .min(SleepLockKind::RadioTxActive.max_ttl_ms());
-        let _ = self.radio.sleep_locks.release(SleepLockKind::CadWorArmed);
-        let _ =
-            self.radio
-                .sleep_locks
-                .acquire(SleepLockKind::RadioTxActive, now_ms, lock_ttl, false);
-        self.reap_and_eval_power(now_ms);
         let (class, post_beacon) = match purpose {
             TxPurpose::Traffic(class) => (class, None),
             TxPurpose::Beacon { broadcast_base_seq } => {
@@ -239,22 +230,30 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 )
             }
         };
-        self.next_tx_id = tx_id.next();
-        self.radio.tx = TxSession::Sending {
-            post_beacon,
-            tx_id,
-            started_at_ms: self.now_ms,
-            then_listen: match phy_token {
-                PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
-                    peer,
-                    phy: reply_phy,
-                    until_ms: now_ms
-                        .saturating_add(toa_ms)
-                        .saturating_add(lease_window_ms(reply_phy)),
-                }),
-                _ => None,
-            },
+        let then_listen = match phy_token {
+            PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
+                peer,
+                phy: reply_phy,
+                until_ms: now_ms
+                    .saturating_add(toa_ms)
+                    .saturating_add(lease_window_ms(reply_phy)),
+            }),
+            _ => None,
         };
+        self.next_tx_id = tx_id.next();
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        self.radio.ctrl.commit_tx_started(
+            now_ms,
+            tx_id,
+            toa_ms,
+            AnchorTxMeta {
+                then_listen,
+                post_beacon,
+            },
+            ctx,
+        );
         self.last_telemetry = Some(TxTelemetry {
             class,
             dst_uid: dst_uid.map(|uid| uid.0),
@@ -395,7 +394,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if self.cfg.enable_cell_tdma
             && self.cfg.role == NodeRoleKind::BatteryLeaf
             && !self.cfg.is_spammer
-            && self.radio.rx_purpose == RxPurpose::PostBeaconSnoop
+            && self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop)
             && now_ms < self.radio.rx_until_ms()
         {
             self.store_pending_uplink(event_id, priority, dst, false, attempt, is_pli, payload);

@@ -82,6 +82,7 @@ pub enum PinFunction {
     EinkPower = 8,
     Backlight = 9,
     AdcCtrl = 10,
+    FlashCs = 11,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +130,24 @@ impl BoardProfile {
         matches!(self.mcu, McuKind::Nrf52840)
     }
 
+    pub const fn has_wifi(&self) -> bool {
+        matches!(self.mcu, McuKind::Esp32S3)
+    }
+
+    pub const fn has_ble(&self) -> bool {
+        matches!(self.mcu, McuKind::Nrf52840 | McuKind::Esp32S3)
+    }
+
+    pub const fn has_gnss(&self) -> bool {
+        self.has_hold_for(PinFunction::GnssPower)
+    }
+
+    /// All 6 supported nRF52840 and ESP32-S3 targets support either external QSPI
+    /// JEDEC `0xB9` Deep Power-Down or `VDD_SPI` flash rail power-down in sleep.
+    pub const fn flash_dpd_supported(&self) -> bool {
+        matches!(self.mcu, McuKind::Nrf52840 | McuKind::Esp32S3)
+    }
+
     pub const fn has_hold_for(&self, func: PinFunction) -> bool {
         let mut i = 0;
         while i < self.gpio_holds.len() {
@@ -145,6 +164,7 @@ impl BoardProfile {
                     | (PinFunction::EinkPower, PinFunction::EinkPower)
                     | (PinFunction::Backlight, PinFunction::Backlight)
                     | (PinFunction::AdcCtrl, PinFunction::AdcCtrl)
+                    | (PinFunction::FlashCs, PinFunction::FlashCs)
             ) {
                 return true;
             }

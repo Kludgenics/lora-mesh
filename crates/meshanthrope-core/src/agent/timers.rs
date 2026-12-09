@@ -157,7 +157,6 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             }
             TimerId::UplinkAckCheck { event_id, attempt } => {
                 if now_ms >= self.radio.rx_until_ms() {
-                    let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                     self.maybe_enter_sleep(now_ms, out);
                 }
                 let Some(up) = self.take_pending_uplink(event_id) else {
@@ -192,13 +191,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
             }
             TimerId::P2pFallbackCheck { event_id } => {
-                let _ = self.radio.sleep_locks.release(SleepLockKind::RadioRxWindow);
                 let Some(up) = self.take_pending_uplink(event_id) else {
-                    self.maybe_enter_sleep(now_ms, out);
+                    self.finish_rx_listen(now_ms, out);
                     return;
                 };
                 if up.acked {
-                    self.maybe_enter_sleep(now_ms, out);
+                    self.finish_rx_listen(now_ms, out);
                     return;
                 }
                 // 1-attempt fallback to anchor (send without DirectP2p)
