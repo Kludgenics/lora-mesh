@@ -51,6 +51,9 @@ Meshanthrope separates a ~200-node LoRa deployment into **6–12 always-on Tier 
 >
 > **Needed work:** define a bounded payload store at anchors (with eviction by the existing `RepTier`/priority policy and PLI latest-wins), a fetch/sync path that carries bodies in MTU-sized chunks (`phy_max_frame_bytes`-aware, with segmentation for payloads larger than one frame), SRAM budget updates in [07](./07-sram-budgets-and-memory-safety.md), simulator metrics that count payload (not just ID) delivery, and Kani/Quint/Alloy coverage for the new store.
 
+> [!WARNING]
+> **Known gap — addressed messages lose their recipient on the anchor path (to be fixed).** In `handle_app_tx`, a non-infrastructure sender emits `AppUplink` with `FrameHeader.dst_node` set to its chosen anchor; the message's intended `dst` is used only for the `DirectP2p` eligibility check and local retry state, and is not encoded in the `AppUplink` body (`event_id`, `ts_prio`, payload) or header. The anchor's mailbox accounting (`insert_mailbox_generic`) and `mailbox_bloom` therefore key on the anchor's own UID instead of the recipient, so `recipient_hint` mailboxes cannot route addressed messages. Fixing this needs a wire decision (recipient field in `AppUplink`, or a recipient hint carried per item/bundle), a version bump, codec/Kani updates, and sim/Quint coverage. Confirmed by code reading only; no test yet.
+
 ### 1.3 Airtime-Aware DTN Priority Queue (`dtn.rs`)
 
 Every node gates transmissions through `AirtimeBucket` (`P0_SOS > P1_Standard > P2_Backfill`):
