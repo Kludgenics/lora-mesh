@@ -74,6 +74,15 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         };
         let frame_bytes = frame.0;
         let len = frame_bytes.len();
+        let phy_cap = phy_max_frame_bytes(self.cfg.region, phy);
+        // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate below.
+        if phy_cap > 0 && len > phy_cap {
+            // Never emit a frame that can never be legal on this PHY; surface it loudly.
+            self.stats.oversize_for_phy = self.stats.oversize_for_phy.saturating_add(1);
+            // An oversize frame is a legality block; `oversize_for_phy` is the detailed subset.
+            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+            return Err(TxError::Blocked);
+        }
         if self.radio.tx_active() {
             self.enqueue_ctrl_tx(
                 frame,

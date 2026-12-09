@@ -470,9 +470,12 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     ) -> PreparedChunk {
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
-        let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+        // Chunk size follows the channel: min(adapter MTU, largest legal frame for the PHY).
+        let phy_mtu = phy_max_frame_bytes(self.cfg.region, self.cfg.base_phy);
+        let adapter_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+        let max_body = adapter_body.min(phy_mtu.saturating_sub(HeaderProfile::Baseline.header_len()));
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-        let stride = max_body - overhead;
+        let stride = max_body.saturating_sub(overhead).max(1);
         let total = if payload_len == 0 {
             1
         } else {

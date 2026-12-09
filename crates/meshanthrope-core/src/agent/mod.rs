@@ -40,7 +40,7 @@ use crate::reconcile::{
 };
 use crate::regulatory::{
     check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
-    legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
+    legal_fhss_channels_for_phy, phy_max_frame_bytes, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
     SimRegime,
 };
 use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
@@ -327,6 +327,8 @@ pub struct AgentStats {
     pub ctrl_queue_full_drops: u64,
     pub phy_lease_rejected: u64,
     pub radio_output_rejected: u64,
+    /// Frames refused because they exceed the legal per-transmission size for the PHY.
+    pub oversize_for_phy: u64,
 }
 
 impl AgentStats {
@@ -339,6 +341,7 @@ impl AgentStats {
             legal_tx_blocked: 0,
             ctrl_queue_full_drops: 0,
             phy_lease_rejected: 0,
+            oversize_for_phy: 0,
             radio_output_rejected: 0,
         }
     }
