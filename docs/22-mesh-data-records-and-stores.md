@@ -18,7 +18,24 @@ Constraints: `#![no_std]`, zero heap, bounded SRAM (doc [07](./07-sram-budgets-a
 
 Non-goals for this spec: UI, bridge mapping to Meshtastic/MeshCore schemas (doc [13](./13-compatibility-and-border-gateways.md)), PKI changes.
 
-## 2. Model: everything is a typed, scoped record
+## 2. Layering: core primitives vs. extensions
+
+`crates/meshanthrope-core` provides **generic primitives only** and never interprets record bodies or kind semantics. Every record kind in §3 (roster, position/track, chat, DM, bulletins, map features) is an **extension outside the core Rust**, built on these primitives as compiled-in modules or, later, VM modules (doc [19](./19-layered-protocol-composition.md), doc [17](./17-micro-ebpf-vm-spec.md)).
+
+| Core primitive (`meshanthrope-core`) | What it guarantees | Extension supplies |
+|---|---|---|
+| Record envelope + index entry codec | Bounded, versioned wire format for index entries (§2.1); opaque `kind` id; `scope_id`; optional `key`/`version`/`recipient_tag`; flags | Kind id registration, body schema/codec |
+| Store policies: **append** and **supersede-by-key** | Version monotonicity, stale-version rejection, tombstones as a generic record form | Which policy each kind uses; key derivation |
+| Block arena, **slot table**, **ring log** with copy-forward | No heap, no fragmentation, bounded copy-forward work, index consistency, eviction counters | Slot body caps, ring sizing per kind (via host config) |
+| Per-scope reconciliation views (`MmrLog` for append, Negentropy for both) | Scope isolation; only followed scopes are reconciled | Which scopes a node follows |
+| Body fetch: `BODY_REQ` / `BODY_CHUNK`, segmentation | Chunks sized by `tx_mtu(phy)`; body bound to index (hash/id); legal-TX gate | When to fetch; rendering |
+| Interest leases + retention scoring hook | Lease bookkeeping, TTL, pin budgets, score-ordered eviction, hot LRU band | Default lease sets; operator policy mapping subscriber → priority (host-owned) |
+| Opaque `recipient_tag` field + per-tag mailbox accounting | Matching leases to tags; per-tag quotas | Tag computation (public rotating / pairwise / cleartext per policy) |
+| `agent_stats!` counters | Every eviction/reject/oversize is counted | Extension-specific counters in its own namespace |
+
+Consequences: the core can be verified (Kani/Quint/Alloy) once for the primitives; extensions cannot bypass the store, scheduler, MTU sizing or regulatory gate; new kinds need no core changes beyond a kind id.
+
+## 2a. Model: everything is a typed, scoped record
 
 All app data becomes **records** in a scoped store. A record has an **index entry** (small, always reconciled) and an optional **body** (fetched on demand or pushed when small).
 
@@ -50,7 +67,9 @@ Index entries replace today's 13 B metadata items. Size is ~32–40 B worst case
 - Every record has an optional **intended recipient**. Absent → shared within `scope_id`; present → private to that recipient.
 - The originating uplink carries the recipient (`AppUplink` grows a recipient field), and the stored index entry keeps a `recipient_tag` so anchors can run per-recipient mailbox accounting and leaves can find their DMs without fetching bodies.
 
-## 3. Record kinds
+## 3. Extension record kinds (outside the core)
+
+These are defined by extensions on top of §2 primitives; listed here to validate that the primitives suffice.
 
 | Kind | Semantics | Store class | Notes |
 |---|---|---|---|
@@ -63,7 +82,7 @@ Index entries replace today's 13 B metadata items. Size is ~32–40 B worst case
 | `MapFeature` | Bulletin-style post per board/layer | Ring per board | Shared map lines/polygons/routes (trails, hazards, perimeters) as B-spline + E2M1 residual geometry (doc 16 §6): base layer (control points) as a small body, residual blocks as a refinement body. A "bulletin spline residual map". |
 | `Tombstone` | Supersedes a prior record | Index-only | Only if edits/deletes are adopted (§9 Q6). |
 
-The roster is a **view**: NodeInfo (and optionally Position) records in the local cell scope, newest version per origin, not expired.
+The roster is an extension-level **view**: NodeInfo (and optionally Position) records in the local cell scope, newest version per origin, not expired.
 
 ## 4. Stores and memory layout (no heap, no fragmentation)
 
