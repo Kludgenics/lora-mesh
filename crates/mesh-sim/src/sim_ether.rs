@@ -1749,6 +1749,23 @@ impl<'a> SimEther<'a> {
                 rf_compliance_violations: self.legal_tx_violations,
                 legal_tx_blocked,
                 spam_rejected,
+                agent_stat_arrays: agent_totals
+                    .arrays()
+                    .map(|(name, vals)| {
+                        let by_type = vals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| **v != 0)
+                            .map(|(i, v)| {
+                                let label = meshanthrope_core::codec::MsgType::from_u8(i as u8)
+                                    .map(|m| format!("{m:?}"))
+                                    .unwrap_or_else(|| format!("unknown_{i:#04x}"));
+                                (label, *v)
+                            })
+                            .collect();
+                        (name.to_string(), by_type)
+                    })
+                    .collect(),
                 agent_stats: agent_totals
                     .fields()
                     .map(|(k, v)| (k.to_string(), v))

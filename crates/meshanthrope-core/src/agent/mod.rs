@@ -320,44 +320,68 @@ pub struct TxTelemetry {
 /// Declares `AgentStats` once and derives its field table, so counters are added in one place
 /// and surface automatically in simulator output (no per-field plumbing).
 macro_rules! agent_stats {
-    ($( $(#[$doc:meta])* $name:ident ),+ $(,)?) => {
+    (
+        counters { $( $(#[$doc:meta])* $name:ident ),+ $(,)? }
+        arrays { $( $(#[$adoc:meta])* $aname:ident [$alen:expr] ),+ $(,)? }
+    ) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct AgentStats {
             $( $(#[$doc])* pub $name: u64, )+
+            $( $(#[$adoc])* pub $aname: [u64; $alen], )+
         }
 
         impl AgentStats {
-            /// Every counter name, in declaration order.
+            /// Every scalar counter name, in declaration order.
             pub const FIELD_NAMES: &'static [&'static str] = &[$( stringify!($name) ),+];
+            /// Every array counter name, in declaration order.
+            pub const ARRAY_NAMES: &'static [&'static str] = &[$( stringify!($aname) ),+];
 
             pub const fn new() -> Self {
-                Self { $( $name: 0, )+ }
+                Self { $( $name: 0, )+ $( $aname: [0; $alen], )+ }
             }
 
-            /// `(name, value)` for every counter, in `FIELD_NAMES` order.
+            /// `(name, value)` for every scalar counter, in `FIELD_NAMES` order.
             pub fn fields(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
                 [$( (stringify!($name), self.$name) ),+].into_iter()
+            }
+
+            /// `(name, slice)` for every array counter, in `ARRAY_NAMES` order.
+            pub fn arrays(&self) -> impl Iterator<Item = (&'static str, &[u64])> + '_ {
+                [$( (stringify!($aname), &self.$aname[..]) ),+].into_iter()
             }
 
             /// Saturating per-field sum, used to aggregate across nodes.
             pub fn merge(&mut self, other: &Self) {
                 $( self.$name = self.$name.saturating_add(other.$name); )+
+                $(
+                    let mut i = 0;
+                    while i < $alen {
+                        self.$aname[i] = self.$aname[i].saturating_add(other.$aname[i]);
+                        i += 1;
+                    }
+                )+
             }
         }
     };
 }
 
 agent_stats! {
-    ulp_silent_skips,
-    ulp_main_wakes,
-    drift_sync_losses,
-    spam_rejected,
-    legal_tx_blocked,
-    ctrl_queue_full_drops,
-    phy_lease_rejected,
-    radio_output_rejected,
-    /// Frames refused because they exceed the legal per-transmission size for the PHY.
-    oversize_for_phy,
+    counters {
+        ulp_silent_skips,
+        ulp_main_wakes,
+        drift_sync_losses,
+        spam_rejected,
+        legal_tx_blocked,
+        ctrl_queue_full_drops,
+        phy_lease_rejected,
+        radio_output_rejected,
+        /// Frames refused because they exceed the legal per-transmission size for the PHY.
+        oversize_for_phy,
+    }
+    arrays {
+        /// `oversize_for_phy` broken down by 5-bit wire `msg_type`.
+        oversize_by_msg_type[32],
+    }
 }
 
 pub trait NodeAgent {

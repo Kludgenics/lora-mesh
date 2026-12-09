@@ -1151,6 +1151,12 @@ fn run_head_to_head_byte_only_parity_and_us915_longfast_fail_closed() {
             .keys()
             .map(String::as_str)
             .eq(meshanthrope_core::agent::AgentStats::FIELD_NAMES.iter().copied().collect::<std::collections::BTreeSet<_>>()));
+        assert!(run
+            .summary
+            .agent_stat_arrays
+            .keys()
+            .map(String::as_str)
+            .eq(meshanthrope_core::agent::AgentStats::ARRAY_NAMES.iter().copied().collect::<std::collections::BTreeSet<_>>()));
     }
 }
 

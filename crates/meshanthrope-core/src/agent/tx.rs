@@ -79,6 +79,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if phy_cap > 0 && len > phy_cap {
             // Never emit a frame that can never be legal on this PHY; surface it loudly.
             self.stats.oversize_for_phy = self.stats.oversize_for_phy.saturating_add(1);
+            if let Some(&b0) = frame_bytes.first() {
+                let t = (b0 & 0x1f) as usize;
+                self.stats.oversize_by_msg_type[t] = self.stats.oversize_by_msg_type[t].saturating_add(1);
+            }
             // An oversize frame is a legality block; `oversize_for_phy` is the detailed subset.
             self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
             return Err(TxError::Blocked);
