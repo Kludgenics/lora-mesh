@@ -1160,7 +1160,8 @@ fn anchor_radio_feature_non_regression_matrix() {
     };
     let scenario = build_scenario(&terrain, &opts, None);
 
-    // Counts include overhearers tuned to a different PHY during a unicast lease.
+    // Targeted drops (broadcast or unicast addressed to rx) must remain strictly bounded;
+    // bystander LoRa overhearers during unicast FSK/adaptive-PHY leases are excluded.
     // The TDMA-off and ACK-off floors capture the respective pre-refactor baselines.
     for (
         mode,
@@ -1169,7 +1170,7 @@ fn anchor_radio_feature_non_regression_matrix() {
         tdma,
         uplink_ack,
         cad_wake,
-        mismatch_limit,
+        targeted_mismatch_limit,
         pdr_floor,
         shind_floor,
     ) in [
@@ -1186,17 +1187,7 @@ fn anchor_radio_feature_non_regression_matrix() {
             87.5,
             80.5,
         ),
-        (
-            "fsk_local",
-            true,
-            false,
-            true,
-            true,
-            false,
-            42_000,
-            88.0,
-            75.0,
-        ),
+        ("fsk_local", true, false, true, true, false, 100, 88.0, 75.0),
         (
             "adaptive_phy",
             false,
@@ -1204,7 +1195,7 @@ fn anchor_radio_feature_non_regression_matrix() {
             true,
             true,
             false,
-            50_000,
+            250,
             88.0,
             75.0,
         ),
@@ -1228,9 +1219,10 @@ fn anchor_radio_feature_non_regression_matrix() {
             "{mode}: expected 0 legal violations"
         );
         assert!(
-            anchor.phy_mismatch_drops <= mismatch_limit,
-            "{mode}: {} PHY mismatch drops exceeds limit {mismatch_limit}",
-            anchor.phy_mismatch_drops
+            anchor.targeted_phy_mismatch_drops <= targeted_mismatch_limit,
+            "{mode}: {} targeted PHY mismatch drops exceeds limit {targeted_mismatch_limit} (total={})",
+            anchor.targeted_phy_mismatch_drops,
+            anchor.phy_mismatch_drops,
         );
         assert!(
             anchor.delivery_ratio_pct >= pdr_floor,

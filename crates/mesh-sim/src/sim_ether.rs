@@ -608,6 +608,7 @@ pub struct SimEther<'a> {
     collisions: u64,
     legal_tx_violations: u64,
     phy_mismatch_drops: u64,
+    targeted_phy_mismatch_drops: u64,
     airtime_p0_ms: u64,
     airtime_p1_ms: u64,
     airtime_p2_ms: u64,
@@ -773,6 +774,7 @@ impl<'a> SimEther<'a> {
             collisions: 0,
             legal_tx_violations: 0,
             phy_mismatch_drops: 0,
+            targeted_phy_mismatch_drops: 0,
             airtime_p0_ms: 0,
             airtime_p1_ms: 0,
             airtime_p2_ms: 0,
@@ -942,6 +944,9 @@ impl<'a> SimEther<'a> {
                         if !self.node_timing[rx].is_listening_for(&tx, self.cfg.region) {
                             if self.node_timing[rx].is_phy_mismatch_for(&tx, self.cfg.region) {
                                 self.phy_mismatch_drops += 1;
+                                if tx.dst_idx.is_none() || tx.dst_idx == Some(rx) {
+                                    self.targeted_phy_mismatch_drops += 1;
+                                }
                             }
                             continue;
                         }
@@ -1747,6 +1752,7 @@ impl<'a> SimEther<'a> {
                 airtime_p2_ms: self.airtime_p2_ms,
                 airtime_ctrl_ms: self.airtime_ctrl_ms,
                 phy_mismatch_drops: self.phy_mismatch_drops,
+                targeted_phy_mismatch_drops: self.targeted_phy_mismatch_drops,
             },
             ticks,
             node_freshness_s,

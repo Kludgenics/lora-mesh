@@ -1,29 +1,29 @@
 {
   "us915": {
     "anchor_always_on": {
-      "beacon_interval_s": 55,
-      "inter_anchor_sync_interval_s": 8,
-      "bundle_max_items_per_frame": 12,
-      "bundle_burst_cap": 48,
-      "disc_dwell_ms": 600,
-      "p2_suppress_util_pct": 37,
-      "neg_mode1_split_k": 4
+      "beacon_interval_s": 70,
+      "inter_anchor_sync_interval_s": 20,
+      "bundle_max_items_per_frame": 10,
+      "bundle_burst_cap": 40,
+      "disc_dwell_ms": 1100,
+      "p2_suppress_util_pct": 40,
+      "neg_mode1_split_k": 6
     },
     "micro_anchor_proxy": {
-      "upstream_sync_interval_s": 10,
-      "pull_backoff_ms": 300,
+      "upstream_sync_interval_s": 26,
+      "pull_backoff_ms": 180,
       "max_cached_items": 256,
-      "max_bundle_burst": 24
+      "max_bundle_burst": 32
     },
     "leaf_handheld_battery": {
-      "wor_cad_interval_ms": 3000,
+      "wor_cad_interval_ms": 3500,
       "slotted_rx_stride": 1,
-      "cursor_backoff_base_ms": 80,
-      "cursor_backoff_snr_scale_ms": 20,
-      "anchor_hyst_db": 4.5,
+      "cursor_backoff_base_ms": 120,
+      "cursor_backoff_snr_scale_ms": 15,
+      "anchor_hyst_db": 5.0,
       "uplink_retry_limit": 2,
-      "p2_defer_backoff_ms": 2000,
-      "direct_p2p_snr_margin_db": 7.0
+      "p2_defer_backoff_ms": 2500,
+      "direct_p2p_snr_margin_db": 4.0
     }
   },
   "eu868": {
@@ -55,38 +55,40 @@
   },
   "measured_summaries": {
     "us915_short_fast": {
-      "score": 522.797,
+      "score": 539.69,
       "summary": {
         "protocol": "anchor_beaconed",
         "label": "Anchor-Beaconed Reconciliation",
-        "channel_util_pct": 99.5,
-        "beacon_airtime_pct": 0.43499999999999994,
-        "delivery_ratio_pct": 94.40211293941658,
-        "p0_pdr_pct": 98.77835951134381,
-        "p1_pdr_pct": 94.24083769633505,
-        "p2_pdr_pct": 94.49098312972659,
-        "p95_latency_ms": 158,
-        "new_client_catchup_ms": 2506,
-        "new_client_catchup_95_ms": 2799,
-        "dead_zone_recovery_pct": 97.76785714285714,
-        "rooftop_reconstruction_pct": 95.71274630541872,
-        "rooftop_min_pct": 87.5,
-        "rooftop_max_pct": 99.10714285714286,
-        "shadowed_indoor_reconstruction_pct": 94.64285714285714,
-        "time_to_convergence_p50_ms": 41325,
-        "time_to_convergence_p95_ms": 59594,
-        "leaf_mah_per_day": 9.141746667456793,
-        "repeater_mah_per_day": 832.424372108108,
-        "total_tx_count": 3200,
-        "collisions": 991,
+        "channel_util_pct": 252.76433333333333,
+        "beacon_airtime_pct": 0.4066666666666666,
+        "delivery_ratio_pct": 92.02451106989412,
+        "p0_pdr_pct": 94.76439790575917,
+        "p1_pdr_pct": 92.09080765599518,
+        "p2_pdr_pct": 91.66856362394718,
+        "p95_latency_ms": 962,
+        "new_client_catchup_ms": 3749,
+        "new_client_catchup_95_ms": 173181,
+        "dead_zone_recovery_pct": 37.33183856502242,
+        "rooftop_reconstruction_pct": 95.53888974795113,
+        "rooftop_min_pct": 78.02690582959642,
+        "rooftop_max_pct": 99.55156950672645,
+        "shadowed_indoor_reconstruction_pct": 87.4439461883408,
+        "time_to_convergence_p50_ms": 56212,
+        "time_to_convergence_p95_ms": 137190,
+        "leaf_mah_per_day": 34.39824187308643,
+        "repeater_mah_per_day": 936.1841033513515,
+        "total_tx_count": 9030,
+        "collisions": 35985,
         "legal_tx_violations": 0,
         "rf_compliance_violations": 0,
-        "legal_tx_blocked": 39,
-        "spam_rejected": 895,
-        "airtime_p0_ms": 222,
-        "airtime_p1_ms": 132509,
-        "airtime_p2_ms": 31305,
-        "airtime_ctrl_ms": 134464
+        "legal_tx_blocked": 0,
+        "spam_rejected": 797,
+        "airtime_p0_ms": 1018,
+        "airtime_p1_ms": 465731,
+        "airtime_p2_ms": 32307,
+        "airtime_ctrl_ms": 259237,
+        "phy_mismatch_drops": 0,
+        "targeted_phy_mismatch_drops": 0
       }
     },
     "eu868_short_fast": {

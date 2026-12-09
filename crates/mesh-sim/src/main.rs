@@ -64,6 +64,8 @@ enum Commands {
         no_cell_tdma: bool,
         #[arg(long, default_value_t = 2)]
         tdma_overlap: u8,
+        #[arg(long, default_value = "austin")]
+        terrain: String,
     },
     /// Serve the interactive 2D terrain & RF web visualizer.
     Serve {
@@ -144,8 +146,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cell_tdma,
             no_cell_tdma,
             tdma_overlap,
+            terrain,
         } => {
-            let terrain = TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem);
+            let terrain = match terrain.to_ascii_lowercase().as_str() {
+                "hill" | "procedural" | "procedural_hill_country" => {
+                    TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48)
+                }
+                _ => TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem),
+            };
             let opts = ScenarioOptions {
                 num_nodes: 200,
                 num_repeaters: 8,
