@@ -84,14 +84,32 @@ fn fail_closed_unknown_region_out_of_band_and_long_fast() {
 fn radio_tx_enforces_237b_mtu_and_valid_us915_fhss_freq() {
     let mut agent = make_agent(100, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let mut out = AgentOutputBuf::<16>::new();
-    let big = [0x5Au8; 237];
+
+    // An app payload that cannot fit one frame is refused and counted, never truncated.
+    let too_big = [0x5Au8; 237];
     agent.step(
         NodeInput::AppTx {
             now_ms: 500,
             event_id: 1,
             priority: Priority::P0Sos,
             dst: None,
-            payload: &big,
+            payload: &too_big,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert_eq!(agent.telemetry_stats().app_payload_exceeds_mtu, 1);
+
+    // A maximal payload that fits is sent as exactly one in-MTU frame on a legal FHSS channel.
+    let mut out = AgentOutputBuf::<16>::new();
+    let fits = [0x5Au8; 200];
+    agent.step(
+        NodeInput::AppTx {
+            now_ms: 600,
+            event_id: 2,
+            priority: Priority::P0Sos,
+            dst: None,
+            payload: &fits,
         },
         &mut out,
     );

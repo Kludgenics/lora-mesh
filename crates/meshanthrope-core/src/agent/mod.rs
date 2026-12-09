@@ -377,6 +377,8 @@ agent_stats! {
         radio_output_rejected,
         /// Frames refused because they exceed the legal per-transmission size for the PHY.
         oversize_for_phy,
+        /// App payloads refused before framing because they cannot fit one frame at the PHY MTU.
+        app_payload_exceeds_mtu,
     }
     arrays {
         /// `oversize_for_phy` broken down by 5-bit wire `msg_type`.

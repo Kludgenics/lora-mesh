@@ -1,5 +1,8 @@
 use super::*;
 
+/// Scratch size for AppUplink/DirectP2p bodies; payloads above the bound are refused, never truncated.
+const APP_BODY_BUF_LEN: usize = 216;
+
 impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_frame(
@@ -401,6 +404,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         if now_ms < self.cfg.join_time_ms {
             return;
         }
+        // The app payload must fit one frame at the effective PHY MTU (the larger of the AppUplink /
+        // DirectP2p sub-headers is used so both paths share one bound). There is no segmentation
+        // here: refuse explicitly and count it, instead of building an illegal frame.
+        let max_app = self
+            .base_body_budget()
+            .min(APP_BODY_BUF_LEN)
+            .saturating_sub(crate::codec::DIRECT_P2P_DATA_HDR_LEN.max(crate::codec::APP_UPLINK_HDR_LEN));
+        // `tx_mtu == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate.
+        if self.tx_mtu(self.cfg.base_phy) > 0 && payload.len() > max_app {
+            self.stats.app_payload_exceeds_mtu =
+                self.stats.app_payload_exceeds_mtu.saturating_add(1);
+            return;
+        }
         let is_pli = payload.starts_with(APP_PAYLOAD_PLI_PREFIX);
 
         // TDMA snoop deferral for leaves listening to PostBeaconBroadcast
@@ -465,7 +481,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         let mut frame = [0u8; MAX_INNER_MTU];
         let (tx_len, dst_uid_wire) = if is_direct_p2p {
             let d_uid = dst.unwrap_or(u32::MAX);
-            let mut body = [0u8; 216];
+            let mut body = [0u8; APP_BODY_BUF_LEN];
             body[0] = DIRECT_P2P_SUBTYPE_DATA;
             body[1..5].copy_from_slice(&event_id.to_le_bytes());
             let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
@@ -474,9 +490,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 pf |= ITEM_FLAG_IS_PLI;
             }
             body[5..9].copy_from_slice(&crate::codec::pack_ts_prio(ts_d, pf).to_le_bytes());
-            let app_copy = payload
-                .len()
-                .min(216 - crate::codec::DIRECT_P2P_DATA_HDR_LEN);
+            // `payload.len() <= max_app` was enforced above; never truncate.
+            let app_copy = payload.len();
             body[crate::codec::DIRECT_P2P_DATA_HDR_LEN
                 ..crate::codec::DIRECT_P2P_DATA_HDR_LEN + app_copy]
                 .copy_from_slice(&payload[..app_copy]);
@@ -509,7 +524,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             if is_pli {
                 pf |= ITEM_FLAG_IS_PLI;
             }
-            let mut body = [0u8; 216];
+            let mut body = [0u8; APP_BODY_BUF_LEN];
             let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
             crate::codec::AppUplinkHeader {
                 event_id,
@@ -518,7 +533,8 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             }
             .encode(&mut up_hdr);
             body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
-            let app_copy = payload.len().min(216 - crate::codec::APP_UPLINK_HDR_LEN);
+            // `payload.len() <= max_app` was enforced above; never truncate.
+            let app_copy = payload.len();
             body[crate::codec::APP_UPLINK_HDR_LEN..crate::codec::APP_UPLINK_HDR_LEN + app_copy]
                 .copy_from_slice(&payload[..app_copy]);
 
