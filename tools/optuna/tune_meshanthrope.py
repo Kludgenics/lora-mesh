@@ -154,23 +154,23 @@ def baseline_params_for_region(region: str) -> dict[str, Any]:
             "direct_p2p_snr_margin_db": 6.0,
         }
     return {
-        "beacon_interval_s": 55,
-        "inter_anchor_sync_interval_s": 8,
-        "bundle_max_items_per_frame": 12,
-        "bundle_burst_cap": 128,
-        "disc_dwell_ms": 600,
-        "p2_suppress_util_pct": 37,
-        "neg_mode1_split_k": 4,
-        "upstream_sync_interval_s": 10,
-        "pull_backoff_ms": 300,
-        "max_bundle_burst": 32,
+        "beacon_interval_s": 75,
+        "inter_anchor_sync_interval_s": 22,
+        "bundle_max_items_per_frame": 10,
+        "bundle_burst_cap": 96,
+        "disc_dwell_ms": 1100,
+        "p2_suppress_util_pct": 36,
+        "neg_mode1_split_k": 6,
+        "upstream_sync_interval_s": 18,
+        "pull_backoff_ms": 180,
+        "max_bundle_burst": 24,
         "wor_cad_interval_ms": 3000,
-        "cursor_backoff_base_ms": 80,
-        "cursor_backoff_snr_scale_ms": 20,
-        "anchor_hyst_db": 4.5,
-        "uplink_retry_limit": 2,
-        "p2_defer_backoff_ms": 2000,
-        "direct_p2p_snr_margin_db": 7.0,
+        "cursor_backoff_base_ms": 100,
+        "cursor_backoff_snr_scale_ms": 15,
+        "anchor_hyst_db": 2.5,
+        "uplink_retry_limit": 3,
+        "p2_defer_backoff_ms": 1000,
+        "direct_p2p_snr_margin_db": 4.5,
     }
 
 
@@ -191,7 +191,7 @@ def score_summary(
     util_pct = float(summary["channel_util_pct"])
     ttc95_s = float(summary["time_to_convergence_p95_ms"]) / 1000.0
     leaf_mah = float(summary["leaf_mah_per_day"])
-    phy_drops_k = float(summary.get("phy_mismatch_drops", 0)) / 1000.0
+    phy_drops_k = float(summary.get("targeted_phy_mismatch_drops", 0)) / 100.0
     catchup_ms = summary.get("new_client_catchup_ms")
 
     # Enforce hard clean US915 acceptance floor; use smooth hinges elsewhere so TPE keeps gradient.
@@ -251,19 +251,18 @@ def tune_region(
             score_summary(s_clean, region, inject_spammer=False),
             score_summary(s_spam, region, inject_spammer=True),
         ]
-        if region == "us915":
-            s_hill = run_mesh_sim(
-                bin_path,
-                region,
-                phy,
-                duration_s,
-                seed,
-                profile,
-                None,
-                inject_spammer=False,
-                terrain="hill",
-            )
-            scores.append(score_summary(s_hill, region, inject_spammer=False))
+        s_hill = run_mesh_sim(
+            bin_path,
+            region,
+            phy,
+            duration_s,
+            seed,
+            profile,
+            None,
+            inject_spammer=False,
+            terrain="hill",
+        )
+        scores.append(score_summary(s_hill, region, inject_spammer=False))
         if trace_path is not None and trace_path.exists():
             s_tr = run_mesh_sim(
                 bin_path, region, phy, duration_s, seed, profile, trace_path, inject_spammer=True

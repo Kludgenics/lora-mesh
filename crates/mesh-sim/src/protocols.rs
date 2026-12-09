@@ -88,29 +88,29 @@ impl RoleTuningProfileSet {
         match region {
             RegionConfig::Us915 => Self {
                 anchor_always_on: AnchorAlwaysOnProfile {
-                    beacon_interval_s: 55,
-                    inter_anchor_sync_interval_s: 8,
-                    bundle_max_items_per_frame: 12,
-                    bundle_burst_cap: 128,
-                    disc_dwell_ms: 600,
-                    p2_suppress_util_pct: 37,
-                    neg_mode1_split_k: 4,
+                    beacon_interval_s: 75,
+                    inter_anchor_sync_interval_s: 22,
+                    bundle_max_items_per_frame: 10,
+                    bundle_burst_cap: 96,
+                    disc_dwell_ms: 1_100,
+                    p2_suppress_util_pct: 36,
+                    neg_mode1_split_k: 6,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
-                    upstream_sync_interval_s: 10,
-                    pull_backoff_ms: 300,
+                    upstream_sync_interval_s: 18,
+                    pull_backoff_ms: 180,
                     max_cached_items: 256,
-                    max_bundle_burst: 32,
+                    max_bundle_burst: 24,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_000,
                     slotted_rx_stride: 1,
-                    cursor_backoff_base_ms: 80,
-                    cursor_backoff_snr_scale_ms: 20,
-                    anchor_hyst_db: 4.5,
-                    uplink_retry_limit: 2,
-                    p2_defer_backoff_ms: 2_000,
-                    direct_p2p_snr_margin_db: 7.0,
+                    cursor_backoff_base_ms: 100,
+                    cursor_backoff_snr_scale_ms: 15,
+                    anchor_hyst_db: 2.5,
+                    uplink_retry_limit: 3,
+                    p2_defer_backoff_ms: 1_000,
+                    direct_p2p_snr_margin_db: 4.5,
                     cad_wake_window_ms: 200,
                     cad_wake_cooldown_ms: 4_250,
                 },
@@ -274,6 +274,8 @@ pub struct ProtocolSummary {
     pub airtime_ctrl_ms: u64,
     #[serde(default)]
     pub phy_mismatch_drops: u64,
+    #[serde(default)]
+    pub targeted_phy_mismatch_drops: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
