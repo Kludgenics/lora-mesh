@@ -317,34 +317,47 @@ pub struct TxTelemetry {
     pub is_discovery: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AgentStats {
-    pub ulp_silent_skips: u64,
-    pub ulp_main_wakes: u64,
-    pub drift_sync_losses: u64,
-    pub spam_rejected: u64,
-    pub legal_tx_blocked: u64,
-    pub ctrl_queue_full_drops: u64,
-    pub phy_lease_rejected: u64,
-    pub radio_output_rejected: u64,
-    /// Frames refused because they exceed the legal per-transmission size for the PHY.
-    pub oversize_for_phy: u64,
+/// Declares `AgentStats` once and derives its field table, so counters are added in one place
+/// and surface automatically in simulator output (no per-field plumbing).
+macro_rules! agent_stats {
+    ($( $(#[$doc:meta])* $name:ident ),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct AgentStats {
+            $( $(#[$doc])* pub $name: u64, )+
+        }
+
+        impl AgentStats {
+            /// Every counter name, in declaration order.
+            pub const FIELD_NAMES: &'static [&'static str] = &[$( stringify!($name) ),+];
+
+            pub const fn new() -> Self {
+                Self { $( $name: 0, )+ }
+            }
+
+            /// `(name, value)` for every counter, in `FIELD_NAMES` order.
+            pub fn fields(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+                [$( (stringify!($name), self.$name) ),+].into_iter()
+            }
+
+            /// Saturating per-field sum, used to aggregate across nodes.
+            pub fn merge(&mut self, other: &Self) {
+                $( self.$name = self.$name.saturating_add(other.$name); )+
+            }
+        }
+    };
 }
 
-impl AgentStats {
-    pub const fn new() -> Self {
-        Self {
-            ulp_silent_skips: 0,
-            ulp_main_wakes: 0,
-            drift_sync_losses: 0,
-            spam_rejected: 0,
-            legal_tx_blocked: 0,
-            ctrl_queue_full_drops: 0,
-            phy_lease_rejected: 0,
-            oversize_for_phy: 0,
-            radio_output_rejected: 0,
-        }
-    }
+agent_stats! {
+    ulp_silent_skips,
+    ulp_main_wakes,
+    drift_sync_losses,
+    spam_rejected,
+    legal_tx_blocked,
+    ctrl_queue_full_drops,
+    phy_lease_rejected,
+    radio_output_rejected,
+    /// Frames refused because they exceed the legal per-transmission size for the PHY.
+    oversize_for_phy,
 }
 
 pub trait NodeAgent {

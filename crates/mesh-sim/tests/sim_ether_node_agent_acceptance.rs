@@ -1144,6 +1144,14 @@ fn run_head_to_head_byte_only_parity_and_us915_longfast_fail_closed() {
     assert!(bad_res.runs[1].summary.legal_tx_violations > 0);
     assert_eq!(bad_res.runs[2].summary.legal_tx_violations, 0);
     assert!(bad_res.runs[2].summary.legal_tx_blocked > 0);
+    for run in &bad_res.runs {
+        assert!(run
+            .summary
+            .agent_stats
+            .keys()
+            .map(String::as_str)
+            .eq(meshanthrope_core::agent::AgentStats::FIELD_NAMES.iter().copied().collect::<std::collections::BTreeSet<_>>()));
+    }
 }
 
 #[test]

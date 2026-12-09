@@ -1572,11 +1572,13 @@ impl<'a> SimEther<'a> {
         let mut rep_mah_cnt = 0usize;
         let mut legal_tx_blocked = 0u64;
         let mut spam_rejected = 0u64;
+        let mut agent_totals = meshanthrope_core::agent::AgentStats::new();
 
         for (i, r) in self.radios.iter().enumerate() {
             let st = self.agents[i].telemetry_stats();
             legal_tx_blocked += r.legal_tx_blocked + st.legal_tx_blocked;
             spam_rejected += st.spam_rejected;
+            agent_totals.merge(&st);
             let nd = &self.scenario.nodes[i];
             if self.is_infra_node[i] {
                 rep_mah_sum += r.estimate_mah_per_day(self.scenario.duration_ms, true);
@@ -1747,6 +1749,10 @@ impl<'a> SimEther<'a> {
                 rf_compliance_violations: self.legal_tx_violations,
                 legal_tx_blocked,
                 spam_rejected,
+                agent_stats: agent_totals
+                    .fields()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
                 airtime_p0_ms: self.airtime_p0_ms,
                 airtime_p1_ms: self.airtime_p1_ms,
                 airtime_p2_ms: self.airtime_p2_ms,
