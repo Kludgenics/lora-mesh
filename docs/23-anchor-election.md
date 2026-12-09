@@ -1,0 +1,85 @@
+# 23 — Anchor Election (Ad-Hoc and Fallback Anchors)
+
+> **Status:** draft design spec, not implemented. Addresses the no-infrastructure gap: without an anchor today, nodes only get 1-hop `DirectP2p`. Election lets ordinary nodes (handhelds, vehicles, rooftop nodes) take the anchor role when none is reachable, and give it back when better anchors appear.
+
+---
+
+## 1. Why not Raft
+
+Raft (and Paxos) give **agreement on a single ordered log with one leader**. Meshanthrope does not need that:
+
+- Anchor state is a **set** reconciled by Negentropy / `MmrLog` (union with per-key latest-wins, doc [22](./22-mesh-data-records-and-stores.md)). Two anchors serving the same area merge cleanly; there is no log that must be totally ordered across anchors.
+- "Split brain" is therefore **harmless for correctness**: the cost of two anchors is extra beacon airtime and duplicated storage, not divergence.
+- Raft's requirements (stable membership, majority quorums, frequent heartbeats, two-way links) are a poor fit for asymmetric, duty-cycled, partitioned radio links.
+
+So election is a **coverage optimization**, not consensus. It needs: at least one anchor per connected neighborhood (liveness), few redundant anchors (no-storm), and no flapping (stability).
+
+## 2. Mechanism: scored self-election with suppression
+
+A Trickle/RPL-style suppression scheme with a deterministic tie-break.
+
+### 2.1 Eligibility and score
+
+- **Eligibility** (host/operator policy): role capability (can store/serve), battery/power state above a threshold, legal TX budget available (`check_tx_legal`, duty cycle/dwell), operator permits auto-anchor.
+- **Score** (u16, policy-defined, integer): weighted sum of power source (mains > solar > battery), battery level, height/link quality (median SNR to neighbors), neighbor count, uptime, and a **duty-share decay** (time already served as anchor lowers the score so battery nodes rotate, LEACH-style).
+- Tie-break: higher score, then lower `node_uid`. Deterministic, no messages needed.
+
+### 2.2 States
+
+```mermaid
+stateDiagram-v2
+    [*] --> Leaf
+    Leaf --> Candidate: no anchor beacon for N intervals and eligible
+    Candidate --> Leaf: heard anchor or higher-score candidate during backoff
+    Candidate --> Provisional: backoff expired, no better candidate heard
+    Provisional --> Leaf: higher-score anchor heard with coverage for H intervals
+    Provisional --> Anchor: M intervals without a better challenger
+    Anchor --> Handoff: better anchor covers my leaves for H intervals, or ineligible
+    Handoff --> Leaf: store synced to successor, leaves re-attached
+```
+
+### 2.3 Rules
+
+1. **Trigger:** a leaf that hears no usable anchor beacon (or only anchors below an SNR floor) for `N` beacon intervals becomes a Candidate if eligible.
+2. **Backoff:** wait `delay = base × (1 − score/score_max) + jitter`. Higher scores fire first. Keep listening.
+3. **Suppression:** cancel if, during backoff, it hears an anchor beacon or a candidate/provisional announcement with a higher `(score, −uid)`. With a redundancy constant `k` (default 1), suppress once `k` better anchors are heard.
+4. **Provisional:** emit beacons with a `provisional` flag and its score; serve sync immediately (data merges regardless). Confirm to Anchor after `M` intervals without a better challenger.
+5. **Step-down (hysteresis):** an Anchor or Provisional yields only if a better anchor has been heard covering its area for `H` intervals and its score exceeds its own by margin `Δ`. Before going back to Leaf, it **hands off** by reconciling its store with the successor (normal Negentropy), so nothing is lost.
+6. **Rotation:** duty-share decay lowers a serving battery node's score over time, so when another eligible node's score exceeds it by `Δ`, rule 5 rotates the role.
+7. **Fixed anchors win:** operator-designated anchors advertise a pinned high score; ad-hoc anchors yield to them under rule 5.
+
+### 2.4 Why it converges
+
+- Liveness: in a connected neighborhood with ≥1 eligible node, someone's backoff expires without suppression, so ≥1 anchor emerges within `N + base + M` intervals.
+- No-storm: suppression bounds simultaneous anchors to roughly `k` per hearing range, plus collisions within the jitter window (which resolve via rule 5).
+- Stability: hysteresis `(H, Δ)` prevents flapping when scores fluctuate.
+- Correctness: independent of election outcome, because state merges.
+
+## 3. Core primitives vs. extension
+
+Consistent with doc 22 §2: the **mechanism** is core, the **policy** is not.
+
+| Core (`meshanthrope-core`) | Policy (host/extension) |
+|---|---|
+| Role FSM (Leaf/Candidate/Provisional/Anchor/Handoff) as a typed sum type; timers; suppression and tie-break rules | Score function and weights; eligibility rules |
+| Beacon fields: `provisional` flag, `score` (u16), optional `pinned` | Constants `N, M, H, Δ, k, base` per deployment profile |
+| Handoff via existing reconciliation; counters (elections, step-downs, flaps) | Whether a device class may auto-anchor at all |
+| All anchor TX still passes `check_tx_legal`; beacon airtime budget unchanged | Operator-pinned anchors |
+
+## 4. Interactions
+
+- **Micro-anchors** (doc 01): an ad-hoc anchor must not chain; existing `NoMicroAnchorChaining` rules apply.
+- **Leaf power:** a battery node serving as anchor loses its leaf power profile; duty-share decay and eligibility thresholds bound the drain.
+- **HF / multi-band (doc 21):** score includes which bands/PHYs a node can serve; election runs per band plan.
+- **Doc 22 retention:** a new anchor starts with an empty store and fills by reconciliation and on-demand body pulls; subscriber leases re-register on beacon discovery.
+
+## 5. Verification
+
+Quint: liveness (eventually ≥1 anchor per connected component), bounded anchors per neighborhood, no flapping under stable scores, handoff loses no records. Kani: FSM transition legality, score/tie-break determinism, timer bounds. Simulator: zero-infra scenarios (handhelds only), anchor loss, rotation; report anchors over time, election latency, flaps, and data loss across handoff.
+
+## 6. Open questions
+
+1. Default redundancy `k`: 1 (minimal airtime) or 2 (resilience)?
+2. Can battery handhelds auto-anchor by default, or only with explicit user opt-in?
+3. Score inputs: which are mandatory vs. optional (e.g., is height/GNSS used)?
+4. Should election be per scope/channel or per area only?

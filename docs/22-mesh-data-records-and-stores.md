@@ -172,3 +172,5 @@ In every option the recipient's lease declares its current tag(s), so the anchor
 - Q1 cap sizes and the hot-LRU band size per anchor profile (needs SRAM budgeting, doc 07, and sim data).
 - Copy-forward work cap per append and the behavior when exceeded.
 - Interest-lease wire format and refresh cadence; whether cell-level demand rides in beacons.
+- **Chat latency:** index-first pull on beacon cycles (60–120 s) makes chat feel slow compared with Meshtastic flooding. Consider a bounded push/wake path for small bodies to awake subscribers (revisits Q10).
+- **No infrastructure:** without anchors only 1-hop `DirectP2p` works; addressed by anchor election ([23](./23-anchor-election.md)).
