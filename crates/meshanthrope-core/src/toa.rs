@@ -281,4 +281,15 @@ mod tests {
         assert_eq!(phy_toa_us(PhyModulation::FSK_50K, 237), 39_200);
         assert_eq!(phy_toa_us(PhyModulation::FSK_300K, 237), 6_534);
     }
+
+    #[test]
+    fn meshcore_us_62k5_toa_and_dwell() {
+        // SF7/62.5 kHz (MeshCore US): T_sym = 2.048 ms.
+        assert_eq!(phy_toa_us(PhyModulation::MESHCORE_US, 24), 123_392);
+        assert_eq!(phy_toa_us(PhyModulation::MESHCORE_US, 32), 143_872);
+        assert_eq!(phy_toa_us(PhyModulation::MESHCORE_US, 237), 748_032);
+        // Full-size frame exceeds the 400 ms US915 FHSS dwell ceiling.
+        assert!(phy_toa_us(PhyModulation::MESHCORE_US, 237) > 400_000);
+        assert_eq!(BandwidthKhz::Bw62_5.as_hz(), 62_500);
+    }
 }
