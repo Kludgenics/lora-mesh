@@ -17,6 +17,7 @@ Mechanically enforces:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -37,11 +38,24 @@ NODE_AGENT_RUST_CONFORMANCE = (
 SIM_ITF_CONFORMANCE = ROOT / "crates" / "mesh-sim" / "tests" / "quint_sim_conformance.rs"
 QUINT_FILE = ROOT / "formal" / "quint" / "lora_reconcile.qnt"
 NODE_AGENT_QUINT = ROOT / "formal" / "quint" / "node_agent.qnt"
+MESHTASTIC_QUINT = ROOT / "formal" / "quint" / "meshtastic_forwarding.qnt"
+MESHTASTIC_ITF = ROOT / "formal" / "quint" / "traces" / "meshtastic_forwarding.itf.json"
+MESHTASTIC_REPLAY = ROOT / "crates" / "meshtastic-forwarding" / "tests" / "transactional.rs"
+MESHTASTIC_KANI = ROOT / "crates" / "meshtastic-forwarding" / "src" / "proofs.rs"
+FORWARD_API_KANI = ROOT / "crates" / "mesh-forwarding-api" / "src" / "proofs.rs"
 ITF_TRACE = ROOT / "formal" / "quint" / "traces" / "lora_reconcile.itf.json"
 NODE_AGENT_ITF = ROOT / "formal" / "quint" / "traces" / "node_agent.itf.json"
 ITF_REPLAY_PY = ROOT / "formal" / "quint" / "test_itf_replay.py"
 ALLOY_TOPO = ROOT / "formal" / "alloy" / "lora_topology_and_bridge.als"
 ALLOY_REG = ROOT / "formal" / "alloy" / "lora_regulatory_policy.als"
+ALLOY_MESHTASTIC = ROOT / "formal" / "alloy" / "meshtastic_forwarding.als"
+MESHTASTIC_ALLOY_COMMANDS = (
+    "check RejectedKeepsWork", "check AcceptedMovesToOutbox", "check ResetClearsWork",
+    "run AcceptedWitness", "run RejectWitness", "run ResetWitness",
+)
+MESHTASTIC_VARS = {
+    "lastAction", "localDeliveries", "phase", "phaseBefore", "remaining", "sent", "sentBefore",
+}
 
 EXPECTED_CONSTANTS: dict[str, int] = {
     "MAX_INNER_MTU": 237,
@@ -287,6 +301,90 @@ def check_kani_floor() -> list[str]:
     return []
 
 
+def check_forwarding_kani_floor() -> list[str]:
+    errors = []
+    for path, floor in ((MESHTASTIC_KANI, 5), (FORWARD_API_KANI, 2)):
+        if not path.exists():
+            errors.append(f"Missing forwarding Kani proofs: {path}")
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "#[ignore]" in source:
+            errors.append(f"Forbidden #[ignore] in {path}")
+        count = len(re.findall(r"#\[kani::proof\]", source))
+        if count < floor:
+            errors.append(f"{path} Kani harness count {count} < floor {floor}")
+    return errors
+
+
+def check_timer_working_split() -> list[str]:
+    path = CORE_DIR / "kani_proofs.rs"
+    source = path.read_text(encoding="utf-8")
+    cases = re.findall(
+        r"kani_timer_working_proof!\(\s*(\w+)\s*,\s*NodeRoleKind::(\w+)\s*,\s*"
+        r"SimRegime::(\w+)\s*,\s*TimerId::(\w+)\s*\)",
+        source,
+    )
+    expected = {
+        (role, region, timer)
+        for role in ("HilltopAnchor", "BatteryLeaf")
+        for region in ("Eu868", "Us915")
+        for timer in ("BeaconTick", "DiscoveryScan", "DtnDrain", "SleepLockReap")
+    }
+    names = [name for name, _, _, _ in cases]
+    observed = {(role, region, timer) for _, role, region, timer in cases}
+    if len(cases) != len(expected) or len(set(names)) != len(expected) or observed != expected:
+        return ["Kani working-timer split does not cover all original role/region/timer cases"]
+    if "proof_node_agent_step_237b_timer_working" not in names:
+        return ["Original working-timer Kani harness name is missing"]
+    helper = re.search(r"fn kani_timer_working_case\b(.*?)\n}", source, re.DOTALL)
+    if not helper or "agent.step(" not in helper.group(1) or "assert_out_237b(&out)" not in helper.group(1):
+        return ["Working-timer split must execute the agent and preserve its 237-byte assertion"]
+    return []
+
+
+def check_timer_discovery_split() -> list[str]:
+    source = (CORE_DIR / "kani_proofs.rs").read_text(encoding="utf-8")
+    cases = re.findall(
+        r"kani_timer_discovery_proof!\(\s*(\w+)\s*,\s*NodeRoleKind::(\w+)\s*,\s*"
+        r"SimRegime::(\w+)\s*\)", source,
+    )
+    expected = {(role, region) for role in ("HilltopAnchor", "BatteryLeaf") for region in ("Eu868", "Us915")}
+    names = [name for name, _, _ in cases]
+    if len(cases) != len(expected) or len(set(names)) != len(expected) or {(role, region) for _, role, region in cases} != expected:
+        return ["Kani discovery-timer split does not cover all original role/region cases"]
+    if "proof_node_agent_step_237b_timer_discovery" not in names:
+        return ["Original discovery-timer Kani harness name is missing"]
+    helper = re.search(r"fn kani_timer_discovery_case\b(.*?)\n}", source, re.DOTALL)
+    if not helper or "agent.step(" not in helper.group(1) or "assert_out_237b(&out)" not in helper.group(1):
+        return ["Discovery-timer split must execute the agent and preserve its 237-byte assertion"]
+    return []
+
+
+def check_app_tx_split() -> list[str]:
+    source = (CORE_DIR / "kani_proofs.rs").read_text(encoding="utf-8")
+    cases = re.findall(
+        r"kani_app_tx_proof!\(\s*(\w+)\s*,\s*NodeRoleKind::(\w+)\s*,\s*"
+        r"SimRegime::(\w+)\s*,\s*Priority::(\w+)\s*,\s*([0-2])\s*\)", source,
+    )
+    expected = {
+        (role, region, priority, length)
+        for role in ("HilltopAnchor", "BatteryLeaf")
+        for region in ("Eu868", "Us915")
+        for priority in ("P0Sos", "P1Standard", "P2Backfill")
+        for length in ("0", "1", "2")
+    }
+    names = [name for name, _, _, _, _ in cases]
+    if len(cases) != len(expected) or len(set(names)) != len(expected) or {(r, g, p, n) for _, r, g, p, n in cases} != expected:
+        return ["Kani app-TX split does not cover all original role/region/priority/length cases"]
+    if not {"proof_node_agent_step_237b_app_tx_leaf", "proof_node_agent_step_237b_app_tx_anchor"}.issubset(names):
+        return ["Original app-TX Kani harness names are missing"]
+    helper = re.search(r"fn kani_app_tx_case\b(.*?)\n}", source, re.DOTALL)
+    required = ("let payload: [u8; 2] = kani::any()", "let eid: u32 = kani::any()", "agent.step_app_tx(", "assert_out_237b(&out)")
+    if not helper or any(item not in helper.group(1) for item in required):
+        return ["App-TX split must preserve symbolic payload, length, event ID and the output assertion"]
+    return []
+
+
 def check_quint_invariants(quint_src: str) -> list[str]:
     errs: list[str] = []
     invs = re.findall(r"\bval\s+(inv_\w+)\s*=", quint_src)
@@ -328,6 +426,41 @@ def check_itf_trace() -> list[str]:
     for var in EXPECTED_QUINT_VARS:
         if f'"{var}"' not in replay_src:
             return [f"test_itf_replay.py missing expected Quint var `{var}`"]
+    return []
+
+
+def check_meshtastic_itf(quint_src: str) -> list[str]:
+    if not MESHTASTIC_ITF.exists() or not MESHTASTIC_REPLAY.exists():
+        return ["Meshtastic ITF trace or Rust replay is missing"]
+    variables = set(re.findall(r"\bvar\s+(\w+)\s*:", quint_src))
+    if variables != MESHTASTIC_VARS:
+        return ["Meshtastic Quint variable set drifted"]
+    try:
+        data = json.loads(MESHTASTIC_ITF.read_text(encoding="utf-8"))
+        if len(data["vars"]) != len(MESHTASTIC_VARS) or set(data["vars"]) != MESHTASTIC_VARS:
+            return ["Meshtastic ITF vars header mismatch"]
+        states = data["states"]
+        if len(states) < 2:
+            return ["Meshtastic ITF requires at least two states"]
+        actions: set[int] = set()
+        for index, state in enumerate(states):
+            if set(state) != MESHTASTIC_VARS | {"#meta"} or state["#meta"]["index"] != index:
+                return [f"Meshtastic ITF state {index} has invalid variables or index"]
+            for name in MESHTASTIC_VARS:
+                value = state[name]
+                if not isinstance(value, dict) or set(value) != {"#bigint"}:
+                    return [f"Meshtastic ITF state {index} has invalid {name}"]
+                if not isinstance(value["#bigint"], str) or not value["#bigint"].isdigit():
+                    return [f"Meshtastic ITF state {index} has invalid integer {name}"]
+            if index:
+                actions.add(int(state["lastAction"]["#bigint"]))
+        if actions != set(range(8)):
+            return [f"Meshtastic ITF action coverage mismatch: {sorted(actions)}"]
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        return [f"Meshtastic ITF invalid: {error}"]
+    replay = MESHTASTIC_REPLAY.read_text(encoding="utf-8")
+    if "quint_itf_replay_matches_real_transactional_router" not in replay or "#[ignore]" in replay:
+        return ["Meshtastic Rust ITF replay is missing or ignored"]
     return []
 
 
@@ -513,7 +646,7 @@ def parse_alloy_commands(output: str) -> list[tuple[str, str, str]]:
     return commands
 
 
-def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
+def check_alloy_models(topo_src: str, reg_src: str, meshtastic_src: str | None = None, *, timeout_seconds: int = 30) -> list[str]:
     errs: list[str] = []
     for cmd in REQUIRED_TOPO_COMMANDS:
         if cmd not in topo_src:
@@ -521,6 +654,10 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     for cmd in REQUIRED_REG_COMMANDS:
         if cmd not in reg_src:
             errs.append(f"{ALLOY_REG.name} missing required command `{cmd}`")
+    if meshtastic_src is not None:
+        for cmd in MESHTASTIC_ALLOY_COMMANDS:
+            if cmd not in meshtastic_src:
+                errs.append(f"{ALLOY_MESHTASTIC.name} missing required command `{cmd}`")
     if errs:
         return errs
 
@@ -530,14 +667,18 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
         return [f"Alloy 6.2.0 jar ({jar}) or java ({java}) not available"]
 
     tasks: list[tuple[Path, str, str, str]] = []
-    for als in (ALLOY_TOPO, ALLOY_REG):
-        proc = subprocess.run(
-            [java, "-jar", str(jar), "commands", str(als)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+    models = (ALLOY_TOPO, ALLOY_REG, ALLOY_MESHTASTIC) if meshtastic_src is not None else (ALLOY_TOPO, ALLOY_REG)
+    for als in models:
+        try:
+            proc = subprocess.run(
+                [java, "-jar", str(jar), "commands", str(als)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return [f"Alloy command listing for {als.name} exceeded the {timeout_seconds}-second limit"]
         if proc.returncode != 0:
             return [f"Alloy command listing failed on {als.name}: {(proc.stdout + proc.stderr).strip()}"]
         try:
@@ -548,13 +689,16 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     def check_command(task: tuple[Path, str, str, str]) -> list[str]:
         als, index, kind, name = task
         with tempfile.TemporaryDirectory() as td:
-            proc = subprocess.run(
-                [java, "-jar", str(jar), "exec", "-q", "-f", "-c", index, "-o", td, str(als)],
-                capture_output=True,
-                text=True,
-                timeout=240,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [java, "-jar", str(jar), "exec", "-q", "-f", "-c", index, "-o", td, str(als)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return [f"Alloy {kind} `{name}` in {als.name} exceeded the {timeout_seconds}-second limit"]
             if proc.returncode != 0:
                 return [f"Alloy exec failed on {als.name} command {name}: {(proc.stdout + proc.stderr).strip()}"]
             receipt_path = Path(td) / "receipt.json"
@@ -577,21 +721,36 @@ def check_alloy_models(topo_src: str, reg_src: str) -> list[str]:
     return errs
 
 
-def main() -> int:
+def main(timeout_seconds: int = 30) -> int:
     rust_src = read_all_core_rs()
     quint_src = QUINT_FILE.read_text(encoding="utf-8")
     topo_src = ALLOY_TOPO.read_text(encoding="utf-8")
     reg_src = ALLOY_REG.read_text(encoding="utf-8")
+    meshtastic_src = ALLOY_MESHTASTIC.read_text(encoding="utf-8")
+    meshtastic_quint = MESHTASTIC_QUINT.read_text(encoding="utf-8")
 
     errors: list[str] = []
     errors.extend(check_constants(rust_src, quint_src, reg_src))
     errors.extend(check_enums(rust_src, quint_src))
     errors.extend(check_kani_floor())
+    errors.extend(check_forwarding_kani_floor())
+    errors.extend(check_timer_working_split())
+    errors.extend(check_timer_discovery_split())
+    errors.extend(check_app_tx_split())
     errors.extend(check_quint_invariants(quint_src))
+    meshtastic_invs = [name for name in re.findall(r"\bval\s+(inv_\w+)\s*=", meshtastic_quint) if name != "inv_all"]
+    meshtastic_all = re.search(r"\bval\s+inv_all\s*=\s*and\(([^)]+)\)", meshtastic_quint, re.DOTALL)
+    if not meshtastic_invs or not meshtastic_all:
+        errors.append("Meshtastic Quint invariants or inv_all missing")
+    else:
+        for inv in meshtastic_invs:
+            if not re.search(rf"\b{inv}\b", meshtastic_all.group(1)):
+                errors.append(f"Meshtastic Quint invariant `{inv}` is not included in inv_all")
     errors.extend(check_itf_trace())
+    errors.extend(check_meshtastic_itf(meshtastic_quint))
     errors.extend(check_rust_itf_conformance(rust_src, quint_src))
     errors.extend(check_node_agent_conformance())
-    errors.extend(check_alloy_models(topo_src, reg_src))
+    errors.extend(check_alloy_models(topo_src, reg_src, meshtastic_src, timeout_seconds=timeout_seconds))
 
     if errors:
         print("FORMAL SYNC FAILED:")
@@ -604,4 +763,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description="Check formal-model synchronization and execute all Alloy commands.")
+    parser.add_argument("--alloy-timeout", type=int, choices=(30, 60, 300), default=30, metavar="SECONDS",
+                        help="per-command Alloy budget: 30 (default), 60, or 300 seconds")
+    sys.exit(main(timeout_seconds=parser.parse_args().alloy_timeout))

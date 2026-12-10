@@ -11,6 +11,41 @@ from formal.verify_formal_sync import parse_alloy_commands
 
 
 class AlloyCommandListingTests(unittest.TestCase):
+    def test_deep_timeout_is_applied_and_timeout_still_fails(self) -> None:
+        def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(kwargs["timeout"], 300)
+            if "commands" in args:
+                return subprocess.CompletedProcess(args, 0, "0 . Check slow_check\n", "")
+            raise subprocess.TimeoutExpired(args, 300)
+
+        with (
+            patch.object(verify_formal_sync, "REQUIRED_TOPO_COMMANDS", ()),
+            patch.object(verify_formal_sync, "REQUIRED_REG_COMMANDS", ()),
+            patch.object(verify_formal_sync, "find_alloy_jar", return_value=Path("alloy.jar")),
+            patch.object(verify_formal_sync.shutil, "which", return_value="java"),
+            patch.object(verify_formal_sync.subprocess, "run", side_effect=run),
+        ):
+            errors = verify_formal_sync.check_alloy_models("", "", timeout_seconds=300)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("300-second limit" in error for error in errors))
+
+    def test_solver_timeout_is_a_failure(self) -> None:
+        def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "commands" in args:
+                return subprocess.CompletedProcess(args, 0, "0 . Check slow_check\n", "")
+            raise subprocess.TimeoutExpired(args, 30)
+
+        with (
+            patch.object(verify_formal_sync, "REQUIRED_TOPO_COMMANDS", ()),
+            patch.object(verify_formal_sync, "REQUIRED_REG_COMMANDS", ()),
+            patch.object(verify_formal_sync, "find_alloy_jar", return_value=Path("alloy.jar")),
+            patch.object(verify_formal_sync.shutil, "which", return_value="java"),
+            patch.object(verify_formal_sync.subprocess, "run", side_effect=run),
+        ):
+            errors = verify_formal_sync.check_alloy_models("", "")
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("30-second limit" in error for error in errors))
+
     def test_preserves_checks_and_witnesses_including_double_digit_indices(self) -> None:
         listing = "".join(f"{index} . Check invariant_{index} for 4 Node\n" for index in range(10))
         listing += "10. Run witness for 4 Node\n"

@@ -8,6 +8,8 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+#[cfg(any(kani, test))]
+pub(crate) mod kani_fixtures;
 pub mod radio_power;
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,

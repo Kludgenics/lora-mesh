@@ -1221,154 +1221,467 @@ fn assert_out_237b(out: &AgentOutputBuf<8>) {
 }
 
 /// Proof #21a-1: `AnchorBeaconedAgent::step(Timer)` (working timers) obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
-#[kani::proof]
-#[kani::unwind(65)]
-#[kani::solver(kissat)]
-fn proof_node_agent_step_237b_timer_working() {
-    let is_anchor: bool = kani::any();
-    let use_eu: bool = kani::any();
-    let t_sel: u8 = kani::any();
-    let now_ms: u64 = 2_000;
-    let timer_id = match t_sel % 4 {
-        0 => TimerId::BeaconTick,
-        1 => TimerId::DiscoveryScan,
-        2 => TimerId::DtnDrain,
-        _ => TimerId::SleepLockReap,
+fn kani_timer_working_case(role: NodeRoleKind, region: SimRegime, timer_id: TimerId) {
+    let config = match region {
+        SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
+        _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-
-    macro_rules! run_timer {
-        ($role:expr, $region:expr) => {{
-            let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
-                match $region {
-                    SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, $role),
-                    _ => AnchorAgentConfig::default_us915(0x2001, 1, $role),
-                },
-                KaniMockHash,
-            );
-            let mut out = AgentOutputBuf::<8>::new();
-            agent.step(NodeInput::Timer { now_ms, timer_id }, &mut out);
-            assert_out_237b(&out);
-        }};
-    }
-
-    if is_anchor {
-        if use_eu {
-            run_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
-        } else {
-            run_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Us915);
-        }
-    } else if use_eu {
-        run_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
-    } else {
-        run_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Us915);
-    }
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id,
+        },
+        &mut out,
+    );
+    assert_out_237b(&out);
 }
+
+// Complete Cartesian split of the original two roles, two regions and four timers.
+macro_rules! kani_timer_working_proof {
+    ($name:ident, $role:expr, $region:expr, $timer:expr) => {
+        #[kani::proof]
+        #[kani::unwind(65)]
+        #[kani::solver(kissat)]
+        fn $name() {
+            kani_timer_working_case($role, $region, $timer);
+        }
+    };
+}
+kani_timer_working_proof!(
+    proof_node_agent_step_237b_timer_working,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    TimerId::BeaconTick
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_eu_discovery_scan,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    TimerId::DiscoveryScan
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_eu_dtn,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    TimerId::DtnDrain
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_eu_reap,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    TimerId::SleepLockReap
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_us_beacon,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    TimerId::BeaconTick
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_us_discovery_scan,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    TimerId::DiscoveryScan
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_us_dtn,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    TimerId::DtnDrain
+);
+kani_timer_working_proof!(
+    proof_timer_working_anchor_us_reap,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    TimerId::SleepLockReap
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_eu_beacon,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    TimerId::BeaconTick
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_eu_discovery_scan,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    TimerId::DiscoveryScan
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_eu_dtn,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    TimerId::DtnDrain
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_eu_reap,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    TimerId::SleepLockReap
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_us_beacon,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    TimerId::BeaconTick
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_us_discovery_scan,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    TimerId::DiscoveryScan
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_us_dtn,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    TimerId::DtnDrain
+);
+kani_timer_working_proof!(
+    proof_timer_working_leaf_us_reap,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    TimerId::SleepLockReap
+);
 
 /// Proof #21a-2: `AnchorBeaconedAgent::step(DiscoveryBeaconTick)` (`90 B` `SignedDiscoveryAdvert`)
 /// obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
-#[kani::proof]
-#[kani::unwind(96)]
-#[kani::solver(kissat)]
-fn proof_node_agent_step_237b_timer_discovery() {
-    let is_anchor: bool = kani::any();
-    let use_eu: bool = kani::any();
-    let now_ms: u64 = 2_000;
+fn kani_timer_discovery_case(role: NodeRoleKind, region: SimRegime) {
+    let config = match region {
+        SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
+        _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
+    let mut out = AgentOutputBuf::<8>::new();
+    agent.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id: TimerId::DiscoveryBeaconTick,
+        },
+        &mut out,
+    );
+    assert_out_237b(&out);
+}
 
-    macro_rules! run_disc_timer {
-        ($role:expr, $region:expr) => {{
-            let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
-                match $region {
-                    SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, $role),
-                    _ => AnchorAgentConfig::default_us915(0x2001, 1, $role),
-                },
-                KaniMockHash,
-            );
-            let mut out = AgentOutputBuf::<8>::new();
-            agent.step(
-                NodeInput::Timer {
-                    now_ms,
-                    timer_id: TimerId::DiscoveryBeaconTick,
-                },
-                &mut out,
-            );
-            assert_out_237b(&out);
-        }};
-    }
-
-    if is_anchor {
-        if use_eu {
-            run_disc_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Eu868);
-        } else {
-            run_disc_timer!(NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+// Complete Cartesian split of the original two roles and two regions.
+macro_rules! kani_timer_discovery_proof {
+    ($name:ident, $role:expr, $region:expr) => {
+        #[kani::proof]
+        #[kani::unwind(96)]
+        #[kani::solver(kissat)]
+        fn $name() {
+            kani_timer_discovery_case($role, $region);
         }
-    } else if use_eu {
-        run_disc_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
-    } else {
-        run_disc_timer!(NodeRoleKind::BatteryLeaf, SimRegime::Us915);
-    }
-}
-
-/// Proof #21b-1: `AnchorBeaconedAgent::step_app_tx` (backing `step(AppTx)`) on `BatteryLeaf` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
-#[kani::proof]
-#[kani::unwind(40)]
-#[kani::solver(kissat)]
-fn proof_node_agent_step_237b_app_tx_leaf() {
-    let use_eu: bool = kani::any();
-    let payload: [u8; 2] = kani::any();
-    let plen: usize = kani::any();
-    kani::assume(plen <= 2);
-    let p_sel: u8 = kani::any();
-    let priority = match p_sel % 3 {
-        0 => Priority::P0Sos,
-        1 => Priority::P1Standard,
-        _ => Priority::P2Backfill,
     };
-    let eid: u32 = kani::any();
-    let now_ms: u64 = 2_000;
+}
+kani_timer_discovery_proof!(
+    proof_node_agent_step_237b_timer_discovery,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868
+);
+kani_timer_discovery_proof!(
+    proof_timer_discovery_anchor_us,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915
+);
+kani_timer_discovery_proof!(
+    proof_timer_discovery_leaf_eu,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868
+);
+kani_timer_discovery_proof!(
+    proof_timer_discovery_leaf_us,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915
+);
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
-        if use_eu {
-            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
-        } else {
-            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf)
-        },
-        KaniMockHash,
-    );
+/// Proof #21b: Complete split of leaf/anchor, EU/US, all priorities and
+/// payload lengths 0..=2. Payload bytes and event ID remain symbolic in
+/// every case; all 36 cases retain the original 237-byte output assertion.
+fn kani_app_tx_case(role: NodeRoleKind, region: SimRegime, priority: Priority, plen: u8) {
+    let payload: [u8; 2] = kani::any();
+    let eid: u32 = kani::any();
+    let config = match region {
+        SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
+        _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
-    agent.step_app_tx(now_ms, eid, priority, None, &payload[..plen], &mut out);
+    agent.step_app_tx(
+        2_000,
+        eid,
+        priority,
+        None,
+        &payload[..usize::from(plen)],
+        &mut out,
+    );
     assert_out_237b(&out);
 }
 
-/// Proof #21b-2: `AnchorBeaconedAgent::step_app_tx` (backing `step(AppTx)`) on `HilltopAnchor` obeys `1 <= len <= MAX_INNER_MTU` (`237 B`).
-#[kani::proof]
-#[kani::unwind(40)]
-#[kani::solver(kissat)]
-fn proof_node_agent_step_237b_app_tx_anchor() {
-    let use_eu: bool = kani::any();
-    let payload: [u8; 2] = kani::any();
-    let plen: usize = kani::any();
-    kani::assume(plen <= 2);
-    let p_sel: u8 = kani::any();
-    let priority = match p_sel % 3 {
-        0 => Priority::P0Sos,
-        1 => Priority::P1Standard,
-        _ => Priority::P2Backfill,
+macro_rules! kani_app_tx_proof {
+    ($name:ident, $role:expr, $region:expr, $priority:expr, $plen:expr) => {
+        #[kani::proof]
+        #[kani::unwind(40)]
+        #[kani::solver(kissat)]
+        fn $name() {
+            kani_app_tx_case($role, $region, $priority, $plen);
+        }
     };
-    let eid: u32 = kani::any();
-    let now_ms: u64 = 2_000;
-
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
-        if use_eu {
-            AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
-        } else {
-            AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
-        },
-        KaniMockHash,
-    );
-    let mut out = AgentOutputBuf::<8>::new();
-    agent.step_app_tx(now_ms, eid, priority, None, &payload[..plen], &mut out);
-    assert_out_237b(&out);
 }
+kani_app_tx_proof!(
+    proof_node_agent_step_237b_app_tx_leaf,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p0_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p0_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p1_len0,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p1_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p1_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p2_len0,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p2_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_eu_p2_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p0_len0,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p0_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p0_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p1_len0,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p1_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p1_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p2_len0,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p2_len1,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_leaf_us_p2_len2,
+    NodeRoleKind::BatteryLeaf,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    2
+);
+kani_app_tx_proof!(
+    proof_node_agent_step_237b_app_tx_anchor,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p0_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p0_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P0Sos,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p1_len0,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p1_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p1_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P1Standard,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p2_len0,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p2_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_eu_p2_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Eu868,
+    Priority::P2Backfill,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p0_len0,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p0_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p0_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P0Sos,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p1_len0,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p1_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p1_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P1Standard,
+    2
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p2_len0,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    0
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p2_len1,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    1
+);
+kani_app_tx_proof!(
+    proof_app_tx_anchor_us_p2_len2,
+    NodeRoleKind::HilltopAnchor,
+    SimRegime::Us915,
+    Priority::P2Backfill,
+    2
+);
 
 /// Proof #21c-1: `AnchorBeaconedAgent::step_radio_rx` (backing `step(RadioRx)`) for `BeaconFrame` on `BatteryLeaf` obeys `1 <= len <= 237 B`.
 #[kani::proof]
@@ -1727,6 +2040,7 @@ fn proof_node_agent_fail_closed_check_tx_legal() {
 /// emitted while a TX/RX lock remains active, and all `RxListen.until_ms >= now_ms`.
 #[kani::proof]
 #[kani::unwind(65)]
+#[kani::solver(kissat)]
 fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
     let mut agent = kani_make_agent(false, SimRegime::Us915);
     let mut out = AgentOutputBuf::<8>::new();
@@ -1806,85 +2120,14 @@ fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
     }
 }
 
-const fn kani_const_databundle_55(base_seq: u32, end_seq: u32, eid: u32, bid: u16) -> [u8; 55] {
-    let mut b = [0u8; 55];
-    let src = 0xA000u32.to_le_bytes();
-    let dst = u32::MAX.to_le_bytes();
-    let epoch = 1u16.to_le_bytes();
-    let cid = 1u32.to_le_bytes();
-    let bseq = base_seq.to_le_bytes();
-    let bid_b = bid.to_le_bytes();
-    let eseq = end_seq.to_le_bytes();
-    let cnt = 1u16.to_le_bytes();
-    let eid_b = eid.to_le_bytes();
-    let ts = 100u32.to_le_bytes();
-
-    // Baseline 21 B FrameHeader
-    b[0] = MsgType::DataBundle as u8;
-    b[1] = 1;
-    b[2] = src[0];
-    b[3] = src[1];
-    b[4] = src[2];
-    b[5] = src[3];
-    b[6] = dst[0];
-    b[7] = dst[1];
-    b[8] = dst[2];
-    b[9] = dst[3];
-    b[10] = epoch[0];
-    b[11] = epoch[1];
-    b[12] = 0x01;
-    b[13] = 0x5A;
-
-    // 10 B DataBundleHeader (FLAG_CHUNKED = 0x01)
-    b[21] = cid[0];
-    b[22] = cid[1];
-    b[23] = cid[2];
-    b[24] = cid[3];
-    b[25] = bseq[0];
-    b[26] = bseq[1];
-    b[27] = bseq[2];
-    b[28] = bseq[3];
-    b[29] = 1;
-    b[30] = 0x01;
-
-    // 4 B ChunkHeader (chunk 0 / 1)
-    b[31] = bid_b[0];
-    b[32] = bid_b[1];
-    b[33] = 0;
-    b[34] = 1;
-
-    // 20 B batch payload
-    b[35] = eseq[0];
-    b[36] = eseq[1];
-    b[37] = eseq[2];
-    b[38] = eseq[3];
-    b[39] = cnt[0];
-    b[40] = cnt[1];
-    b[41] = 9;
-    b[42] = eid_b[0];
-    b[43] = eid_b[1];
-    b[44] = eid_b[2];
-    b[45] = eid_b[3];
-    b[46] = src[0];
-    b[47] = src[1];
-    b[48] = src[2];
-    b[49] = src[3];
-    b[50] = ts[0];
-    b[51] = ts[1];
-    b[52] = ts[2];
-    b[53] = ts[3];
-    b[54] = 1;
-    b
-}
-
 /// Proof #24a: On in-order and duplicate `DataBundle` `RadioRx` deliveries,
 /// `leaf_cursor` advances monotonically and ignores duplicates without regression.
 #[kani::proof]
 #[kani::unwind(38)]
 #[kani::solver(kissat)]
 fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
-    const FA: [u8; 55] = kani_const_databundle_55(0, 1, 10, 1);
-    const FB: [u8; 55] = kani_const_databundle_55(1, 2, 11, 2);
+    const FA: [u8; 48] = crate::agent::kani_fixtures::databundle_48(0, 1, 10, 1);
+    const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
     let in_order: bool = kani::any();
 
     let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
@@ -1939,8 +2182,8 @@ fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
 #[kani::unwind(38)]
 #[kani::solver(kissat)]
 fn proof_node_agent_monotonic_cursor_out_of_order_no_skip() {
-    const FA: [u8; 55] = kani_const_databundle_55(0, 1, 10, 1);
-    const FB: [u8; 55] = kani_const_databundle_55(1, 2, 11, 2);
+    const FA: [u8; 48] = crate::agent::kani_fixtures::databundle_48(0, 1, 10, 1);
+    const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
     let fill_gap: bool = kani::any();
 
     let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
