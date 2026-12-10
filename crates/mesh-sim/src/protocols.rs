@@ -10,7 +10,8 @@
 //!       `docs/10-prior-art-simulation-and-optuna.md`, `docs/15-upstream-firmware-sil-integration.md`
 
 use crate::agents::{
-    AnchorBeaconedSimAgent, ManagedFloodingAgent, MeshCoreAgent, SimProtocolAgent,
+    AnchorBeaconedSimAgent, ExperimentalMeshtasticAgent, ManagedFloodingAgent, MeshCoreAgent,
+    SimProtocolAgent,
 };
 use crate::radio::{PhyPreset, RegionConfig};
 use crate::sim_ether::{precompute_mobile_buckets, SimEther};
@@ -18,7 +19,6 @@ use crate::terrain::TerrainGrid;
 use crate::workload::{NodeRole, Scenario};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use crate::sim_ether::{compute_rf_matrices, compute_rf_matrices_flat};
@@ -30,6 +30,7 @@ pub const ANCHOR_MMR_CAPACITY: usize = 512;
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolKind {
     ManagedFlooding,
+    ExperimentalMeshtastic,
     MeshCore,
     AnchorBeaconed,
 }
@@ -315,50 +316,318 @@ fn build_agents_for_protocol(
     scenario: &Scenario,
     cfg: &SimConfig,
 ) -> Vec<Box<dyn SimProtocolAgent>> {
-    match proto {
-        ProtocolKind::ManagedFlooding => scenario
-            .nodes
-            .iter()
-            .map(|nd| {
-                Box::new(ManagedFloodingAgent::for_node(
+    build_builtin_assignment(scenario, cfg, &vec![proto; scenario.nodes.len()])
+}
+
+fn build_builtin_assignment(
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    protocols: &[ProtocolKind],
+) -> Vec<Box<dyn SimProtocolAgent>> {
+    let repeaters: Vec<_> = scenario
+        .nodes
+        .iter()
+        .zip(protocols)
+        .filter(|(node, protocol)| {
+            **protocol == ProtocolKind::AnchorBeaconed && node.role == NodeRole::RepeaterHilltop
+        })
+        .map(|(node, _)| node.id)
+        .collect();
+    scenario
+        .nodes
+        .iter()
+        .zip(protocols)
+        .map(|(nd, protocol)| -> Box<dyn SimProtocolAgent> {
+            match protocol {
+                ProtocolKind::ExperimentalMeshtastic => {
+                    let role = if nd.role == NodeRole::RepeaterHilltop {
+                        meshtastic_forwarding::Role::Router
+                    } else {
+                        meshtastic_forwarding::Role::Client
+                    };
+                    let channel = crate::agents::meshtastic_channel::Channel::new(
+                        b"simulation",
+                        crate::agents::meshtastic_channel::Psk::Aes128([7; 16]),
+                    );
+                    Box::new(
+                        ExperimentalMeshtasticAgent::new(
+                            nd.node_uid,
+                            nd.join_time_ms,
+                            scenario.duration_ms,
+                            cfg.region,
+                            cfg.phy.to_modulation(),
+                            role,
+                        )
+                        .with_channel(channel),
+                    )
+                }
+                ProtocolKind::ManagedFlooding => Box::new(ManagedFloodingAgent::for_node(
                     nd,
                     scenario.duration_ms,
                     cfg,
-                )) as Box<dyn SimProtocolAgent>
-            })
-            .collect(),
-        ProtocolKind::MeshCore => scenario
-            .nodes
-            .iter()
-            .map(|nd| {
-                Box::new(MeshCoreAgent::for_node(nd, scenario.duration_ms, cfg))
-                    as Box<dyn SimProtocolAgent>
-            })
-            .collect(),
-        ProtocolKind::AnchorBeaconed => {
-            let rep_indices: Vec<usize> = scenario
-                .nodes
-                .iter()
-                .filter(|nd| nd.role == NodeRole::RepeaterHilltop)
-                .map(|nd| nd.id)
-                .collect();
-            let num_reps = rep_indices.len();
-            let mut rep_slot_map = HashMap::with_capacity(num_reps);
-            for (slot_i, &id) in rep_indices.iter().enumerate() {
-                rep_slot_map.insert(id, (slot_i, num_reps));
+                )),
+                ProtocolKind::MeshCore => {
+                    Box::new(MeshCoreAgent::for_node(nd, scenario.duration_ms, cfg))
+                }
+                ProtocolKind::AnchorBeaconed => {
+                    let slot = repeaters
+                        .iter()
+                        .position(|id| *id == nd.id)
+                        .map(|i| (i, repeaters.len()));
+                    Box::new(AnchorBeaconedSimAgent::for_node(nd, scenario, cfg, slot))
+                }
             }
-            scenario
-                .nodes
-                .iter()
-                .map(|nd| {
-                    let rep_slot = rep_slot_map.get(&nd.id).copied();
-                    Box::new(AnchorBeaconedSimAgent::for_node(
-                        nd, scenario, cfg, rep_slot,
-                    )) as Box<dyn SimProtocolAgent>
-                })
-                .collect()
+        })
+        .collect()
+}
+
+/// A complete execution assignment for one world. Adapters can replace individual
+/// agents while retaining the per-node protocol's radio and power accounting.
+pub struct ExecutionPlan {
+    pub label: String,
+    protocols: Vec<ProtocolKind>,
+    agents: Vec<Box<dyn SimProtocolAgent>>,
+    tunnel_members: Vec<usize>,
+    passive_nodes: Vec<usize>,
+}
+
+impl ExecutionPlan {
+    pub fn new(label: String, nodes: Vec<(ProtocolKind, Box<dyn SimProtocolAgent>)>) -> Self {
+        let (protocols, agents) = nodes.into_iter().unzip();
+        Self {
+            label,
+            protocols,
+            agents,
+            tunnel_members: Vec::new(),
+            passive_nodes: Vec::new(),
         }
     }
+
+    pub fn with_passive_nodes(
+        mut self,
+        nodes: &[usize],
+        silent: bool,
+    ) -> Result<Self, &'static str> {
+        if nodes.iter().any(|index| *index >= self.agents.len()) {
+            return Err("passive node index is outside the scenario");
+        }
+        self.agents = self
+            .agents
+            .into_iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                if nodes.contains(&index) {
+                    Box::new(crate::agents::workload_passive::WorkloadPassive { agent, silent })
+                        as Box<dyn SimProtocolAgent>
+                } else {
+                    agent
+                }
+            })
+            .collect();
+        self.passive_nodes = nodes.to_vec();
+        Ok(self)
+    }
+
+    /// Place Meshanthrope endpoints on a shared, one-relay Meshtastic carrier.
+    pub fn meshtastic_tunnel(
+        label: String,
+        scenario: &Scenario,
+        cfg: &SimConfig,
+        members: &[usize],
+    ) -> Result<Self, &'static str> {
+        if members.is_empty() || members.iter().any(|index| *index >= scenario.nodes.len()) {
+            return Err("tunnel members must be valid scenario node indices");
+        }
+        if scenario
+            .events
+            .iter()
+            .any(|event| (0x8000_0000..0xff00_0000).contains(&event.event_id))
+        {
+            return Err("workload event IDs overlap the tunnel packet ID range");
+        }
+        let protocols = vec![ProtocolKind::ExperimentalMeshtastic; scenario.nodes.len()];
+        let carriers = build_builtin_assignment(scenario, cfg, &protocols);
+        let repeaters: Vec<_> = scenario
+            .nodes
+            .iter()
+            .filter(|node| members.contains(&node.id) && node.role == NodeRole::RepeaterHilltop)
+            .map(|node| node.id)
+            .collect();
+        let mut inner_cfg = cfg.clone();
+        inner_cfg.enable_adaptive_phy = false;
+        inner_cfg.enable_fsk_local = false;
+        let agents = carriers
+            .into_iter()
+            .zip(&scenario.nodes)
+            .map(|(carrier, node)| {
+                if !members.contains(&node.id) {
+                    return carrier;
+                }
+                let slot = repeaters
+                    .iter()
+                    .position(|id| *id == node.id)
+                    .map(|i| (i, repeaters.len()));
+                let inner = AnchorBeaconedSimAgent::for_node(node, scenario, &inner_cfg, slot);
+                let channel = crate::agents::meshtastic_channel::Channel::new(
+                    b"simulation",
+                    crate::agents::meshtastic_channel::Psk::Aes128([7; 16]),
+                );
+                Box::new(crate::agents::meshtastic_tunnel::MeshtasticTunnel::new(
+                    Box::new(inner),
+                    carrier,
+                    channel,
+                    node.node_uid,
+                    cfg.region.default_freq_hz(),
+                    cfg.phy.to_modulation(),
+                )) as Box<dyn SimProtocolAgent>
+            })
+            .collect();
+        Ok(Self {
+            label,
+            protocols,
+            agents,
+            tunnel_members: members.to_vec(),
+            passive_nodes: Vec::new(),
+        })
+    }
+
+    pub fn built_in(
+        label: String,
+        scenario: &Scenario,
+        cfg: &SimConfig,
+        protocols: Vec<ProtocolKind>,
+    ) -> Result<Self, &'static str> {
+        if protocols.len() != scenario.nodes.len() {
+            return Err("execution plan must assign one backend per scenario node");
+        }
+        let agents = build_builtin_assignment(scenario, cfg, &protocols);
+        Ok(Self {
+            label,
+            protocols,
+            agents,
+            tunnel_members: Vec::new(),
+            passive_nodes: Vec::new(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct ExecutionRun {
+    pub label: String,
+    pub node_protocols: Vec<ProtocolKind>,
+    pub result: ProtocolRunResult,
+    pub tunnel_members: Vec<usize>,
+    pub passive_nodes: Vec<usize>,
+    pub passive_transmissions: u64,
+    pub tunnel_forwarding: Option<TunnelForwarding>,
+}
+
+#[derive(Default, Serialize)]
+pub struct TunnelForwarding {
+    pub originated: u64,
+    pub paired_relays: u64,
+    pub plain_relays: u64,
+    pub unexpected_hop_fields: u64,
+}
+
+/// Evaluate standalone or paired assignments on the same workload and RF configuration.
+/// Each assignment owns its own agents and RF event state.
+pub fn run_execution_plans(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    plans: Vec<ExecutionPlan>,
+) -> Result<Vec<ExecutionRun>, &'static str> {
+    if scenario.nodes.is_empty()
+        || plans
+            .iter()
+            .any(|plan| plan.protocols.len() != scenario.nodes.len())
+    {
+        return Err("execution plans require one backend per node in a nonempty scenario");
+    }
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<_> = scenario
+        .nodes
+        .iter()
+        .filter(|node| !node.waypoints.is_empty())
+        .map(|node| node.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
+
+    Ok(plans
+        .into_par_iter()
+        .map(|plan| {
+            let mut forwarding = TunnelForwarding::default();
+            let mut passive_transmissions = 0;
+            let mut observe = |index: usize, bytes: &[u8]| {
+                if plan.passive_nodes.contains(&index) {
+                    passive_transmissions += 1;
+                }
+                if plan.tunnel_members.is_empty() {
+                    return;
+                }
+                let Ok(header) = meshtastic_forwarding::Header::decode(bytes) else {
+                    return;
+                };
+                if !(0x8000_0000..0xff00_0000).contains(&header.id) {
+                    return;
+                }
+                let paired = plan.tunnel_members.contains(&index);
+                let origin = header.origin == scenario.nodes[index].node_uid;
+                if header.hop_start() != 1 || header.hop_limit() != u8::from(origin) {
+                    forwarding.unexpected_hop_fields += 1;
+                }
+                if origin {
+                    forwarding.originated += 1;
+                } else if paired {
+                    forwarding.paired_relays += 1;
+                } else {
+                    forwarding.plain_relays += 1;
+                }
+            };
+            let mut result = SimEther::run(
+                plan.protocols[0],
+                terrain,
+                scenario,
+                cfg,
+                base_rssi.clone(),
+                base_snr.clone(),
+                mobile_indices.clone(),
+                Arc::clone(&mobile_patches),
+                plan.agents,
+                plan.protocols.clone(),
+                (!plan.tunnel_members.is_empty() || !plan.passive_nodes.is_empty())
+                    .then_some(&mut observe as &mut dyn FnMut(usize, &[u8])),
+            );
+            result.summary.label.clone_from(&plan.label);
+            ExecutionRun {
+                label: plan.label,
+                node_protocols: plan.protocols,
+                result,
+                tunnel_forwarding: (!plan.tunnel_members.is_empty()).then_some(forwarding),
+                tunnel_members: plan.tunnel_members,
+                passive_nodes: plan.passive_nodes,
+                passive_transmissions,
+            }
+        })
+        .collect())
+}
+
+/// Run one backend on the same RF model used by the head-to-head comparison.
+/// The experimental Meshtastic backend uses a public simulation-only PSK.
+pub fn run_protocol(
+    proto: ProtocolKind,
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+) -> ProtocolRunResult {
+    let agents = build_agents_for_protocol(proto, scenario, cfg);
+    SimEther::run_agents(proto, terrain, scenario, cfg, agents)
 }
 
 /// Run all three protocols head-to-head over the exact same scenario and terrain.
@@ -399,6 +668,8 @@ pub fn run_head_to_head(
             mobile_indices.clone(),
             Arc::clone(&mobile_patches),
             agents,
+            vec![proto; scenario.nodes.len()],
+            None,
         )
     })
     .collect();

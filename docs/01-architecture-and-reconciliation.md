@@ -1,5 +1,7 @@
 # 01 — Two-Tier Architecture, Beacons, and Hybrid Reconciliation
 
+> **Composition direction:** [19](./19-layered-protocol-composition.md) describes the planned migration from exclusive role labels to validated capability sets and multi-role physical nodes. The currently implemented role enums and the role-specific safety rules described here remain authoritative until that migration is implemented and verified.
+
 > [!NOTE]
 > **Navigation:** [Architecture MOC](./README.md) · Next: [P2P Flows, ATAK-CoT, and DTN Ferrying](./02-p2p-atak-and-ferry.md) · Related: [SRAM Budgets](./07-sram-budgets-and-memory-safety.md) · [RF Physics & Regulations](./08-rf-physics-and-regulations.md)
 

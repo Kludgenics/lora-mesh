@@ -1,5 +1,7 @@
 # 13 — Meshtastic & MeshCore Compatibility Layer (Underlay Tunneling & Border Gateways)
 
+> **Status clarification:** The bidirectional tunnel, application translation, multi-role capability, failure propagation and verification plans are in [19](./19-layered-protocol-composition.md). The local `TransportAdapter` enum and limits below exist, but they do not establish an application translation gateway, end-to-end tunneling, stock-node forwarding, or a complete wrapped-frame MTU calculation. Treat earlier per-carrier byte budgets and performance statements in this document as hypotheses until validated against the selected versions and the project's whole-frame 237-byte limit.
+
 > [!NOTE]
 > **Navigation:** [Architecture MOC](./README.md) · Previous: [LoRaWAN Concentrator Plan](./12-lorawan-concentrator-plan.md) · Related: [Architecture & Reconciliation](./01-architecture-and-reconciliation.md) · [Bridge Scoping & Evolution](./03-bridge-scoping-and-evolution.md) · [Prior Art & Simulation](./10-prior-art-simulation-and-optuna.md)
 
