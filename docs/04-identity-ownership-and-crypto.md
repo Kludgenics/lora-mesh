@@ -1,5 +1,7 @@
 # 04 — Separated User/Owner Identity, Device Certificates, and Cryptography
 
+> **Cross-protocol identity direction:** [20](./20-cross-protocol-identity-claims.md) specifies proposed owner associations, out-of-band exchange and verifiable device claiming across Meshanthrope, Meshtastic and MeshCore. These are not implemented by the existing Meshanthrope owner/device binding or ACL primitives.
+
 > [!NOTE]
 > **Navigation:** [Architecture MOC](./README.md) · Previous: [Bridge Scoping & Protocol Evolution](./03-bridge-scoping-and-evolution.md) · Next: [Joining, Warm/Cold Persistence, and TTLs](./05-joining-warm-cold-persistence-and-ttls.md) · Related: [SRAM Budgets](./07-sram-budgets-and-memory-safety.md)
 

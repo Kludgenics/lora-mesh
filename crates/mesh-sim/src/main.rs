@@ -4,7 +4,10 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 use clap::{Parser, Subcommand};
-use mesh_sim::protocols::{run_head_to_head, RoleTuningProfileSet, SimConfig};
+use mesh_sim::protocols::{
+    run_execution_plans, run_head_to_head, run_protocol, ExecutionPlan, ProtocolKind,
+    RoleTuningProfileSet, SimConfig,
+};
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
@@ -24,6 +27,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run the experimental Meshtastic backend using a public simulation-only PSK.
+    ExperimentalMeshtastic {
+        #[arg(long, default_value = "eu868")]
+        region: String,
+        #[arg(long, default_value = "short_fast")]
+        phy: String,
+        #[arg(long, default_value_t = 50)]
+        nodes: usize,
+        #[arg(long, default_value_t = 60)]
+        duration_s: u64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Run one or more per-node backend assignments on the same terrain and workload.
+    Execute {
+        #[arg(long)]
+        plans: PathBuf,
+        /// Scenario node indices excluded from every assignment's workload.
+        #[arg(long, value_delimiter = ',')]
+        passive_nodes: Vec<usize>,
+        #[arg(long, default_value_t = 200)]
+        nodes: usize,
+        #[arg(long, default_value_t = 300)]
+        duration_s: u64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Run a 200-node 3-protocol head-to-head benchmark and print / export JSON summary.
     Benchmark {
         #[arg(long, default_value = "us915")]
@@ -81,6 +111,18 @@ enum Commands {
 }
 
 #[derive(Deserialize)]
+struct ExecutionSpec {
+    label: String,
+    #[serde(default)]
+    backends: Vec<ProtocolKind>,
+    #[serde(default)]
+    tunnel_members: Vec<usize>,
+    profiles: Option<PathBuf>,
+    #[serde(default)]
+    passive_silent: bool,
+}
+
+#[derive(Deserialize)]
 struct RegionalBestProfiles {
     us915: Option<RoleTuningProfileSet>,
     eu868: Option<RoleTuningProfileSet>,
@@ -126,6 +168,101 @@ fn parse_phy(s: &str) -> PhyPreset {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::ExperimentalMeshtastic {
+            region,
+            phy,
+            nodes,
+            duration_s,
+            seed,
+        } => {
+            let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+            let cfg = SimConfig::for_region(parse_region(&region), parse_phy(&phy));
+            let opts = ScenarioOptions {
+                num_nodes: nodes,
+                duration_s,
+                seed,
+                ..ScenarioOptions::default()
+            };
+            let scenario = build_scenario(&terrain, &opts, None);
+            let result = run_protocol(
+                ProtocolKind::ExperimentalMeshtastic,
+                &terrain,
+                &scenario,
+                &cfg,
+            );
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Commands::Execute {
+            plans,
+            passive_nodes,
+            nodes,
+            duration_s,
+            seed,
+        } => {
+            let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+            let cfg = SimConfig::for_region(RegionConfig::Eu868, PhyPreset::ShortFast);
+            let mut scenario = build_scenario(
+                &terrain,
+                &ScenarioOptions {
+                    num_nodes: nodes,
+                    duration_s,
+                    seed,
+                    ..ScenarioOptions::default()
+                },
+                None,
+            );
+            if passive_nodes
+                .iter()
+                .any(|index| *index >= scenario.nodes.len())
+            {
+                return Err("passive node index is outside the scenario".into());
+            }
+            scenario.events.retain(|event| {
+                !passive_nodes.contains(&event.origin_idx)
+                    && !event
+                        .dest_idx
+                        .is_some_and(|destination| passive_nodes.contains(&destination))
+            });
+            let specs: Vec<ExecutionSpec> = serde_json::from_slice(&std::fs::read(plans)?)?;
+            if specs.is_empty() {
+                return Err("at least one execution plan is required".into());
+            }
+            let mut assignments = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let mut agent_cfg = cfg.clone();
+                if let Some(path) = spec.profiles.as_ref() {
+                    agent_cfg.profiles = load_profiles(Some(path), cfg.region)?;
+                }
+                if !spec.tunnel_members.is_empty() {
+                    if !spec.backends.is_empty() {
+                        return Err(
+                            "tunnel_members selects Meshtastic carriers for the entire assignment"
+                                .into(),
+                        );
+                    }
+                    assignments.push(
+                        ExecutionPlan::meshtastic_tunnel(
+                            spec.label,
+                            &scenario,
+                            &agent_cfg,
+                            &spec.tunnel_members,
+                        )?
+                        .with_passive_nodes(&passive_nodes, spec.passive_silent)?,
+                    );
+                    continue;
+                }
+                let mut backends = spec.backends;
+                if backends.len() == 1 {
+                    backends.resize(scenario.nodes.len(), backends[0]);
+                }
+                assignments.push(
+                    ExecutionPlan::built_in(spec.label, &scenario, &agent_cfg, backends)?
+                        .with_passive_nodes(&passive_nodes, spec.passive_silent)?,
+                );
+            }
+            let results = run_execution_plans(&terrain, &scenario, &cfg, assignments)?;
+            println!("{}", serde_json::to_string(&results)?);
+        }
         Commands::Benchmark {
             region,
             phy,

@@ -581,8 +581,12 @@ impl NodeRadioTiming {
 }
 
 /// Protocol-agnostic, cheat-proof discrete-event RF ether driving `Vec<Box<dyn SimProtocolAgent>>`.
+type ObserveTx<'a> = Option<&'a mut dyn FnMut(usize, &[u8])>;
+
 pub struct SimEther<'a> {
     proto: ProtocolKind,
+    node_protocols: Vec<ProtocolKind>,
+    observe_tx: ObserveTx<'a>,
     scenario: &'a Scenario,
     cfg: &'a SimConfig,
     rf: DynamicRfField<'a>,
@@ -639,6 +643,26 @@ impl<'a> SimEther<'a> {
         cfg: &'a SimConfig,
         agents: Vec<Box<dyn SimProtocolAgent>>,
     ) -> ProtocolRunResult {
+        Self::run_assigned_agents(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+        )
+    }
+
+    pub(crate) fn run_assigned_agents(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+    ) -> ProtocolRunResult {
         let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
         let mobile_indices: Vec<usize> = scenario
             .nodes
@@ -662,6 +686,8 @@ impl<'a> SimEther<'a> {
             mobile_indices,
             mobile_patches,
             agents,
+            node_protocols,
+            observe_tx,
         )
     }
 
@@ -676,9 +702,12 @@ impl<'a> SimEther<'a> {
         mobile_indices: Vec<usize>,
         mobile_patches: Arc<Vec<MobileBucketPatch>>,
         agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
+        assert_eq!(node_protocols.len(), n);
 
         let rf = DynamicRfField::new(
             terrain,
@@ -695,13 +724,16 @@ impl<'a> SimEther<'a> {
             .iter()
             .map(|nd| {
                 nd.role == NodeRole::RepeaterHilltop
-                    || (proto == ProtocolKind::AnchorBeaconed && nd.is_micro_anchor)
+                    || (node_protocols[nd.id] == ProtocolKind::AnchorBeaconed && nd.is_micro_anchor)
             })
             .collect();
         let is_leaf_node: Vec<bool> = scenario
             .nodes
             .iter()
-            .map(|nd| !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer))
+            .map(|nd| {
+                agents[nd.id].participates_in_workload()
+                    && !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+            })
             .collect();
         let is_spammer_node: Vec<bool> = scenario
             .nodes
@@ -749,6 +781,8 @@ impl<'a> SimEther<'a> {
 
         let mut ether = Self {
             proto,
+            node_protocols,
+            observe_tx,
             scenario,
             cfg,
             rf,
@@ -1001,7 +1035,9 @@ impl<'a> SimEther<'a> {
                     }
 
                     let tx_mod = tx.phy.to_modulation();
+                    let channel_util = self.calc_util_pct(now_ms);
                     for &(rx, rx_snr) in &deliveries {
+                        self.agents[rx].channel_utilization(channel_util);
                         let rssi_dbm = self.rf.rssi[src * n_nodes + rx].round() as i16;
                         let snr_db_x4 = (rx_snr * 4.0).round() as i16;
                         let mut sink = std::mem::take(&mut self.out_buf.0);
@@ -1052,10 +1088,22 @@ impl<'a> SimEther<'a> {
         let cad_wakes = self.scenario.duration_ms / cad_interval;
         for (i, r) in self.radios.iter_mut().enumerate() {
             r.integrate_power_to(self.scenario.duration_ms, self.is_infra_node[i]);
-            if self.proto == ProtocolKind::AnchorBeaconed && !self.is_infra_node[i] {
+            if self.node_protocols[i] == ProtocolKind::AnchorBeaconed && !self.is_infra_node[i] {
                 r.total_cad_wakes = r.total_cad_wakes.max(cad_wakes);
             }
         }
+    }
+
+    fn report_radio_admission(
+        &mut self,
+        node_idx: usize,
+        now_ms: u64,
+        tx_id: meshanthrope_core::agent::TxId,
+        result: crate::agents::RadioAdmission,
+    ) {
+        let mut sink = VecOutputSink(Vec::new());
+        self.agents[node_idx].radio_admission(now_ms, tx_id, result, &mut sink);
+        self.process_outputs(node_idx, now_ms, &sink.0);
     }
 
     fn process_outputs(&mut self, node_idx: usize, now_ms: u64, outputs: &[NodeOutput]) {
@@ -1163,9 +1211,21 @@ impl<'a> SimEther<'a> {
                     let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
                     if len == 0 || len > MAX_INNER_MTU {
                         self.legal_tx_violations += 1;
+                        self.report_radio_admission(
+                            node_idx,
+                            now_ms,
+                            agent_tx_id,
+                            crate::agents::RadioAdmission::InvalidFrame,
+                        );
                         continue;
                     }
                     if start_ms >= self.scenario.duration_ms {
+                        self.report_radio_admission(
+                            node_idx,
+                            now_ms,
+                            agent_tx_id,
+                            crate::agents::RadioAdmission::BeyondSimulation,
+                        );
                         continue;
                     }
                     let nd = &self.scenario.nodes[node_idx];
@@ -1191,8 +1251,14 @@ impl<'a> SimEther<'a> {
                         false,
                     ) {
                         Ok(g) => g,
-                        Err(_) => {
+                        Err(error) => {
                             self.legal_tx_violations += 1;
+                            self.report_radio_admission(
+                                node_idx,
+                                now_ms,
+                                agent_tx_id,
+                                crate::agents::RadioAdmission::Rejected(error),
+                            );
                             continue;
                         }
                     };
@@ -1200,7 +1266,7 @@ impl<'a> SimEther<'a> {
                     let toa_ms = (grant.toa_us / 1000).max(1);
                     let end_ms = start_ms + toa_ms;
                     let is_infra = self.is_infra_node[node_idx];
-                    if self.proto == ProtocolKind::AnchorBeaconed
+                    if self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
                         && !is_infra
                         && matches!(
                             self.radios[node_idx].power_state,
@@ -1221,6 +1287,9 @@ impl<'a> SimEther<'a> {
                     self.radios[node_idx].tx_busy_until_ms = end_ms;
                     self.radios[node_idx].total_tx_ms += toa_ms;
                     self.total_tx_count += 1;
+                    if let Some(observe) = &mut self.observe_tx {
+                        observe(node_idx, &bytes[..len]);
+                    }
 
                     let telem = self.agents[node_idx].last_tx_telemetry();
                     let is_discovery = telem.is_some_and(|t| t.is_discovery);
@@ -1316,6 +1385,12 @@ impl<'a> SimEther<'a> {
                             flash_radius_m,
                         },
                     });
+                    self.report_radio_admission(
+                        node_idx,
+                        now_ms,
+                        agent_tx_id,
+                        crate::agents::RadioAdmission::Accepted,
+                    );
                 }
             }
         }
@@ -1565,7 +1640,6 @@ impl<'a> SimEther<'a> {
             avg_got * 100.0
         };
 
-        let continuous_rx_leaves = self.proto != ProtocolKind::AnchorBeaconed;
         let mut leaf_mah_sum = 0.0;
         let mut leaf_mah_cnt = 0usize;
         let mut rep_mah_sum = 0.0;
@@ -1582,8 +1656,10 @@ impl<'a> SimEther<'a> {
                 rep_mah_sum += r.estimate_mah_per_day(self.scenario.duration_ms, true);
                 rep_mah_cnt += 1;
             } else if nd.role != NodeRole::Spammer {
-                leaf_mah_sum +=
-                    r.estimate_mah_per_day(self.scenario.duration_ms, continuous_rx_leaves);
+                leaf_mah_sum += r.estimate_mah_per_day(
+                    self.scenario.duration_ms,
+                    self.node_protocols[i] != ProtocolKind::AnchorBeaconed,
+                );
                 leaf_mah_cnt += 1;
             }
         }
@@ -1629,6 +1705,9 @@ impl<'a> SimEther<'a> {
 
         let label = match self.proto {
             ProtocolKind::ManagedFlooding => "Meshtastic Managed Flooding".to_string(),
+            ProtocolKind::ExperimentalMeshtastic => {
+                "Experimental Meshtastic forwarding".to_string()
+            }
             ProtocolKind::MeshCore => "MeshCore Source-Routing".to_string(),
             ProtocolKind::AnchorBeaconed => "Anchor-Beaconed Reconciliation".to_string(),
         };

@@ -82,6 +82,9 @@ This `docs/` directory is pure **GitHub-Flavored Markdown** (relative links, Mer
 | **15** | [Upstream Firmware SIL Integration Plan](./15-upstream-firmware-sil-integration.md) | Byte-only `NodeAgent` / `SimEther` SIL architecture for compiling real `ripplebiz/MeshCore` (`cc::Build` C++ FFI) and `meshtastic/firmware` (Portduino golden reference + `wasm32-wasi` 200-node isolation) under identical RF physics & `check_tx_legal` compliance |
 | **16** | [UI as a Syncable Record, Bare-Metal Displays, & Pluggable Codec VM](./16-ui-displays-and-pluggable-codec-vm.md) | Content-addressed (`state_id`) UI templates & OpenDisplay BLE e-paper records, Embassy single/dual-core concurrency, 5-layer `#![no_std]` eBPF vs. `wasmi`, and SigComp UDVM (`cycles_per_bit`, `STATE_NOT_FOUND`) resource discipline |
 | **17** | [`#![no_std]` Micro-eBPF VM & Meshanthrope Host ABI](./17-micro-ebpf-vm-spec.md) | Two-crate split (`meshanthrope-ebpf` generic RFC 9669 `-mcpu=v4` VM + `meshanthrope-ebpf-abi`), `ulp` reduced profile, standardized `PermFlags` trust tiers, Embassy async `VmState` yield/resume, and hardware-offloaded primitives (`1..=24`) |
+| **18** | [Meshtastic Forwarding Crate Specification](./18-meshtastic-forwarding-crate.md) | Planned bounded `no_std` forwarding, next-hop routing and reliability, simulator and eBPF host boundaries, application-module extension points, and upstream conformance gates |
+| **19** | [Layered Protocol Composition and Compatibility Roadmap](./19-layered-protocol-composition.md) | Packet and forwarding foundations, optional channel/identity/messaging services, compiled-in and future VM capability composition, feature status and verification gates |
+| **20** | [Cross-Protocol Owner Identities and Device Claims](./20-cross-protocol-identity-claims.md) | Namespaced multi-device ownership, out-of-band identity exchange, evidence and verifiable claiming approaches for Meshanthrope, Meshtastic and MeshCore |
 
 ---
 
