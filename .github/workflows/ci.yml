@@ -61,6 +61,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test and replay conformance traces
         run: cargo test --locked --workspace
+      - name: Replay decoded Meshtastic oracle captures
+        run: |
+          cargo build --locked -p mesh-sim --example meshtastic_stdio
+          python3 tools/meshtastic-oracle/replay.py tools/meshtastic-oracle/fixtures/broadcast_relay_v1.json
+          python3 tools/meshtastic-oracle/replay.py tools/meshtastic-oracle/fixtures/zero_hop_v1.json
 
   python-and-web:
     runs-on:
