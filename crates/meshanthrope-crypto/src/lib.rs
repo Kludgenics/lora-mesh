@@ -19,8 +19,8 @@ use meshanthrope_core::crypto::{AeadCipher, CryptoError, KEM_INIT_BYTES, KEM_RES
 use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
-use poly1305::universal_hash::UniversalHash;
-use poly1305::Poly1305;
+use poly1305_v09::universal_hash::UniversalHash;
+use poly1305_v09::Poly1305;
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
