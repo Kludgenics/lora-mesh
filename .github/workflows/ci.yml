@@ -128,6 +128,7 @@ jobs:
           formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_reconcile.qnt
           formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_inductive_proofs.qnt
           formal/quint/node_modules/.bin/quint typecheck formal/quint/wire_sync_fix_proofs.qnt
+          formal/quint/node_modules/.bin/quint typecheck formal/quint/meshtastic_forwarding.qnt
       - name: Install verified Apalache distribution
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/apalache.tgz" https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz
@@ -139,11 +140,12 @@ jobs:
           set -euo pipefail
           mkdir -p _apalache-out/server
           pids=()
-          formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          formal/quint/node_modules/.bin/quint verify --main=ind_power_sleep_config --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8824 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8825 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8826 formal/quint/lora_reconcile.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_power_sleep_config --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8824 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8825 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8826 formal/quint/lora_reconcile.qnt & pids+=($!)
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=10 --invariant=inv_all --server-endpoint=localhost:8827 formal/quint/meshtastic_forwarding.qnt & pids+=($!)
           formal/quint/node_modules/.bin/quint test formal/quint/wire_sync_fix_proofs.qnt & pids+=($!)
           for pid in "${pids[@]}"; do
             wait "$pid"
@@ -207,7 +209,11 @@ jobs:
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
           kani-version: '0.68.0'
-          args: -p meshanthrope-core -j 2 --output-format=terse
+          args: -p meshanthrope-core -j 2 --output-format=terse -Z unstable-options --harness-timeout 30s
+      - name: Check forwarding Kani proofs with per-harness limits
+        run: |
+          cargo kani -p mesh-forwarding-api -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
+          cargo kani -p meshtastic-forwarding -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
 
   security:
     runs-on:

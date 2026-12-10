@@ -2,6 +2,32 @@ use super::*;
 use crate::identity::DeterministicTestHash;
 use crate::regulatory::TxLegalError;
 
+#[test]
+fn cursor_proof_fixture_matches_production_codec() {
+    for (base, end, event, bundle) in [(0, 1, 10, 1), (1, 2, 11, 2)] {
+        let fixture = kani_fixtures::databundle_48(base, end, event, bundle);
+        let header = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: 0xA000,
+            dst_node: u32::MAX,
+            epoch: 1,
+            flags_suite: 1,
+            scope_id: None,
+        };
+        let mut encoded = [0u8; MAX_INNER_MTU];
+        let len = encode_frame(
+            HeaderProfile::Baseline,
+            &header,
+            &fixture[15..],
+            &mut encoded,
+        )
+        .unwrap();
+        assert_eq!(len, fixture.len());
+        assert_eq!(&encoded[..len], &fixture);
+    }
+}
+
 fn make_agent(
     uid: u32,
     idx: u16,

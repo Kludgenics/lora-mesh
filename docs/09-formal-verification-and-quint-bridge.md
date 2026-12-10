@@ -1,5 +1,9 @@
 # 09 — Three-Tool Formal Verification and the Quint-to-Core/Sim Conformance Bridge
 
+> **Solver budgets:** Routine regression uses 30 seconds per Kani harness, Alloy command, and Quint/Apalache verification. For periodic checks and significant system changes, run `bash formal/validate_deep.sh 60` or `bash formal/validate_deep.sh 300`; the default is 300 seconds. These runs cover the same mandatory proofs and tests with a longer per-check limit; they do not automatically increase model bounds. Install Kani, the pinned Quint and Apalache dependencies, Java, and Alloy 6.2.0 first. The runner reports elapsed time and nonzero status per command and continues to report remaining failures. A timeout fails that run, and a deep pass does not make a 30-second regression timeout pass. Split or refactor slow proofs while preserving assertions and coverage, or tune the solver. Prefer bounded bytes and integers over strings and formatting. Document properties not adequately modeled and validate them with complementary tests or differential checks; those checks do not replace mandatory proofs.
+
+The cursor conformance harnesses use the current packed broadcast `DataBundle` wire fixture in `agent/kani_fixtures.rs`. A native unit test compares the entire fixture with the production `encode_frame` output so later codec changes cannot silently leave the proof exercising obsolete bytes. The cursor advancement assertions remain unchanged.
+
 > [!NOTE]
 > **Navigation:** [Architecture MOC](./README.md) · Previous: [RF Physics & Regulations](./08-rf-physics-and-regulations.md) · Next: [Prior Art, Simulation & Optuna](./10-prior-art-simulation-and-optuna.md) · Related: [CONTRIBUTING.md](../CONTRIBUTING.md)
 
@@ -65,7 +69,7 @@ flowchart TD
 
 ## 4. System Impact
 
-- **Solver Tractability:** `lora_regulatory_policy.als` uses `11 Int` (`-1024..1023`) pre-scaled `10 kHz`/`10 ms` units; Kani harnesses use `N <= 16` bounded slots and mock `CryptoVerifier` so `cargo kani -p meshanthrope-core` runs cleanly without CBMC timeouts.
+- **Solver Tractability:** `lora_regulatory_policy.als` uses `11 Int` (`-1024..1023`) pre-scaled `10 kHz`/`10 ms` units; Kani harnesses use bounded slots and a mock `CryptoVerifier`. Some core agent harnesses currently exceed the 30-second regression limit despite splitting and solver tuning. Their full deep-validation status remains to be measured; further refactoring must preserve coverage.
 - **Zero Regression Guarantee:** `verify_formal_sync.py`, `cargo kani`, `quint verify`, and `quint_itf_conformance.rs` run as deterministic CI/pre-commit gates.
 
 ---
