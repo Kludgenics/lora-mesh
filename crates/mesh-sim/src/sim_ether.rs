@@ -2112,10 +2112,78 @@ impl<'a> SimEther<'a> {
         };
 
         let mut peer_latest_tx_ms: Vec<Option<u64>> = vec![None; n];
-        for &(_, ev) in &legit_events {
+        // Track latest-wins state events per (origin_idx, is_nodeinfo) for `state_fresh_pct`,
+        // and immutable (non-latest-wins) message delivery for `msg_pdr_pct` + `goodput_per_toa_s`.
+        let mut latest_pos_ev: Vec<Option<(u64, usize)>> = vec![None; n];
+        let mut latest_ni_ev: Vec<Option<(u64, usize)>> = vec![None; n];
+        let mut msg_deliveries = 0u64;
+        let mut msg_eligible = 0u64;
+        for &(ev_idx, ev) in &legit_events {
             let entry = &mut peer_latest_tx_ms[ev.origin_idx];
             *entry = Some(entry.map_or(ev.tx_time_ms, |cur| cur.max(ev.tx_time_ms)));
+            let is_pos = ev.portnum == "POSITION_APP" || ev.is_pli && ev.portnum != "NODEINFO_APP";
+            let is_ni = ev.portnum == "NODEINFO_APP";
+            if is_pos {
+                let slot = &mut latest_pos_ev[ev.origin_idx];
+                if slot.is_none_or(|(t, _)| ev.tx_time_ms >= t) {
+                    *slot = Some((ev.tx_time_ms, ev_idx));
+                }
+            } else if is_ni {
+                let slot = &mut latest_ni_ev[ev.origin_idx];
+                if slot.is_none_or(|(t, _)| ev.tx_time_ms >= t) {
+                    *slot = Some((ev.tx_time_ms, ev_idx));
+                }
+            } else {
+                let elig = if ev.dest_idx.is_some() {
+                    1u64
+                } else {
+                    self.leaf_total_denom as u64
+                };
+                msg_eligible += elig;
+                msg_deliveries += (self.event_delivered_nodes[ev_idx] as u64).min(elig);
+            }
         }
+        let msg_pdr_pct = if msg_eligible > 0 {
+            ((msg_deliveries as f64 / msg_eligible as f64) * 100.0).min(100.0)
+        } else {
+            delivery_ratio_pct
+        };
+        let mut state_fresh_hits = 0u64;
+        let mut state_fresh_total = 0u64;
+        let active_latest_state: Vec<usize> = latest_pos_ev
+            .iter()
+            .chain(latest_ni_ev.iter())
+            .filter_map(|opt| opt.map(|(_, idx)| idx))
+            .collect();
+        for u in 0..n {
+            if matches!(
+                self.scenario.nodes[u].role,
+                NodeRole::RepeaterHilltop | NodeRole::Spammer
+            ) {
+                continue;
+            }
+            for &ev_idx in &active_latest_state {
+                state_fresh_total += 1;
+                if bit_has(&self.node_rx_bits, self.ev_words, u, ev_idx) {
+                    state_fresh_hits += 1;
+                }
+            }
+        }
+        let state_fresh_pct = if state_fresh_total > 0 {
+            ((state_fresh_hits as f64 / state_fresh_total as f64) * 100.0).min(100.0)
+        } else {
+            delivery_ratio_pct
+        };
+        let total_airtime_s = (self.airtime_p0_ms
+            + self.airtime_p1_ms
+            + self.airtime_p2_ms
+            + self.airtime_ctrl_ms) as f64
+            / 1000.0;
+        let goodput_per_toa_s = if total_airtime_s > 0.0 {
+            (msg_deliveries + state_fresh_hits) as f64 / total_airtime_s
+        } else {
+            0.0
+        };
         let mut node_freshness_s: Vec<Vec<i16>> = vec![vec![-2i16; n]; n];
         let mut node_reconstructed_pct: Vec<u8> = vec![0u8; n];
         let mut node_reconstructed_f64: Vec<f64> = vec![0.0; n];
@@ -2398,6 +2466,9 @@ impl<'a> SimEther<'a> {
                 airtime_ctrl_ms: self.airtime_ctrl_ms,
                 phy_mismatch_drops: self.phy_mismatch_drops,
                 targeted_phy_mismatch_drops: self.targeted_phy_mismatch_drops,
+                msg_pdr_pct,
+                state_fresh_pct,
+                goodput_per_toa_s,
             },
             ticks,
             node_freshness_s,

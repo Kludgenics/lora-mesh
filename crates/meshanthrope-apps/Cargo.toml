@@ -15,3 +15,4 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

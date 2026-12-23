@@ -26,6 +26,7 @@ pub mod board;
 pub mod keys;
 pub mod location;
 pub mod roster;
+pub mod state_digest;
 pub mod telemetry;
 
 /// Record kind IDs registered by `meshanthrope-apps` (`docs/22` §3).

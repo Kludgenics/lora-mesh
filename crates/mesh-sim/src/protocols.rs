@@ -277,6 +277,15 @@ pub struct ProtocolSummary {
     pub phy_mismatch_drops: u64,
     #[serde(default)]
     pub targeted_phy_mismatch_drops: u64,
+    /// Delivery % strictly over append-only / RPC messages (excluding latest-wins `POSITION_APP`/`NODEINFO_APP`).
+    #[serde(default)]
+    pub msg_pdr_pct: f64,
+    /// Latest-wins state freshness %: fraction of leaf nodes holding the latest `POSITION_APP` / `NODEINFO_APP` per active origin.
+    #[serde(default)]
+    pub state_fresh_pct: f64,
+    /// Useful unique deliveries (immutable messages + latest-wins state) per second of total RF airtime.
+    #[serde(default)]
+    pub goodput_per_toa_s: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -349,39 +349,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 duration_s, cfg.region, cfg.phy, terrain.source
             );
             println!(
-                "{:<30} | {:>6} | {:>6} | {:>16} | {:>7} | {:>8} | {:>8} | {:>8} | {:>9} | {:>6}",
+                "{:<30} | {:>6} | {:>6} | {:>7} | {:>7} | {:>7} | {:>16} | {:>7} | {:>8} | {:>9} | {:>6}",
                 "Protocol",
                 "Util%",
                 "PDR%",
+                "MsgPDR%",
+                "Fresh%",
+                "Good/s",
                 "Roof%(min-max)",
                 "ShInd%",
                 "TTC50ms",
-                "TTC95ms",
-                "CU95",
                 "LeafmAh/d",
                 "LegalV"
             );
-            println!("{}", "-".repeat(134));
+            println!("{}", "-".repeat(144));
             for run in &result.runs {
                 let s = &run.summary;
-                let cu95 = s
-                    .new_client_catchup_95_ms
-                    .map(|v| format!("{:.1}s", v as f64 / 1000.0))
-                    .unwrap_or_else(|| "N/A".to_string());
                 let roof_str = format!(
                     "{:5.1}%({:2.0}-{:2.0})",
                     s.rooftop_reconstruction_pct, s.rooftop_min_pct, s.rooftop_max_pct
                 );
                 println!(
-                    "{:<30} | {:>5.2}% | {:>5.1}% | {:>16} | {:>6.1}% | {:>8} | {:>8} | {:>8} | {:>9.2} | {:>6}",
+                    "{:<30} | {:>5.2}% | {:>5.1}% | {:>6.1}% | {:>6.1}% | {:>7.1} | {:>16} | {:>6.1}% | {:>8} | {:>9.2} | {:>6}",
                     s.label,
                     s.channel_util_pct,
                     s.delivery_ratio_pct,
+                    s.msg_pdr_pct,
+                    s.state_fresh_pct,
+                    s.goodput_per_toa_s,
                     roof_str,
                     s.shadowed_indoor_reconstruction_pct,
                     s.time_to_convergence_p50_ms,
-                    s.time_to_convergence_p95_ms,
-                    cu95,
                     s.leaf_mah_per_day,
                     s.legal_tx_violations
                 );

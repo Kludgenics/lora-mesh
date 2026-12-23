@@ -17,7 +17,83 @@ pub const NODE_INFO_SCHEMA_VER: u8 = 1;
 pub const MAX_LONG_NAME_LEN: usize = 24;
 pub const NODE_INFO_MIN_WIRE_LEN: usize = 75; // 1+1+2+1+1+4+1+0+32+32
 pub const NODE_INFO_MAX_WIRE_LEN: usize = 115; // 75 + 24 + 16
+/// Compact eager display stub (`10 B` vs `75–115 B` full `NodeInfoCard` with `64 B` pubkeys).
+/// Synced eagerly in partial-sync bundles; full `NodeInfoCard` keys/long_name fetched lazily via `BODY_REQ`.
+pub const ROSTER_STUB_WIRE_LEN: usize = 10;
 const FLAG_HAS_OWNER_DIGEST: u8 = 0x01;
+
+/// Compact `10 B` invariant-stripped display stub for eager roster sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RosterStub {
+    pub version: u16,
+    pub short_name: [u8; 4],
+    pub board: BoardTarget,
+    pub role: NodeRoleKind,
+    pub flags: u8,
+    pub key_fp: u8,
+}
+
+impl RosterStub {
+    pub const WIRE_LEN: usize = ROSTER_STUB_WIRE_LEN;
+
+    /// Derive a compact `10 B` stub from a full `NodeInfoCard`.
+    pub const fn from_card(card: &NodeInfoCard) -> Self {
+        let flags = if card.owner_id_digest.is_some() {
+            FLAG_HAS_OWNER_DIGEST
+        } else {
+            0
+        };
+        let key_fp = card.ed25519_pk[0] ^ card.x25519_pk[0];
+        Self {
+            version: card.version,
+            short_name: card.short_name,
+            board: card.board,
+            role: card.role,
+            flags,
+            key_fp,
+        }
+    }
+
+    /// Encode into exactly `10 B`.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, AppError> {
+        if self.version == 0 {
+            return Err(AppError::InvalidRequest);
+        }
+        if out.len() < ROSTER_STUB_WIRE_LEN {
+            return Err(AppError::BufferTooSmall);
+        }
+        out[0..2].copy_from_slice(&self.version.to_le_bytes());
+        out[2..6].copy_from_slice(&self.short_name);
+        out[6] = self.board as u8;
+        out[7] = self.role as u8;
+        out[8] = self.flags;
+        out[9] = self.key_fp;
+        Ok(ROSTER_STUB_WIRE_LEN)
+    }
+
+    /// Decode from `10 B`, validating board/role enums and non-zero version.
+    pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
+        if buf.len() < ROSTER_STUB_WIRE_LEN {
+            return Err(AppError::TruncatedInput);
+        }
+        let version = u16::from_le_bytes([buf[0], buf[1]]);
+        if version == 0 {
+            return Err(AppError::InvalidRequest);
+        }
+        let mut short_name = [0u8; 4];
+        short_name.copy_from_slice(&buf[2..6]);
+        let board = board_target_from_u8(buf[6]).ok_or(AppError::InvalidEnumTag)?;
+        let role = node_role_from_u8(buf[7]).ok_or(AppError::InvalidEnumTag)?;
+        Ok(Self {
+            version,
+            short_name,
+            board,
+            role,
+            flags: buf[8],
+            key_fp: buf[9],
+        })
+    }
+}
 
 /// Compute the compact 16-byte owner digest embedded in `NodeInfoCard`.
 pub fn owner_id_digest(owner_id: &OwnerId, hasher: &impl CryptoHash) -> [u8; 16] {

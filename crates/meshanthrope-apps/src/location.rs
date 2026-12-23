@@ -7,6 +7,128 @@ use crate::{AppError, DEFAULT_PEER_TABLE_CAP, KIND_POSITION};
 
 /// Exact wire size of a packed GNSS [`PositionFix`].
 pub const POSITION_FIX_WIRE_LEN: usize = 20;
+/// Exact wire size of a cell-relative [`PositionDelta`] (`8 B` vs `20 B` absolute fix, ±32.7 km @ ~1 m).
+pub const POSITION_DELTA_WIRE_LEN: usize = 8;
+/// Integer conversion factor: `1e7` degrees per meter of latitude (`1e7 / 111_320 ≈ 90`).
+pub const DEG_1E7_PER_METER: i64 = 90;
+
+/// Compact `8 B` cell-relative mutating position delta (`dx_m`, `dy_m`, `dz_m`, `speed`, `heading`, `flags`).
+/// Relative to a cell anchor's `(ref_lat_1e7, ref_lon_1e7, ref_alt_m)`, covers ±32.7 km at ~1 m precision
+/// so `20+` moving nodes pack into a single `237 B` LoRa frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionDelta {
+    pub dx_m: i16,
+    pub dy_m: i16,
+    pub dz_m: i8,
+    pub speed_dm_s: u8,
+    pub heading_2deg: u8,
+    pub flags: u8,
+}
+
+impl PositionDelta {
+    pub const WIRE_LEN: usize = POSITION_DELTA_WIRE_LEN;
+
+    /// Project an absolute `PositionFix` relative to a cell anchor reference point.
+    /// Returns `None` if outside the ±32,767 m delta box (caller falls back to `20 B` `PositionFix`).
+    pub fn from_fix_relative(
+        fix: &PositionFix,
+        ref_lat_1e7: i32,
+        ref_lon_1e7: i32,
+        ref_alt_m: i16,
+    ) -> Option<Self> {
+        let dy = ((fix.lat_1e7 as i64) - (ref_lat_1e7 as i64)) / DEG_1E7_PER_METER;
+        let dx = ((fix.lon_1e7 as i64) - (ref_lon_1e7 as i64)) / DEG_1E7_PER_METER;
+        let dz = (fix.alt_m as i32) - (ref_alt_m as i32);
+        if dx < i16::MIN as i64
+            || dx > i16::MAX as i64
+            || dy < i16::MIN as i64
+            || dy > i16::MAX as i64
+        {
+            return None;
+        }
+        let dz_clamped = if dz < i8::MIN as i32 {
+            i8::MIN
+        } else if dz > i8::MAX as i32 {
+            i8::MAX
+        } else {
+            dz as i8
+        };
+        let speed_dm = (fix.speed_cm_s / 10).min(u8::MAX as u16) as u8;
+        let hdg_2deg = if fix.heading_deg_x100 == HEADING_UNKNOWN {
+            u8::MAX
+        } else {
+            ((fix.heading_deg_x100 / 200).min(180)) as u8
+        };
+        Some(Self {
+            dx_m: dx as i16,
+            dy_m: dy as i16,
+            dz_m: dz_clamped,
+            speed_dm_s: speed_dm,
+            heading_2deg: hdg_2deg,
+            flags: (fix.flags & 0xFF) as u8,
+        })
+    }
+
+    /// Reconstruct an approximate `PositionFix` relative to the same cell anchor reference point.
+    pub fn to_fix_relative(
+        &self,
+        ref_lat_1e7: i32,
+        ref_lon_1e7: i32,
+        ref_alt_m: i16,
+        fix_ts_s: u32,
+    ) -> PositionFix {
+        let lat = (ref_lat_1e7 as i64)
+            .saturating_add((self.dy_m as i64) * DEG_1E7_PER_METER)
+            .clamp(LAT_1E7_MIN as i64, LAT_1E7_MAX as i64) as i32;
+        let lon = (ref_lon_1e7 as i64)
+            .saturating_add((self.dx_m as i64) * DEG_1E7_PER_METER)
+            .clamp(LON_1E7_MIN as i64, LON_1E7_MAX as i64) as i32;
+        let alt = (ref_alt_m as i32)
+            .saturating_add(self.dz_m as i32)
+            .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let hdg = if self.heading_2deg == u8::MAX {
+            HEADING_UNKNOWN
+        } else {
+            (self.heading_2deg as u16).min(180) * 200
+        };
+        PositionFix {
+            lat_1e7: lat,
+            lon_1e7: lon,
+            alt_m: alt,
+            speed_cm_s: (self.speed_dm_s as u16) * 10,
+            heading_deg_x100: hdg,
+            fix_ts_s,
+            flags: self.flags as u16,
+        }
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, AppError> {
+        if out.len() < POSITION_DELTA_WIRE_LEN {
+            return Err(AppError::BufferTooSmall);
+        }
+        out[0..2].copy_from_slice(&self.dx_m.to_le_bytes());
+        out[2..4].copy_from_slice(&self.dy_m.to_le_bytes());
+        out[4] = self.dz_m as u8;
+        out[5] = self.speed_dm_s;
+        out[6] = self.heading_2deg;
+        out[7] = self.flags;
+        Ok(POSITION_DELTA_WIRE_LEN)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
+        if buf.len() < POSITION_DELTA_WIRE_LEN {
+            return Err(AppError::TruncatedInput);
+        }
+        Ok(Self {
+            dx_m: i16::from_le_bytes([buf[0], buf[1]]),
+            dy_m: i16::from_le_bytes([buf[2], buf[3]]),
+            dz_m: buf[4] as i8,
+            speed_dm_s: buf[5],
+            heading_2deg: buf[6],
+            flags: buf[7],
+        })
+    }
+}
 
 pub const LAT_1E7_MIN: i32 = -900_000_000;
 pub const LAT_1E7_MAX: i32 = 900_000_000;

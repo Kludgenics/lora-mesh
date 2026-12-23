@@ -11,9 +11,10 @@ Follows the [repository architecture rule](../../AGENTS.md#6-anti-apotheosis-cov
 | Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / External Effects |
 | --- | --- | --- | --- | --- |
 | Shared kind IDs (`1..=8`), `AppError`, wire enum decoders, and `RecordIndex` builders | [`src/lib.rs`](src/lib.rs) (`KIND_*`, `AppError`, `DEFAULT_PEER_TABLE_CAP`, `RecordIndexSpec`, `build_record_index`, `node_info_record_index`, `position_record_index`, `chat_msg_record_index`, `bulletin_post_record_index`, `telemetry_record_index`) | Stateless constants, error conversions, and index builders | None | Re-exported to `mesh-sim` and firmware app hosts to bridge `meshanthrope-apps` codecs with `meshanthrope_core::records::RecordIndex` |
-| Compact node identity cards (`KIND_NODE_INFO = 1`) and `256`-entry latest-wins peer identity & key SSOT | [`src/roster.rs`](src/roster.rs) (`NodeRosterApp`, `NodeListView`, `NodeInfoCard`, `owner_id_digest`) | `entries: [Option<NodeListEntry>; CAP]` (single authoritative store for `ed25519_pk`, `x25519_pk`, `key_epoch`, `key_valid_until_s`, card metadata), `count`, `evictions`, `stale_rejects` | `NodeListView::upsert`, `upsert_verified_keys`, `prune_expired`, `reset` (private array, sole mutation through `NodeRosterApp` / `NodeListView`) | Roster convergence checks, peer key/board/role lookup, DM key derivation, provenance/SNR display |
+| Compact node identity cards (`KIND_NODE_INFO = 1`, `75–115 B`), `10 B` eager `RosterStub`, and `256`-entry latest-wins peer identity & key SSOT | [`src/roster.rs`](src/roster.rs) (`NodeRosterApp`, `NodeListView`, `NodeInfoCard`, `RosterStub`, `owner_id_digest`) | `entries: [Option<NodeListEntry>; CAP]` (single authoritative store for `ed25519_pk`, `x25519_pk`, `key_epoch`, `key_valid_until_s`, card metadata), `count`, `evictions`, `stale_rejects` | `NodeListView::upsert`, `upsert_verified_keys`, `prune_expired`, `reset` (private array, sole mutation through `NodeRosterApp` / `NodeListView`) | Roster convergence checks, eager `10 B` stub sync vs. lazy `BODY_REQ` full profile/key fetch, DM key derivation, provenance/SNR display |
 | Scoped group chat (`KIND_CHAT_MSG = 2`), versioned/tombstoned bulletins (`KIND_BULLETIN_POST = 3`), AEAD sealing, gap detection, and multi-chunk reassembly | [`src/board.rs`](src/board.rs) (`MessageBoardApp`, `ChatMessage`, `ChatSeqGap`, `BulletinPost`, `BoardChunkReassembler`, `seal_board_record`, `open_board_record`, `encode_board_chunk`, `missing_seq_gaps`) | `chat: [Option<ChatMessage>; MAX_CHAT]`, `bulletins: [Option<BulletinPost>; MAX_BULLETINS]`, eviction/stale/duplicate/decrypt counters; `BoardChunkReassembler` transfer buffer | `MessageBoardApp::ingest_wire_payload`, `apply_record`, `append_chat`, `upsert_bulletin`, `reset`; `BoardChunkReassembler::push_chunk`, `reset` | Channel-scoped chat & persistent bulletin views (including per-author `missing_seq_gaps` UI feedback); anchors observe only opaque outer ciphertext (`peek_board_header`) |
-| `20 B` packed GNSS fixes (`KIND_POSITION = 4`) and `256`-node latest-wins location table | [`src/location.rs`](src/location.rs) (`LocationApp`, `LocationTable`, `PositionFix`) | `entries: [Option<LocationEntry>; CAP]`, `count`, `evictions`, `stale_rejects` | `LocationTable::upsert`, `prune_expired`, `reset` | Live vehicle & stationary node map freshness queries without anchor flooding |
+| `20 B` packed GNSS fixes (`KIND_POSITION = 4`), `8 B` cell-relative `PositionDelta`, and `256`-node latest-wins location table | [`src/location.rs`](src/location.rs) (`LocationApp`, `LocationTable`, `PositionFix`, `PositionDelta`) | `entries: [Option<LocationEntry>; CAP]`, `count`, `evictions`, `stale_rejects` | `LocationTable::upsert`, `prune_expired`, `reset` | Live vehicle & stationary node map freshness queries without anchor flooding |
+| Anchor-agnostic `128 B` 16-bucket content-defined partial-sync digest (`origin_uid & 0x0F`) | [`src/state_digest.rs`](src/state_digest.rs) (`StateBucketDigest16`, `bucket_for_origin`, `state_entry_fp`, `STATE_DIGEST_WIRE_LEN`) | Stateless commutative XOR-avalanche bucket digest derived from `NodeListView` + `LocationTable` | None (pure value type; built read-only via `from_tables`) | 1-frame (`128 B <= 237 B`) partial-sync diffing across hilltops, micro-anchors, and leaves independent of `MmrLog` insertion order |
 | Signed key announcements (`KIND_KEY_ANNOUNCE = 5`), `OwnerDeviceBinding` (`KIND_OWNER_BINDING = 6`), pairwise DM keys, `docs/22` Q3 Option D rotating `recipient_tag`s, and wrapped `scope_key`s | [`src/keys.rs`](src/keys.rs) (`KeyExchangeApp`, `KeyAnnounceRecord`, `RecipientTagPolicy`, `WrappedScopeKey`, `KeyAgreement`, `derive_pairwise_dm_key`, `derive_hybrid_dm_key`, `seal_pairwise_dm`, `open_pairwise_dm`) | `bindings: [Option<OwnerDeviceBinding>; MAX_BINDINGS]`, verification/stale/eviction counters (zero duplicate peer key array — delegates peer key storage to `NodeListView` SSOT) | `KeyExchangeApp::ingest_key_announce` (writes to `&mut NodeListView`), `ingest_owner_binding`, `reset` | Multi-hop peer key discovery, pairwise AEAD DM exchange, group `scope_key` distribution |
 | Strictly on-demand addressed telemetry RPC (`KIND_TELEMETRY_REQ = 7` -> `KIND_TELEMETRY_RESP = 8`) with `DeviceOwnerAcl` gating | [`src/telemetry.rs`](src/telemetry.rs) (`TelemetryRpcApp`, `TelemetryRequest`, `TelemetryResponse`, `PublicVitals`, `OwnerDiagnostics`) | `pending: [Option<PendingTelemetryReq>; MAX_PENDING]`, `next_nonce`, `acl_rejections`, `unsolicited_rejects`, `evicted_pending` | `TelemetryRpcApp::build_request`, `handle_request`, `ingest_response`, `expire_pending`, `reset` | On-demand 1-hop and multi-hop device health queries; fail-closed ACL gate for owner-detailed diagnostics |
 
@@ -25,7 +26,8 @@ flowchart LR
     Lib["src/lib.rs (KIND_1..8, AppError)"]
     Roster["src/roster.rs (NodeRosterApp / NodeListView)"]
     Board["src/board.rs (MessageBoardApp / BoardChunkReassembler)"]
-    Loc["src/location.rs (LocationApp / LocationTable)"]
+    Loc["src/location.rs (LocationApp / LocationTable / PositionDelta)"]
+    Digest["src/state_digest.rs (StateBucketDigest16 128B Partial Sync)"]
     Keys["src/keys.rs (KeyExchangeApp / DM & WrappedScopeKey)"]
     Telem["src/telemetry.rs (TelemetryRpcApp / ACL Gate)"]
     Host["mesh-sim or MCU App Host (meshanthrope-crypto provider)"]
@@ -34,11 +36,14 @@ flowchart LR
     Lib --> Roster
     Lib --> Board
     Lib --> Loc
+    Roster --> Digest
+    Loc --> Digest
     Lib --> Keys
     Lib --> Telem
     Host --> Roster
     Host --> Board
     Host --> Loc
+    Host --> Digest
     Host --> Keys
     Host --> Telem
 ```

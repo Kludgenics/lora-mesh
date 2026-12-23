@@ -1084,3 +1084,116 @@ fn message_board_missing_seq_gaps_detects_and_heals_holes() {
         }
     );
 }
+
+#[test]
+fn roster_stub_position_delta_and_state_bucket_digest16_partial_sync() {
+    use meshanthrope_apps::location::{
+        PositionDelta, POSITION_DELTA_WIRE_LEN, POS_FLAG_3D_FIX, POS_FLAG_MOBILE,
+    };
+    use meshanthrope_apps::roster::{RosterStub, ROSTER_STUB_WIRE_LEN};
+    use meshanthrope_apps::state_digest::{
+        bucket_for_origin, StateBucketDigest16, STATE_DIGEST_WIRE_LEN,
+    };
+
+    // 1. RosterStub: 10 B vs 75-115 B full NodeInfoCard
+    let card = NodeInfoCard::new(
+        3,
+        *b"ALIC",
+        b"Alice Mobile",
+        BoardTarget::XiaoNrf52840Sx1262,
+        NodeRoleKind::BatteryLeaf,
+        [0x11; 32],
+        [0x22; 32],
+        None,
+    )
+    .unwrap();
+    let stub = RosterStub::from_card(&card);
+    let mut sbuf = [0u8; ROSTER_STUB_WIRE_LEN];
+    assert_eq!(stub.encode(&mut sbuf).unwrap(), 10);
+    assert_eq!(RosterStub::decode(&sbuf).unwrap(), stub);
+
+    // 2. PositionDelta: 8 B relative to Austin anchor reference
+    let ref_lat = 302_671_530i32;
+    let ref_lon = -977_430_608i32;
+    let ref_alt = 150i16;
+    let fix = PositionFix {
+        lat_1e7: ref_lat + 120 * 90,
+        lon_1e7: ref_lon - 450 * 90,
+        alt_m: 162,
+        speed_cm_s: 1_200,
+        heading_deg_x100: 18_000,
+        fix_ts_s: 1_700_000_500,
+        flags: POS_FLAG_3D_FIX | POS_FLAG_MOBILE,
+    };
+    let delta = PositionDelta::from_fix_relative(&fix, ref_lat, ref_lon, ref_alt).unwrap();
+    assert_eq!(delta.dx_m, -450);
+    assert_eq!(delta.dy_m, 120);
+    assert_eq!(delta.dz_m, 12);
+    let mut dbuf = [0u8; POSITION_DELTA_WIRE_LEN];
+    assert_eq!(delta.encode(&mut dbuf).unwrap(), 8);
+    let dec = PositionDelta::decode(&dbuf).unwrap();
+    assert_eq!(dec, delta);
+    let recon = dec.to_fix_relative(ref_lat, ref_lon, ref_alt, fix.fix_ts_s);
+    assert_eq!(recon.lat_1e7, fix.lat_1e7);
+    assert_eq!(recon.lon_1e7, fix.lon_1e7);
+    assert_eq!(recon.alt_m, fix.alt_m);
+
+    // Out-of-range (> 32.7 km) cleanly returns None -> caller uses 20 B PositionFix
+    let far_fix = PositionFix {
+        lat_1e7: ref_lat + 50_000 * 90,
+        ..fix
+    };
+    assert!(PositionDelta::from_fix_relative(&far_fix, ref_lat, ref_lon, ref_alt).is_none());
+
+    // 3. StateBucketDigest16: 128 B order-independent partial-sync digest
+    let mut roster_a = NodeRosterApp::<32>::new();
+    let mut roster_b = NodeRosterApp::<32>::new();
+    let mut loc_a = LocationApp::<32>::new();
+    let mut loc_b = LocationApp::<32>::new();
+
+    roster_a
+        .view_mut()
+        .upsert(0x1001, card, 1_000, HeardProvenance::Direct, Some(20))
+        .unwrap();
+    roster_a
+        .view_mut()
+        .upsert(0x1002, card, 1_000, HeardProvenance::Direct, Some(20))
+        .unwrap();
+    // Insert in reverse order on B
+    roster_b
+        .view_mut()
+        .upsert(0x1002, card, 2_000, HeardProvenance::Direct, Some(16))
+        .unwrap();
+    roster_b
+        .view_mut()
+        .upsert(0x1001, card, 2_000, HeardProvenance::Direct, Some(16))
+        .unwrap();
+
+    let mut f_buf = [0u8; 20];
+    fix.encode(&mut f_buf).unwrap();
+    loc_a.ingest_payload(0x1001, 1, &f_buf, 1_000).unwrap();
+    loc_b.ingest_payload(0x1001, 1, &f_buf, 2_000).unwrap();
+
+    let da = StateBucketDigest16::from_tables(roster_a.view(), loc_a.table());
+    let db = StateBucketDigest16::from_tables(roster_b.view(), loc_b.table());
+    assert_eq!(da, db);
+    assert_eq!(da.diff_bucket_mask(&db), 0);
+
+    let mut w = [0u8; STATE_DIGEST_WIRE_LEN];
+    assert_eq!(da.encode(&mut w).unwrap(), 128);
+    assert_eq!(StateBucketDigest16::decode(&w).unwrap(), da);
+
+    // Move node 0x1001 on A -> ONLY bucket `bucket_for_origin(0x1001)` flips!
+    let fix_moved = PositionFix {
+        lat_1e7: fix.lat_1e7 + 900,
+        fix_ts_s: fix.fix_ts_s + 30,
+        ..fix
+    };
+    fix_moved.encode(&mut f_buf).unwrap();
+    loc_a.ingest_payload(0x1001, 2, &f_buf, 3_000).unwrap();
+    let da2 = StateBucketDigest16::from_tables(roster_a.view(), loc_a.table());
+    assert_eq!(
+        da2.diff_bucket_mask(&db),
+        1u16 << bucket_for_origin(0x1001)
+    );
+}
