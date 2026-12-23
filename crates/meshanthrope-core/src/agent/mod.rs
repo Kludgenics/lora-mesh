@@ -15,7 +15,17 @@ pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
-pub use sync::{coalesce_cursor_seq, compute_packed_batch_end_seq};
+/// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
+pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
+/// Maximum Negentropy Mode-2 reply depth (strictly covers Mode-1 splits at `depth <= 3`
+/// so one-way `miss_cnt > 0` requests are never starved, while strictly terminating).
+pub const NEG_MODE2_MAX_DEPTH: u8 = 4;
+
+pub use sync::{
+    coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
+    SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
+};
+pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -423,6 +433,8 @@ pub struct AgentStats {
     pub ctrl_queue_full_drops: u64,
     pub phy_lease_rejected: u64,
     pub radio_output_rejected: u64,
+    pub anchor_switches: u64,
+    pub cursor_timeouts: u64,
 }
 
 impl AgentStats {
@@ -436,6 +448,8 @@ impl AgentStats {
             ctrl_queue_full_drops: 0,
             phy_lease_rejected: 0,
             radio_output_rejected: 0,
+            anchor_switches: 0,
+            cursor_timeouts: 0,
         }
     }
 }
@@ -751,6 +765,7 @@ struct TrackedAnchor {
     uplink_ewma_permille: u16,
     alligator_cooldown_until_ms: u64,
     pending_cursor_tx: Option<TxId>,
+    pending_cursor_start_seq: u32,
     pending_cursor_target_seq: u32,
     sync_retry_count: u8,
 }
@@ -773,6 +788,7 @@ impl TrackedAnchor {
         uplink_ewma_permille: 750,
         alligator_cooldown_until_ms: 0,
         pending_cursor_tx: None,
+        pending_cursor_start_seq: 0,
         pending_cursor_target_seq: 0,
         sync_retry_count: 0,
     };
@@ -922,7 +938,6 @@ enum BurstProgress {
         cur_base_seq: u32,
         target_end_seq: u32,
         remaining_cap: u16,
-        is_sparse_fallback: bool,
     },
     NegentropyPush {
         eids: [u32; 24],
@@ -942,6 +957,7 @@ struct PreparedChunk {
     payload_len: usize,
     payload: [u8; 384],
     at_head: bool,
+    is_sparse_fallback: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1094,7 +1110,10 @@ struct VolatileRadioState {
     discovery_until_ms: Option<u64>,
     ctrl_queue: [QueuedCtrlTx; 4],
     pending_burst: Option<ActiveBurst>,
-    pending_coalesce: Option<(u32, u32)>,
+    pending_coalesce: CoalesceWindow,
+    last_bcast_base: u32,
+    last_bcast_end: u32,
+    last_bcast_ms: u64,
     post_beacon: Option<PostBeaconState>,
     cad_cooldown: CadWakeCooldown,
 }
@@ -1110,7 +1129,10 @@ impl VolatileRadioState {
             discovery_until_ms: None,
             ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             pending_burst: None,
-            pending_coalesce: None,
+            pending_coalesce: CoalesceWindow::EMPTY,
+            last_bcast_base: 0,
+            last_bcast_end: 0,
+            last_bcast_ms: 0,
             post_beacon: None,
             cad_cooldown: CadWakeCooldown::Ready,
         }
@@ -1133,7 +1155,10 @@ impl VolatileRadioState {
             discovery_until_ms: None,
             ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
             pending_burst: None,
-            pending_coalesce: None,
+            pending_coalesce: CoalesceWindow::EMPTY,
+            last_bcast_base: 0,
+            last_bcast_end: 0,
+            last_bcast_ms: 0,
             post_beacon: None,
             cad_cooldown: CadWakeCooldown::Ready,
         }
@@ -1230,7 +1255,6 @@ pub struct AnchorBeaconedAgent<
     require_signed_discovery: bool,
     nonce_guard: RebootNonceGuard,
     rx_replay: ReplayWindow,
-    latest_pli_by_origin: [(u32, u32); 16],
     seen_bitmap: EventSeenBitmap,
     mailbox: [MailboxSlot; 16],
     mailbox_bloom: RecipientBloom64,
@@ -1360,7 +1384,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
-            latest_pli_by_origin: [(0, 0); 16],
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
             mailbox_bloom: RecipientBloom64::new(),
@@ -1462,7 +1485,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
-            latest_pli_by_origin: [(0, 0); 16],
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
             mailbox_bloom: RecipientBloom64::new(),
@@ -1561,7 +1583,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.require_signed_discovery = false;
         self.nonce_guard = RebootNonceGuard::new(1);
         self.rx_replay = ReplayWindow::new();
-        self.latest_pli_by_origin = [(0, 0); 16];
         self.seen_bitmap = EventSeenBitmap::new();
         self.mailbox = [MailboxSlot::EMPTY; 16];
         self.mailbox_bloom = RecipientBloom64::new();

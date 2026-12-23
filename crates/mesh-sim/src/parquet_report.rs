@@ -59,6 +59,8 @@ pub struct NodeReportRow {
     pub ctrl_queue_full_drops: u64,
     pub phy_lease_rejected: u64,
     pub radio_output_rejected: u64,
+    pub anchor_switches: u64,
+    pub cursor_timeouts: u64,
     pub record_store_live: u32,
     pub record_store_arena_used: u32,
     pub record_store_inserts: u32,
@@ -120,6 +122,9 @@ pub struct TxFrameRow {
     pub msg_type: String,
     pub proto_ver: Option<u8>,
     pub is_beacon: bool,
+    pub cursor_base_seq: Option<u32>,
+    pub cursor_end_seq: Option<u32>,
+    pub bundle_flags: Option<u8>,
     pub audible_neighbors: u32,
     pub rx_delivered_count: u32,
     pub rx_collision_count: u32,
@@ -223,15 +228,90 @@ impl SimTraceCollector {
         self.per_node_half_duplex_misses = vec![0; n];
     }
 
+    /// Decode `msg_type`, `proto_ver`, and optional cursor/bundle forensic metadata from raw
+    /// `AnchorBeaconed` wire bytes (post-hoc only, using SSOT `meshanthrope_core::codec`).
+    pub fn decode_wire_frame_meta(
+        is_anchor_protocol: bool,
+        bytes: &[u8],
+    ) -> (&'static str, Option<u8>, Option<u32>, Option<u32>, Option<u8>) {
+        let (msg, proto_ver) = Self::decode_wire_msg_type(is_anchor_protocol, bytes);
+        if !is_anchor_protocol || msg == "Beacon" || msg == "Opaque" || msg == "Unknown" {
+            return (msg, proto_ver, None, None, None);
+        }
+        let Ok((hdr, body)) = meshanthrope_core::codec::decode_frame(
+            meshanthrope_core::codec::HeaderProfile::Baseline,
+            bytes,
+        ) else {
+            return (msg, proto_ver, None, None, None);
+        };
+        match msg {
+            "SyncCursorReq" => {
+                let base = meshanthrope_core::codec::SyncCursorReq::decode_body(body)
+                    .ok()
+                    .map(|r| r.last_seq);
+                (msg, proto_ver, base, None, Some(hdr.flags_suite))
+            }
+            "DataBundle" => {
+                if let Ok(bh) = meshanthrope_core::codec::DataBundleHeader::decode(body) {
+                    let payload_off = if (bh.flags & meshanthrope_core::codec::FLAG_CHUNKED) != 0 {
+                        meshanthrope_core::codec::DATA_BUNDLE_HDR_LEN
+                            + meshanthrope_core::codec::CHUNK_HDR_LEN
+                    } else {
+                        meshanthrope_core::codec::DATA_BUNDLE_HDR_LEN
+                    };
+                    let is_first_chunk = (bh.flags & meshanthrope_core::codec::FLAG_CHUNKED) == 0
+                        || meshanthrope_core::codec::ChunkHeader::decode(
+                            &body[meshanthrope_core::codec::DATA_BUNDLE_HDR_LEN..],
+                        )
+                        .is_ok_and(|ch| ch.chunk_idx == 0);
+                    let end_seq = if is_first_chunk && body.len() >= payload_off + 4 {
+                        Some(u32::from_le_bytes([
+                            body[payload_off],
+                            body[payload_off + 1],
+                            body[payload_off + 2],
+                            body[payload_off + 3],
+                        ]))
+                    } else {
+                        None
+                    };
+                    (
+                        msg,
+                        proto_ver,
+                        Some(bh.base_seq),
+                        end_seq,
+                        Some(hdr.flags_suite),
+                    )
+                } else {
+                    (msg, proto_ver, None, None, Some(hdr.flags_suite))
+                }
+            }
+            "NegSyncFrame" => (msg, proto_ver, None, None, Some(hdr.flags_suite)),
+            _ => (msg, proto_ver, None, None, Some(hdr.flags_suite)),
+        }
+    }
+
     /// Decode a human-readable `MsgType` label from raw `AnchorBeaconed` wire bytes (post-hoc only).
+    /// Matches `meshanthrope_core::agent::rx` dispatch: raw `BeaconFrame` (`16/24/32 B`, high nibble `0x10`)
+    /// first, then `meshanthrope_core::codec::unpack_ver_type` on byte 0.
     pub fn decode_wire_msg_type(
         is_anchor_protocol: bool,
         bytes: &[u8],
     ) -> (&'static str, Option<u8>) {
-        if !is_anchor_protocol || bytes.len() < 2 {
+        if !is_anchor_protocol || bytes.is_empty() {
             return ("Opaque", None);
         }
-        let msg = match MsgType::from_u8(bytes[0]) {
+        if matches!(
+            bytes.len(),
+            meshanthrope_core::codec::BEACON_MIN_LEN
+                | meshanthrope_core::codec::BEACON_STD_LEN
+                | meshanthrope_core::codec::BEACON_EXT_LEN
+        ) && (bytes[0] & 0xF0) == 0x10
+        {
+            return ("Beacon", Some((bytes[0] >> 4) & 0x0F));
+        }
+        let (proto_ver, _is_bcast, raw_msg_type) =
+            meshanthrope_core::codec::unpack_ver_type(bytes[0]);
+        let msg = match MsgType::from_u8(raw_msg_type) {
             Some(MsgType::Beacon) => "Beacon",
             Some(MsgType::SyncCursorReq) => "SyncCursorReq",
             Some(MsgType::DataBundle) => "DataBundle",
@@ -248,7 +328,7 @@ impl SimTraceCollector {
             Some(MsgType::AppUplink) => "AppUplink",
             None => "Unknown",
         };
-        (msg, Some(bytes[1]))
+        (msg, Some(proto_ver))
     }
 
     /// Write all 6 Parquet tables into `dir` (created if absent) using Snappy compression.
@@ -329,6 +409,8 @@ fn write_nodes_parquet(
         Field::new("ctrl_queue_full_drops", DataType::UInt64, false),
         Field::new("phy_lease_rejected", DataType::UInt64, false),
         Field::new("radio_output_rejected", DataType::UInt64, false),
+        Field::new("anchor_switches", DataType::UInt64, false),
+        Field::new("cursor_timeouts", DataType::UInt64, false),
         Field::new("record_store_live", DataType::UInt32, false),
         Field::new("record_store_arena_used", DataType::UInt32, false),
         Field::new("record_store_inserts", DataType::UInt32, false),
@@ -429,6 +511,12 @@ fn write_nodes_parquet(
         )),
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|r| r.radio_output_rejected),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.anchor_switches),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.cursor_timeouts),
         )),
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.record_store_live),
@@ -574,6 +662,9 @@ fn write_tx_frames_parquet(
         Field::new("msg_type", DataType::Utf8, false),
         Field::new("proto_ver", DataType::UInt8, true),
         Field::new("is_beacon", DataType::Boolean, false),
+        Field::new("cursor_base_seq", DataType::UInt32, true),
+        Field::new("cursor_end_seq", DataType::UInt32, true),
+        Field::new("bundle_flags", DataType::UInt8, true),
         Field::new("audible_neighbors", DataType::UInt32, false),
         Field::new("rx_delivered_count", DataType::UInt32, false),
         Field::new("rx_collision_count", DataType::UInt32, false),
@@ -632,6 +723,15 @@ fn write_tx_frames_parquet(
         Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.proto_ver))),
         Arc::new(BooleanArray::from_iter(
             rows.iter().map(|r| Some(r.is_beacon)),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.cursor_base_seq),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.cursor_end_seq),
+        )),
+        Arc::new(UInt8Array::from_iter(
+            rows.iter().map(|r| r.bundle_flags),
         )),
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.audible_neighbors),

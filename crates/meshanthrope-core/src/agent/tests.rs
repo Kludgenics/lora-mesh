@@ -976,7 +976,6 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
                 cur_base_seq: 0,
                 target_end_seq: 1,
                 remaining_cap: 1,
-                is_sparse_fallback: false,
             },
         );
         leaf.radio.ctrl_queue[0].occupied = true;
@@ -1608,7 +1607,6 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
             cur_base_seq: 0,
             target_end_seq: 1,
             remaining_cap: 1,
-            is_sparse_fallback: false,
         },
     );
     let old_timer = TimerId::BurstPump { burst: old_id };
@@ -1623,7 +1621,6 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
             cur_base_seq: 0,
             target_end_seq: 1,
             remaining_cap: 1,
-            is_sparse_fallback: false,
         },
     );
     let current_timer = TimerId::BurstPump { burst: current_id };
@@ -1764,7 +1761,7 @@ fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
     );
     anchor.us_dwell_last_update_ms[next_ch] = 1_000;
     anchor.us_dwell_buckets[next_ch].used_airtime_us = 400_000;
-    anchor.radio.pending_coalesce = Some((0, 42));
+    anchor.radio.pending_coalesce.record(0);
     let blocked_before = anchor.stats.legal_tx_blocked;
 
     anchor.step(

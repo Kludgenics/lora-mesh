@@ -309,6 +309,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         };
         if update_anchor {
+            if self
+                .best_anchor_cell_id
+                .is_some_and(|prev| prev != beacon.cell_id)
+            {
+                self.stats.anchor_switches = self.stats.anchor_switches.saturating_add(1);
+            }
             self.best_anchor_cell_id = Some(beacon.cell_id);
             self.ulp_cache.cell_id = beacon.cell_id;
         }
@@ -805,24 +811,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         }
 
-        // 350 ms coalesced fallback window on HilltopAnchor
+        // 350 ms coalesced broadcast window on HilltopAnchor (keep MicroAnchor immediate
+        // because MicroAnchorPull leaves open a tight 550 ms RX window).
         if self.cfg.enable_cell_tdma
             && !is_micro_pull
             && requested_phy == self.cfg.base_phy
             && self.cfg.role == NodeRoleKind::HilltopAnchor
         {
-            match &mut self.radio.pending_coalesce {
-                None => {
-                    self.radio.pending_coalesce = Some((req.last_seq, hdr.src_node));
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: now_ms.saturating_add(350),
-                        timer_id: TimerId::FlushCoalescedSync,
-                    });
-                }
-                Some((min_seq, _)) => {
-                    let oldest_seq = self.mmr.head_seq.saturating_sub(self.mmr.len() as u32);
-                    *min_seq = coalesce_cursor_seq(*min_seq, req.last_seq, oldest_seq);
-                }
+            let was_empty = self.radio.pending_coalesce.is_empty();
+            self.radio.pending_coalesce.record(req.last_seq);
+            if was_empty {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(350),
+                    timer_id: TimerId::FlushCoalescedSync,
+                });
             }
             return;
         }
@@ -910,16 +912,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
 
-        // If target leaf received DataBundle reply to its SyncCursorReq, reward uplink EWMA
+        // Track anchor liveness on any non-inter-anchor, non-uplink DataBundle.
+        // Only clear `pending_cursor_tx` here when `at_head` (otherwise wait until
+        // contiguous cursor advancement below proves we reached `pending_cursor_target_seq`
+        // so a dropped chunk 2+ still retries via `CursorSyncTimeout`).
         if (is_target || is_broadcast) && !is_inter_anchor && !is_uplink {
             if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull)
             {
                 self.tracked_anchors[a_idx].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
                 self.tracked_anchors[a_idx].last_heard_ms = now_ms;
-                if self.tracked_anchors[a_idx]
-                    .pending_cursor_tx
-                    .take()
-                    .is_some()
+                if at_head
+                    && self.tracked_anchors[a_idx]
+                        .pending_cursor_tx
+                        .take()
+                        .is_some()
                 {
                     self.tracked_anchors[a_idx].sync_retry_count = 0;
                     self.reward_uplink_ewma(bh.cell_id);
@@ -1312,7 +1318,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         }
                         c += 1;
                     }
+                    let prev_leaf_cur = self.tracked_anchors[a_idx].leaf_cursor;
                     self.tracked_anchors[a_idx].leaf_cursor = cur;
+                    let target_seq = self.tracked_anchors[a_idx].pending_cursor_target_seq;
+                    if (is_target || is_broadcast)
+                        && (at_head || (target_seq > 0 && cur >= target_seq))
+                    {
+                        if self.tracked_anchors[a_idx]
+                            .pending_cursor_tx
+                            .take()
+                            .is_some()
+                        {
+                            self.tracked_anchors[a_idx].sync_retry_count = 0;
+                            self.reward_uplink_ewma(bh.cell_id);
+                        }
+                    } else if (is_target || is_broadcast)
+                        && cur > prev_leaf_cur
+                        && self.tracked_anchors[a_idx].pending_cursor_tx.is_some()
+                    {
+                        // Partial progress on a multi-bundle burst: anchor is alive,
+                        // keep `pending_cursor_tx` armed so dropped tail chunks retry.
+                        self.reward_uplink_ewma(bh.cell_id);
+                    }
                     if at_head && cur >= batch_end_seq {
                         self.tracked_anchors[a_idx].last_known_head_seq = cur;
                         if self.tracked_anchors[a_idx].last_beacon_fp != 0
@@ -1356,10 +1383,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         {
                             self.finish_rx_listen(now_ms, out);
                         }
-                    } else if leased_response {
+                    } else if leased_response && !at_head {
                         self.refresh_rx_lease(now_ms, phy, out);
                     }
                 }
+            }
+        }
+        // On any final `at_head` frame on a leased alternate PHY (even if `batch_end_seq <= cur`),
+        // immediately release the alternate-PHY RX lease so the leaf never lingers on FSK/SF10
+        // missing `base_phy` broadcasts.
+        if leased_response && at_head {
+            self.radio.set_rx_lease(None);
+            if self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop) {
+                self.open_rx_listen(
+                    now_ms,
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    self.radio.rx_until_ms(),
+                    false,
+                    out,
+                );
+            } else if is_leaf && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary) {
+                self.finish_rx_listen(now_ms, out);
             }
         }
 
@@ -1384,8 +1429,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.resync_local_group_phase(idx.scope_id, now_ms);
                     self.emit_record_deliver(unpacked[u].event_id, idx, body_slice, out);
                 } else if !self.record_store.contains(&idx.record_id) {
-                    // Index-only entry with body > INLINE_BODY_MAX_LEN: queue for stop-and-wait fetch
-                    self.enqueue_pending_body_fetch(hdr.src_node, unpacked[u].event_id, idx);
+                    // Index-only entry with body > INLINE_BODY_MAX_LEN: queue for stop-and-wait fetch.
+                    // BatteryLeaf skips fetching unicast-tagged bodies addressed to other nodes to
+                    // prevent broadcast-triggered BODY_REQ storms.
+                    if !is_leaf || !idx.has_recipient() || idx.recipient_tag == self.cfg.node_uid {
+                        self.enqueue_pending_body_fetch(hdr.src_node, unpacked[u].event_id, idx);
+                    }
                 } else {
                     self.emit_app_deliver_once(unpacked[u].event_id, out);
                 }
@@ -1568,7 +1617,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 );
                 self.pump_burst_frame(now_ms, out);
             }
-            if miss_cnt == 0 && need_cnt == 0 && !self.neg.is_empty() {
+            if crate::reconcile::should_mark_neg_peer_converged(
+                miss_cnt.saturating_add(need_cnt),
+                depth,
+                lo_ts,
+                self.neg.oldest_ts_delta_ms(),
+                self.neg.is_empty(),
+            ) {
                 let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                 let mut k = 0;
                 while k < MAX_NEIGHBORS {
@@ -1579,7 +1634,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     k += 1;
                 }
             }
-            if miss_cnt > 0 && depth < 2 {
+            if miss_cnt > 0 && depth < NEG_MODE2_MAX_DEPTH {
                 self.send_neg_sync_frame(
                     now_ms,
                     lo_ts,
@@ -1645,7 +1700,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                     k += 1;
                 }
-            } else if m_cnt > 0 && depth < 3 {
+            } else if m_cnt > 0 && depth < NEG_MODE1_MAX_DEPTH {
                 // Reconcile newest mismatched ranges first so oldest-window eviction drift
                 // past `W` items never starves live recent traffic.
                 let (selected, take) =
@@ -2047,19 +2102,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     j += 1;
                     continue;
                 }
-                self.pending_body_fetches[j].in_flight = true;
-                self.pending_body_fetches[j].requested_at_ms = now_ms;
-                self.active_body_buf = [0u8; MAX_INNER_MTU];
                 let peer_uid = self.pending_body_fetches[j].peer_uid;
                 let record_id = self.pending_body_fetches[j].index.record_id;
-                let _ = self.request_record_body(now_ms, peer_uid, record_id, 0, out);
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
-                    timer_id: TimerId::Custom {
-                        tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
-                        arg: j as u64,
-                    },
-                });
+                if self.request_record_body(now_ms, peer_uid, record_id, 0, out) {
+                    self.pending_body_fetches[j].in_flight = true;
+                    self.pending_body_fetches[j].requested_at_ms = now_ms;
+                    self.active_body_buf = [0u8; MAX_INNER_MTU];
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
+                        timer_id: TimerId::Custom {
+                            tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
+                            arg: j as u64,
+                        },
+                    });
+                } else {
+                    // Radio busy / output rejected: do not burn a retry slot; retry shortly.
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(250),
+                        timer_id: TimerId::Custom {
+                            tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
+                            arg: MAX_PENDING_BODY_FETCHES as u64,
+                        },
+                    });
+                }
                 return;
             }
             j += 1;

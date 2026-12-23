@@ -59,14 +59,14 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
 
     assert_eq!(nodes_rows, scenario.nodes.len());
     assert_eq!(nodes_rows, summary.nodes_rows);
-    assert_eq!(nodes_cols, 41);
+    assert_eq!(nodes_cols, 43);
 
     assert_eq!(events_rows, scenario.events.len());
     assert_eq!(events_rows, summary.events_rows);
     assert_eq!(events_cols, 23);
 
     assert!(tx_rows > 0 && tx_rows == summary.tx_frames_rows);
-    assert_eq!(tx_cols, 27);
+    assert_eq!(tx_cols, 30);
     assert_eq!(
         trace.tx_frames.iter().filter(|r| r.admitted).count() as u64,
         result.summary.total_tx_count,
@@ -86,6 +86,34 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     assert!(
         trace.nodes.iter().any(|n| n.record_store_live > 0),
         "nodes.parquet must reflect live ScopedRecordStore cache entries"
+    );
+
+    // Every AnchorBeaconed wire frame must decode to a known MsgType (no "Unknown").
+    assert!(
+        !trace.tx_frames.is_empty()
+            && trace
+                .tx_frames
+                .iter()
+                .all(|f| f.msg_type != "Unknown" && f.msg_type != "Opaque"),
+        "AnchorBeaconed tx_frames.parquet must decode known MsgType variants"
+    );
+
+    // Exact RX interval union must never exceed wall-clock simulation duration.
+    let dur_ms = (opts.duration_s as u64) * 1_000;
+    assert!(
+        trace.nodes.iter().all(|n| n.rx_ms <= dur_ms),
+        "nodes.parquet rx_ms must never exceed wall-clock duration ({dur_ms} ms)"
+    );
+
+    // DataBundle / SyncCursorReq rows must populate forensic cursor/bundle metadata.
+    assert!(
+        trace
+            .tx_frames
+            .iter()
+            .any(|f| f.msg_type == "DataBundle"
+                && f.cursor_base_seq.is_some()
+                && f.bundle_flags.is_some()),
+        "tx_frames.parquet DataBundle rows must populate cursor_base_seq and bundle_flags"
     );
 
     let _ = std::fs::remove_dir_all(&out_dir);

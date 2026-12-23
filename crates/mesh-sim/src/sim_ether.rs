@@ -1116,7 +1116,6 @@ impl<'a> SimEther<'a> {
                     trace_tx_row_idx,
                 } => {
                     let src = tx.src_idx;
-                    let toa_ms = tx.end_ms.saturating_sub(tx.start_ms).max(1);
 
                     overlapping_air.clear();
                     for other in &self.active_air {
@@ -1226,7 +1225,7 @@ impl<'a> SimEther<'a> {
                             self.cfg.phy,
                         ) {
                             Ok(rx_snr) => {
-                                self.radios[rx].total_rx_ms += toa_ms;
+                                self.radios[rx].record_rx_interval(tx.start_ms, tx.end_ms);
                                 deliveries.push((rx, rx_snr));
                                 rx_deliv_cnt += 1;
                                 "Received"
@@ -1560,7 +1559,13 @@ impl<'a> SimEther<'a> {
                             if let Some(t) = self.trace.as_deref_mut() {
                                 t.per_node_tx_denied[node_idx] += 1;
                                 t.next_tx_seq += 1;
-                                let (msg_type, proto_ver) = SimTraceCollector::decode_wire_msg_type(
+                                let (
+                                    msg_type,
+                                    proto_ver,
+                                    cursor_base_seq,
+                                    cursor_end_seq,
+                                    bundle_flags,
+                                ) = SimTraceCollector::decode_wire_frame_meta(
                                     self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
                                     &bytes[..len],
                                 );
@@ -1585,6 +1590,9 @@ impl<'a> SimEther<'a> {
                                     msg_type: msg_type.to_string(),
                                     proto_ver,
                                     is_beacon: msg_type == "Beacon",
+                                    cursor_base_seq,
+                                    cursor_end_seq,
+                                    bundle_flags,
                                     audible_neighbors: 0,
                                     rx_delivered_count: 0,
                                     rx_collision_count: 0,
@@ -1716,10 +1724,11 @@ impl<'a> SimEther<'a> {
                     let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
                         t.per_node_tx_count[node_idx] += 1;
                         t.next_tx_seq += 1;
-                        let (msg_type, proto_ver) = SimTraceCollector::decode_wire_msg_type(
-                            self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
-                            &bytes[..len],
-                        );
+                        let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
+                            SimTraceCollector::decode_wire_frame_meta(
+                                self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
+                                &bytes[..len],
+                            );
                         let row_idx = t.tx_frames.len();
                         t.tx_frames.push(TxFrameRow {
                             protocol: format!("{:?}", self.proto),
@@ -1742,6 +1751,9 @@ impl<'a> SimEther<'a> {
                             msg_type: msg_type.to_string(),
                             proto_ver,
                             is_beacon: flash_kind == "beacon",
+                            cursor_base_seq,
+                            cursor_end_seq,
+                            bundle_flags,
                             audible_neighbors: 0,
                             rx_delivered_count: 0,
                             rx_collision_count: 0,
@@ -2229,6 +2241,8 @@ impl<'a> SimEther<'a> {
                     ctrl_queue_full_drops: st.ctrl_queue_full_drops,
                     phy_lease_rejected: st.phy_lease_rejected,
                     radio_output_rejected: st.radio_output_rejected,
+                    anchor_switches: st.anchor_switches,
+                    cursor_timeouts: st.cursor_timeouts,
                     record_store_live: brain.record_store_live,
                     record_store_arena_used: brain.record_store_arena_used,
                     record_store_inserts: brain.record_store_inserts,

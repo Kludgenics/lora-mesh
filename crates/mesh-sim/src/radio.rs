@@ -333,8 +333,10 @@ pub struct NodeRadioState {
     pub total_active_ms: u64,
     /// Cumulative active TX time (ms) for mAh/day energy integration.
     pub total_tx_ms: u64,
-    /// Cumulative active RX time (ms) for mAh/day energy integration.
+    /// Cumulative active RX time (ms) for mAh/day energy integration (exact interval union).
     pub total_rx_ms: u64,
+    /// Disjoint recent `[start_ms, end_ms]` RX intervals used to deduplicate overlapping receptions.
+    rx_recent_intervals: Vec<(u64, u64)>,
     /// Cumulative warm-sleep time (ms).
     pub total_warm_sleep_ms: u64,
     /// Cumulative deep-sleep time (ms).
@@ -424,6 +426,7 @@ impl NodeRadioState {
             total_active_ms: 0,
             total_tx_ms: 0,
             total_rx_ms: 0,
+            rx_recent_intervals: Vec::new(),
             total_warm_sleep_ms: 0,
             total_deep_sleep_ms: 0,
             total_power_down_ms: 0,
@@ -434,6 +437,53 @@ impl NodeRadioState {
             legal_tx_allowed: 0,
             legal_tx_blocked: 0,
         }
+    }
+
+    /// Record a received packet interval `[start_ms, end_ms]` into `total_rx_ms` using exact
+    /// interval union so overlapping receptions (e.g., capture-effect or multi-channel arrivals)
+    /// never double-count wall-clock RX time beyond `sim_duration_ms`.
+    pub fn record_rx_interval(&mut self, start_ms: u64, end_ms: u64) {
+        if end_ms <= start_ms {
+            return;
+        }
+        let mut overlap = 0u64;
+        for &(s, e) in &self.rx_recent_intervals {
+            let ov_s = start_ms.max(s);
+            let ov_e = end_ms.min(e);
+            if ov_e > ov_s {
+                overlap += ov_e - ov_s;
+            }
+        }
+        let added = (end_ms - start_ms).saturating_sub(overlap);
+        self.total_rx_ms = self.total_rx_ms.saturating_add(added);
+
+        // Merge `[start_ms, end_ms]` into the sorted disjoint list and prune intervals
+        // older than 15s behind `end_ms` (far beyond max LoRa packet ToA).
+        let mut merged_s = start_ms;
+        let mut merged_e = end_ms;
+        let prune_before = end_ms.saturating_sub(15_000);
+        let mut next = Vec::with_capacity(self.rx_recent_intervals.len() + 1);
+        let mut inserted = false;
+        for &(s, e) in &self.rx_recent_intervals {
+            if e < merged_s {
+                if e > prune_before {
+                    next.push((s, e));
+                }
+            } else if s > merged_e {
+                if !inserted {
+                    next.push((merged_s, merged_e));
+                    inserted = true;
+                }
+                next.push((s, e));
+            } else {
+                merged_s = merged_s.min(s);
+                merged_e = merged_e.max(e);
+            }
+        }
+        if !inserted {
+            next.push((merged_s, merged_e));
+        }
+        self.rx_recent_intervals = next;
     }
 
     fn accrue_power_duration(&mut self, dt_ms: u64) {

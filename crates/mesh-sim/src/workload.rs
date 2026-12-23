@@ -659,7 +659,7 @@ pub fn build_scenario(
                         "P1" => AppPriority::P1,
                         _ => AppPriority::P2,
                     };
-                    let is_pli = rec.portnum == "POSITION_APP";
+                    let is_pli = matches!(rec.portnum.as_str(), "POSITION_APP" | "NODEINFO_APP");
                     let plen = rec.app_payload_bytes.clamp(16, 196);
                     events.push(AppEvent {
                         event_id: eid,

@@ -416,6 +416,9 @@ module scoped_records {
   val inv_telemetry_req_resp_correlated =
     (lastAction == ActTelemetryResp) implies (lastRespReqId == pendingReqIdBefore and pendingReqIdBefore != 0 and pendingReqId == 0)
 
+  val inv_latest_wins_tombstone_requires_live_version =
+    KEYS.forall(k => slotTombstoned.get(k) implies (slotVersion.get(k) > 0 and slotVersion.get(k) == maxAcceptedVersion.get(k)))
+
   val inv_all = and(
     inv_latest_wins_monotonic,
     inv_stale_version_rejected,
@@ -423,6 +426,7 @@ module scoped_records {
     inv_subscriber_retention_priority,
     inv_scoped_isolation,
     inv_telemetry_acl_gated,
-    inv_telemetry_req_resp_correlated
+    inv_telemetry_req_resp_correlated,
+    inv_latest_wins_tombstone_requires_live_version
   )
 }

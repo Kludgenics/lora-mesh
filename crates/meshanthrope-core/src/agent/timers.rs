@@ -1,5 +1,50 @@
 use super::*;
 
+/// Pure decision owner for `TimerId::CursorSyncTimeout`:
+/// distinguishes zero-progress timeout (penalize EWMA + consume retry attempt)
+/// from forward-progress partial catchup (do NOT penalize EWMA or falsely
+/// trigger alligator failover; continue pulling remaining tail).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorTimeoutDecision {
+    AlreadyCaughtUp,
+    ContinueCatchup { next_attempt: u8 },
+    PenalizeAndRetry { next_attempt: u8 },
+    PenalizeAndGiveUp,
+}
+
+/// Evaluate how a leaf should respond when `CursorSyncTimeout` fires.
+pub const fn evaluate_cursor_sync_timeout(
+    known_seq: u32,
+    start_seq: u32,
+    target_seq: u32,
+    is_micro_anchor: bool,
+    is_always_on: bool,
+    attempt: u8,
+    retry_limit: u8,
+) -> CursorTimeoutDecision {
+    if known_seq >= target_seq && target_seq > 0 {
+        return CursorTimeoutDecision::AlreadyCaughtUp;
+    }
+    if known_seq > start_seq {
+        // Anchor responded and advanced our cursor; never penalize EWMA or
+        // trigger false alligator failover during a multi-burst catchup, while
+        // keeping retries bounded by `retry_limit`.
+        if !is_micro_anchor && !is_always_on && known_seq < target_seq && attempt < retry_limit {
+            return CursorTimeoutDecision::ContinueCatchup {
+                next_attempt: attempt.saturating_add(1),
+            };
+        }
+        return CursorTimeoutDecision::AlreadyCaughtUp;
+    }
+    if !is_micro_anchor && !is_always_on && known_seq < target_seq && attempt < retry_limit {
+        CursorTimeoutDecision::PenalizeAndRetry {
+            next_attempt: attempt.saturating_add(1),
+        }
+    } else {
+        CursorTimeoutDecision::PenalizeAndGiveUp
+    }
+}
+
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
     AnchorBeaconedAgent<W, H, R>
 {
@@ -49,35 +94,64 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         return;
                     }
                     self.tracked_anchors[a_idx].pending_cursor_tx = None;
+                    self.stats.cursor_timeouts = self.stats.cursor_timeouts.saturating_add(1);
                     let is_ma = self.tracked_anchors[a_idx].is_micro_anchor;
                     let known = self.tracked_anchors[a_idx].leaf_cursor;
+                    let start = self.tracked_anchors[a_idx].pending_cursor_start_seq;
                     let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
                     let seen_head = self.tracked_anchors[a_idx].last_known_head_seq;
                     if is_ma && seen_head <= known && known > 0 {
                         return;
                     }
-                    self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
-                    if !is_ma
-                        && !self.is_always_on()
-                        && known < target
-                        && attempt < self.cfg.uplink_retry_limit
-                    {
-                        let next_attempt = attempt.saturating_add(1);
-                        self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
-                        let r_backoff = 900
-                            + (((self.cfg.node_idx as u64)
-                                .wrapping_mul(173)
-                                .wrapping_add(now_ms))
-                                % 1_600);
-                        let latest_target = if seen_head > 0 { seen_head } else { target };
-                        self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(r_backoff),
-                            timer_id: TimerId::LeafCursorSync {
-                                peer_cell,
-                                attempt: next_attempt,
-                            },
-                        });
+                    let decision = evaluate_cursor_sync_timeout(
+                        known,
+                        start,
+                        target,
+                        is_ma,
+                        self.is_always_on(),
+                        attempt,
+                        self.cfg.uplink_retry_limit,
+                    );
+                    match decision {
+                        CursorTimeoutDecision::AlreadyCaughtUp => {}
+                        CursorTimeoutDecision::ContinueCatchup { next_attempt } => {
+                            self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
+                            let r_backoff = 900
+                                + (((self.cfg.node_idx as u64)
+                                    .wrapping_mul(173)
+                                    .wrapping_add(now_ms))
+                                    % 1_600);
+                            let latest_target = if seen_head > 0 { seen_head } else { target };
+                            self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(r_backoff),
+                                timer_id: TimerId::LeafCursorSync {
+                                    peer_cell,
+                                    attempt: next_attempt,
+                                },
+                            });
+                        }
+                        CursorTimeoutDecision::PenalizeAndRetry { next_attempt } => {
+                            self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
+                            self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
+                            let r_backoff = 900
+                                + (((self.cfg.node_idx as u64)
+                                    .wrapping_mul(173)
+                                    .wrapping_add(now_ms))
+                                    % 1_600);
+                            let latest_target = if seen_head > 0 { seen_head } else { target };
+                            self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(r_backoff),
+                                timer_id: TimerId::LeafCursorSync {
+                                    peer_cell,
+                                    attempt: next_attempt,
+                                },
+                            });
+                        }
+                        CursorTimeoutDecision::PenalizeAndGiveUp => {
+                            self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
+                        }
                     }
                 }
             }

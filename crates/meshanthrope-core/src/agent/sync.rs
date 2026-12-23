@@ -1,5 +1,12 @@
 use super::*;
 
+/// Maximum `DataBundle` payload bytes that fit in a single unchunked `Baseline` LoRa frame
+/// (`237 B MTU - 19 B max Baseline header - 9 B DataBundleHeader = 209 B`), saving `4 B`
+/// `ChunkHeader` and eliminating 2-frame reassembly loss.
+pub const SINGLE_FRAME_BUNDLE_PAYLOAD_MAX: usize =
+    TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline)
+        - crate::codec::DATA_BUNDLE_HDR_LEN;
+
 /// Compute the authoritative `batch_end_seq` for a `CursorReply` chunk after `pack_burst_items`.
 ///
 /// If `pack_burst_items` truncated early due to its `384 B` buffer ceiling (`0 < packed < collected`),
@@ -14,6 +21,165 @@ pub const fn compute_packed_batch_end_seq(
         seqs[packed - 1]
     } else {
         fallback_end_seq
+    }
+}
+
+/// Bounded `#![no_std]` coalescing window for `SyncCursorReq` cursors arriving at an anchor.
+///
+/// Instead of blindly broadcasting from `min_seq` (which lets a single lagging straggler
+/// starve dozens of live leaves), `select_max_info_gain_base` chooses the starting cursor
+/// maximizing total newly delivered `(leaf, item)` pairs across all requesting leaves in
+/// the window (tie-breaking toward fresher live sequences).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoalesceWindow {
+    seqs: [u32; 16],
+    len: u8,
+}
+
+impl CoalesceWindow {
+    pub const EMPTY: Self = Self {
+        seqs: [0; 16],
+        len: 0,
+    };
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Record a requested cursor into the bounded 16-slot window.
+    /// If full, replaces the oldest (smallest) entry when the incoming cursor is newer so
+    /// live requests are never crowded out by old stragglers.
+    pub fn record(&mut self, seq: u32) {
+        if (self.len as usize) < self.seqs.len() {
+            self.seqs[self.len as usize] = seq;
+            self.len += 1;
+            return;
+        }
+        let mut min_idx = 0usize;
+        let mut i = 1usize;
+        while i < self.seqs.len() {
+            if self.seqs[i] < self.seqs[min_idx] {
+                min_idx = i;
+            }
+            i += 1;
+        }
+        if seq > self.seqs[min_idx] {
+            self.seqs[min_idx] = seq;
+        }
+    }
+
+    /// Expected contiguous cursor-advancing information gain (total newly delivered leaf-items
+    /// that actually advance each leaf's contiguous cursor) if the anchor broadcasts
+    /// `[cand_base, min(head_seq, cand_base + burst_cap)]` to all leaves in this window.
+    pub const fn info_gain_for_base(
+        &self,
+        cand_base: u32,
+        oldest_seq: u32,
+        head_seq: u32,
+        burst_cap: u32,
+    ) -> u64 {
+        if cand_base >= head_seq || burst_cap == 0 {
+            return 0;
+        }
+        let end_seq = match cand_base.checked_add(burst_cap) {
+            Some(e) if e < head_seq => e,
+            _ => head_seq,
+        };
+        let mut gain = 0u64;
+        let mut i = 0usize;
+        let n = self.len as usize;
+        while i < n && i < self.seqs.len() {
+            let req = if self.seqs[i] < oldest_seq {
+                oldest_seq
+            } else {
+                self.seqs[i]
+            };
+            if req >= cand_base && end_seq > req {
+                gain += (end_seq - req) as u64;
+            }
+            i += 1;
+        }
+        gain
+    }
+
+    /// Pick the starting cursor maximizing information gain across all recorded requests.
+    ///
+    /// - If at least one request is in-window (`>= oldest_seq`), chooses among in-window
+    ///   candidates (never letting an evicted straggler drag `base` below `oldest_seq`).
+    /// - If all requests are evicted (`< oldest_seq`), returns the newest evicted cursor so
+    ///   `collect_cursor_reply_eids` emits a single clean `HistoryGap` snap to `oldest_seq`.
+    /// - Tie-breaks toward higher (fresher) `base_seq`.
+    pub const fn select_max_info_gain_base(
+        &self,
+        oldest_seq: u32,
+        head_seq: u32,
+        burst_cap: u32,
+    ) -> Option<u32> {
+        let n = self.len as usize;
+        if n == 0 || burst_cap == 0 {
+            return None;
+        }
+        let mut any_in_window = false;
+        let mut max_evicted: Option<u32> = None;
+        let mut i = 0usize;
+        while i < n && i < self.seqs.len() {
+            let s = self.seqs[i];
+            if s < head_seq {
+                if s >= oldest_seq {
+                    any_in_window = true;
+                } else {
+                    max_evicted = match max_evicted {
+                        None => Some(s),
+                        Some(m) if s > m => Some(s),
+                        Some(m) => Some(m),
+                    };
+                }
+            }
+            i += 1;
+        }
+        if !any_in_window {
+            return max_evicted;
+        }
+
+        let mut best_base = 0u32;
+        let mut best_gain = 0u64;
+        let mut found = false;
+        let mut j = 0usize;
+        while j < n && j < self.seqs.len() {
+            let s = self.seqs[j];
+            if s >= oldest_seq && s < head_seq {
+                let g = self.info_gain_for_base(s, oldest_seq, head_seq, burst_cap);
+                if !found || g > best_gain || (g == best_gain && s > best_base) {
+                    best_base = s;
+                    best_gain = g;
+                    found = true;
+                }
+            }
+            j += 1;
+        }
+        if found {
+            Some(best_base)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolve the effective starting cursor and per-chunk `is_sparse_fallback` flag for
+/// a `CursorReply` chunk given the requested `base` and the MMR ring's `oldest_base`.
+///
+/// If `base < oldest_base`, snaps forward to `oldest_base` and sets `is_sparse_fallback = true`
+/// for this chunk only; subsequent chunks with `base >= oldest_base` return `(base, false)`
+/// so a burst can never loop on `oldest_base`.
+pub const fn resolve_cursor_reply_base(base: u32, oldest_base: u32) -> (u32, bool) {
+    if base < oldest_base {
+        (oldest_base, true)
+    } else {
+        (base, false)
     }
 }
 
@@ -93,30 +259,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return self.mmr.head_seq;
         }
 
-        // Latest-wins PLI replacement
+        // Unlimited-origin latest-wins PLI superseding directly over `item_meta[0..W]` (SSOT):
+        // any `is_pli` (`POSITION_APP` / `NODEINFO_APP`) supersedes all prior `is_pli` entries
+        // from the same `origin_uid`, without ever touching non-PLI / append-only records.
         if is_pli {
-            let mut prev_old_eid = None;
-            let mut p_idx = 0;
-            while p_idx < self.latest_pli_by_origin.len() {
-                if self.latest_pli_by_origin[p_idx].0 == origin_uid {
-                    prev_old_eid = Some(self.latest_pli_by_origin[p_idx].1);
-                    self.latest_pli_by_origin[p_idx].1 = event_id;
-                    break;
+            let mut m = 0;
+            while m < W {
+                if self.item_meta[m].occupied
+                    && self.item_meta[m].origin_uid == origin_uid
+                    && (self.item_meta[m].priority_flags & ITEM_FLAG_IS_PLI) != 0
+                {
+                    self.item_meta[m].priority_flags |= ITEM_FLAG_SUPERSEDED;
                 }
-                if self.latest_pli_by_origin[p_idx].0 == 0 {
-                    self.latest_pli_by_origin[p_idx] = (origin_uid, event_id);
-                    break;
-                }
-                p_idx += 1;
-            }
-            if let Some(old_eid) = prev_old_eid {
-                let mut m = 0;
-                while m < W {
-                    if self.item_meta[m].occupied && self.item_meta[m].event_id == old_eid {
-                        self.item_meta[m].priority_flags |= ITEM_FLAG_SUPERSEDED;
-                    }
-                    m += 1;
-                }
+                m += 1;
             }
         }
 
@@ -282,6 +437,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         if let Ok(receipt) = sent {
             self.tracked_anchors[anchor_idx].pending_cursor_tx = Some(receipt.tx_id);
+            self.tracked_anchors[anchor_idx].pending_cursor_start_seq = known_seq;
             self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
             let timeout_ms = if is_micro_anchor_pull {
                 1_200
@@ -330,11 +486,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_micro_anchor_pull: bool,
         out: &mut dyn OutputSink,
     ) -> bool {
-        let mut test_items = [SyncItem::EMPTY; 1];
-        let is_sparse_fallback = matches!(
-            self.mmr.deltas_since(base_seq, &mut test_items),
-            Err(MmrError::HistoryEvicted)
-        );
         self.begin_burst(
             dst_uid,
             phy_token,
@@ -344,7 +495,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 cur_base_seq: base_seq,
                 target_end_seq: end_seq.max(self.mmr.head_seq),
                 remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
-                is_sparse_fallback,
             },
         );
         self.pump_burst_frame(now_ms, out)
@@ -369,19 +519,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         payload[0..4].copy_from_slice(&header_word.to_le_bytes());
 
         if !has_record {
-            payload[4..6].copy_from_slice(&(eids.len() as u16).to_le_bytes());
-            payload[6] = 9;
+            let mut actual_count = 0usize;
             let mut i = 0;
             while i < eids.len() {
+                if plen + 13 > 384 {
+                    break;
+                }
                 let meta = self.lookup_item_meta(eids[i]);
                 payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
                 payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
                 payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
                 payload[plen + 12] = meta.priority_flags;
                 plen += 13;
+                actual_count += 1;
                 i += 1;
             }
-            return (payload, plen, eids.len());
+            payload[4..6].copy_from_slice(&(actual_count as u16).to_le_bytes());
+            payload[6] = 9;
+            return (payload, plen, actual_count);
         }
 
         payload[6] = BUNDLE_PAD_RECORD_V1;
@@ -449,7 +604,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &self,
         base: u32,
         take_cap: usize,
-        mut is_sparse_fallback: bool,
     ) -> Result<CollectedCursorReply, ()> {
         let mut sync_buf = [SyncItem::EMPTY; 24];
         let mut eids = [0u32; 24];
@@ -457,72 +611,71 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut collected = 0usize;
         let mut total_avail = 0usize;
         let mut effective_base = base;
+        let mut is_sparse_fallback = false;
 
-        if !is_sparse_fallback {
-            match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
-                Ok(cnt) => {
-                    total_avail = cnt;
-                    let mut i = 0;
-                    while i < cnt {
-                        let item_seq = base.wrapping_add(i as u32 + 1);
-                        let eid = u32::from_le_bytes([
-                            sync_buf[i].id[0],
-                            sync_buf[i].id[1],
-                            sync_buf[i].id[2],
-                            sync_buf[i].id[3],
-                        ]);
-                        let meta = self.lookup_item_meta(eid);
-                        if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
-                            eids[collected] = eid;
+        match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
+            Ok(cnt) => {
+                total_avail = cnt;
+                let mut i = 0;
+                while i < cnt {
+                    let item_seq = base.wrapping_add(i as u32 + 1);
+                    let eid = u32::from_le_bytes([
+                        sync_buf[i].id[0],
+                        sync_buf[i].id[1],
+                        sync_buf[i].id[2],
+                        sync_buf[i].id[3],
+                    ]);
+                    let meta = self.lookup_item_meta(eid);
+                    if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
+                        eids[collected] = eid;
+                        seqs[collected] = item_seq;
+                        collected += 1;
+                    } else if collected == 0 && i + 1 == cnt {
+                        seqs[0] = item_seq;
+                    }
+                    i += 1;
+                }
+            }
+            Err(MmrError::HistoryEvicted) => {
+                is_sparse_fallback = true;
+            }
+            Err(MmrError::BufferTooSmall) => {
+                let mmr_len = self.mmr.len();
+                let total_app = self.mmr.total_appends();
+                let oldest_idx = total_app.saturating_sub(mmr_len as u64);
+                let head_seq = self.mmr.head_seq;
+                let mut k = 0usize;
+                while k < mmr_len && W > 0 {
+                    let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
+                    let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
+                    let rel = item_seq.wrapping_sub(base);
+                    if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied {
+                        total_avail += 1;
+                        if collected < take_cap
+                            && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                        {
+                            eids[collected] = self.item_meta[slot].event_id;
                             seqs[collected] = item_seq;
                             collected += 1;
-                        } else if collected == 0 && i + 1 == cnt {
-                            seqs[0] = item_seq;
                         }
-                        i += 1;
                     }
+                    k += 1;
                 }
-                Err(MmrError::HistoryEvicted) => {
-                    is_sparse_fallback = true;
-                }
-                Err(MmrError::BufferTooSmall) => {
-                    let mmr_len = self.mmr.len();
-                    let total_app = self.mmr.total_appends();
-                    let oldest_idx = total_app.saturating_sub(mmr_len as u64);
-                    let head_seq = self.mmr.head_seq;
-                    let mut k = 0usize;
-                    while k < mmr_len && W > 0 {
-                        let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
-                        let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
-                        let rel = item_seq.wrapping_sub(base);
-                        if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied {
-                            total_avail += 1;
-                            if collected < take_cap
-                                && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
-                            {
-                                eids[collected] = self.item_meta[slot].event_id;
-                                seqs[collected] = item_seq;
-                                collected += 1;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                Err(_) => return Err(()),
             }
+            Err(_) => return Err(()),
         }
 
         if is_sparse_fallback {
             // Snap base forward to the oldest surviving sequence in the MMR ring so the leaf
-            // emits `HistoryGap` once and resumes normal contiguous `deltas_since` sync.
+            // emits `HistoryGap` once on this chunk and resumes normal contiguous `deltas_since`
+            // on all subsequent chunks (never repeating `oldest_idx`).
             let mmr_len = self.mmr.len();
             let total_app = self.mmr.total_appends();
             let oldest_idx = total_app.saturating_sub(mmr_len as u64);
             let head_seq = self.mmr.head_seq;
             let oldest_base = head_seq.wrapping_sub(mmr_len as u32);
-            if oldest_base > effective_base {
-                effective_base = oldest_base;
-            }
+            let (snapped_base, _) = resolve_cursor_reply_base(effective_base, oldest_base);
+            effective_base = snapped_base;
             let mut k = 0usize;
             while k < mmr_len && collected < take_cap && W > 0 {
                 let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
@@ -536,7 +689,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
                 k += 1;
             }
-            total_avail = collected;
+            total_avail = mmr_len;
         }
 
         if collected == 0 && self.mmr.head_seq <= effective_base {
@@ -582,8 +735,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let advance = packed.max(1).min(total - pos_usize);
                 let is_final: u32 = if pos_usize + advance >= total { 1 } else { 0 };
                 payload[0..4].copy_from_slice(&is_final.to_le_bytes());
-                let chunk =
-                    self.build_prepared_chunk(0, packed as u8, payload, plen, is_final == 1);
+                let chunk = self.build_prepared_chunk(
+                    0,
+                    packed as u8,
+                    payload,
+                    plen,
+                    is_final == 1,
+                    false,
+                );
                 if let Some(active) = &mut self.radio.pending_burst {
                     if let BurstProgress::NegentropyPush { pos: ref mut p, .. } = active.progress {
                         *p = (pos_usize + advance) as u8;
@@ -595,7 +754,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             BurstProgress::CursorReply {
                 cur_base_seq: base,
                 remaining_cap,
-                is_sparse_fallback,
                 ..
             } => {
                 if remaining_cap == 0 {
@@ -609,8 +767,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     collected,
                     effective_base,
                     batch_end_seq,
-                    is_sparse_fallback: next_sf,
-                }) = self.collect_cursor_reply_eids(base, take_cap, is_sparse_fallback)
+                    is_sparse_fallback: chunk_sf,
+                }) = self.collect_cursor_reply_eids(base, take_cap)
                 else {
                     self.radio.pending_burst = None;
                     return false;
@@ -626,19 +784,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 } else {
                     remaining_cap.saturating_sub(packed as u16)
                 };
-                let chunk =
-                    self.build_prepared_chunk(effective_base, packed as u8, payload, plen, at_head);
+                let chunk = self.build_prepared_chunk(
+                    effective_base,
+                    packed as u8,
+                    payload,
+                    plen,
+                    at_head,
+                    chunk_sf,
+                );
                 if let Some(active) = &mut self.radio.pending_burst {
                     if let BurstProgress::CursorReply {
                         cur_base_seq: ref mut b,
                         remaining_cap: ref mut c,
-                        is_sparse_fallback: ref mut sf,
                         ..
                     } = active.progress
                     {
                         *b = actual_end_seq;
                         *c = next_cap;
-                        *sf = next_sf;
                     }
                     active.chunk = Some(chunk);
                 }
@@ -654,6 +816,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         payload: [u8; 384],
         payload_len: usize,
         at_head: bool,
+        is_sparse_fallback: bool,
     ) -> PreparedChunk {
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
@@ -675,6 +838,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             payload_len,
             payload,
             at_head,
+            is_sparse_fallback,
         }
     }
 
@@ -741,13 +905,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if burst.is_inter_anchor {
             flags_suite |= FLAG_BUNDLE_INTER_ANCHOR;
         }
-        if matches!(
-            burst.progress,
-            BurstProgress::CursorReply {
-                is_sparse_fallback: true,
-                ..
-            }
-        ) {
+        if chunk.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
         if chunk.at_head && chunk.idx + 1 == chunk.total {
@@ -849,6 +1007,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         );
         let new_head = if started {
             crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
+            self.radio.last_bcast_base = base_seq;
+            self.radio.last_bcast_end = end_seq;
+            self.radio.last_bcast_ms = now_ms;
             self.bcast_hist[0].max(end_seq)
         } else {
             self.bcast_hist[0]
@@ -858,26 +1019,36 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn on_flush_coalesced_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let Some((min_seq, first_leaf_uid)) = self.radio.pending_coalesce.take() else {
-            return;
-        };
-        if !self.is_infra_role() {
+        let win = self.radio.pending_coalesce;
+        self.radio.pending_coalesce.clear();
+        if win.is_empty() || !self.is_infra_role() {
             return;
         }
         let head = self.mmr.head_seq;
-        if head <= min_seq {
+        let oldest_seq = head.saturating_sub(self.mmr.len() as u32);
+        let burst_cap = self.cfg.bundle_burst_cap as u32;
+        let Some(base_seq) = win.select_max_info_gain_base(oldest_seq, head, burst_cap) else {
+            return;
+        };
+        if head <= base_seq {
             return;
         }
-        let _ = self.start_bundle_burst(
+        // Broadcast (`u32::MAX`) so every leaf coalesced into this window clears
+        // `pending_cursor_tx` and rewards `uplink_ewma` (and saves 4 wire bytes).
+        if self.start_bundle_burst(
             now_ms,
-            min_seq,
+            base_seq,
             head,
             self.cfg.bundle_burst_cap,
-            first_leaf_uid,
+            u32::MAX,
             PhyLeaseToken::Base,
             false,
             out,
-        );
+        ) {
+            self.radio.last_bcast_base = base_seq;
+            self.radio.last_bcast_end = head;
+            self.radio.last_bcast_ms = now_ms;
+        }
     }
 
     pub(super) fn on_inter_anchor_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {

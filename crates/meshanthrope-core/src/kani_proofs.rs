@@ -3374,3 +3374,178 @@ fn proof_body_fetch_timing_and_continuation_rx_invariants() {
     assert!(compute_continuation_rx_ext_ms(true, true) == 450);
     assert!(compute_continuation_rx_ext_ms(false, false) == 450);
 }
+
+/// Proof #44: Per-chunk `CursorReply` sparse fallback snaps forward at most once and NEVER
+/// repeats `oldest_base` on subsequent chunks in the burst (`< 1 s`).
+#[kani::proof]
+fn proof_cursor_reply_sparse_fallback_fires_at_most_once_and_advances() {
+    use crate::agent::resolve_cursor_reply_base;
+
+    let oldest_base: u32 = kani::any();
+    let head_seq: u32 = kani::any();
+    let evicted_base: u32 = kani::any();
+    let packed_chunk1: u32 = kani::any();
+    kani::assume((1..=100_000).contains(&oldest_base));
+    kani::assume(head_seq > oldest_base && head_seq <= oldest_base + 512);
+    kani::assume(evicted_base < oldest_base);
+    kani::assume((1..=24).contains(&packed_chunk1));
+
+    // Chunk 1: evicted base snaps to oldest_base with sparse_fallback == true.
+    let (eff1, sf1) = resolve_cursor_reply_base(evicted_base, oldest_base);
+    assert!(eff1 == oldest_base);
+    assert!(sf1);
+
+    // Chunk 2: after advancing by packed_chunk1 >= 1, sparse_fallback MUST be false
+    // and effective base strictly exceeds oldest_base (never looping on oldest_idx).
+    let next_base = eff1.saturating_add(packed_chunk1).min(head_seq);
+    let (eff2, sf2) = resolve_cursor_reply_base(next_base, oldest_base);
+    assert!(!sf2);
+    assert!(eff2 == next_base);
+    assert!(eff2 > eff1);
+}
+
+/// Proof #45: Negentropy Mode-2 reply depth covers every Mode-1 split (`depth <= 3`),
+/// terminates strictly at `NEG_MODE2_MAX_DEPTH`, and never marks premature convergence (`< 1 s`).
+#[kani::proof]
+fn proof_neg_mode2_reply_depth_covers_mode1_split_and_terminates() {
+    use crate::agent::{NEG_MODE1_MAX_DEPTH, NEG_MODE2_MAX_DEPTH};
+    use crate::reconcile::should_mark_neg_peer_converged;
+
+    // Every Mode-1 split produces a Mode-2 frame at `depth <= NEG_MODE1_MAX_DEPTH`.
+    // Mode-2 MUST still allow one reverse request (`depth < NEG_MODE2_MAX_DEPTH`)
+    // and strictly terminate after incrementing (`NEG_MODE2_MAX_DEPTH` is not < itself).
+    let depth: u8 = kani::any();
+    kani::assume(depth <= NEG_MODE1_MAX_DEPTH);
+    assert!(depth < NEG_MODE2_MAX_DEPTH);
+    assert!(!(NEG_MODE2_MAX_DEPTH < NEG_MODE2_MAX_DEPTH));
+
+    // Mode-2 sub-range match at depth > 0 must NEVER mark full-window convergence.
+    let sub_depth: u8 = kani::any();
+    let lo_ts: u32 = kani::any();
+    let oldest_ts: u32 = kani::any();
+    kani::assume(sub_depth >= 1 && sub_depth <= NEG_MODE2_MAX_DEPTH);
+    assert!(!should_mark_neg_peer_converged(
+        0, sub_depth, lo_ts, oldest_ts, false
+    ));
+}
+
+/// Proof #46: `CursorSyncTimeout` NEVER penalizes `uplink_ewma` or triggers false alligator
+/// failover when a responding anchor made forward cursor progress (`known_seq > start_seq`),
+/// while keeping retries strictly bounded by `retry_limit` (`< 1 s`).
+#[kani::proof]
+fn proof_cursor_sync_timeout_never_penalizes_forward_progress() {
+    use crate::agent::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
+
+    let known_seq: u32 = kani::any();
+    let start_seq: u32 = kani::any();
+    let target_seq: u32 = kani::any();
+    let is_ma: bool = kani::any();
+    let is_always_on: bool = kani::any();
+    let attempt: u8 = kani::any();
+    let retry_limit: u8 = kani::any();
+    kani::assume(retry_limit <= 8);
+    kani::assume(attempt <= 16);
+
+    let decision = evaluate_cursor_sync_timeout(
+        known_seq,
+        start_seq,
+        target_seq,
+        is_ma,
+        is_always_on,
+        attempt,
+        retry_limit,
+    );
+
+    if known_seq > start_seq {
+        assert!(!matches!(
+            decision,
+            CursorTimeoutDecision::PenalizeAndRetry { .. }
+                | CursorTimeoutDecision::PenalizeAndGiveUp
+        ));
+    }
+    if known_seq >= target_seq && target_seq > 0 {
+        assert!(decision == CursorTimeoutDecision::AlreadyCaughtUp);
+    }
+    match decision {
+        CursorTimeoutDecision::ContinueCatchup { next_attempt }
+        | CursorTimeoutDecision::PenalizeAndRetry { next_attempt } => {
+            assert!(attempt < retry_limit);
+            assert!(next_attempt == attempt + 1);
+            assert!(next_attempt <= retry_limit);
+        }
+        CursorTimeoutDecision::AlreadyCaughtUp | CursorTimeoutDecision::PenalizeAndGiveUp => {}
+    }
+}
+
+/// Proof #47: `CoalesceWindow::select_max_info_gain_base` provably maximizes expected
+/// `(leaf, item)` information gain across all in-window requests, prevents a single lagging
+/// straggler from starving a live majority, and serves a lone straggler with zero starvation (`< 1 s`).
+#[kani::proof]
+fn proof_coalesce_window_maximizes_info_gain_and_prevents_straggler_starvation() {
+    use crate::agent::CoalesceWindow;
+
+    let oldest_seq: u32 = kani::any();
+    let head_seq: u32 = kani::any();
+    let burst_cap: u32 = kani::any();
+    kani::assume(oldest_seq <= 10_000);
+    kani::assume(head_seq > oldest_seq && head_seq <= oldest_seq + 512);
+    kani::assume((1..=64).contains(&burst_cap));
+
+    // 1. General optimality over 3 arbitrary in-window cursors.
+    let s0: u32 = kani::any();
+    let s1: u32 = kani::any();
+    let s2: u32 = kani::any();
+    kani::assume(s0 >= oldest_seq && s0 < head_seq);
+    kani::assume(s1 >= oldest_seq && s1 < head_seq);
+    kani::assume(s2 >= oldest_seq && s2 < head_seq);
+
+    let mut win = CoalesceWindow::EMPTY;
+    win.record(s0);
+    win.record(s1);
+    win.record(s2);
+
+    let chosen = win
+        .select_max_info_gain_base(oldest_seq, head_seq, burst_cap)
+        .expect("non-empty in-window coalesce must choose a base");
+    assert!(chosen >= oldest_seq && chosen < head_seq);
+    let best_g = win.info_gain_for_base(chosen, oldest_seq, head_seq, burst_cap);
+    assert!(best_g >= win.info_gain_for_base(s0, oldest_seq, head_seq, burst_cap));
+    assert!(best_g >= win.info_gain_for_base(s1, oldest_seq, head_seq, burst_cap));
+    assert!(best_g >= win.info_gain_for_base(s2, oldest_seq, head_seq, burst_cap));
+
+    // 2. Zero starvation: once live leaves catch up and only a lone straggler remains,
+    //    the straggler is served immediately.
+    let mut lone = CoalesceWindow::EMPTY;
+    lone.record(s0);
+    assert_eq!(
+        lone.select_max_info_gain_base(oldest_seq, head_seq, burst_cap),
+        Some(s0)
+    );
+}
+
+/// Proof #48: Single-frame atomic `DataBundle` packing fits strictly within the `237 B` LoRa MTU
+/// without a `ChunkHeader`, and always fits a max-size `160 B` inline record with compact `RecordIndex`
+/// (`<= 27 B`) or `15` legacy items in 1 unchunked frame (`< 1 s`).
+#[kani::proof]
+fn proof_single_frame_bundle_mtu_and_compact_inline_fit() {
+    use crate::agent::SINGLE_FRAME_BUNDLE_PAYLOAD_MAX;
+    use crate::codec::{DATA_BUNDLE_HDR_LEN, HDR_BASELINE_LEN, MAX_INNER_MTU};
+    use crate::records::{INLINE_BODY_MAX_LEN, RECORD_INDEX_COMPACT_MAX_LEN};
+
+    // 1. Single-frame bundle payload + DataBundleHeader + Baseline FrameHeader == 237 B MTU.
+    assert!(SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + DATA_BUNDLE_HDR_LEN + HDR_BASELINE_LEN <= MAX_INNER_MTU);
+
+    // 2. Any compact inline record (<= 160 B body + <= 27 B compact index + 5 B item tag/eid + 7 B bundle hdr)
+    //    fits inside 1 unchunked frame without splitting across 2 frames.
+    let body_len: usize = kani::any();
+    let compact_idx_len: usize = kani::any();
+    kani::assume(body_len <= INLINE_BODY_MAX_LEN);
+    kani::assume(compact_idx_len <= RECORD_INDEX_COMPACT_MAX_LEN);
+    let total_payload = 7 + 5 + compact_idx_len + body_len;
+    assert!(total_payload <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX);
+
+    // 3. Up to 15 legacy 13 B items fit in 1 unchunked frame (`7 + 15 * 13 = 202 <= 209`).
+    let legacy_cnt: usize = kani::any();
+    kani::assume(legacy_cnt <= 15);
+    assert!(7 + legacy_cnt * 13 <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX);
+}
