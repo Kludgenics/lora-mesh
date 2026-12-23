@@ -3894,3 +3894,73 @@ fn proof_concentrator_adr_tpc_and_sx1302_channel_plan_bounds() {
     )
     .is_ok());
 }
+
+/// Proof #55: `Iblt20` (`180 B` LoRa-MTU sketch) `iblt_indices` pairwise distinctness over all
+/// `u32` keys, `180 B` `encode`/`decode` lossless roundtrip, and `subtract` self-cancellation
+/// (`a - a == EMPTY`) with zero panics (`< 1 s`). Full-capacity multi-step peeling over Murmur3
+/// hashes is complemented by the 1,000-trial randomized test in `iblt::tests`.
+#[kani::proof]
+fn proof_iblt20_indices_distinct_and_codec_roundtrip() {
+    use crate::iblt::{iblt_indices, Iblt20, IbltCell, IBLT_CELLS, IBLT_WIRE_LEN};
+
+    // 1. `iblt_indices` always returns 3 pairwise-distinct indices in `0..IBLT_CELLS` for any `u32`.
+    let sym_key: u32 = kani::any();
+    let idxs = iblt_indices(sym_key);
+    assert!(idxs[0] < IBLT_CELLS && idxs[1] < IBLT_CELLS && idxs[2] < IBLT_CELLS);
+    assert!(idxs[0] != idxs[1] && idxs[0] != idxs[2] && idxs[1] != idxs[2]);
+
+    // 2. Arbitrary cell encode/decode roundtrip + self-subtraction identity (`a - a == EMPTY`).
+    let mut a = Iblt20::new();
+    let cell_idx: usize = kani::any();
+    kani::assume(cell_idx < IBLT_CELLS);
+    a.cells[cell_idx] = IbltCell {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let mut wire = [0u8; IBLT_WIRE_LEN];
+    assert_eq!(a.encode(&mut wire), Some(IBLT_WIRE_LEN));
+    let a_dec = Iblt20::decode(&wire).expect("decode must succeed");
+    assert_eq!(a_dec, a);
+    assert_eq!(a_dec.subtract(&a), Iblt20::EMPTY);
+}
+
+/// Proof #56: $\mathbb{F}_{2^8}$ (`0x11B`) multiplicative inverse identity (`a * inv(a) == 1`
+/// for all `a != 0`) and GF(256) RLNC single-erasure recovery for arbitrary symbolic payloads
+/// `p0, p1: u8` and arbitrary lost packet index `{0, 1}` (`< 1 s`).
+#[kani::proof]
+fn proof_gf256_rlnc_field_inverse_and_erasure_recovery() {
+    use crate::rlnc::{
+        gf256_inv, gf256_mul, rlnc_encode_packet, rlnc_solve_block, RLNC_MAX_K, RLNC_MAX_PAYLOAD,
+    };
+
+    // 1. Exact GF(256) field inverse for all 256 byte values.
+    let a: u8 = kani::any();
+    if a == 0 {
+        assert_eq!(gf256_inv(a), 0);
+    } else {
+        assert_eq!(gf256_mul(a, gf256_inv(a)), 1);
+    }
+
+    // 2. Arbitrary symbolic payloads `p0, p1: u8` and arbitrary lost index `{0, 1}` using
+    //    production `rlnc_encode_packet` -> `rlnc_solve_block`.
+    let p0: [u8; 2] = kani::any();
+    let p1: [u8; 2] = kani::any();
+    let pkts: [&[u8]; 2] = [&p0, &p1];
+    let mut c0 = [0u8; RLNC_MAX_K];
+    let mut y0 = [0u8; RLNC_MAX_PAYLOAD];
+    assert_eq!(rlnc_encode_packet(42, 0, &pkts, &mut c0, &mut y0), Some(2));
+
+    let lost_idx: usize = if kani::any() { 0 } else { 1 };
+    let kept_idx = 1 - lost_idx;
+    let mut coeffs = [[0u8; RLNC_MAX_K]; RLNC_MAX_K];
+    let mut data = [[0u8; RLNC_MAX_PAYLOAD]; RLNC_MAX_K];
+    coeffs[0][kept_idx] = 1;
+    data[0][..2].copy_from_slice(pkts[kept_idx]);
+    coeffs[1] = c0;
+    data[1][..2].copy_from_slice(&y0[..2]);
+
+    assert!(rlnc_solve_block(2, 2, &mut coeffs, &mut data));
+    assert_eq!(&data[0][..2], &p0);
+    assert_eq!(&data[1][..2], &p1);
+}

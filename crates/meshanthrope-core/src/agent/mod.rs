@@ -103,6 +103,8 @@ const FLAG_NEG_FERRY: u8 = 0x20;
 
 const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
 const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
+/// 1-RTT 20-cell Invertible Bloom Lookup Table (IBLT) subtype inside `MsgType::NegSyncFrame`.
+const NEG_SUBTYPE_IBLT_20: u8 = 0x63;
 
 const PROTO_VER_BASELINE: u8 = 1;
 const PROTO_VER_SCOPED_AEAD: u8 = 2;
@@ -550,6 +552,12 @@ pub struct AnchorAgentConfig {
     pub enable_compact_bundle: bool,
     /// Feature E: patent-free Single-Parity XOR FEC chunk appended to multi-chunk `DataBundle`s.
     pub enable_xor_fec: bool,
+    /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync (falls back to
+    /// Negentropy-LoRa when symmetric difference exceeds sketch capacity). Default: `false`.
+    pub enable_iblt_sync: bool,
+    /// Opt-in GF(256) Random Linear Network Coding (RLNC) coded parity chunks on multi-chunk
+    /// `DataBundle` broadcasts (`total_chunks in 2..=4`). Default: `false`.
+    pub enable_rlnc_broadcast: bool,
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
@@ -629,6 +637,8 @@ impl AnchorAgentConfig {
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
             enable_xor_fec: false,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
             is_concentrator: false,
         }
     }
@@ -689,6 +699,8 @@ impl AnchorAgentConfig {
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
             enable_xor_fec: false,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
             is_concentrator: false,
         }
     }

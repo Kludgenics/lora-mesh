@@ -58,7 +58,8 @@ impl AnchorBeaconedSimAgent {
             .clamp(30, 600)
             .max(min_interval_half_pct_s);
 
-        let (beacon_slot_offset_ms, per_node_cap) = match rep_slot {
+        let effective_rep_slot = cfg.hilltop_beacon_slot(scenario, nd.id, rep_slot);
+        let (beacon_slot_offset_ms, per_node_cap) = match effective_rep_slot {
             Some((slot_i, total)) => {
                 let offset =
                     (slot_i as u64 * effective_beacon_interval_s * 1000) / (total.max(1) as u64);
@@ -136,6 +137,8 @@ impl AnchorBeaconedSimAgent {
             circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
             enable_compact_bundle: prof.anchor_always_on.enable_compact_bundle,
             enable_xor_fec: prof.anchor_always_on.enable_xor_fec,
+            enable_iblt_sync: cfg.enable_iblt_sync,
+            enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
             is_concentrator: cfg.is_hilltop_concentrator(scenario, nd.id),
         };
 

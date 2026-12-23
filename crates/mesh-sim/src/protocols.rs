@@ -241,6 +241,15 @@ pub struct SimConfig {
     /// treated as `100%`. Spatially strided across hilltop anchors via `is_hilltop_concentrator`.
     #[serde(default)]
     pub concentrator_anchor_pct: u8,
+    /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync (`false` by default).
+    #[serde(default)]
+    pub enable_iblt_sync: bool,
+    /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts (`false` by default).
+    #[serde(default)]
+    pub enable_rlnc_broadcast: bool,
+    /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slot offsets (`false` by default).
+    #[serde(default)]
+    pub enable_graph_color_beacons: bool,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
@@ -288,6 +297,86 @@ impl SimConfig {
         ((rank + 1) * k) / total > (rank * k) / total
     }
 
+    /// Compute `(slot_i, total)` for a hilltop anchor's beacon schedule.
+    /// When `enable_graph_color_beacons` is `false`, returns `fallback_slot` unchanged.
+    /// When `true`, runs greedy distance-2 RF interference graph coloring over all
+    /// `RepeaterHilltop` nodes (conflicting if `< 5 km` apart or sharing any node within
+    /// `3.5 km`) and orders beacon slots by color group to maximize temporal separation.
+    pub fn hilltop_beacon_slot(
+        &self,
+        scenario: &Scenario,
+        node_idx: usize,
+        fallback_slot: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        if !self.enable_graph_color_beacons {
+            return fallback_slot;
+        }
+        let hilltops: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| (n.role == NodeRole::RepeaterHilltop).then_some(i))
+            .collect();
+        let m = hilltops.len();
+        let my_pos = hilltops.iter().position(|&i| i == node_idx)?;
+        if m <= 1 {
+            return Some((0, m.max(1)));
+        }
+        // Build distance-2 interference adjacency matrix
+        let mut adj = vec![vec![false; m]; m];
+        for a in 0..m {
+            for b in (a + 1)..m {
+                let na = &scenario.nodes[hilltops[a]];
+                let nb = &scenario.nodes[hilltops[b]];
+                let dx = na.x_m - nb.x_m;
+                let dy = na.y_m - nb.y_m;
+                let mut conflict = (dx * dx + dy * dy) < (5_000.0 * 5_000.0);
+                if !conflict {
+                    for nd in &scenario.nodes {
+                        if nd.role == NodeRole::RepeaterHilltop {
+                            continue;
+                        }
+                        let da2 = (nd.x_m - na.x_m).powi(2) + (nd.y_m - na.y_m).powi(2);
+                        let db2 = (nd.x_m - nb.x_m).powi(2) + (nd.y_m - nb.y_m).powi(2);
+                        if da2 < (3_500.0 * 3_500.0) && db2 < (3_500.0 * 3_500.0) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if conflict {
+                    adj[a][b] = true;
+                    adj[b][a] = true;
+                }
+            }
+        }
+        // Welsh-Powell greedy graph coloring (highest degree first)
+        let mut order: Vec<usize> = (0..m).collect();
+        order.sort_by(|&a, &b| {
+            let da = adj[a].iter().filter(|&&x| x).count();
+            let db = adj[b].iter().filter(|&&x| x).count();
+            db.cmp(&da).then_with(|| a.cmp(&b))
+        });
+        let mut color = vec![usize::MAX; m];
+        for &u in &order {
+            let mut used = vec![false; m];
+            for v in 0..m {
+                if adj[u][v] && color[v] < m {
+                    used[color[v]] = true;
+                }
+            }
+            color[u] = used.iter().position(|&u_used| !u_used).unwrap_or(0);
+        }
+        // Interleave nodes by color class so different colors occupy distant slots
+        let mut colored_order: Vec<usize> = (0..m).collect();
+        colored_order.sort_by_key(|&u| (color[u], u));
+        let slot_i = colored_order
+            .iter()
+            .position(|&u| u == my_pos)
+            .unwrap_or(my_pos);
+        Some((slot_i, m))
+    }
+
     pub fn for_region(region: RegionConfig, phy: PhyPreset) -> Self {
         let profiles = RoleTuningProfileSet::for_region(region);
         Self {
@@ -301,6 +390,9 @@ impl SimConfig {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         }
@@ -320,6 +412,9 @@ impl Default for SimConfig {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
         }

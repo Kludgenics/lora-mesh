@@ -1656,13 +1656,85 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
             return;
         }
+        let is_inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
+        // 1-RTT 20-cell IBLT set reconciliation (`NEG_SUBTYPE_IBLT_20 = 0x63`, 185 B body).
+        if body.len() >= 5 + crate::iblt::IBLT_WIRE_LEN && body[0] == NEG_SUBTYPE_IBLT_20 {
+            self.record_neighbor(hdr.src_node, is_inter_anchor, snr_db_x4, now_ms);
+            let Some(remote_iblt) = crate::iblt::Iblt20::decode(&body[5..]) else {
+                return;
+            };
+            let local_iblt = self.build_local_iblt20();
+            let diff = local_iblt.subtract(&remote_iblt);
+            let peeled = diff.peel();
+            if peeled.complete {
+                if peeled.only_a_len > 0 {
+                    let mut eids = [0u32; 24];
+                    let take = peeled.only_a_len.min(24);
+                    let mut i = 0;
+                    while i < take {
+                        eids[i] = peeled.only_a[i];
+                        i += 1;
+                    }
+                    let push_tok = if is_inter_anchor {
+                        self.active_inter_anchor_phy_token(now_ms)
+                    } else {
+                        PhyLeaseToken::Base
+                    };
+                    self.begin_burst(
+                        hdr.src_node,
+                        push_tok,
+                        is_inter_anchor,
+                        false,
+                        BurstProgress::NegentropyPush {
+                            eids,
+                            count: take as u8,
+                            pos: 0,
+                        },
+                    );
+                    let _ = self.pump_burst_frame(now_ms, out);
+                } else if peeled.only_b_len > 0 {
+                    // Remote has items we are missing: reply with our IBLT sketch so remote pushes in 1 RTT.
+                    self.send_iblt_sync_frame(now_ms, hdr.src_node, out);
+                } else {
+                    // Exact match: mark neighbor converged.
+                    let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
+                    let mut i = 0;
+                    while i < MAX_NEIGHBORS {
+                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
+                            self.neighbors[i].peer_neg_fp = full_fp;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            } else {
+                // Symmetric diff exceeded 20-cell IBLT capacity: fall back cleanly to Negentropy Mode 1.
+                let lo_ts = self.neg.oldest_ts_delta_ms();
+                let hi_ts = ((now_ms as u32).saturating_add(10))
+                    .max(lo_ts.saturating_add(1))
+                    .min(MAX_EPOCH_TS_DELTA_MS);
+                let zero_fp = [0u8; 16];
+                self.send_neg_sync_frame(
+                    now_ms,
+                    lo_ts,
+                    hi_ts,
+                    &zero_fp,
+                    0,
+                    hdr.src_node,
+                    is_inter_anchor,
+                    false,
+                    false,
+                    out,
+                );
+            }
+            return;
+        }
         if body.len() < 7 || body[6] != NEGENTROPY_VERSION {
             return;
         }
         let lo_ts = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let depth = body[4];
         let neg_body = &body[6..];
-        let is_inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
         let is_ferry = (hdr.flags_suite & FLAG_NEG_FERRY) != 0;
 
         self.record_neighbor(hdr.src_node, is_inter_anchor, snr_db_x4, now_ms);

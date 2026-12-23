@@ -949,7 +949,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
         let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-        let stride = if self.cfg.enable_xor_fec {
+        let stride = if self.cfg.enable_rlnc_broadcast {
+            // Reserve 6 bytes in RLNC coded chunk for `orig_total_len: u16` + `coeffs: [u8; 4]`.
+            (max_body - overhead - 6).min(crate::rlnc::RLNC_MAX_PAYLOAD)
+        } else if self.cfg.enable_xor_fec {
             // Reserve 2 bytes in XOR parity chunk for `orig_total_len: u16`.
             max_body - overhead - 2
         } else {
@@ -997,9 +1000,42 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let idx = chunk.idx as usize;
         let stride = chunk.stride;
         let plen = chunk.payload_len;
-        let is_parity_chunk = self.cfg.enable_xor_fec && chunk.total >= 2 && chunk.idx == chunk.total;
+        let is_rlnc_chunk = self.cfg.enable_rlnc_broadcast
+            && chunk.total >= 2
+            && (chunk.total as usize) <= crate::rlnc::RLNC_MAX_K
+            && chunk.idx == chunk.total;
+        let is_parity_chunk = !is_rlnc_chunk
+            && self.cfg.enable_xor_fec
+            && chunk.total >= 2
+            && chunk.idx == chunk.total;
         let mut parity_buf = [0u8; MAX_INNER_MTU];
-        let slice: &[u8] = if is_parity_chunk {
+        let slice: &[u8] = if is_rlnc_chunk {
+            let k = chunk.total as usize;
+            let mut pkt_slices: [&[u8]; crate::rlnc::RLNC_MAX_K] = [&[]; crate::rlnc::RLNC_MAX_K];
+            let mut c = 0usize;
+            while c < k {
+                let s = c.saturating_mul(stride);
+                let e = s.saturating_add(stride).min(plen);
+                pkt_slices[c] = if s <= plen { &chunk.payload[s..e] } else { &[] };
+                c += 1;
+            }
+            let mut coeffs = [0u8; crate::rlnc::RLNC_MAX_K];
+            let mut coded = [0u8; crate::rlnc::RLNC_MAX_PAYLOAD];
+            let coded_len = crate::rlnc::rlnc_encode_packet(
+                chunk.bundle_id,
+                0,
+                &pkt_slices[..k],
+                &mut coeffs,
+                &mut coded,
+            )
+            .unwrap_or(0)
+            .min(stride);
+            parity_buf[0..2].copy_from_slice(&(plen as u16).to_le_bytes());
+            parity_buf[2..6].copy_from_slice(&coeffs);
+            parity_buf[6..6 + stride].fill(0);
+            parity_buf[6..6 + coded_len].copy_from_slice(&coded[..coded_len]);
+            &parity_buf[..6 + stride]
+        } else if is_parity_chunk {
             parity_buf[0..2].copy_from_slice(&(plen as u16).to_le_bytes());
             let mut j = 0usize;
             while j < stride && 2 + j < parity_buf.len() {
@@ -1031,7 +1067,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             cell_id: self.cell_id.0,
             base_seq: chunk.base_seq,
             count: chunk.item_count,
-            flags: crate::codec::FLAG_CHUNKED,
+            flags: if is_rlnc_chunk {
+                crate::codec::FLAG_CHUNKED | crate::codec::FLAG_CHUNK_RLNC
+            } else {
+                crate::codec::FLAG_CHUNKED
+            },
         };
         let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
         bh.encode(&mut bh_bytes);
@@ -1066,7 +1106,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if chunk.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
-        let has_parity_tail = self.cfg.enable_xor_fec && chunk.total >= 2;
+        let has_parity_tail = (self.cfg.enable_xor_fec && chunk.total >= 2)
+            || (self.cfg.enable_rlnc_broadcast
+                && chunk.total >= 2
+                && (chunk.total as usize) <= crate::rlnc::RLNC_MAX_K);
         let last_chunk_idx = if has_parity_tail {
             chunk.total
         } else {
@@ -1114,7 +1157,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
                 }
                 if let Some(active_chunk) = &mut active.chunk {
-                    let end_idx = if self.cfg.enable_xor_fec && active_chunk.total >= 2 {
+                    let end_idx = if (self.cfg.enable_xor_fec && active_chunk.total >= 2)
+                        || (self.cfg.enable_rlnc_broadcast
+                            && active_chunk.total >= 2
+                            && (active_chunk.total as usize) <= crate::rlnc::RLNC_MAX_K)
+                    {
                         active_chunk.total.saturating_add(1)
                     } else {
                         active_chunk.total
@@ -1534,14 +1581,75 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let target_uid = self.neighbors[t_idx].uid;
         let peer_fp = self.neighbors[t_idx].peer_neg_fp;
-        let lo_ts = self.neg.oldest_ts_delta_ms();
-        let hi_ts = ((now_ms as u32).saturating_add(10))
-            .max(lo_ts.saturating_add(1))
-            .min(MAX_EPOCH_TS_DELTA_MS);
-        self.send_neg_sync_frame(
-            now_ms, lo_ts, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
-        );
+        if self.cfg.enable_iblt_sync {
+            self.send_iblt_sync_frame(now_ms, target_uid, out);
+        } else {
+            let lo_ts = self.neg.oldest_ts_delta_ms();
+            let hi_ts = ((now_ms as u32).saturating_add(10))
+                .max(lo_ts.saturating_add(1))
+                .min(MAX_EPOCH_TS_DELTA_MS);
+            self.send_neg_sync_frame(
+                now_ms, lo_ts, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
+            );
+        }
         self.last_inter_anchor_sync_ms = now_ms;
+    }
+
+    /// Build a 20-cell IBLT sketch over all live `event_id`s currently in `self.neg`.
+    pub(super) fn build_local_iblt20(&self) -> crate::iblt::Iblt20 {
+        let mut iblt = crate::iblt::Iblt20::new();
+        let items = self.neg.as_slice();
+        let mut i = 0;
+        while i < items.len() {
+            let eid = u32::from_le_bytes([
+                items[i].id[0],
+                items[i].id[1],
+                items[i].id[2],
+                items[i].id[3],
+            ]);
+            iblt.insert(eid);
+            i += 1;
+        }
+        iblt
+    }
+
+    /// Send a 1-RTT 20-cell IBLT sketch (`185 B` body) to a peer hilltop anchor.
+    pub(super) fn send_iblt_sync_frame(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        out: &mut dyn OutputSink,
+    ) {
+        let iblt = self.build_local_iblt20();
+        let mut body = [0u8; 5 + crate::iblt::IBLT_WIRE_LEN];
+        body[0] = NEG_SUBTYPE_IBLT_20;
+        body[1..5].copy_from_slice(&self.mmr.head_seq.to_le_bytes());
+        if iblt.encode(&mut body[5..]).is_none() {
+            return;
+        }
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite: FLAG_NEG_INTER_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
+            let tok = self.active_inter_anchor_phy_token(now_ms);
+            let _ = self.try_transmit_frame(
+                now_ms,
+                tok,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(dst_uid),
+                &frame[..len],
+                out,
+            );
+        }
     }
 
     pub(super) fn on_ferry_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {

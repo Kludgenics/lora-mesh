@@ -26,6 +26,8 @@ pub const CHUNK_HDR_LEN: usize = 4;
 pub const APP_UPLINK_HDR_LEN: usize = 8;
 pub const DIRECT_P2P_DATA_HDR_LEN: usize = 9;
 pub const FLAG_CHUNKED: u8 = 0x01;
+/// Chunk carries a GF(256) Random Linear Network Coding (RLNC) linear combination.
+pub const FLAG_CHUNK_RLNC: u8 = 0x04;
 
 /// Pack 28-bit `ts_delta_ms` (low 28 bits) and 4-bit `prio_flags` (high 4 bits) into one `u32`.
 pub const fn pack_ts_prio(ts_delta_ms: u32, prio_flags: u8) -> u32 {
@@ -648,6 +650,83 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
             return Err(CodecError::TruncatedInput);
         }
         let ch = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..])?;
+        // GF(256) RLNC coded chunk (`FLAG_CHUNK_RLNC`, `total_chunks in 2..=4`, `chunk_idx >= total_chunks`).
+        // Payload layout: `[orig_total_len_le: u16][coeffs: [u8; 4]][coded_bytes; stride]`.
+        if (bh.flags & FLAG_CHUNK_RLNC) != 0
+            && ch.total_chunks >= 2
+            && (ch.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
+            && ch.chunk_idx >= ch.total_chunks
+            && ch.chunk_idx < ch.total_chunks.saturating_add(2)
+        {
+            let payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+            if payload.len() < 7 {
+                return Ok(None);
+            }
+            if !self.active
+                || self.bundle_id != ch.bundle_id
+                || self.total_chunks != ch.total_chunks
+                || self.cell_id != bh.cell_id
+                || self.base_seq != bh.base_seq
+                || self.item_count != bh.count
+            {
+                return Ok(None);
+            }
+            let orig_total_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            let coeffs = [payload[2], payload[3], payload[4], payload[5]];
+            let coded = &payload[6..];
+            let stride = coded.len();
+            if stride == 0
+                || orig_total_len == 0
+                || orig_total_len > MAX_BUF
+                || orig_total_len > (ch.total_chunks as usize).saturating_mul(stride)
+            {
+                return Ok(None);
+            }
+            // Fast path: 1 missing systematic chunk `m` -> recover directly via GF(256) inverse!
+            if self.received_count.saturating_add(1) == self.total_chunks {
+                let mut missing = None;
+                let mut c = 0usize;
+                while c < ch.total_chunks as usize {
+                    if (self.received_mask[c / 64] & (1u64 << (c % 64))) == 0 {
+                        missing = Some(c);
+                        break;
+                    }
+                    c += 1;
+                }
+                let Some(m) = missing else {
+                    return Ok(None);
+                };
+                let cm = coeffs[m];
+                if cm == 0 {
+                    return Ok(None);
+                }
+                let inv_cm = crate::rlnc::gf256_inv(cm);
+                let m_start = m.saturating_mul(stride);
+                let m_end = m_start.saturating_add(stride).min(orig_total_len);
+                let mut j = 0usize;
+                while m_start + j < m_end {
+                    let mut rhs = coded[j];
+                    let mut k = 0usize;
+                    while k < ch.total_chunks as usize {
+                        if k != m {
+                            let off = k.saturating_mul(stride) + j;
+                            if off < orig_total_len {
+                                rhs ^= crate::rlnc::gf256_mul(coeffs[k], self.buf[off]);
+                            }
+                        }
+                        k += 1;
+                    }
+                    self.buf[m_start + j] = crate::rlnc::gf256_mul(rhs, inv_cm);
+                    j += 1;
+                }
+                self.received_mask[m / 64] |= 1u64 << (m % 64);
+                self.received_count = self.total_chunks;
+                self.total_len = orig_total_len;
+                self.active = false;
+                return Ok(Some(orig_total_len));
+            }
+            return Ok(None);
+        }
         // Patent-free Single-Parity XOR FEC chunk (`chunk_idx == total_chunks`, `total_chunks >= 2`).
         // Payload layout: `[orig_total_len_le: u16][xor_parity_bytes; stride]`.
         if ch.total_chunks >= 2

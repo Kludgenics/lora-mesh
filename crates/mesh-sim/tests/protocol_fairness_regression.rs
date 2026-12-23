@@ -77,6 +77,9 @@ fn eu868_short_fast_and_eu_def_fast_zero_legal_and_half_pct_beacon() {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -115,6 +118,9 @@ fn us915_uplink_ack_and_base_zero_legal_and_half_pct_beacon() {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -153,6 +159,9 @@ fn us915_200node_300s_honest_compliance_both_modes() {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -319,6 +328,9 @@ fn eu868_long_fast_and_us915_short_turbo_enforce_half_pct_beacon_and_compliance(
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
+            enable_iblt_sync: false,
+            enable_rlnc_broadcast: false,
+            enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };

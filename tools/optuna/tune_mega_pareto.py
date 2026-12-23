@@ -124,6 +124,9 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
     )
     enable_d = trial.suggest_categorical("enable_compact_bundle", [False, True])
     enable_e = trial.suggest_categorical("enable_xor_fec", [False, True])
+    enable_f = trial.suggest_categorical("enable_iblt_sync", [False, True])
+    enable_g = trial.suggest_categorical("enable_rlnc_broadcast", [False, True])
+    enable_h = trial.suggest_categorical("enable_graph_color_beacons", [False, True])
 
     # Core scheduling & leaf knobs
     beacon_interval_s = trial.suggest_int("beacon_interval_s", 45, 90, step=5)
@@ -147,6 +150,9 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
         "enable_adaptive_phy": enable_adaptive_phy,
         "enable_fsk_local": enable_fsk_local,
         "enable_cad_wake": enable_cad_wake,
+        "enable_iblt_sync": enable_f,
+        "enable_rlnc_broadcast": enable_g,
+        "enable_graph_color_beacons": enable_h,
         "profiles": {
             "anchor_always_on": {
                 "beacon_interval_s": beacon_interval_s,
@@ -193,7 +199,9 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", type=Path, default=DEFAULT_BIN)
-    ap.add_argument("--texas-trace", type=Path, required=True)
+    ap.add_argument("--region", type=str, default="us915", choices=["us915", "eu868"])
+    ap.add_argument("--phy", type=str, default="short_fast")
+    ap.add_argument("--texas-trace", type=Path, default=None)
     ap.add_argument("--duration-s", type=int, default=1800)
     ap.add_argument("--trials", type=int, default=200)
     ap.add_argument("--batch-size", type=int, default=10)
@@ -208,15 +216,55 @@ def main() -> None:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     t0 = time.time()
-    daemons = [
-        BatchEvalDaemon("texas", args.bin, args.duration_s, "austin", trace=args.texas_trace),
-        BatchEvalDaemon("austin_real", args.bin, args.duration_s, "austin", realistic=True),
-    ]
+    if args.region == "eu868":
+        daemons = [
+            BatchEvalDaemon(
+                "eu_hill",
+                args.bin,
+                args.duration_s,
+                "hill",
+                realistic=True,
+                region="eu868",
+                phy=args.phy,
+            ),
+            BatchEvalDaemon(
+                "eu_austin",
+                args.bin,
+                args.duration_s,
+                "austin",
+                realistic=True,
+                region="eu868",
+                phy=args.phy,
+            ),
+        ]
+    else:
+        assert args.texas_trace is not None, "--texas-trace is required for us915"
+        daemons = [
+            BatchEvalDaemon(
+                "texas",
+                args.bin,
+                args.duration_s,
+                "austin",
+                trace=args.texas_trace,
+                region="us915",
+                phy=args.phy,
+            ),
+            BatchEvalDaemon(
+                "austin_real",
+                args.bin,
+                args.duration_s,
+                "austin",
+                realistic=True,
+                region="us915",
+                phy=args.phy,
+            ),
+        ]
+    s0_name, s1_name = daemons[0].name, daemons[1].name
     print(f"Precomputed RF matrices for {[d.name for d in daemons]} in {time.time() - t0:.1f}s")
 
     sampler = optuna.samplers.TPESampler(seed=42, multivariate=True, group=True)
     study = optuna.create_study(
-        study_name="meshanthrope_mega_pareto",
+        study_name=f"meshanthrope_mega_pareto_{args.region}_{args.phy}",
         directions=["maximize", "maximize", "minimize", "minimize"],
         sampler=sampler,
     )
@@ -283,22 +331,22 @@ def main() -> None:
 
             per_scen = {d.name: d.eval_batch(cands) for d in daemons}
             for i, tr in enumerate(trials):
-                tx_r = per_scen["texas"][i]
-                au_r = per_scen["austin_real"][i]
+                r0 = per_scen[s0_name][i]
+                r1 = per_scen[s1_name][i]
                 if (
-                    tx_r["legal_tx_violations"] > 0
-                    or au_r["legal_tx_violations"] > 0
-                    or tx_r["targeted_phy_mismatch_drops"] > 100
-                    or au_r["targeted_phy_mismatch_drops"] > 100
+                    r0["legal_tx_violations"] > 0
+                    or r1["legal_tx_violations"] > 0
+                    or r0["targeted_phy_mismatch_drops"] > 100
+                    or r1["targeted_phy_mismatch_drops"] > 100
                 ):
                     study.tell(tr, (0.0, 0.0, 9999.0, 9999.0))
                     continue
-                mean_msg = 0.5 * (tx_r["msg_pdr_pct"] + au_r["msg_pdr_pct"])
-                mean_fresh = 0.5 * (tx_r["state_fresh_pct"] + au_r["state_fresh_pct"])
-                mean_util = 0.5 * (tx_r["channel_util_pct"] + au_r["channel_util_pct"])
-                mean_mah = 0.5 * (tx_r["leaf_mah_per_day"] + au_r["leaf_mah_per_day"])
-                tr.set_user_attr("texas", tx_r)
-                tr.set_user_attr("austin_real", au_r)
+                mean_msg = 0.5 * (r0["msg_pdr_pct"] + r1["msg_pdr_pct"])
+                mean_fresh = 0.5 * (r0["state_fresh_pct"] + r1["state_fresh_pct"])
+                mean_util = 0.5 * (r0["channel_util_pct"] + r1["channel_util_pct"])
+                mean_mah = 0.5 * (r0["leaf_mah_per_day"] + r1["leaf_mah_per_day"])
+                tr.set_user_attr(s0_name, r0)
+                tr.set_user_attr(s1_name, r1)
                 study.tell(tr, (mean_msg, mean_fresh, mean_util, mean_mah))
             done += bs
             elapsed = time.time() - t0
@@ -319,27 +367,33 @@ def main() -> None:
                     "mean_leaf_mah_per_day": t.values[3],
                 },
                 "params": t.params,
-                "texas": t.user_attrs.get("texas", {}),
-                "austin_real": t.user_attrs.get("austin_real", {}),
+                s0_name: t.user_attrs.get(s0_name, {}),
+                s1_name: t.user_attrs.get(s1_name, {}),
             }
         )
     pareto.sort(key=lambda x: -(x["values"]["mean_msg_pdr_pct"] + x["values"]["mean_state_fresh_pct"]))
     args.out_json.write_text(json.dumps(pareto, indent=2), encoding="utf-8")
 
-    print(f"\n=== Multi-Scenario Optuna Mega-Pareto ({len(pareto)} non-dominated / {args.trials} trials, {time.time()-t0:.1f}s) ===")
+    print(f"\n=== Multi-Scenario Optuna Mega-Pareto [{args.region}/{args.phy}] ({len(pareto)} non-dominated / {args.trials} trials, {time.time()-t0:.1f}s) ===")
     print(
-        f"{'Tr':>3} | {'Flags':<12} | {'TX Msg':>6} {'TX Fr':>5} {'TX Ut':>6} {'TX mAh':>6} | "
-        f"{'AU Msg':>6} {'AU Fr':>5} {'AU Ut':>6} {'AU mAh':>6}"
+        f"{'Tr':>3} | {'Flags(ABCDEIRG/TKPFW)':<21} | {s0_name[:6]+' Msg':>10} {'Fr':>5} {'Ut':>6} {'mAh':>6} | "
+        f"{s1_name[:6]+' Msg':>10} {'Fr':>5} {'Ut':>6} {'mAh':>6}"
     )
-    print("-" * 88)
-    for p in pareto[:15]:
+    print("-" * 105)
+    for p in pareto[:18]:
         pr = p["params"]
-        tx = p["texas"]
-        au = p["austin_real"]
+        r0 = p[s0_name]
+        r1 = p[s1_name]
         flags = (
             ("A" if pr.get("enable_inter_anchor_state_sync") else "-")
             + ("B" if pr.get("enable_fast_backbone") else "-")
             + ("C" if pr.get("enable_sync_circuit") else "-")
+            + ("D" if pr.get("enable_compact_bundle") else "-")
+            + ("E" if pr.get("enable_xor_fec") else "-")
+            + ("I" if pr.get("enable_iblt_sync") else "-")
+            + ("R" if pr.get("enable_rlnc_broadcast") else "-")
+            + ("G" if pr.get("enable_graph_color_beacons") else "-")
+            + "/"
             + ("T" if pr.get("enable_cell_tdma") else "-")
             + ("K" if pr.get("enable_uplink_ack") else "-")
             + ("P" if pr.get("enable_adaptive_phy") else "-")
@@ -347,9 +401,9 @@ def main() -> None:
             + ("W" if pr.get("enable_cad_wake") else "-")
         )
         print(
-            f"{p['trial']:>3} | {flags:<12} | "
-            f"{tx['msg_pdr_pct']:>5.1f}% {tx['state_fresh_pct']:>4.1f}% {tx['channel_util_pct']:>5.1f}% {tx['leaf_mah_per_day']:>6.1f} | "
-            f"{au['msg_pdr_pct']:>5.1f}% {au['state_fresh_pct']:>4.1f}% {au['channel_util_pct']:>5.1f}% {au['leaf_mah_per_day']:>6.1f}"
+            f"{p['trial']:>3} | {flags:<21} | "
+            f"{r0['msg_pdr_pct']:>9.1f}% {r0['state_fresh_pct']:>4.1f}% {r0['channel_util_pct']:>5.1f}% {r0['leaf_mah_per_day']:>6.1f} | "
+            f"{r1['msg_pdr_pct']:>9.1f}% {r1['state_fresh_pct']:>4.1f}% {r1['channel_util_pct']:>5.1f}% {r1['leaf_mah_per_day']:>6.1f}"
         )
 
 

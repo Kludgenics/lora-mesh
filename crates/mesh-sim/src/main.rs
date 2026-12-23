@@ -107,6 +107,15 @@ enum Commands {
         /// Partial SX1302 concentrator deployment percentage (`0..=100`, default `0`).
         #[arg(long, default_value_t = 0)]
         concentrator_pct: u8,
+        /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync.
+        #[arg(long, default_value_t = false)]
+        iblt_sync: bool,
+        /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
+        #[arg(long, default_value_t = false)]
+        rlnc_broadcast: bool,
+        /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slots.
+        #[arg(long, default_value_t = false)]
+        graph_color_beacons: bool,
         #[arg(long, default_value = "austin")]
         terrain: String,
     },
@@ -188,6 +197,12 @@ struct BatchCandidate {
     enable_fsk_local: bool,
     #[serde(default)]
     enable_cad_wake: bool,
+    #[serde(default)]
+    enable_iblt_sync: bool,
+    #[serde(default)]
+    enable_rlnc_broadcast: bool,
+    #[serde(default)]
+    enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
 }
 
@@ -352,6 +367,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tdma_overlap,
             concentrator_anchors,
             concentrator_pct,
+            iblt_sync,
+            rlnc_broadcast,
+            graph_color_beacons,
             terrain,
         } => {
             let terrain = match terrain.to_ascii_lowercase().as_str() {
@@ -398,6 +416,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0
                 },
+                enable_iblt_sync: iblt_sync,
+                enable_rlnc_broadcast: rlnc_broadcast,
+                enable_graph_color_beacons: graph_color_beacons,
                 beacon_interval_s,
                 profiles,
             };
@@ -544,6 +565,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tdma_overlap_beacons: c.tdma_overlap_beacons.clamp(1, 3),
                         enable_concentrator_anchors: false,
                         concentrator_anchor_pct: 0,
+                        enable_iblt_sync: c.enable_iblt_sync,
+                        enable_rlnc_broadcast: c.enable_rlnc_broadcast,
+                        enable_graph_color_beacons: c.enable_graph_color_beacons,
                         enable_uplink_ack: c.enable_uplink_ack,
                         enable_adaptive_phy: c.enable_adaptive_phy,
                         enable_fsk_local: c.enable_fsk_local,
