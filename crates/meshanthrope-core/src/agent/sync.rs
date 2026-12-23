@@ -1194,7 +1194,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 PhyLeaseToken::ConcentratorUplink { phy, freq_hz }
             }
             SimRegime::Eu868 => {
-                // 8 legal +14 dBm EU868 125 kHz channels across h1.3/h1.4 (leaves h1.6 869.525 MHz clean!)
+                // SNR-gated opportunistic offload: weak/indoor leaves (< +4 dB SNR) stay on
+                // high-power h1.6 (869.525 MHz, +27 dBm, 10% DC) to preserve the +13 dB margin;
+                // strong leaves (>= +4 dB) offload onto legal +14 dBm h1.3/h1.4 channels.
+                if anchor.last_snr_db_x4.0 < 16 {
+                    return PhyLeaseToken::Base;
+                }
                 const EU868_CONC_CH: [u32; 8] = [
                     868_100_000,
                     868_200_000,
