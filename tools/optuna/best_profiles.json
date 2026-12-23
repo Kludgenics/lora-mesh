@@ -2,130 +2,87 @@
   "us915": {
     "anchor_always_on": {
       "beacon_interval_s": 70,
-      "inter_anchor_sync_interval_s": 20,
-      "bundle_max_items_per_frame": 10,
-      "bundle_burst_cap": 40,
+      "inter_anchor_sync_interval_s": 22,
+      "bundle_max_items_per_frame": 18,
+      "bundle_burst_cap": 64,
       "disc_dwell_ms": 1100,
-      "p2_suppress_util_pct": 40,
-      "neg_mode1_split_k": 6
+      "p2_suppress_util_pct": 45,
+      "neg_mode1_split_k": 6,
+      "enable_inter_anchor_state_sync": false,
+      "state_sync_max_items": 12,
+      "enable_fast_backbone": false,
+      "backbone_phy_mode": 0,
+      "backbone_period_ms": 15000,
+      "backbone_window_ms": 1500,
+      "enable_sync_circuit": false,
+      "circuit_p2_suppress_util_pct": 30,
+      "enable_compact_bundle": true,
+      "enable_xor_fec": false,
+      "enable_iblt_sync": true
     },
     "micro_anchor_proxy": {
-      "upstream_sync_interval_s": 26,
+      "upstream_sync_interval_s": 16,
       "pull_backoff_ms": 180,
       "max_cached_items": 256,
-      "max_bundle_burst": 32
+      "max_bundle_burst": 24
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
       "slotted_rx_stride": 1,
       "cursor_backoff_base_ms": 120,
       "cursor_backoff_snr_scale_ms": 15,
-      "anchor_hyst_db": 5.0,
+      "anchor_hyst_db": 6.0,
       "uplink_retry_limit": 2,
       "p2_defer_backoff_ms": 2500,
-      "direct_p2p_snr_margin_db": 4.0
+      "direct_p2p_snr_margin_db": 4.0,
+      "cad_wake_window_ms": 120,
+      "cad_wake_cooldown_ms": 1500,
+      "active_chat_hold_ms": 5000
     }
   },
   "eu868": {
     "anchor_always_on": {
-      "beacon_interval_s": 65,
-      "inter_anchor_sync_interval_s": 30,
+      "beacon_interval_s": 75,
+      "inter_anchor_sync_interval_s": 22,
       "bundle_max_items_per_frame": 12,
-      "bundle_burst_cap": 40,
+      "bundle_burst_cap": 72,
       "disc_dwell_ms": 1100,
-      "p2_suppress_util_pct": 40,
-      "neg_mode1_split_k": 6
+      "p2_suppress_util_pct": 45,
+      "neg_mode1_split_k": 8,
+      "enable_inter_anchor_state_sync": false,
+      "state_sync_max_items": 16,
+      "enable_fast_backbone": false,
+      "backbone_phy_mode": 0,
+      "backbone_period_ms": 15000,
+      "backbone_window_ms": 1500,
+      "enable_sync_circuit": false,
+      "circuit_p2_suppress_util_pct": 30,
+      "enable_compact_bundle": true,
+      "enable_xor_fec": false,
+      "enable_iblt_sync": true
     },
     "micro_anchor_proxy": {
-      "upstream_sync_interval_s": 20,
+      "upstream_sync_interval_s": 12,
       "pull_backoff_ms": 140,
       "max_cached_items": 256,
-      "max_bundle_burst": 56
+      "max_bundle_burst": 24
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
       "slotted_rx_stride": 1,
-      "cursor_backoff_base_ms": 40,
+      "cursor_backoff_base_ms": 80,
       "cursor_backoff_snr_scale_ms": 50,
-      "anchor_hyst_db": 2.5,
-      "uplink_retry_limit": 2,
+      "anchor_hyst_db": 3.5,
+      "uplink_retry_limit": 1,
       "p2_defer_backoff_ms": 1500,
-      "direct_p2p_snr_margin_db": 6.0
+      "direct_p2p_snr_margin_db": 6.0,
+      "cad_wake_window_ms": 200,
+      "cad_wake_cooldown_ms": 4000,
+      "active_chat_hold_ms": 0
     }
   },
-  "measured_summaries": {
-    "us915_short_fast": {
-      "score": 539.69,
-      "summary": {
-        "protocol": "anchor_beaconed",
-        "label": "Anchor-Beaconed Reconciliation",
-        "channel_util_pct": 252.76433333333333,
-        "beacon_airtime_pct": 0.4066666666666666,
-        "delivery_ratio_pct": 92.02451106989412,
-        "p0_pdr_pct": 94.76439790575917,
-        "p1_pdr_pct": 92.09080765599518,
-        "p2_pdr_pct": 91.66856362394718,
-        "p95_latency_ms": 962,
-        "new_client_catchup_ms": 3749,
-        "new_client_catchup_95_ms": 173181,
-        "dead_zone_recovery_pct": 37.33183856502242,
-        "rooftop_reconstruction_pct": 95.53888974795113,
-        "rooftop_min_pct": 78.02690582959642,
-        "rooftop_max_pct": 99.55156950672645,
-        "shadowed_indoor_reconstruction_pct": 87.4439461883408,
-        "time_to_convergence_p50_ms": 56212,
-        "time_to_convergence_p95_ms": 137190,
-        "leaf_mah_per_day": 34.39824187308643,
-        "repeater_mah_per_day": 936.1841033513515,
-        "total_tx_count": 9030,
-        "collisions": 35985,
-        "legal_tx_violations": 0,
-        "rf_compliance_violations": 0,
-        "legal_tx_blocked": 0,
-        "spam_rejected": 797,
-        "airtime_p0_ms": 1018,
-        "airtime_p1_ms": 465731,
-        "airtime_p2_ms": 32307,
-        "airtime_ctrl_ms": 259237,
-        "phy_mismatch_drops": 0,
-        "targeted_phy_mismatch_drops": 0
-      }
-    },
-    "eu868_short_fast": {
-      "score": 279.512,
-      "summary": {
-        "protocol": "anchor_beaconed",
-        "label": "Anchor-Beaconed Reconciliation",
-        "channel_util_pct": 150.87033333333332,
-        "beacon_airtime_pct": 0.43,
-        "delivery_ratio_pct": 62.36705561946798,
-        "p0_pdr_pct": 60.616637579988364,
-        "p1_pdr_pct": 69.37601922581753,
-        "p2_pdr_pct": 53.24379694969269,
-        "p95_latency_ms": 1630,
-        "new_client_catchup_ms": null,
-        "new_client_catchup_95_ms": null,
-        "dead_zone_recovery_pct": 33.29596412556054,
-        "rooftop_reconstruction_pct": 68.6485232719963,
-        "rooftop_min_pct": 3.587443946188341,
-        "rooftop_max_pct": 84.30493273542601,
-        "shadowed_indoor_reconstruction_pct": 48.41070957530994,
-        "time_to_convergence_p50_ms": 129120,
-        "time_to_convergence_p95_ms": 276595,
-        "leaf_mah_per_day": 14.492510655061734,
-        "repeater_mah_per_day": 840.3057692972974,
-        "total_tx_count": 6009,
-        "collisions": 38371,
-        "legal_tx_violations": 0,
-        "rf_compliance_violations": 0,
-        "legal_tx_blocked": 0,
-        "spam_rejected": 239,
-        "airtime_p0_ms": 1237,
-        "airtime_p1_ms": 229334,
-        "airtime_p2_ms": 32237,
-        "airtime_ctrl_ms": 189803,
-        "phy_mismatch_drops": 63276
-      }
-    }
+  "promoted_from": {
+    "us915": "tools/optuna/us915_final_pareto.json Trial 366 (D+I+T+K+W, 100.0% Texas MsgPDR, 99.9% Austin MsgPDR, LegalV=0)",
+    "eu868": "tools/optuna/eu868_final_pareto.json Trial 348 (D+I+T+K+W, 73.8% Hill MsgPDR, 66.0% Austin MsgPDR, LegalV=0)"
   }
 }

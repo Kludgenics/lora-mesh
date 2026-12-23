@@ -137,7 +137,7 @@ impl AnchorBeaconedSimAgent {
             circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
             enable_compact_bundle: prof.anchor_always_on.enable_compact_bundle,
             enable_xor_fec: prof.anchor_always_on.enable_xor_fec,
-            enable_iblt_sync: cfg.enable_iblt_sync,
+            enable_iblt_sync: cfg.enable_iblt_sync || prof.anchor_always_on.enable_iblt_sync,
             enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
             is_concentrator: cfg.is_hilltop_concentrator(scenario, nd.id),
         };
