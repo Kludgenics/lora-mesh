@@ -3069,3 +3069,113 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
         NodeOutput::RecordBodyMissing { index } if *index == missing_idx
     )));
 }
+
+#[test]
+fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover() {
+    let mut cfg = AnchorAgentConfig::default_us915(0x5001, 7, NodeRoleKind::BatteryLeaf);
+    cfg.beacon_interval_s = 30;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Lock leaf onto hilltop anchor 0xA000 via an initial beacon at t = 1_000 ms.
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 0xA000,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 3,
+        cell_state_fp: 0x1122_3344,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: None,
+    };
+    let mut b_body = [0u8; BEACON_EXT_LEN];
+    let b_body_len = bcn.encode(&mut b_body);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: cfg.working_freq_hz,
+            phy: cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &b_body[..b_body_len],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    assert_eq!(leaf.rendezvous.missed_beacons, 0);
+
+    // Miss #1 at t = 31_500 ms (> 30 s since last_sync_ms):
+    // Must increment missed_beacons, schedule proactive LeafCursorSync, and reschedule BeaconTick.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 31_500,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    assert_eq!(leaf.rendezvous.missed_beacons, 1);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::LeafCursorSync {
+                    peer_cell: CellId(0xA000),
+                    attempt: 0
+                },
+                ..
+            }
+        )),
+        "missed beacon #1 must schedule proactive fallback LeafCursorSync"
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::BeaconTick,
+                ..
+            }
+        )),
+        "missed beacon #1 must schedule next BeaconTick"
+    );
+
+    // Miss #2 at t = 61_500 ms -> still in LocalWorkingSlot, proactive recovery again,
+    // and drift_accum_ms grows linearly (not quadratically!).
+    let drift_after_1 = leaf.rendezvous.drift_accum_ms;
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 61_500,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.rendezvous.missed_beacons, 2);
+    assert!(
+        leaf.rendezvous.drift_accum_ms <= drift_after_1.saturating_mul(2).saturating_add(4),
+        "drift must grow linearly across consecutive wakes, not quadratically"
+    );
+
+    // Miss #3 at t = 91_500 ms (= MAX_MISSED_BEACONS_BEFORE_FALLBACK) ->
+    // transitions to UnkeyedDiscovery failover and schedules DiscoveryScan.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 91_500,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+    assert_eq!(leaf.stats.drift_sync_losses, 1);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::DiscoveryScan,
+            ..
+        }
+    )));
+}

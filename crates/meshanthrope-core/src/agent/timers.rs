@@ -382,19 +382,35 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn on_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         if self.cfg.role == NodeRoleKind::BatteryLeaf {
+            let prev_bcn_wake_ms = self.last_bcn_wake_ms;
             self.last_bcn_wake_ms = now_ms;
             self.scheduled_beacon_wake_ms = 0;
-            // Slotted wake window around expected anchor beacon
-            let elapsed_s = (now_ms.saturating_sub(self.last_sync_ms) / 1_000) as u32;
-            if self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
-                && elapsed_s > 0
-                && self.advance_crystal_drift_ms(now_ms, elapsed_s, out)
-            {
-                return;
-            }
+            let ppm = self.effective_xtal_ppm(now_ms);
+            let decision = self.rendezvous.evaluate_leaf_beacon_wake(
+                now_ms,
+                self.last_sync_ms,
+                prev_bcn_wake_ms,
+                self.cfg.beacon_interval_s,
+                ppm,
+            );
+            self.reap_and_eval_power(now_ms);
+            let (miss_expand_ms, proactive_sync) = match decision {
+                crate::discovery::LeafBeaconWakeDecision::FailoverToDiscovery => {
+                    self.stats.drift_sync_losses = self.stats.drift_sync_losses.saturating_add(1);
+                    self.start_discovery_scan(now_ms, out);
+                    return;
+                }
+                crate::discovery::LeafBeaconWakeDecision::Listen {
+                    extra_window_ms,
+                    proactive_cursor_sync,
+                } => (extra_window_ms, proactive_cursor_sync),
+            };
             let guard = self.rendezvous.max_guard_ms as u64;
             let bcn_toa = phy_toa_ms_ceil(self.cfg.base_phy, BEACON_EXT_LEN) as u64;
-            let win = bcn_toa.saturating_add(guard * 2).saturating_add(120);
+            let win = bcn_toa
+                .saturating_add(guard * 2)
+                .saturating_add(120)
+                .saturating_add(miss_expand_ms);
             self.open_rx_listen(
                 now_ms,
                 self.cfg.working_freq_hz,
@@ -403,6 +419,30 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 false,
                 out,
             );
+            if proactive_sync {
+                if let Some(best_cid) = self.best_anchor_cell_id {
+                    if let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) {
+                        let in_cooldown =
+                            self.tracked_anchors[a_idx].alligator_cooldown_until_ms > now_ms;
+                        if !in_cooldown {
+                            let known = self.tracked_anchors[a_idx].leaf_cursor;
+                            let target = self.tracked_anchors[a_idx]
+                                .last_known_head_seq
+                                .max(known.saturating_add(1));
+                            self.tracked_anchors[a_idx].pending_cursor_target_seq = target;
+                            self.tracked_anchors[a_idx].sync_retry_count = 0;
+                            let jitter = 80 + ((self.cfg.node_idx as u64 * 97) % 350);
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(win).saturating_add(jitter),
+                                timer_id: TimerId::LeafCursorSync {
+                                    peer_cell: CellId(best_cid),
+                                    attempt: 0,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
             self.schedule_next_slotted_beacon_wake(now_ms, out);
             return;
         }

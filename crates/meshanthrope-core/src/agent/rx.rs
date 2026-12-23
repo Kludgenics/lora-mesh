@@ -260,6 +260,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if matches!(ulp_decision, UlpWakeDecision::StayInLowPower) {
             self.stats.ulp_silent_skips = self.stats.ulp_silent_skips.saturating_add(1);
             self.last_sync_ms = now_ms;
+            self.rendezvous
+                .record_beacon_lock(beacon.cell_id, beacon.epoch.max(1));
             self.schedule_next_slotted_beacon_wake(now_ms, out);
             self.maybe_enter_sleep(now_ms, out);
             return;

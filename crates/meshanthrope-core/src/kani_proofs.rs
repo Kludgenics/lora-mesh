@@ -3091,3 +3091,81 @@ fn proof_rtc_margin_and_local_group_schedule_bounds() {
     let eff = est.effective_ppm();
     assert!(eff >= RC_CALIBRATED_FLOOR_PPM && eff <= RC_STOCK_FALLBACK_PPM);
 }
+
+/// Proof #37: Sleepy `BatteryLeaf` missed-beacon recovery against the authoritative production
+/// transition owner [`RendezvousState::evaluate_leaf_beacon_wake`] (`< 1 s`).
+/// Proves for ALL valid beacon intervals (`30..=600 s`), crystal tolerances (`20..=60 ppm`),
+/// and prior missed-beacon counts (`0..MAX_MISSED_BEACONS_BEFORE_FALLBACK`):
+/// 1. Misses `< MAX_MISSED_BEACONS_BEFORE_FALLBACK` NEVER silently stall — they always increment
+///    `missed_beacons`, request a strictly wider listen window (`extra_window_ms >= 150`), and
+///    request a proactive `LeafCursorSync` (`proactive_cursor_sync == true`).
+/// 2. Reaching `MAX_MISSED_BEACONS_BEFORE_FALLBACK` always returns `FailoverToDiscovery`.
+/// 3. Consecutive wakes advance drift linearly (incremental `delta_s`), never quadratically.
+#[kani::proof]
+fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
+    use crate::discovery::{
+        LeafBeaconWakeDecision, RendezvousPhase, RendezvousState,
+        MAX_MISSED_BEACONS_BEFORE_FALLBACK,
+    };
+
+    let interval_s: u64 = kani::any();
+    let xtal_ppm: u32 = kani::any();
+    let prior_misses: u8 = kani::any();
+    let last_sync_ms: u64 = kani::any();
+    kani::assume((30..=600).contains(&interval_s));
+    kani::assume((20..=60).contains(&xtal_ppm));
+    kani::assume(prior_misses < MAX_MISSED_BEACONS_BEFORE_FALLBACK);
+    kani::assume((1_000..=1_000_000).contains(&last_sync_ms));
+
+    let interval_ms = interval_s * 1_000;
+    let mut rv = RendezvousState::new(false);
+    rv.record_beacon_lock(0xA000, 1);
+    rv.missed_beacons = prior_misses;
+
+    let prev_wake_ms = last_sync_ms + (prior_misses as u64) * interval_ms;
+    let now_ms = prev_wake_ms + interval_ms + 500;
+    let decision =
+        rv.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, xtal_ppm);
+
+    let total_misses = prior_misses + 1;
+    if total_misses < MAX_MISSED_BEACONS_BEFORE_FALLBACK {
+        assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
+        assert!(rv.missed_beacons == total_misses);
+        assert!(matches!(
+            decision,
+            LeafBeaconWakeDecision::Listen {
+                extra_window_ms,
+                proactive_cursor_sync: true
+            } if extra_window_ms >= 150
+        ));
+        // Incremental drift check: a second consecutive wake adds at most 1x interval drift, never 2x.
+        let drift_1 = rv.drift_accum_ms;
+        let now_2 = now_ms + interval_ms;
+        let dec_2 = rv.evaluate_leaf_beacon_wake(now_2, last_sync_ms, now_ms, interval_s, xtal_ppm);
+        if total_misses + 1 < MAX_MISSED_BEACONS_BEFORE_FALLBACK {
+            assert!(rv.drift_accum_ms <= drift_1.saturating_mul(2).saturating_add(4));
+            match dec_2 {
+                LeafBeaconWakeDecision::Listen {
+                    extra_window_ms,
+                    proactive_cursor_sync,
+                } => {
+                    assert!(proactive_cursor_sync);
+                    assert!(extra_window_ms >= 150);
+                }
+                LeafBeaconWakeDecision::FailoverToDiscovery => {
+                    // Only legal before MAX_MISSED_BEACONS if crystal drift exceeded max_guard_ms.
+                    assert!(rv.drift_accum_ms > rv.max_guard_ms);
+                    assert!(rv.phase == RendezvousPhase::SyncLostFallback);
+                }
+            }
+        } else {
+            assert!(matches!(dec_2, LeafBeaconWakeDecision::FailoverToDiscovery));
+        }
+    } else {
+        assert!(matches!(
+            decision,
+            LeafBeaconWakeDecision::FailoverToDiscovery
+        ));
+        assert!(rv.phase == RendezvousPhase::SyncLostFallback);
+    }
+}
