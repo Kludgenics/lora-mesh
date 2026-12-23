@@ -15,6 +15,7 @@ pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
+pub use sync::{coalesce_cursor_seq, compute_packed_batch_end_seq};
 
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -95,6 +96,24 @@ const MAX_PENDING_BODY_FETCHES: usize = 8;
 const MAX_LOCAL_GROUPS: usize = 2;
 /// Maximum active-chat continuous `RxListen` hold window (`180_000` ms = 3 min).
 pub const MAX_ACTIVE_CHAT_HOLD_MS: u64 = 180_000;
+/// Single source of truth for `> INLINE_BODY_MAX_LEN` `BODY_REQ` / `BODY_CHUNK` timing.
+pub const BODY_FETCH_TIMEOUT_MS: u64 = 2_200;
+pub const BODY_FETCH_RX_LISTEN_MS: u64 = 2_400;
+pub const BODY_SERVE_RX_LISTEN_MS: u64 = 4_500;
+pub const BODY_FETCH_MAX_RETRIES: u8 = 2;
+
+/// Authoritative `!at_head` `DataBundle` continuation `RxListen` extension (ms).
+///
+/// Multi-chunk (`total_chunks > 1`, `384 B` = 2 LoRa frames + `BurstPump`) bursts require
+/// `1_200 ms` on slotted leaves so the leaf does not fall asleep mid-burst; single-frame
+/// bundles and CAD-wake radios (which wake on preamble) only need `450 ms`.
+pub const fn compute_continuation_rx_ext_ms(is_multi_chunk: bool, enable_cad_wake: bool) -> u64 {
+    if is_multi_chunk && !enable_cad_wake {
+        1_200
+    } else {
+        450
+    }
+}
 
 const ITEM_FLAG_IS_PLI: u8 = 0x04;
 const ITEM_FLAG_SUPERSEDED: u8 = 0x08;
@@ -2081,7 +2100,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
-                now_ms.saturating_add(1_500),
+                now_ms.saturating_add(BODY_FETCH_RX_LISTEN_MS),
                 false,
                 out,
             );

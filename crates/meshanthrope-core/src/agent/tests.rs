@@ -3044,7 +3044,7 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
     leaf.pending_body_fetches[0] = PendingBodyFetch {
         occupied: true,
         in_flight: true,
-        retries: 1,
+        retries: 2,
         peer_uid: 0xA000,
         event_id: 88,
         index: missing_idx,
@@ -3056,7 +3056,7 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
     out.clear();
     leaf.step(
         NodeInput::Timer {
-            now_ms: 22_000,
+            now_ms: 22_500,
             timer_id: TimerId::Custom {
                 tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
                 arg: 0,

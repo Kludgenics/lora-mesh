@@ -3169,3 +3169,208 @@ fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
         assert!(rv.phase == RendezvousPhase::SyncLostFallback);
     }
 }
+
+/// Proof #38: Newest-first Negentropy range selection & live-window lower bound (`< 1 s`).
+/// Proves that when `m_cnt` ordered mismatches exist (oldest-to-newest), `select_newest_neg_mismatches`
+/// ALWAYS picks the highest-timestamp ranges first so eviction drift near `t = 0` past `W` items
+/// can never starve live traffic reconciliation, and `NegentropyStore::oldest_ts_delta_ms` advances
+/// monotonically on eviction.
+#[kani::proof]
+fn proof_negentropy_newest_first_prevents_eviction_starvation() {
+    use crate::reconcile::{select_newest_neg_mismatches, NegentropyStore, SyncItem};
+
+    let m_cnt: usize = kani::any();
+    kani::assume((1..=8).contains(&m_cnt));
+    let t0: u32 = kani::any();
+    let t1: u32 = kani::any();
+    let t2: u32 = kani::any();
+    let t3: u32 = kani::any();
+    let t4: u32 = kani::any();
+    let t5: u32 = kani::any();
+    let t6: u32 = kani::any();
+    let t7: u32 = kani::any();
+    kani::assume(t0 < t1 && t1 < t2 && t2 < t3 && t3 < t4 && t4 < t5 && t5 < t6 && t6 < t7);
+
+    let ts = [t0, t1, t2, t3, t4, t5, t6, t7];
+    let mut mismatches = [(0u32, 0u32, [0u8; 16]); 8];
+    let mut i = 0;
+    while i < 8 {
+        mismatches[i] = (ts[i], ts[i].saturating_add(1), [i as u8; 16]);
+        i += 1;
+    }
+
+    let (sel, take) = select_newest_neg_mismatches::<2>(&mismatches, m_cnt);
+    assert!(take == m_cnt.min(2));
+    // Newest mismatch is ALWAYS selected first!
+    assert!(sel[0].0 == ts[m_cnt - 1]);
+    if m_cnt >= 2 {
+        assert!(sel[1].0 == ts[m_cnt - 2]);
+        assert!(sel[0].0 > sel[1].0);
+    }
+
+    // Bounded store eviction advances oldest_ts_delta_ms monotonically.
+    let mut store = NegentropyStore::<2>::new();
+    assert!(store.oldest_ts_delta_ms() == 0);
+    store.insert(SyncItem {
+        ts_delta_ms: t0,
+        id: [1; 16],
+    });
+    store.insert(SyncItem {
+        ts_delta_ms: t1,
+        id: [2; 16],
+    });
+    assert!(store.oldest_ts_delta_ms() == t0);
+    store.insert(SyncItem {
+        ts_delta_ms: t2,
+        id: [3; 16],
+    });
+    assert!(store.oldest_ts_delta_ms() == t1);
+}
+
+/// Proof #39: Hilltop mailbox epoch drain prevents permanent lifetime banning of legitimate
+/// users after 4 messages while still enforcing `PER_PUBKEY_QUOTA` (`4`) within an epoch (`< 1 s`).
+#[kani::proof]
+fn proof_mailbox_epoch_drain_prevents_lifetime_ban_while_blocking_spam() {
+    use crate::mailbox::{
+        drain_mailbox_epoch, insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier,
+        PER_PUBKEY_QUOTA,
+    };
+
+    let sender: u32 = kani::any();
+    kani::assume(sender != 0);
+    let mut slots = [MailboxSlot::EMPTY; 8];
+    let mut bloom = RecipientBloom64::new();
+
+    // Within one beacon epoch, up to PER_PUBKEY_QUOTA (4) uplinks succeed...
+    let mut i = 0;
+    while i < PER_PUBKEY_QUOTA {
+        assert!(insert_mailbox_generic(
+            &mut slots,
+            sender,
+            1,
+            false,
+            RepTier::PowBacked
+        ));
+        bloom.insert(1);
+        i += 1;
+    }
+    // ...and the 5th uplink in the SAME epoch is blocked as anti-DoS spam.
+    assert!(!insert_mailbox_generic(
+        &mut slots,
+        sender,
+        1,
+        false,
+        RepTier::PowBacked
+    ));
+
+    // After PostBeaconBroadcast drains the epoch mailbox slots, the sender's next-epoch uplink succeeds.
+    drain_mailbox_epoch(&mut slots);
+    assert!(bloom.may_contain(1));
+    assert!(insert_mailbox_generic(
+        &mut slots,
+        sender,
+        1,
+        false,
+        RepTier::PowBacked
+    ));
+}
+
+/// Proof #40: Burst chunk cursor advancement NEVER skips unpacked items when `pack_burst_items`
+/// hits its `384 B` buffer ceiling early (`< 1 s`).
+#[kani::proof]
+fn proof_burst_chunk_cursor_never_skips_unpacked_items() {
+    use crate::agent::compute_packed_batch_end_seq;
+
+    let collected: usize = kani::any();
+    let packed: usize = kani::any();
+    let base_seq: u32 = kani::any();
+    kani::assume((1..=8).contains(&collected));
+    kani::assume((1..=collected).contains(&packed));
+    kani::assume(base_seq < 1_000_000);
+
+    let mut seqs = [0u32; 8];
+    let mut i = 0;
+    while i < 8 {
+        seqs[i] = base_seq + (i as u32) + 1;
+        i += 1;
+    }
+    let fallback_end = seqs[collected - 1];
+    let end_seq = compute_packed_batch_end_seq(&seqs, collected, packed, fallback_end);
+    if packed < collected {
+        // When truncated by buffer size, end_seq MUST stop strictly before the first unpacked item!
+        assert!(end_seq == seqs[packed - 1]);
+        assert!(end_seq < seqs[packed]);
+    } else {
+        assert!(end_seq == fallback_end);
+    }
+}
+
+/// Proof #41: Anchor `pending_coalesce` cursor selection NEVER lets a history-evicted
+/// straggler (`seq < oldest_seq`) drag `min_seq` below the retained MMR ring window (`< 1 s`).
+#[kani::proof]
+fn proof_coalesce_cursor_seq_never_starves_live_head() {
+    use crate::agent::coalesce_cursor_seq;
+
+    let oldest_seq: u32 = kani::any();
+    let in_window_seq: u32 = kani::any();
+    let evicted_seq: u32 = kani::any();
+    kani::assume((10..=100_000).contains(&oldest_seq));
+    kani::assume(in_window_seq >= oldest_seq && in_window_seq <= oldest_seq + 512);
+    kani::assume(evicted_seq < oldest_seq);
+
+    // Regardless of arrival order, an evicted straggler cannot drag min_seq below oldest_seq!
+    let c1 = coalesce_cursor_seq(in_window_seq, evicted_seq, oldest_seq);
+    let c2 = coalesce_cursor_seq(evicted_seq, in_window_seq, oldest_seq);
+    assert!(c1 == in_window_seq);
+    assert!(c2 == in_window_seq);
+    assert!(c1 >= oldest_seq);
+}
+
+/// Proof #42: Negentropy Mode-1 convergence marking NEVER silences inter-anchor sync on a
+/// partial sub-range (`depth > 0`) or truncated lower bound (`wire_lo_ts > oldest_ts`) (`< 1 s`).
+#[kani::proof]
+fn proof_neg_convergence_mark_requires_full_live_window() {
+    use crate::reconcile::should_mark_neg_peer_converged;
+
+    let m_cnt: usize = kani::any();
+    let depth: u8 = kani::any();
+    let wire_lo_ts: u32 = kani::any();
+    let oldest_ts: u32 = kani::any();
+    let neg_empty: bool = kani::any();
+
+    let mark = should_mark_neg_peer_converged(m_cnt, depth, wire_lo_ts, oldest_ts, neg_empty);
+    if mark {
+        assert!(!neg_empty);
+        assert!(m_cnt == 0);
+        assert!(depth == 0);
+        assert!(wire_lo_ts <= oldest_ts);
+    }
+    if depth > 0 || wire_lo_ts > oldest_ts || m_cnt > 0 || neg_empty {
+        assert!(!mark);
+    }
+}
+
+/// Proof #43: `BODY_REQ`/`BODY_CHUNK` timing and multi-chunk `!at_head` RX continuation
+/// invariants — a leaf NEVER falls asleep before its retry timer fires or mid-burst (`< 1 s`).
+#[kani::proof]
+fn proof_body_fetch_timing_and_continuation_rx_invariants() {
+    use crate::agent::{
+        compute_continuation_rx_ext_ms, BODY_FETCH_MAX_RETRIES, BODY_FETCH_RX_LISTEN_MS,
+        BODY_FETCH_TIMEOUT_MS, BODY_SERVE_RX_LISTEN_MS,
+    };
+    use crate::toa::{phy_toa_ms_ceil, PhyModulation};
+
+    // 1. Requester RX listen window strictly outlives the BODY_REQ timeout (no sleep before retry).
+    assert!(BODY_FETCH_RX_LISTEN_MS > BODY_FETCH_TIMEOUT_MS);
+    // 2. Uploader body-serve RX window outlives at least 2x BODY_REQ timeouts (handles retries + back-to-back).
+    assert!(BODY_SERVE_RX_LISTEN_MS >= BODY_FETCH_TIMEOUT_MS * 2);
+    assert!(BODY_FETCH_MAX_RETRIES >= 2);
+
+    // 3. Multi-chunk 384 B (2-frame) continuation RX extension on slotted leaves strictly covers
+    //    2 full-MTU ShortFast frames plus inter-chunk BurstPump spacing (250 ms).
+    let two_frames_plus_pump = (phy_toa_ms_ceil(PhyModulation::SHORT_FAST, 237) as u64) * 2 + 250;
+    assert!(compute_continuation_rx_ext_ms(true, false) > two_frames_plus_pump);
+    // 4. CAD-wake and single-frame bundles stay bounded at 450 ms to preserve EU868 battery budget.
+    assert!(compute_continuation_rx_ext_ms(true, true) == 450);
+    assert!(compute_continuation_rx_ext_ms(false, false) == 450);
+}

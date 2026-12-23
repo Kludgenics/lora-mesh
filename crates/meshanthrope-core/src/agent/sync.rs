@@ -1,5 +1,60 @@
 use super::*;
 
+/// Compute the authoritative `batch_end_seq` for a `CursorReply` chunk after `pack_burst_items`.
+///
+/// If `pack_burst_items` truncated early due to its `384 B` buffer ceiling (`0 < packed < collected`),
+/// returns `seqs[packed - 1]` so the cursor NEVER advances past unpacked items.
+pub const fn compute_packed_batch_end_seq(
+    seqs: &[u32],
+    collected: usize,
+    packed: usize,
+    fallback_end_seq: u32,
+) -> u32 {
+    if packed > 0 && packed < collected && packed <= seqs.len() {
+        seqs[packed - 1]
+    } else {
+        fallback_end_seq
+    }
+}
+
+/// Authoritative coalescing policy for `SyncCursorReq` cursors within an anchor's
+/// `pending_coalesce` window.
+///
+/// Guards against a history-evicted straggler (`seq < oldest_seq`) dragging `min_seq`
+/// below the retained MMR ring window and forcing repeated sparse-fallback replays,
+/// while preserving normal `min` coalescing for all in-window catching-up leaves.
+pub const fn coalesce_cursor_seq(existing_min: u32, incoming_seq: u32, oldest_seq: u32) -> u32 {
+    let existing_in_window = existing_min >= oldest_seq;
+    let incoming_in_window = incoming_seq >= oldest_seq;
+    match (existing_in_window, incoming_in_window) {
+        (true, true) => {
+            if incoming_seq < existing_min {
+                incoming_seq
+            } else {
+                existing_min
+            }
+        }
+        (true, false) => existing_min,
+        (false, true) => incoming_seq,
+        (false, false) => {
+            if incoming_seq > existing_min {
+                incoming_seq
+            } else {
+                existing_min
+            }
+        }
+    }
+}
+
+struct CollectedCursorReply {
+    eids: [u32; 24],
+    seqs: [u32; 24],
+    collected: usize,
+    effective_base: u32,
+    batch_end_seq: u32,
+    is_sparse_fallback: bool,
+}
+
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
     AnchorBeaconedAgent<W, H, R>
 {
@@ -295,7 +350,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.pump_burst_frame(now_ms, out)
     }
 
-    fn pack_burst_items(&self, header_word: u32, eids: &[u32]) -> ([u8; 384], usize) {
+    fn pack_burst_items(&self, header_word: u32, eids: &[u32]) -> ([u8; 384], usize, usize) {
         let mut has_record = false;
         let mut check = 0;
         while check < eids.len() {
@@ -326,7 +381,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 plen += 13;
                 i += 1;
             }
-            return (payload, plen);
+            return (payload, plen, eids.len());
         }
 
         payload[6] = BUNDLE_PAD_RECORD_V1;
@@ -387,7 +442,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             i += 1;
         }
         payload[4..6].copy_from_slice(&actual_count.to_le_bytes());
-        (payload, plen)
+        (payload, plen, actual_count as usize)
     }
 
     fn collect_cursor_reply_eids(
@@ -395,12 +450,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         base: u32,
         take_cap: usize,
         mut is_sparse_fallback: bool,
-    ) -> Result<([u32; 24], usize, u32, bool), ()> {
+    ) -> Result<CollectedCursorReply, ()> {
         let mut sync_buf = [SyncItem::EMPTY; 24];
         let mut eids = [0u32; 24];
         let mut seqs = [0u32; 24];
         let mut collected = 0usize;
         let mut total_avail = 0usize;
+        let mut effective_base = base;
 
         if !is_sparse_fallback {
             match self.mmr.deltas_since(base, &mut sync_buf[..take_cap]) {
@@ -457,21 +513,33 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         if is_sparse_fallback {
-            let mut m = 0;
-            while m < W && collected < take_cap {
-                if self.item_meta[m].occupied
-                    && (self.item_meta[m].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+            // Snap base forward to the oldest surviving sequence in the MMR ring so the leaf
+            // emits `HistoryGap` once and resumes normal contiguous `deltas_since` sync.
+            let mmr_len = self.mmr.len();
+            let total_app = self.mmr.total_appends();
+            let oldest_idx = total_app.saturating_sub(mmr_len as u64);
+            let head_seq = self.mmr.head_seq;
+            let oldest_base = head_seq.wrapping_sub(mmr_len as u32);
+            if oldest_base > effective_base {
+                effective_base = oldest_base;
+            }
+            let mut k = 0usize;
+            while k < mmr_len && collected < take_cap && W > 0 {
+                let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
+                let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
+                if self.item_meta[slot].occupied
+                    && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
                 {
-                    eids[collected] = self.item_meta[m].event_id;
-                    seqs[collected] = base.wrapping_add(collected as u32 + 1);
+                    eids[collected] = self.item_meta[slot].event_id;
+                    seqs[collected] = item_seq;
                     collected += 1;
                 }
-                m += 1;
+                k += 1;
             }
             total_avail = collected;
         }
 
-        if collected == 0 && self.mmr.head_seq <= base {
+        if collected == 0 && self.mmr.head_seq <= effective_base {
             return Err(());
         }
 
@@ -480,12 +548,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if total_avail < take_cap && self.mmr.head_seq > last_s {
                 self.mmr.head_seq
             } else {
-                last_s.max(base)
+                last_s.max(effective_base)
             }
         } else {
             self.mmr.head_seq
         };
-        Ok((eids, collected, batch_end_seq, is_sparse_fallback))
+        Ok(CollectedCursorReply {
+            eids,
+            seqs,
+            collected,
+            effective_base,
+            batch_end_seq,
+            is_sparse_fallback,
+        })
     }
 
     fn prepare_next_burst_chunk(&mut self) -> bool {
@@ -502,13 +577,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return false;
                 }
                 let take = (total - pos_usize).min(max_per);
-                let is_final: u32 = if pos_usize + take >= total { 1 } else { 0 };
-                let (payload, plen) =
-                    self.pack_burst_items(is_final, &eids[pos_usize..pos_usize + take]);
-                let chunk = self.build_prepared_chunk(0, take as u8, payload, plen, is_final == 1);
+                let (mut payload, plen, packed) =
+                    self.pack_burst_items(0, &eids[pos_usize..pos_usize + take]);
+                let advance = packed.max(1).min(total - pos_usize);
+                let is_final: u32 = if pos_usize + advance >= total { 1 } else { 0 };
+                payload[0..4].copy_from_slice(&is_final.to_le_bytes());
+                let chunk =
+                    self.build_prepared_chunk(0, packed as u8, payload, plen, is_final == 1);
                 if let Some(active) = &mut self.radio.pending_burst {
                     if let BurstProgress::NegentropyPush { pos: ref mut p, .. } = active.progress {
-                        *p = (pos_usize + take) as u8;
+                        *p = (pos_usize + advance) as u8;
                     }
                     active.chunk = Some(chunk);
                 }
@@ -525,21 +603,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return false;
                 }
                 let take_cap = max_per.min(remaining_cap as usize);
-                let Ok((eids, collected, batch_end_seq, next_sf)) =
-                    self.collect_cursor_reply_eids(base, take_cap, is_sparse_fallback)
+                let Ok(CollectedCursorReply {
+                    eids,
+                    seqs,
+                    collected,
+                    effective_base,
+                    batch_end_seq,
+                    is_sparse_fallback: next_sf,
+                }) = self.collect_cursor_reply_eids(base, take_cap, is_sparse_fallback)
                 else {
                     self.radio.pending_burst = None;
                     return false;
                 };
-                let at_head = batch_end_seq >= self.mmr.head_seq;
-                let (payload, plen) = self.pack_burst_items(batch_end_seq, &eids[..collected]);
-                let next_cap = if at_head || collected == 0 {
+                let (mut payload, plen, packed) =
+                    self.pack_burst_items(batch_end_seq, &eids[..collected]);
+                let actual_end_seq =
+                    compute_packed_batch_end_seq(&seqs, collected, packed, batch_end_seq);
+                payload[0..4].copy_from_slice(&actual_end_seq.to_le_bytes());
+                let at_head = actual_end_seq >= self.mmr.head_seq;
+                let next_cap = if at_head || packed == 0 {
                     0
                 } else {
-                    remaining_cap.saturating_sub(collected as u16)
+                    remaining_cap.saturating_sub(packed as u16)
                 };
                 let chunk =
-                    self.build_prepared_chunk(base, collected as u8, payload, plen, at_head);
+                    self.build_prepared_chunk(effective_base, packed as u8, payload, plen, at_head);
                 if let Some(active) = &mut self.radio.pending_burst {
                     if let BurstProgress::CursorReply {
                         cur_base_seq: ref mut b,
@@ -548,7 +636,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         ..
                     } = active.progress
                     {
-                        *b = batch_end_seq;
+                        *b = actual_end_seq;
                         *c = next_cap;
                         *sf = next_sf;
                     }
@@ -760,6 +848,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             out,
         );
         let new_head = if started {
+            crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
             self.bcast_hist[0].max(end_seq)
         } else {
             self.bcast_hist[0]
@@ -833,9 +922,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let target_uid = self.neighbors[t_idx].uid;
         let peer_fp = self.neighbors[t_idx].peer_neg_fp;
-        let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
+        let lo_ts = self.neg.oldest_ts_delta_ms();
+        let hi_ts = ((now_ms as u32).saturating_add(10))
+            .max(lo_ts.saturating_add(1))
+            .min(MAX_EPOCH_TS_DELTA_MS);
         self.send_neg_sync_frame(
-            now_ms, 0, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
+            now_ms, lo_ts, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
         );
         self.last_inter_anchor_sync_ms = now_ms;
     }

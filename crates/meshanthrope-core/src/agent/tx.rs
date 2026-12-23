@@ -633,7 +633,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
-                now_ms.saturating_add(2_500),
+                now_ms.saturating_add(BODY_SERVE_RX_LISTEN_MS),
                 false,
                 out,
             );

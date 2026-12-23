@@ -107,7 +107,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
                 let has_healthy_hilltop = self.best_anchor_cell_id.is_some_and(|cid| {
                     self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
-                        self.tracked_anchors[idx].uplink_ewma_permille >= 450
+                        self.tracked_anchors[idx].uplink_ewma_permille >= 350
                             && self.tracked_anchors[idx].alligator_cooldown_until_ms <= now_ms
                     })
                 });

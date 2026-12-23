@@ -499,6 +499,43 @@ pub fn encode_neg_mode2(
     Ok(pos)
 }
 
+/// Select up to `MAX_OUT` newest mismatched Negentropy sub-ranges from an ordered
+/// oldest-to-newest `mismatches[..m_cnt]` list.
+///
+/// Selecting newest-first guarantees that eviction divergence near the oldest timestamps
+/// (after `NegentropyStore<W>` wraps past `W` items) can never starve reconciliation of
+/// live, recent events.
+pub fn select_newest_neg_mismatches<const MAX_OUT: usize>(
+    mismatches: &[(u32, u32, [u8; 16])],
+    m_cnt: usize,
+) -> ([(u32, u32, [u8; 16]); MAX_OUT], usize) {
+    let mut out = [(0u32, 0u32, [0u8; 16]); MAX_OUT];
+    let avail = m_cnt.min(mismatches.len());
+    let take = avail.min(MAX_OUT);
+    let mut k = 0usize;
+    while k < take {
+        out[k] = mismatches[avail - 1 - k];
+        k += 1;
+    }
+    (out, take)
+}
+
+/// Authoritative predicate deciding whether a Mode-1 Negentropy reply with `m_cnt`
+/// mismatched ranges proves the peer is fully converged with our live store.
+///
+/// Only `depth == 0` covering from `wire_lo_ts <= oldest_ts` with `m_cnt == 0`
+/// proves full live-window convergence; partial sub-ranges (`depth > 0`) or
+/// truncated lower bounds (`wire_lo_ts > oldest_ts`) MUST NOT silence future sync.
+pub const fn should_mark_neg_peer_converged(
+    m_cnt: usize,
+    depth: u8,
+    wire_lo_ts: u32,
+    oldest_ts: u32,
+    neg_empty: bool,
+) -> bool {
+    !neg_empty && m_cnt == 0 && depth == 0 && wire_lo_ts <= oldest_ts
+}
+
 /// Decode a Mode-2 Negentropy-LoRa (`0x61`) IdList frame body.
 /// Returns `(upper_bound_u48_ms, id_count)`.
 pub fn decode_neg_mode2(buf: &[u8], out_ids: &mut [[u8; 16]]) -> Result<(u64, usize), CodecError> {
@@ -564,6 +601,17 @@ impl<const N: usize> NegentropyStore<N> {
 
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Oldest surviving `ts_delta_ms` in the bounded store (`0` when empty).
+    /// Used by `on_inter_anchor_sync` so Negentropy reconciles only the live window
+    /// `[oldest_ts_delta_ms, now_ms]` instead of thrashing over evicted history.
+    pub const fn oldest_ts_delta_ms(&self) -> u32 {
+        if self.len == 0 {
+            0
+        } else {
+            self.items[0].ts_delta_ms
+        }
     }
 
     /// Insert an item in canonical `(ts_delta_ms, id)` sorted order, deduplicating exact matches.

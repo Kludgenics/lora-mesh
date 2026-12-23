@@ -210,11 +210,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if self.micro_upstream_cell_id == Some(beacon.cell_id) {
                 let known_seq = self.tracked_anchors[a_idx].leaf_cursor;
                 if (beacon.active_cnt as u32) > known_seq {
-                    let delay = 3_500 + ((self.cfg.node_idx as u64 * 271) % 6_000);
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: now_ms.saturating_add(delay),
-                        timer_id: TimerId::MicroAnchorUpstreamSync,
-                    });
+                    if now_ms.saturating_sub(self.last_ma_sync_sched_ms) >= 15_000 {
+                        self.last_ma_sync_sched_ms = now_ms;
+                        let delay = 3_500 + ((self.cfg.node_idx as u64 * 271) % 6_000);
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(delay),
+                            timer_id: TimerId::MicroAnchorUpstreamSync,
+                        });
+                    }
                 } else if beacon.cell_state_fp != 0 {
                     self.ulp_cache.cached_state_fp = beacon.cell_state_fp;
                 }
@@ -817,7 +820,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     });
                 }
                 Some((min_seq, _)) => {
-                    *min_seq = (*min_seq).min(req.last_seq);
+                    let oldest_seq = self.mmr.head_seq.saturating_sub(self.mmr.len() as u32);
+                    *min_seq = coalesce_cursor_seq(*min_seq, req.last_seq, oldest_seq);
                 }
             }
             return;
@@ -936,11 +940,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             && is_leaf
             && !at_head
         {
+            let is_multi_chunk = (bh.flags & crate::codec::FLAG_CHUNKED) != 0
+                && crate::codec::ChunkHeader::decode(&body[crate::codec::DATA_BUNDLE_HDR_LEN..])
+                    .is_ok_and(|ch| ch.total_chunks > 1);
+            let ext_ms = compute_continuation_rx_ext_ms(is_multi_chunk, self.cfg.enable_cad_wake);
             self.open_rx_listen(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
-                now_ms.saturating_add(450),
+                now_ms.saturating_add(ext_ms),
                 false,
                 out,
             );
@@ -1214,17 +1222,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         }
 
-        // Contiguous batch cursor advancement (never skips an unreceived earlier batch!)
-        if batch_end_seq > 0
+        if pad == BUNDLE_PAD_RECORD_V1 as usize
+            && self.cfg.enable_cell_tdma
+            && phy == self.cfg.base_phy
             && !is_inter_anchor
             && !is_uplink
-            && (!is_sparse_fallback || is_target)
-            && !is_hilltop
+            && is_leaf
+            && !at_head
+            && !self.cfg.enable_cad_wake
         {
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(1_200),
+                false,
+                out,
+            );
+        }
+
+        // Contiguous batch cursor advancement (never skips an unreceived earlier batch!)
+        if batch_end_seq > 0 && !is_inter_anchor && !is_uplink && !is_hilltop {
             if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull)
             {
                 let mut cur = self.tracked_anchors[a_idx].leaf_cursor;
-                if is_sparse_fallback && is_target && bh.base_seq > cur {
+                if is_sparse_fallback && bh.base_seq > cur {
                     let prev_cur = cur;
                     cur = bh.base_seq;
                     let _ = out.push(NodeOutput::HistoryGap {
@@ -1605,14 +1627,36 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 cur_p = ranges[r].id_prefix;
                 r += 1;
             }
-            if m_cnt > 0 && depth < 3 {
+            if crate::reconcile::should_mark_neg_peer_converged(
+                m_cnt,
+                depth,
+                wire_lo_ts,
+                self.neg.oldest_ts_delta_ms(),
+                neg_empty,
+            ) {
+                // Full live-window Mode 1 matched: mark neighbor converged so on_inter_anchor_sync
+                // stops polling already-in-sync hilltops until local state changes.
+                let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
+                let mut k = 0;
+                while k < MAX_NEIGHBORS {
+                    if self.neighbors[k].occupied && self.neighbors[k].uid == hdr.src_node {
+                        self.neighbors[k].peer_neg_fp = full_fp;
+                        break;
+                    }
+                    k += 1;
+                }
+            } else if m_cnt > 0 && depth < 3 {
+                // Reconcile newest mismatched ranges first so oldest-window eviction drift
+                // past `W` items never starves live recent traffic.
+                let (selected, take) =
+                    crate::reconcile::select_newest_neg_mismatches::<2>(&mismatches, m_cnt);
                 let mut m = 0;
-                while m < m_cnt && m < 2 {
+                while m < take {
                     self.send_neg_sync_frame(
                         now_ms,
-                        mismatches[m].0,
-                        mismatches[m].1,
-                        &mismatches[m].2,
+                        selected[m].0,
+                        selected[m].1,
+                        &selected[m].2,
                         depth.saturating_add(1),
                         hdr.src_node,
                         is_inter_anchor,
@@ -1973,10 +2017,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut i = 0;
         while i < MAX_PENDING_BODY_FETCHES {
             if self.pending_body_fetches[i].occupied && self.pending_body_fetches[i].in_flight {
-                if now_ms.saturating_sub(self.pending_body_fetches[i].requested_at_ms) < 1_500 {
+                if now_ms.saturating_sub(self.pending_body_fetches[i].requested_at_ms)
+                    < BODY_FETCH_TIMEOUT_MS
+                {
                     return;
                 }
-                self.pending_body_fetches[i] = PendingBodyFetch::EMPTY;
+                if self.pending_body_fetches[i].retries < BODY_FETCH_MAX_RETRIES {
+                    self.pending_body_fetches[i].retries += 1;
+                    self.pending_body_fetches[i].in_flight = false;
+                    self.pending_body_fetches[i].received_mask = 0;
+                } else {
+                    let missing_idx = self.pending_body_fetches[i].index;
+                    self.pending_body_fetches[i] = PendingBodyFetch::EMPTY;
+                    let _ = out.push(NodeOutput::RecordBodyMissing { index: missing_idx });
+                }
             }
             i += 1;
         }
@@ -2000,7 +2054,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let record_id = self.pending_body_fetches[j].index.record_id;
                 let _ = self.request_record_body(now_ms, peer_uid, record_id, 0, out);
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(1_500),
+                    at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
                     timer_id: TimerId::Custom {
                         tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
                         arg: j as u64,
@@ -2021,10 +2075,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if slot_idx < MAX_PENDING_BODY_FETCHES
             && self.pending_body_fetches[slot_idx].occupied
             && self.pending_body_fetches[slot_idx].in_flight
-            && now_ms.saturating_sub(self.pending_body_fetches[slot_idx].requested_at_ms) >= 1_500
+            && now_ms.saturating_sub(self.pending_body_fetches[slot_idx].requested_at_ms)
+                >= BODY_FETCH_TIMEOUT_MS
         {
-            if self.pending_body_fetches[slot_idx].retries < 1 {
-                // Retry once on single-packet RF collision before dropping.
+            if self.pending_body_fetches[slot_idx].retries < BODY_FETCH_MAX_RETRIES {
+                // Retry up to twice on half-duplex burst / RF collision before reporting missing.
                 self.pending_body_fetches[slot_idx].retries += 1;
                 self.pending_body_fetches[slot_idx].in_flight = false;
                 self.pending_body_fetches[slot_idx].received_mask = 0;
@@ -2138,7 +2193,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 out,
             );
             let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(1_500),
+                at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
                 timer_id: TimerId::Custom {
                     tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
                     arg: slot_idx as u64,
