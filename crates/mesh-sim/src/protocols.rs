@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 pub use crate::sim_ether::{compute_rf_matrices, compute_rf_matrices_flat};
 
-/// Shared MMR log ring-buffer capacity for hilltop/micro-anchors and `SyncCursorReq` delta pulls.
-pub const ANCHOR_MMR_CAPACITY: usize = 512;
+/// Shared MMR log ring-buffer capacity for hilltop/micro-anchors and `SyncCursorReq` delta pulls
+/// (matches `ESP32S3_ANCHOR_CAP_BYTES` `W=1024` budget in `meshanthrope-core/src/sram.rs`).
+pub const ANCHOR_MMR_CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +34,19 @@ pub enum ProtocolKind {
     ExperimentalMeshtastic,
     MeshCore,
     AnchorBeaconed,
+}
+
+fn default_state_sync_max_items() -> u8 {
+    15
+}
+fn default_backbone_period_ms() -> u32 {
+    15_000
+}
+fn default_backbone_window_ms() -> u16 {
+    1_500
+}
+fn default_circuit_p2_suppress_util_pct() -> u8 {
+    30
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +58,22 @@ pub struct AnchorAlwaysOnProfile {
     pub disc_dwell_ms: u32,
     pub p2_suppress_util_pct: u8,
     pub neg_mode1_split_k: usize,
+    #[serde(default)]
+    pub enable_inter_anchor_state_sync: bool,
+    #[serde(default = "default_state_sync_max_items")]
+    pub state_sync_max_items: u8,
+    #[serde(default)]
+    pub enable_fast_backbone: bool,
+    #[serde(default)]
+    pub backbone_phy_mode: u8,
+    #[serde(default = "default_backbone_period_ms")]
+    pub backbone_period_ms: u32,
+    #[serde(default = "default_backbone_window_ms")]
+    pub backbone_window_ms: u16,
+    #[serde(default)]
+    pub enable_sync_circuit: bool,
+    #[serde(default = "default_circuit_p2_suppress_util_pct")]
+    pub circuit_p2_suppress_util_pct: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +98,8 @@ pub struct LeafHandheldBatteryProfile {
     pub cad_wake_window_ms: u64,
     #[serde(default)]
     pub cad_wake_cooldown_ms: u64,
+    #[serde(default)]
+    pub active_chat_hold_ms: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +128,14 @@ impl RoleTuningProfileSet {
                     disc_dwell_ms: 1_100,
                     p2_suppress_util_pct: 40,
                     neg_mode1_split_k: 6,
+                    enable_inter_anchor_state_sync: false,
+                    state_sync_max_items: 15,
+                    enable_fast_backbone: false,
+                    backbone_phy_mode: 0,
+                    backbone_period_ms: 15_000,
+                    backbone_window_ms: 1_500,
+                    enable_sync_circuit: false,
+                    circuit_p2_suppress_util_pct: 30,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 26,
@@ -114,6 +154,7 @@ impl RoleTuningProfileSet {
                     direct_p2p_snr_margin_db: 4.0,
                     cad_wake_window_ms: 200,
                     cad_wake_cooldown_ms: 4_250,
+                    active_chat_hold_ms: 0,
                 },
             },
             RegionConfig::Eu868 => Self {
@@ -125,6 +166,14 @@ impl RoleTuningProfileSet {
                     disc_dwell_ms: 1_100,
                     p2_suppress_util_pct: 40,
                     neg_mode1_split_k: 6,
+                    enable_inter_anchor_state_sync: false,
+                    state_sync_max_items: 15,
+                    enable_fast_backbone: false,
+                    backbone_phy_mode: 0,
+                    backbone_period_ms: 15_000,
+                    backbone_window_ms: 1_500,
+                    enable_sync_circuit: false,
+                    circuit_p2_suppress_util_pct: 30,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 20,
@@ -143,6 +192,7 @@ impl RoleTuningProfileSet {
                     direct_p2p_snr_margin_db: 6.0,
                     cad_wake_window_ms: 120,
                     cad_wake_cooldown_ms: 1_250,
+                    active_chat_hold_ms: 0,
                 },
             },
         }
@@ -738,4 +788,67 @@ pub fn run_head_to_head(
         duration_s: scenario.duration_ms / 1000,
         runs,
     }
+}
+
+/// Precomputed RF pathloss & mobility matrices shared across an entire batch of
+/// `AnchorBeaconed` evaluations (zero DEM/RF recomputation per trial).
+pub struct PrecomputedScenario {
+    base_rssi: Vec<f32>,
+    base_snr: Vec<f32>,
+    mobile_indices: Vec<usize>,
+    mobile_patches: Arc<Vec<crate::sim_ether::MobileBucketPatch>>,
+}
+
+pub fn precompute_scenario(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    base_cfg: &SimConfig,
+) -> PrecomputedScenario {
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, base_cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        base_cfg,
+        &mobile_indices,
+    ));
+    PrecomputedScenario {
+        base_rssi,
+        base_snr,
+        mobile_indices,
+        mobile_patches,
+    }
+}
+
+/// Evaluate a batch of `AnchorBeaconed` candidate configs in parallel over precomputed RF matrices.
+pub fn run_anchor_batch_precomputed(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    pre: &PrecomputedScenario,
+    cfgs: &[SimConfig],
+) -> Vec<ProtocolSummary> {
+    cfgs.par_iter()
+        .map(|cfg| {
+            let agents = build_agents_for_protocol(ProtocolKind::AnchorBeaconed, scenario, cfg);
+            let res = SimEther::run(
+                ProtocolKind::AnchorBeaconed,
+                terrain,
+                scenario,
+                cfg,
+                pre.base_rssi.clone(),
+                pre.base_snr.clone(),
+                pre.mobile_indices.clone(),
+                Arc::clone(&pre.mobile_patches),
+                agents,
+                vec![ProtocolKind::AnchorBeaconed; scenario.nodes.len()],
+                None,
+            );
+            res.summary
+        })
+        .collect()
 }

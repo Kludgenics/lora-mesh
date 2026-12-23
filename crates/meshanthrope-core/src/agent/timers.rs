@@ -450,6 +450,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
                 arg,
             } => self.on_body_fetch_timeout(now_ms, arg as usize, out),
+            TimerId::Custom {
+                tag: TIMER_TAG_BACKBONE_START,
+                ..
+            } => self.on_backbone_window_start(now_ms, out),
+            TimerId::Custom {
+                tag: TIMER_TAG_BACKBONE_END,
+                arg,
+            } => self.on_backbone_window_end(now_ms, arg, out),
             TimerId::Custom { .. } => {}
         }
     }
@@ -580,10 +588,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             active_cnt: (head_seq & 0xFFFF) as u16,
             cell_state_fp: self.mmr.state_fp ^ self.state_plane.state_fp(),
             mac_trunc: 0xA5A5_5A5A,
-            ext_mailbox_bloom: if self.mailbox_bloom.0 != 0 {
-                Some(self.mailbox_bloom.0)
-            } else {
-                None
+            ext_mailbox_bloom: {
+                let bm = if self.cfg.enable_sync_circuit {
+                    self.mailbox_bloom.0 | self.cell_interest_bloom.0
+                } else {
+                    self.mailbox_bloom.0
+                };
+                if bm != 0 {
+                    Some(bm)
+                } else {
+                    None
+                }
             },
         };
         let mut bbuf = [0u8; BEACON_EXT_LEN];

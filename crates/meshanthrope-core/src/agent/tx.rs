@@ -68,6 +68,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             (PhyLeaseToken::Discovery, true) => Some(self.discovery_phy()),
             (PhyLeaseToken::Peer(lease), false) => lease.authorized_phy(dst_uid, now_ms),
+            (PhyLeaseToken::ScheduledBackbone { phy }, false)
+                if self.cfg.enable_fast_backbone
+                    && self.cfg.role == NodeRoleKind::HilltopAnchor
+                    && self.is_backbone_window_active(now_ms)
+                    && phy == self.backbone_phy() =>
+            {
+                Some(phy)
+            }
             _ => None,
         };
         let Some(phy) = phy else {
@@ -638,11 +646,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 out,
             );
         } else if wants_uplink_ack {
+            let ack_wait_ms = if self.cfg.region == SimRegime::Eu868 {
+                u64::from(phy_toa_ms_ceil(self.cfg.base_phy, MAX_INNER_MTU))
+                    .saturating_mul(2)
+                    .saturating_add(300)
+                    .max(650)
+            } else {
+                650
+            };
             self.open_rx_listen(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
-                now_ms.saturating_add(650),
+                now_ms.saturating_add(ack_wait_ms),
                 false,
                 out,
             );

@@ -132,6 +132,8 @@ const ITEM_FLAG_SUPERSEDED: u8 = 0x08;
 
 const TIMER_TAG_CTRL_PUMP: u16 = 2;
 const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
+const TIMER_TAG_BACKBONE_START: u16 = 4;
+const TIMER_TAG_BACKBONE_END: u16 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
@@ -520,6 +522,22 @@ pub struct AnchorAgentConfig {
     /// Explicit oscillator/clock source (`Xtal32k`, `CalibratedRc`, or `UncalibratedRc`) used to
     /// size beacon & local-group wake guard bands.
     pub clock_source: ClockSource,
+    /// Feature A: broadcast rotating 16-bucket `LatestStateTable` slices during `InterAnchorSync`.
+    pub enable_inter_anchor_state_sync: bool,
+    /// Feature A: max `LatestStateSlot` entries packed per inter-anchor state-sync burst (`4..=24`).
+    pub state_sync_max_items: u8,
+    /// Feature B: time-sliced fast broadcast backbone window between `HilltopAnchor`s.
+    pub enable_fast_backbone: bool,
+    /// Feature B: `0 = ShortTurbo (SF7/500kHz)`, `1 = Fsk50k (50 kbps)`.
+    pub backbone_phy_mode: u8,
+    /// Feature B: synchronized backbone period (ms, clamped `>= 4_000`).
+    pub backbone_period_ms: u32,
+    /// Feature B: synchronized backbone window duration (ms, clamped `400..=3_000`).
+    pub backbone_window_ms: u16,
+    /// Feature C: interest-scoped sync circuit pruning & "I care about this" priority elevation.
+    pub enable_sync_circuit: bool,
+    /// Feature C: channel utilization % threshold above which off-circuit items are deprioritized.
+    pub circuit_p2_suppress_util_pct: u8,
 }
 
 impl AnchorAgentConfig {
@@ -586,6 +604,14 @@ impl AnchorAgentConfig {
             alligator_cooldown_ms: 30_000,
             active_chat_hold_ms: 0,
             clock_source: ClockSource::Xtal32k { ppm: 30 },
+            enable_inter_anchor_state_sync: false,
+            state_sync_max_items: 15,
+            enable_fast_backbone: false,
+            backbone_phy_mode: 0,
+            backbone_period_ms: 15_000,
+            backbone_window_ms: 1_500,
+            enable_sync_circuit: false,
+            circuit_p2_suppress_util_pct: 30,
         }
     }
 
@@ -635,6 +661,14 @@ impl AnchorAgentConfig {
             alligator_cooldown_ms: 30_000,
             active_chat_hold_ms: 0,
             clock_source: ClockSource::Xtal32k { ppm: 30 },
+            enable_inter_anchor_state_sync: false,
+            state_sync_max_items: 15,
+            enable_fast_backbone: false,
+            backbone_phy_mode: 0,
+            backbone_period_ms: 15_000,
+            backbone_window_ms: 1_500,
+            enable_sync_circuit: false,
+            circuit_p2_suppress_util_pct: 30,
         }
     }
 }
@@ -877,6 +911,9 @@ enum PhyLeaseToken {
         reply_phy: PhyModulation,
     },
     Peer(rx::PeerTxLease),
+    ScheduledBackbone {
+        phy: PhyModulation,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1267,6 +1304,9 @@ pub struct AnchorBeaconedAgent<
     seen_bitmap: EventSeenBitmap,
     mailbox: [MailboxSlot; 16],
     mailbox_bloom: RecipientBloom64,
+    cell_interest_bloom: RecipientBloom64,
+    peer_interest_blooms: [u32; MAX_NEIGHBORS],
+    backbone_window_until_ms: u64,
     join_admission: JoinAdmissionTable<16>,
     rendezvous: RendezvousState,
     cold: ColdState,
@@ -1398,6 +1438,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
             mailbox_bloom: RecipientBloom64::new(),
+            cell_interest_bloom: RecipientBloom64::new(),
+            peer_interest_blooms: [0u32; MAX_NEIGHBORS],
+            backbone_window_until_ms: 0,
             join_admission: JoinAdmissionTable::new(),
             rendezvous: RendezvousState::new(false),
             cold,
@@ -1501,6 +1544,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
             mailbox_bloom: RecipientBloom64::new(),
+            cell_interest_bloom: RecipientBloom64::new(),
+            peer_interest_blooms: [0u32; MAX_NEIGHBORS],
+            backbone_window_until_ms: 0,
             join_admission: JoinAdmissionTable::new(),
             rendezvous: RendezvousState::new(is_always_on),
             cold,
@@ -1584,6 +1630,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
+        self.cell_interest_bloom = RecipientBloom64::new();
+        self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
+        self.backbone_window_until_ms = 0;
         self.mmr = MmrLog::new(cell_id);
         self.neg = NegentropyStore::new();
         self.item_meta = [CompactItemMeta::EMPTY; W];
@@ -1681,6 +1730,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     at_ms: ia_at,
                     timer_id: TimerId::InterAnchorSync,
                 });
+                if self.cfg.enable_fast_backbone {
+                    let period = (self.cfg.backbone_period_ms as u64).max(4_000);
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: period,
+                        timer_id: TimerId::Custom {
+                            tag: TIMER_TAG_BACKBONE_START,
+                            arg: period,
+                        },
+                    });
+                }
             } else if self.cfg.role == NodeRoleKind::MicroAnchor
                 && self.cfg.region == SimRegime::Eu868
             {
@@ -1759,6 +1818,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
+        self.cell_interest_bloom = RecipientBloom64::new();
+        self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
+        self.backbone_window_until_ms = 0;
         let mut r = 0;
         while r < MAX_ACTIVE_REASSEMBLERS {
             self.reassemblers[r].occupied = false;
@@ -2737,19 +2799,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .disc_dwell_ms
             .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
-        let disc_phy = self.discovery_phy();
+        // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker than
+        // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC). Alternate odd attempts onto
+        // `working_freq_hz` so distant rooftops/indoor leaves never strand at 0% PDR.
+        let use_working_fallback = self.cfg.region == SimRegime::Eu868
+            && self.cfg.discovery_freq_hz != self.cfg.working_freq_hz
+            && (self.disc_attempts % 2 == 1);
+        let (scan_freq, scan_phy) = if use_working_fallback {
+            (self.cfg.working_freq_hz, self.cfg.base_phy)
+        } else {
+            (self.cfg.discovery_freq_hz, self.discovery_phy())
+        };
         let until = now_ms.saturating_add(dwell_ms as u64);
         let is_listening = self.open_rx_listen(
             now_ms,
-            self.cfg.discovery_freq_hz,
-            disc_phy,
+            scan_freq,
+            scan_phy,
             until,
-            true,
+            !use_working_fallback,
             out,
         );
 
-        // Solicit nearby anchors / 1-hop MicroAnchors via JoinReq
-        if is_listening && !self.cfg.is_spammer {
+        // Solicit nearby anchors / 1-hop MicroAnchors via JoinReq on discovery channel
+        if is_listening && !use_working_fallback && !self.cfg.is_spammer {
             self.send_join_req(now_ms, 0, out);
         }
 

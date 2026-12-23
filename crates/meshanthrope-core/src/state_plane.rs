@@ -10,7 +10,7 @@
 /// Number of content-defined buckets (`origin_uid & 0x0F`).
 pub const STATE_PLANE_BUCKETS: usize = 16;
 
-/// One bounded slot in [`LatestStateTable`].
+/// One bounded slot in [`LatestStateTable`] (`16 B` compact `#![no_std]` layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatestStateSlot {
     pub occupied: bool,
@@ -20,7 +20,6 @@ pub struct LatestStateSlot {
     pub origin_uid: u32,
     pub event_id: u32,
     pub ts_delta_ms: u32,
-    pub record_id: Option<[u8; 16]>,
 }
 
 impl LatestStateSlot {
@@ -32,7 +31,6 @@ impl LatestStateSlot {
         origin_uid: 0,
         event_id: 0,
         ts_delta_ms: 0,
-        record_id: None,
     };
 }
 
@@ -138,7 +136,6 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         event_id: u32,
         ts_delta_ms: u32,
         priority_flags: u8,
-        record_id: Option<[u8; 16]>,
         mark_dirty: bool,
     ) -> StateUpsertOutcome {
         if CAP == 0 {
@@ -168,7 +165,6 @@ impl<const CAP: usize> LatestStateTable<CAP> {
                         origin_uid,
                         event_id,
                         ts_delta_ms,
-                        record_id,
                     };
                     if mark_dirty {
                         self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);
@@ -211,7 +207,6 @@ impl<const CAP: usize> LatestStateTable<CAP> {
             origin_uid,
             event_id,
             ts_delta_ms,
-            record_id,
         };
         if mark_dirty {
             self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);
@@ -275,15 +270,15 @@ mod tests {
 
         // Insert two distinct kinds for same origin (0x12 -> bucket 2) and one for origin 0x25 (bucket 5)
         assert_eq!(
-            t.upsert(0x12, 1, 10, 100, 0x05, None, true),
+            t.upsert(0x12, 1, 10, 100, 0x05, true),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(
-            t.upsert(0x12, 2, 11, 100, 0x05, None, true),
+            t.upsert(0x12, 2, 11, 100, 0x05, true),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(
-            t.upsert(0x25, 1, 12, 110, 0x05, None, true),
+            t.upsert(0x25, 1, 12, 110, 0x05, true),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(t.len(), 3);
@@ -292,18 +287,18 @@ mod tests {
         // Stale or duplicate must be rejected without modifying state_fp
         let fp_before = t.state_fp();
         assert_eq!(
-            t.upsert(0x12, 1, 9, 99, 0x05, None, true),
+            t.upsert(0x12, 1, 9, 99, 0x05, true),
             StateUpsertOutcome::StaleOrDuplicate
         );
         assert_eq!(
-            t.upsert(0x12, 1, 10, 100, 0x05, None, true),
+            t.upsert(0x12, 1, 10, 100, 0x05, true),
             StateUpsertOutcome::StaleOrDuplicate
         );
         assert_eq!(t.state_fp(), fp_before);
 
         // Strictly newer supersedes in place without growing len
         assert_eq!(
-            t.upsert(0x12, 1, 20, 200, 0x05, None, true),
+            t.upsert(0x12, 1, 20, 200, 0x05, true),
             StateUpsertOutcome::Superseded
         );
         assert_eq!(t.len(), 3);
@@ -333,10 +328,10 @@ mod tests {
     fn state_fp_is_order_independent() {
         let mut a: LatestStateTable<8> = LatestStateTable::new();
         let mut b: LatestStateTable<8> = LatestStateTable::new();
-        a.upsert(1, 0, 100, 500, 0x05, None, true);
-        a.upsert(2, 0, 200, 600, 0x05, None, true);
-        b.upsert(2, 0, 200, 600, 0x05, None, true);
-        b.upsert(1, 0, 100, 500, 0x05, None, true);
+        a.upsert(1, 0, 100, 500, 0x05, true);
+        a.upsert(2, 0, 200, 600, 0x05, true);
+        b.upsert(2, 0, 200, 600, 0x05, true);
+        b.upsert(1, 0, 100, 500, 0x05, true);
         assert_eq!(a.state_fp(), b.state_fp());
     }
 }

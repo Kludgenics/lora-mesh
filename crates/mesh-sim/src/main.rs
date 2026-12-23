@@ -5,8 +5,9 @@
 
 use clap::{Parser, Subcommand};
 use mesh_sim::protocols::{
-    run_execution_plans, run_head_to_head, run_head_to_head_with_traces, run_protocol,
-    ExecutionPlan, ProtocolKind, RoleTuningProfileSet, SimConfig,
+    precompute_scenario, run_anchor_batch_precomputed, run_execution_plans, run_head_to_head,
+    run_head_to_head_with_traces, run_protocol, ExecutionPlan, ProtocolKind, RoleTuningProfileSet,
+    SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::server;
@@ -103,6 +104,30 @@ enum Commands {
         #[arg(long, default_value = "austin")]
         terrain: String,
     },
+    /// Evaluate batches of `AnchorBeaconed` candidate configs in parallel over precomputed RF
+    /// matrices (persistent JSONL stdin->stdout daemon when `--batch-json` is omitted).
+    BatchEval {
+        #[arg(long, default_value = "us915")]
+        region: String,
+        #[arg(long, default_value = "short_fast")]
+        phy: String,
+        #[arg(long, default_value_t = 1800)]
+        duration_s: u64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        realistic: bool,
+        #[arg(long, default_value_t = false)]
+        inject_spammer: bool,
+        #[arg(long, default_value = "austin")]
+        terrain: String,
+        #[arg(long, default_value_t = false)]
+        fetch_dem: bool,
+        #[arg(long)]
+        batch_json: Option<PathBuf>,
+    },
     /// Serve the interactive 2D terrain & RF web visualizer.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -132,6 +157,32 @@ struct ExecutionSpec {
 struct RegionalBestProfiles {
     us915: Option<RoleTuningProfileSet>,
     eu868: Option<RoleTuningProfileSet>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_tdma_overlap() -> u8 {
+    2
+}
+
+#[derive(Deserialize)]
+struct BatchCandidate {
+    #[serde(default)]
+    id: usize,
+    #[serde(default = "default_true")]
+    enable_cell_tdma: bool,
+    #[serde(default = "default_tdma_overlap")]
+    tdma_overlap_beacons: u8,
+    #[serde(default = "default_true")]
+    enable_uplink_ack: bool,
+    #[serde(default)]
+    enable_adaptive_phy: bool,
+    #[serde(default)]
+    enable_fsk_local: bool,
+    #[serde(default)]
+    enable_cad_wake: bool,
+    profiles: RoleTuningProfileSet,
 }
 
 fn load_profiles(
@@ -410,6 +461,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stats.deliveries_rows,
                         stats.missing_state_rows,
                     );
+                }
+            }
+        }
+        Commands::BatchEval {
+            region,
+            phy,
+            duration_s,
+            seed,
+            trace,
+            realistic,
+            inject_spammer,
+            terrain,
+            fetch_dem,
+            batch_json,
+        } => {
+            use std::io::{BufRead, Write};
+            let region_cfg = match region.to_lowercase().as_str() {
+                "eu868" | "eu" => RegionConfig::Eu868,
+                _ => RegionConfig::Us915,
+            };
+            let phy_cfg = match phy.to_lowercase().as_str() {
+                "short_turbo" | "shortturbo" => PhyPreset::ShortTurbo,
+                "long_fast" | "longfast" => PhyPreset::LongFast,
+                "eu_def_fast" => PhyPreset::EuDefFast,
+                _ => PhyPreset::ShortFast,
+            };
+            let terrain_grid = match terrain.to_lowercase().as_str() {
+                "hill" | "hill_country" | "procedural" => {
+                    TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 96, 96)
+                }
+                _ => TerrainGrid::load_or_generate(8_000.0, 8_000.0, 96, 96, fetch_dem),
+            };
+            let opts = ScenarioOptions {
+                num_nodes: 200,
+                num_repeaters: 8,
+                duration_s,
+                seed,
+                inject_new_client: true,
+                inject_spammer,
+                custom_repeaters: None,
+            };
+            let scenario = if realistic && trace.is_none() {
+                build_realistic_scenario(&terrain_grid, &opts)
+            } else {
+                build_scenario(&terrain_grid, &opts, trace.as_deref())
+            };
+            let base_cfg = SimConfig {
+                region: region_cfg,
+                phy: phy_cfg,
+                profiles: RoleTuningProfileSet::for_region(region_cfg),
+                ..SimConfig::default()
+            };
+            let pre = precompute_scenario(&terrain_grid, &scenario, &base_cfg);
+
+            let eval_batch = |raw: &str| -> Result<String, Box<dyn std::error::Error>> {
+                let cands: Vec<BatchCandidate> = serde_json::from_str(raw)?;
+                let cfgs: Vec<SimConfig> = cands
+                    .iter()
+                    .map(|c| SimConfig {
+                        region: region_cfg,
+                        phy: phy_cfg,
+                        enable_cell_tdma: c.enable_cell_tdma,
+                        tdma_overlap_beacons: c.tdma_overlap_beacons.clamp(1, 3),
+                        enable_uplink_ack: c.enable_uplink_ack,
+                        enable_adaptive_phy: c.enable_adaptive_phy,
+                        enable_fsk_local: c.enable_fsk_local,
+                        enable_cad_wake: c.enable_cad_wake,
+                        beacon_interval_s: c.profiles.anchor_always_on.beacon_interval_s,
+                        profiles: c.profiles.clone(),
+                    })
+                    .collect();
+                let summaries = run_anchor_batch_precomputed(&terrain_grid, &scenario, &pre, &cfgs);
+                let out_rows: Vec<serde_json::Value> = cands
+                    .iter()
+                    .zip(summaries)
+                    .map(|(c, s)| serde_json::json!({ "id": c.id, "summary": s }))
+                    .collect();
+                Ok(serde_json::to_string(&out_rows)?)
+            };
+
+            if let Some(path) = batch_json {
+                let raw = std::fs::read_to_string(&path)?;
+                println!("{}", eval_batch(&raw)?);
+            } else {
+                let stdin = std::io::stdin();
+                let mut stdout = std::io::stdout();
+                for line in stdin.lock().lines() {
+                    let line = line?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let resp = eval_batch(trimmed)?;
+                    writeln!(stdout, "{resp}")?;
+                    stdout.flush()?;
                 }
             }
         }

@@ -41,7 +41,8 @@ Follows the [repository architecture rule](../../AGENTS.md#6-anti-apotheosis-cov
 ### Shared Policy vs. Role Mechanics
 
 - **Single binary protocol engine across 4 node roles**: `NodeRoleKind` (`HilltopAnchor`, `MicroAnchor`, `MobileFerry`, `BatteryLeaf`) drives role rules inside one `#![no_std]` core (`HilltopAnchor` beacons + Negentropy; `MicroAnchor` 0-beacon, non-chaining 1-hop proxy; `MobileFerry` opportunistic `FerrySync`; `BatteryLeaf` slotted/CAD sleep + `SyncCursorReq`).
-- **Typed PHY lease capability**: Non-`base_phy` transmission in [`src/agent/tx.rs`](src/agent/tx.rs) requires an explicit `PhyLeaseToken` (`Discovery` on `discovery_freq_hz`, or live `Peer(PeerTxLease)` minted from an addressed `MicroAnchor` pull in [`src/agent/rx.rs`](src/agent/rx.rs)), preventing unilateral PHY switches at compile time.
+- **Typed PHY lease capability**: Non-`base_phy` transmission in [`src/agent/tx.rs`](src/agent/tx.rs) requires an explicit `PhyLeaseToken` (`Discovery` on `discovery_freq_hz`, live `Peer(PeerTxLease)` minted from an addressed `MicroAnchor` pull in [`src/agent/rx.rs`](src/agent/rx.rs), or `ScheduledBackbone { phy }` minted only inside an active `HilltopAnchor` fast-backbone window when `enable_fast_backbone` is enabled), preventing unilateral PHY switches at compile time.
+- **Orthogonal combinatorial sync flags (`AnchorAgentConfig`)**: `enable_inter_anchor_state_sync` (16-bucket `LatestStateTable` inter-anchor broadcasts), `enable_fast_backbone` (synchronized `ShortTurbo`/`FSK_50K` broadcast backbone windows), and `enable_sync_circuit` (interest-bloom priority elevation & off-circuit deprioritization), plus EU868 alternating `h1.6` (`+27 dBm`) discovery fallback and ToA-scaled `uplink_ack` / `PostBeaconSnoop` listen windows.
 
 ## Architecture Diagram
 

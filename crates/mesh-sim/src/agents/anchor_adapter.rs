@@ -122,10 +122,18 @@ impl AnchorBeaconedSimAgent {
             direct_p2p_snr_margin_db_x4: (prof.leaf_handheld_battery.direct_p2p_snr_margin_db * 4.0)
                 .round() as i16,
             alligator_cooldown_ms: 30_000,
-            active_chat_hold_ms: 0,
+            active_chat_hold_ms: prof.leaf_handheld_battery.active_chat_hold_ms,
             clock_source: meshanthrope_core::rtc_margin::ClockSource::Xtal32k {
                 ppm: 20 + ((nd.id as u32 * 7) % 31),
             },
+            enable_inter_anchor_state_sync: prof.anchor_always_on.enable_inter_anchor_state_sync,
+            state_sync_max_items: prof.anchor_always_on.state_sync_max_items,
+            enable_fast_backbone: prof.anchor_always_on.enable_fast_backbone,
+            backbone_phy_mode: prof.anchor_always_on.backbone_phy_mode,
+            backbone_period_ms: prof.anchor_always_on.backbone_period_ms,
+            backbone_window_ms: prof.anchor_always_on.backbone_window_ms,
+            enable_sync_circuit: prof.anchor_always_on.enable_sync_circuit,
+            circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);

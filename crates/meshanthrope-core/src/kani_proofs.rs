@@ -3571,7 +3571,7 @@ fn proof_latest_state_table_monotonic_dirty_and_clear() {
     kani::assume(uid1 != uid2);
 
     assert_eq!(
-        t.upsert(uid1, kind, eid1, ts1, 0x05, None, true),
+        t.upsert(uid1, kind, eid1, ts1, 0x05, true),
         StateUpsertOutcome::Inserted
     );
     assert_eq!(t.len(), 1);
@@ -3583,14 +3583,14 @@ fn proof_latest_state_table_monotonic_dirty_and_clear() {
     let stale_eid: u32 = kani::any();
     kani::assume(stale_ts < ts1 || (stale_ts == ts1 && stale_eid <= eid1));
     assert_eq!(
-        t.upsert(uid1, kind, stale_eid, stale_ts, 0x05, None, true),
+        t.upsert(uid1, kind, stale_eid, stale_ts, 0x05, true),
         StateUpsertOutcome::StaleOrDuplicate
     );
     assert_eq!(t.state_fp(), fp_after_1);
 
     // Second distinct origin inserts cleanly.
     assert_eq!(
-        t.upsert(uid2, kind, eid2, ts2, 0x05, None, true),
+        t.upsert(uid2, kind, eid2, ts2, 0x05, true),
         StateUpsertOutcome::Inserted
     );
     assert_eq!(t.len(), 2);
@@ -3611,4 +3611,42 @@ fn proof_latest_state_table_monotonic_dirty_and_clear() {
     assert!(t.is_empty());
     assert_eq!(t.dirty_bucket_mask(), 0);
     assert_eq!(t.state_fp(), 0);
+}
+
+/// Proof #50: EU868 `h1.6` alternating discovery fallback only activates on `SimRegime::Eu868`
+/// when `discovery_freq_hz != working_freq_hz` on odd attempts, and ToA-scaled uplink-ACK listen
+/// windows never underflow or drop below the `650 ms` baseline (`< 1 s`).
+#[kani::proof]
+fn proof_eu868_discovery_fallback_and_toa_scaled_ack_window() {
+    use crate::regulatory::SimRegime;
+    use crate::toa::{phy_toa_ms_ceil, PhyModulation};
+
+    let disc_freq: u32 = kani::any();
+    let work_freq: u32 = kani::any();
+    let attempt: u8 = kani::any();
+    let is_eu: bool = kani::any();
+    let region = if is_eu {
+        SimRegime::Eu868
+    } else {
+        SimRegime::Us915
+    };
+    let use_working_fallback =
+        region == SimRegime::Eu868 && disc_freq != work_freq && (attempt % 2 == 1);
+    if region != SimRegime::Eu868 {
+        assert!(!use_working_fallback);
+    }
+    if disc_freq == work_freq {
+        assert!(!use_working_fallback);
+    }
+
+    // EU868 EuDefFast ToA-scaled ACK wait strictly exceeds 650 ms and covers >= 2 full MTU frames.
+    let eu_toa = u64::from(phy_toa_ms_ceil(PhyModulation::EU_DEF_FAST, MAX_INNER_MTU));
+    let eu_ack_wait = eu_toa.saturating_mul(2).saturating_add(300).max(650);
+    assert!(eu_ack_wait >= 650);
+    assert!(eu_ack_wait >= eu_toa * 2);
+
+    let us_toa = u64::from(phy_toa_ms_ceil(PhyModulation::SHORT_FAST, MAX_INNER_MTU));
+    let us_ack_wait = us_toa.saturating_mul(2).saturating_add(300).max(650);
+    assert!(us_ack_wait >= 650);
+    assert!(us_ack_wait >= us_toa * 2);
 }

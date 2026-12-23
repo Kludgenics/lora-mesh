@@ -156,7 +156,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         // HilltopAnchor learns hilltop reachability/SNR via SignedDiscoveryAdvert (carries src_node uid)
+        // and, when `enable_sync_circuit` is enabled, learns neighbor interest blooms from beacons.
         if self.cfg.role == NodeRoleKind::HilltopAnchor {
+            if self.cfg.enable_sync_circuit {
+                if let Some(bm) = beacon.ext_mailbox_bloom {
+                    let mut n = 0;
+                    while n < MAX_NEIGHBORS {
+                        if self.neighbors[n].occupied && self.neighbors[n].uid == beacon.cell_id {
+                            self.peer_interest_blooms[n] = (bm as u32) | ((bm >> 32) as u32);
+                            break;
+                        }
+                        n += 1;
+                    }
+                }
+            }
             return;
         }
 
@@ -349,7 +362,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     ^ (beacon.beacon_seq as u64).wrapping_mul(40_503);
                 let slot_idx = slot_hash % 32;
                 if has_post_bcast {
-                    (2_200u64, 2_200 + slot_idx * 60)
+                    let bcast_snoop = if self.cfg.region == SimRegime::Eu868 {
+                        3_400u64
+                    } else {
+                        2_200u64
+                    };
+                    (bcast_snoop, bcast_snoop + slot_idx * 60)
                 } else {
                     (1_500u64, 100 + slot_idx * 60)
                 }
@@ -576,6 +594,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !self.is_infra_role() {
             return;
         }
+        if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
+            self.cell_interest_bloom.insert(hdr.src_node as u64);
+        }
         let Ok((req, sender_role)) = JoinReq::decode_with_role(body) else {
             return;
         };
@@ -781,6 +802,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ) {
         if !self.is_infra_role() {
             return;
+        }
+        if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
+            self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
         let Ok(req) = SyncCursorReq::decode_body(body) else {
             return;
@@ -1618,9 +1642,69 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     ]);
                     i += 1;
                 }
+                let push_phy_token = if is_inter_anchor {
+                    self.active_inter_anchor_phy_token(now_ms)
+                } else {
+                    PhyLeaseToken::Base
+                };
+                // Feature C: when sync circuit is enabled under load, partition `eids[..take]`
+                // so on-circuit ("I care about this") & P0 items are pushed before off-circuit items.
+                if self.cfg.enable_sync_circuit
+                    && is_inter_anchor
+                    && self.util_pct >= self.cfg.circuit_p2_suppress_util_pct
+                {
+                    let mut peer_bloom: u32 = 0;
+                    let mut ni = 0;
+                    while ni < MAX_NEIGHBORS {
+                        if self.neighbors[ni].occupied && self.neighbors[ni].uid == hdr.src_node {
+                            peer_bloom = self.peer_interest_blooms[ni];
+                            break;
+                        }
+                        ni += 1;
+                    }
+                    if peer_bloom != 0 {
+                        let mut ordered = [0u32; 24];
+                        let mut out_idx = 0usize;
+                        let mut k = 0;
+                        while k < take {
+                            let meta = self.lookup_item_meta(eids[k]);
+                            let is_p0 = u8_to_priority(meta.priority_flags) == Priority::P0Sos;
+                            let mut probe = RecipientBloom64::new();
+                            probe.insert(meta.origin_uid as u64);
+                            let fold = (probe.0 as u32) | ((probe.0 >> 32) as u32);
+                            if is_p0 || (peer_bloom & fold) == fold {
+                                ordered[out_idx] = eids[k];
+                                out_idx += 1;
+                            }
+                            k += 1;
+                        }
+                        let mut k2 = 0;
+                        while k2 < take && out_idx < take {
+                            let meta = self.lookup_item_meta(eids[k2]);
+                            let is_p0 = u8_to_priority(meta.priority_flags) == Priority::P0Sos;
+                            let mut probe = RecipientBloom64::new();
+                            probe.insert(meta.origin_uid as u64);
+                            let fold = (probe.0 as u32) | ((probe.0 >> 32) as u32);
+                            if !is_p0 && (peer_bloom & fold) != fold {
+                                ordered[out_idx] = eids[k2];
+                                out_idx += 1;
+                            }
+                            k2 += 1;
+                        }
+                        eids = ordered;
+                    }
+                }
+                let push_dst = if matches!(push_phy_token, PhyLeaseToken::ScheduledBackbone { .. })
+                {
+                    // Broadcast inside synchronized fast backbone window so ALL clear anchors
+                    // (and high-SNR snoopable nodes) ingest the bulk dump in 1 TX!
+                    u32::MAX
+                } else {
+                    hdr.src_node
+                };
                 self.begin_burst(
-                    hdr.src_node,
-                    PhyLeaseToken::Base,
+                    push_dst,
+                    push_phy_token,
                     is_inter_anchor,
                     !is_inter_anchor && self.cfg.role == NodeRoleKind::HilltopAnchor,
                     BurstProgress::NegentropyPush {
@@ -1983,6 +2067,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.emit_app_deliver_once(up.event_id, out);
         }
 
+        if is_hilltop && self.cfg.enable_sync_circuit {
+            self.cell_interest_bloom.insert(hdr.src_node as u64);
+            if hdr.dst_node != u32::MAX && hdr.dst_node != 0 {
+                self.cell_interest_bloom.insert(hdr.dst_node as u64);
+            }
+        }
         let mut last_seq = self.mmr.head_seq;
         if track_mmr && !needs_body_fetch {
             let prio = u8_to_priority(up.prio_flags);

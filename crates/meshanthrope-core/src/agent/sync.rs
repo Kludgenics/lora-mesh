@@ -251,6 +251,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_pli: bool,
         record_id: Option<[u8; 16]>,
     ) -> u32 {
+        let mut priority = priority;
+        if self.cfg.enable_sync_circuit
+            && self.cfg.role == NodeRoleKind::HilltopAnchor
+            && priority == Priority::P2Backfill
+            && self.cell_interest_bloom.may_contain(origin_uid as u64)
+        {
+            priority = Priority::P1Standard;
+        }
         // Isolate replaceable latest-wins PLI (`POSITION_APP` / `NODEINFO_APP`) into
         // `LatestStateTable<W>` so high-frequency state churn NEVER evicts or bloats
         // immutable messages in `MmrLog<W>` / `NegentropyStore<W>`.
@@ -262,13 +270,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
                 .unwrap_or(0);
             let _ = self.state_plane.upsert(
-                origin_uid,
-                kind_tag,
-                event_id,
-                clamped_ts,
-                pf,
-                record_id,
-                mark_dirty,
+                origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty,
             );
             return self.mmr.head_seq;
         }
@@ -306,7 +308,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         seq
     }
 
-    fn lookup_item_meta(&self, event_id: u32) -> CompactItemMeta {
+    pub(super) fn lookup_item_meta(&self, event_id: u32) -> CompactItemMeta {
         let mut i = 0;
         while i < W {
             if self.item_meta[i].occupied && self.item_meta[i].event_id == event_id {
@@ -321,7 +323,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 ts_delta_ms: slot.ts_delta_ms,
                 priority_flags: slot.priority_flags,
                 occupied: true,
-                record_id: slot.record_id,
+                record_id: None,
             };
         }
         CompactItemMeta {
@@ -864,7 +866,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Some(burst) = self.radio.pending_burst else {
             return false;
         };
-        if matches!(burst.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(now_ms)) {
+        if matches!(burst.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(now_ms))
+            || matches!(burst.phy_token, PhyLeaseToken::ScheduledBackbone { .. } if !self.is_backbone_window_active(now_ms))
+        {
             self.radio.pending_burst = None;
             self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
             return false;
@@ -1013,13 +1017,125 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
+    pub(super) fn backbone_phy(&self) -> PhyModulation {
+        match (self.cfg.region, self.cfg.backbone_phy_mode) {
+            (SimRegime::Us915, 1) | (SimRegime::Eu868, 1) => PhyModulation::FSK_50K,
+            (SimRegime::Us915, _) => PhyModulation::SHORT_TURBO,
+            _ => self.cfg.base_phy,
+        }
+    }
+
+    pub(super) fn is_backbone_window_active(&self, now_ms: u64) -> bool {
+        self.cfg.enable_fast_backbone
+            && self.cfg.role == NodeRoleKind::HilltopAnchor
+            && self.backbone_window_until_ms > now_ms
+    }
+
+    pub(super) fn active_inter_anchor_phy_token(&self, now_ms: u64) -> PhyLeaseToken {
+        if self.is_backbone_window_active(now_ms) {
+            PhyLeaseToken::ScheduledBackbone {
+                phy: self.backbone_phy(),
+            }
+        } else {
+            PhyLeaseToken::Base
+        }
+    }
+
+    pub(super) fn on_backbone_window_start(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if !self.cfg.enable_fast_backbone || self.cfg.role != NodeRoleKind::HilltopAnchor {
+            return;
+        }
+        let period = (self.cfg.backbone_period_ms as u64).max(4_000);
+        let next_start = now_ms.saturating_add(period);
+        if self.cfg.sim_duration_ms == 0 || next_start < self.cfg.sim_duration_ms {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: next_start,
+                timer_id: TimerId::Custom {
+                    tag: TIMER_TAG_BACKBONE_START,
+                    arg: next_start,
+                },
+            });
+        }
+        // Never interrupt an active TX, PostBeaconBroadcast, or pending burst on base_phy.
+        if self.radio.tx_active()
+            || self.radio.pending_burst.is_some()
+            || self.radio.post_beacon.is_some()
+        {
+            return;
+        }
+        let win_ms = (self.cfg.backbone_window_ms as u64).clamp(400, 3_000);
+        let until_ms = now_ms.saturating_add(win_ms);
+        let bphy = self.backbone_phy();
+        self.backbone_window_until_ms = until_ms;
+        self.open_rx_listen(
+            now_ms,
+            self.cfg.working_freq_hz,
+            bphy,
+            until_ms,
+            false,
+            out,
+        );
+        let _ = out.push(NodeOutput::SetTimer {
+            at_ms: until_ms,
+            timer_id: TimerId::Custom {
+                tag: TIMER_TAG_BACKBONE_END,
+                arg: until_ms,
+            },
+        });
+        let stagger = 60 + ((self.cfg.node_idx as u64 * 173) % (win_ms / 2).max(1));
+        let _ = out.push(NodeOutput::SetTimer {
+            at_ms: now_ms.saturating_add(stagger),
+            timer_id: TimerId::InterAnchorSync,
+        });
+    }
+
+    pub(super) fn on_backbone_window_end(
+        &mut self,
+        now_ms: u64,
+        until_ms: u64,
+        out: &mut dyn OutputSink,
+    ) {
+        if self.backbone_window_until_ms != until_ms || until_ms == 0 {
+            return;
+        }
+        self.backbone_window_until_ms = 0;
+        if matches!(
+            self.radio.pending_burst.map(|b| b.phy_token),
+            Some(PhyLeaseToken::ScheduledBackbone { .. })
+        ) {
+            self.radio.pending_burst = None;
+        }
+        let resume_until = self
+            .cfg
+            .sim_duration_ms
+            .max(now_ms.saturating_add(300_000));
+        self.open_rx_listen(
+            now_ms,
+            self.cfg.working_freq_hz,
+            self.cfg.base_phy,
+            resume_until,
+            false,
+            out,
+        );
+    }
+
     fn enqueue_state_sync_burst(&mut self, dirty_only: bool) -> Option<BurstId> {
+        self.enqueue_state_sync_burst_with_opts(dirty_only, PhyLeaseToken::Base, false)
+    }
+
+    fn enqueue_state_sync_burst_with_opts(
+        &mut self,
+        dirty_only: bool,
+        phy_token: PhyLeaseToken,
+        is_inter_anchor: bool,
+    ) -> Option<BurstId> {
         let mut slots = [LatestStateSlot::EMPTY; 24];
-        let mut count = self.state_plane.drain_dirty_batch(&mut slots);
+        let max_items = (self.cfg.state_sync_max_items as usize).clamp(4, 24);
+        let mut count = self.state_plane.drain_dirty_batch(&mut slots[..max_items]);
         if count == 0 && !dirty_only && !self.state_plane.is_empty() {
-            // Pack up to 15 entries (1 single LoRa frame) across consecutive 16-buckets
-            // so even short 3–5 minute sessions rotate through all buckets quickly.
-            let target_fill = 15usize;
+            // Pack up to `max_items` entries (15 fits in 1 single LoRa frame) across consecutive
+            // 16-buckets so even short 3–5 minute sessions rotate through all buckets quickly.
+            let target_fill = max_items.min(24);
             let mut tries = 0usize;
             while tries < crate::state_plane::STATE_PLANE_BUCKETS && count < target_fill {
                 let bucket = (self.state_rr_bucket & 0x0F) as usize;
@@ -1042,8 +1158,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.begin_burst(
             u32::MAX,
-            PhyLeaseToken::Base,
-            false,
+            phy_token,
+            is_inter_anchor,
             false,
             BurstProgress::StateSync {
                 eids,
@@ -1146,6 +1262,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 at_ms: now_ms.saturating_add(inter_ms),
                 timer_id: TimerId::InterAnchorSync,
             });
+        }
+        if self.cfg.enable_inter_anchor_state_sync
+            && !self.state_plane.is_empty()
+            && self.radio.pending_burst.is_none()
+        {
+            let tok = self.active_inter_anchor_phy_token(now_ms);
+            if self
+                .enqueue_state_sync_burst_with_opts(false, tok, true)
+                .is_some()
+            {
+                let _ = self.pump_burst_frame(now_ms, out);
+            }
         }
         if self.neg.is_empty() {
             return;
@@ -1372,9 +1500,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 TxTrafficClass::ControlSync
             };
+            let phy_token = if is_inter_anchor {
+                self.active_inter_anchor_phy_token(now_ms)
+            } else {
+                PhyLeaseToken::Base
+            };
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::Base,
+                phy_token,
                 false,
                 false,
                 class,
