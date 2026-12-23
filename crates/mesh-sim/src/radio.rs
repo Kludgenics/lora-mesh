@@ -76,6 +76,7 @@ pub enum PhyPreset {
     ShortTurbo, // SF7 / 500 kHz
     Sf8_250,    // SF8 / 250 kHz
     EuDefFast,  // SF7 / 125 kHz
+    MeshCoreUs, // SF7 / 62.5 kHz (MeshCore USA/Canada preset)
     LongFast,   // SF11 / 250 kHz
     Fsk50k,     // FSK 50 kbps (local high-SNR link)
 }
@@ -104,6 +105,11 @@ impl PhyPreset {
                 ..
             } => Self::EuDefFast,
             PhyModulation::Lora {
+                sf: SpreadingFactor::Sf7,
+                bw: BandwidthKhz::Bw62_5,
+                ..
+            } => Self::MeshCoreUs,
+            PhyModulation::Lora {
                 sf: SpreadingFactor::Sf11,
                 bw: BandwidthKhz::Bw250,
                 ..
@@ -119,6 +125,7 @@ impl PhyPreset {
             Self::ShortTurbo => PhyModulation::SHORT_TURBO,
             Self::Sf8_250 => PhyModulation::SF8_250,
             Self::EuDefFast => PhyModulation::EU_DEF_FAST,
+            Self::MeshCoreUs => PhyModulation::MESHCORE_US,
             Self::LongFast => PhyModulation::LONG_FAST,
             Self::Fsk50k => PhyModulation::FSK_50K,
         }
@@ -137,7 +144,10 @@ impl PhyPreset {
 
     /// Receiver noise floor in dBm for a given receiver noise figure (typically 6 dB).
     pub fn noise_floor_dbm(self, nf_db: f64) -> f64 {
-        let bw_hz = (self.bw_khz() as f64) * 1000.0;
+        let bw_hz = match self.to_modulation() {
+            PhyModulation::Lora { bw, .. } => bw.as_hz() as f64,
+            PhyModulation::Fsk { .. } => (self.bw_khz() as f64) * 1000.0,
+        };
         -174.0 + 10.0 * bw_hz.log10() + nf_db
     }
 
@@ -201,7 +211,7 @@ impl PhyPreset {
             RegionConfig::Eu868 => 1,
             RegionConfig::Us915 => match self {
                 Self::ShortTurbo => 1, // 500 kHz DTS
-                Self::EuDefFast | Self::Fsk50k => 50,
+                Self::EuDefFast | Self::MeshCoreUs | Self::Fsk50k => 50,
                 Self::ShortFast | Self::Sf8_250 => 25,
                 Self::LongFast => 1, // Legacy fixed-channel LongFast (fails FCC check!)
             },

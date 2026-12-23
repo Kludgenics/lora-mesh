@@ -1,0 +1,3 @@
+# `mesh-sim` architecture
+
+Follow the [repository architecture and anti-apotheosis rule](../../AGENTS.md#6-anti-apotheosis-covenant--self-maintaining-architecturemd-registry). Read [ARCHITECTURE.md](ARCHITECTURE.md) before editing this crate. `mesh-sim` MUST execute [`meshanthrope-core`](../meshanthrope-core/ARCHITECTURE.md) without duplicating its codec, reconciliation, DTN scheduling, or `check_tx_legal` compliance rules, MUST run all three benchmark protocols head-to-head over identical physical RF traces, and MUST surface silent physical drops (`phy_mismatch_drops`, `targeted_phy_mismatch_drops`) explicitly. Update [ARCHITECTURE.md](ARCHITECTURE.md) in the same change whenever simulator physics, agent adapters, tuning schemas, or metrics change.

@@ -1,6 +1,8 @@
 use super::*;
 
-impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
+    AnchorBeaconedAgent<W, H, R>
+{
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_frame(
         &mut self,
@@ -333,18 +335,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     pub(super) fn send_join_req(&mut self, now_ms: u64, target_uid: u32, out: &mut dyn OutputSink) {
-        let mut body = [0u8; 60];
-        body[0..4].copy_from_slice(&target_uid.to_le_bytes());
-        body[4..36].copy_from_slice(&self.cold.device_id.0);
-        body[36..44].copy_from_slice(&self.cold.device_cert.serial_hash);
-        body[44..47].copy_from_slice(&[1, 2, 3]);
-        body[47..55].copy_from_slice(&0u64.to_le_bytes());
-        body[55..59].copy_from_slice(&0x0Fu32.to_le_bytes());
-        body[59] = self.cfg.role as u8;
+        let mut req = JoinReq {
+            repeater_id: target_uid,
+            src_pubkey: self.cold.device_id.0,
+            cert_digest: self.cold.device_cert.serial_hash,
+            epoch_challenge: [1, 2, 3],
+            pow_nonce: 0,
+            cap_bitmap: 0x0F,
+        };
+        let pow_bits = required_pow_bits(self.util_pct);
+        #[cfg(kani)]
+        const POW_SOLVE_MAX_ITERS: u32 = 4;
+        #[cfg(not(kani))]
+        const POW_SOLVE_MAX_ITERS: u32 = 4_096;
+        let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
+
+        let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+        req.encode_with_role(self.cfg.role as u8, &mut body);
 
         let hdr = FrameHeader {
             msg_type: MsgType::JoinReq as u8,
-            proto_ver: 1,
+            proto_ver: PROTO_VER_BASELINE,
             src_node: self.cfg.node_uid,
             dst_node: if target_uid != 0 {
                 target_uid
@@ -371,6 +382,349 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 &frame[..len],
                 out,
             );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_record_tx(
+        &mut self,
+        now_ms: u64,
+        event_id: u32,
+        priority: Priority,
+        dst: Option<u32>,
+        index: RecordIndex,
+        body: &[u8],
+        out: &mut dyn OutputSink,
+    ) {
+        self.handle_record_tx_attempt(now_ms, event_id, priority, dst, index, body, 0, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_record_tx_attempt(
+        &mut self,
+        now_ms: u64,
+        event_id: u32,
+        priority: Priority,
+        dst: Option<u32>,
+        mut index: RecordIndex,
+        body: &[u8],
+        attempt: u8,
+        out: &mut dyn OutputSink,
+    ) {
+        if now_ms < self.cfg.join_time_ms {
+            return;
+        }
+        if index.origin_uid == 0 {
+            index.origin_uid = self.cfg.node_uid;
+        }
+        if index.ts_delta_ms == 0 {
+            index.ts_delta_ms = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
+        }
+        if index.record_id == [0u8; 16] {
+            index.record_id = RecordIndex::compute_record_id(
+                index.origin_uid,
+                index.kind,
+                index.scope_id,
+                index.key,
+                index.version,
+                &self.crypto,
+            );
+        }
+        index.body_len = body.len().min(u16::MAX as usize) as u16;
+        if body.len() <= INLINE_BODY_MAX_LEN {
+            index.flags |= RECORD_FLAG_INLINE_BODY;
+        }
+        let policy = if index.is_latest_wins() {
+            StorePolicy::LatestWins
+        } else {
+            StorePolicy::AppendOnly
+        };
+        let _ = self.record_store.insert(index, body, policy);
+
+        let tx_phy = self.cfg.base_phy;
+        let approx_len = (body.len() + index.wire_len() + 36).min(MAX_INNER_MTU);
+        let toa_ms = phy_toa_ms_ceil(tx_phy, approx_len);
+        let effective_util =
+            if self.util_pct >= self.cfg.p2_suppress_util_pct.min(P2_UTIL_SUPPRESS_PCT) {
+                P2_UTIL_SUPPRESS_PCT
+            } else {
+                self.util_pct
+            };
+        let dtn_before_tx = self.dtn_bucket;
+        if !self.dtn_bucket.admit(priority, toa_ms, effective_util) {
+            if self.cfg.is_spammer {
+                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+            }
+            return;
+        }
+
+        let is_direct_p2p = dst.is_some_and(|dst_uid| {
+            self.lookup_neighbor_snr_x4(dst_uid, now_ms)
+                .is_some_and(|snr| {
+                    snr >= demod_snr_x4(self.cfg.base_phy)
+                        .saturating_add(self.cfg.direct_p2p_snr_margin_db_x4.max(24))
+                })
+        });
+
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let (tx_len, dst_uid_wire) = if is_direct_p2p {
+            let d_uid = dst.unwrap_or(u32::MAX);
+            let use_scoped_aead =
+                index.is_encrypted() && self.lookup_scope_key(index.scope_id).is_some();
+            let mut p2p_body = [0u8; MAX_INNER_MTU];
+            let max_body_payload = if use_scoped_aead {
+                HeaderProfile::ScopedAead.max_payload()
+            } else {
+                HeaderProfile::Baseline.max_payload()
+            }
+            .min(p2p_body.len());
+            p2p_body[0] = DIRECT_P2P_SUBTYPE_DATA;
+            p2p_body[1..5].copy_from_slice(&event_id.to_le_bytes());
+            let pf = priority_to_u8(priority);
+            p2p_body[5..9]
+                .copy_from_slice(&crate::codec::pack_ts_prio(index.ts_delta_ms, pf).to_le_bytes());
+            let hdr_off = crate::codec::DIRECT_P2P_DATA_HDR_LEN;
+            let max_inline_slice = max_body_payload
+                .saturating_sub(hdr_off)
+                .saturating_sub(1 + index.wire_len());
+            // Never silently truncate body: if it exceeds one frame, send index-only (&[]) so the
+            // receiver fetches the full body via BODY_REQ / BODY_CHUNK!
+            let inline_slice: &[u8] = if body.len() <= max_inline_slice {
+                body
+            } else {
+                &[]
+            };
+            let Ok(rec_len) = encode_inline_record(
+                &index,
+                inline_slice,
+                &mut p2p_body[hdr_off..max_body_payload],
+            ) else {
+                self.dtn_bucket = dtn_before_tx;
+                return;
+            };
+            let total_body = hdr_off + rec_len;
+            if use_scoped_aead {
+                let Some(key) = self.lookup_scope_key(index.scope_id) else {
+                    self.dtn_bucket = dtn_before_tx;
+                    return;
+                };
+                let Ok(nonce) = self.nonce_guard.next_wire_nonce() else {
+                    self.dtn_bucket = dtn_before_tx;
+                    return;
+                };
+                let hdr = FrameHeader {
+                    msg_type: MsgType::DirectP2p as u8,
+                    proto_ver: PROTO_VER_SCOPED_AEAD,
+                    src_node: self.cfg.node_uid,
+                    dst_node: d_uid,
+                    epoch: self.active_epoch,
+                    flags_suite: CipherSuite::X25519ChaCha20Poly1305 as u8,
+                    scope_id: Some(index.scope_id),
+                };
+                let Ok(flen) = seal_frame_header(
+                    HeaderProfile::ScopedAead,
+                    &hdr,
+                    nonce,
+                    &key,
+                    &p2p_body[..total_body],
+                    &mut frame,
+                    &self.crypto,
+                ) else {
+                    self.dtn_bucket = dtn_before_tx;
+                    return;
+                };
+                (flen, d_uid)
+            } else {
+                let hdr = FrameHeader {
+                    msg_type: MsgType::DirectP2p as u8,
+                    proto_ver: PROTO_VER_BASELINE,
+                    src_node: self.cfg.node_uid,
+                    dst_node: d_uid,
+                    epoch: self.active_epoch,
+                    flags_suite: 0x01,
+                    scope_id: None,
+                };
+                let Ok(flen) = encode_frame(
+                    HeaderProfile::Baseline,
+                    &hdr,
+                    &p2p_body[..total_body],
+                    &mut frame,
+                ) else {
+                    self.dtn_bucket = dtn_before_tx;
+                    return;
+                };
+                (flen, d_uid)
+            }
+        } else {
+            let target_uid = if self.is_infra_role() {
+                dst.unwrap_or(u32::MAX)
+            } else {
+                self.best_healthy_anchor_uid(now_ms)
+            };
+            let mut up_body = [0u8; 216];
+            let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
+            crate::codec::AppUplinkHeader {
+                event_id,
+                ts_delta_ms: index.ts_delta_ms,
+                prio_flags: priority_to_u8(priority),
+            }
+            .encode(&mut up_hdr);
+            up_body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
+            let hdr_off = crate::codec::APP_UPLINK_HDR_LEN;
+            let max_inline_slice = up_body
+                .len()
+                .saturating_sub(hdr_off)
+                .saturating_sub(1 + index.wire_len());
+            // Never silently truncate body: send index-only (&[]) when body exceeds one AppUplink
+            // so the anchor fetches all chunks via BODY_REQ / BODY_CHUNK without corruption.
+            let inline_slice: &[u8] = if body.len() <= max_inline_slice {
+                body
+            } else {
+                &[]
+            };
+            let Ok(rec_len) = encode_inline_record(&index, inline_slice, &mut up_body[hdr_off..])
+            else {
+                self.dtn_bucket = dtn_before_tx;
+                return;
+            };
+            let flags_suite = if !self.is_infra_role() {
+                0x01 | FLAG_BUNDLE_UPLINK
+            } else {
+                0x01
+            };
+            let hdr = FrameHeader {
+                msg_type: MsgType::AppUplink as u8,
+                proto_ver: PROTO_VER_BASELINE,
+                src_node: self.cfg.node_uid,
+                dst_node: target_uid,
+                epoch: self.active_epoch,
+                flags_suite,
+                scope_id: None,
+            };
+            let Ok(flen) = encode_frame(
+                HeaderProfile::Baseline,
+                &hdr,
+                &up_body[..hdr_off + rec_len],
+                &mut frame,
+            ) else {
+                self.dtn_bucket = dtn_before_tx;
+                return;
+            };
+            (flen, target_uid)
+        };
+
+        let class = match priority {
+            Priority::P0Sos => TxTrafficClass::P0,
+            Priority::P1Standard => TxTrafficClass::P1,
+            Priority::P2Backfill => TxTrafficClass::P2,
+        };
+        let dst_opt = if dst_uid_wire == u32::MAX {
+            None
+        } else {
+            Some(dst_uid_wire)
+        };
+
+        let needs_body_serve_rx = !self.is_always_on() && body.len() > 160;
+        let wants_uplink_ack = !self.is_always_on()
+            && self.cfg.enable_uplink_ack
+            && matches!(priority, Priority::P0Sos | Priority::P1Standard);
+        if needs_body_serve_rx {
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(2_500),
+                false,
+                out,
+            );
+        } else if wants_uplink_ack {
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(650),
+                false,
+                out,
+            );
+        }
+
+        let tx_result = self.try_transmit_frame(
+            now_ms,
+            PhyLeaseToken::Base,
+            false,
+            priority == Priority::P2Backfill,
+            class,
+            dst_opt,
+            &frame[..tx_len],
+            out,
+        );
+        if matches!(tx_result, Err(TxError::OutputRejected)) {
+            self.dtn_bucket = dtn_before_tx;
+            return;
+        }
+        if matches!(tx_result, Err(TxError::Blocked)) {
+            self.dtn_bucket = dtn_before_tx;
+            if attempt < self.cfg.uplink_retry_limit {
+                let next_attempt = attempt.saturating_add(1);
+                let backoff =
+                    350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
+                self.store_pending_record_uplink(
+                    event_id,
+                    priority,
+                    dst,
+                    next_attempt,
+                    index.record_id,
+                );
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(backoff),
+                    timer_id: TimerId::AppOriginRetry {
+                        event_id,
+                        attempt: next_attempt,
+                    },
+                });
+            }
+            return;
+        }
+        if let Ok(TxReceipt {
+            toa_ms: actual_toa, ..
+        }) = tx_result
+        {
+            self.emit_record_deliver(event_id, index, body, out);
+            if !self.is_always_on() && self.cfg.active_chat_hold_ms > 0 {
+                self.enter_active_chat(now_ms, self.cfg.active_chat_hold_ms as u64, out);
+            }
+            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+                self.record_item_in_mmr_with_record(
+                    event_id,
+                    index.origin_uid,
+                    index.ts_delta_ms,
+                    priority,
+                    false,
+                    Some(index.record_id),
+                );
+            }
+            if is_direct_p2p {
+                self.store_pending_record_uplink(event_id, priority, dst, attempt, index.record_id);
+                self.open_rx_listen(
+                    now_ms,
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    now_ms.saturating_add(actual_toa).saturating_add(450),
+                    false,
+                    out,
+                );
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(actual_toa.saturating_add(450)),
+                    timer_id: TimerId::P2pFallbackCheck { event_id },
+                });
+            } else if wants_uplink_ack {
+                self.store_pending_record_uplink(event_id, priority, dst, attempt, index.record_id);
+                let ack_check_delay = if needs_body_serve_rx { 2_600 } else { 450 };
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(actual_toa.saturating_add(ack_check_delay)),
+                    timer_id: TimerId::UplinkAckCheck { event_id, attempt },
+                });
+            }
         }
     }
 
@@ -667,6 +1021,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     is_pli,
                     payload_len: len as u8,
                     payload: buf,
+                    record_id: None,
                 };
                 return;
             }
@@ -683,6 +1038,59 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             is_pli,
             payload_len: len as u8,
             payload: buf,
+            record_id: None,
+        };
+    }
+
+    pub(super) fn store_pending_record_uplink(
+        &mut self,
+        event_id: u32,
+        priority: Priority,
+        dst: Option<u32>,
+        attempt: u8,
+        record_id: [u8; 16],
+    ) {
+        let mut i = 0;
+        while i < self.pending_uplinks.len() {
+            if self.pending_uplinks[i].occupied && self.pending_uplinks[i].event_id == event_id {
+                self.pending_uplinks[i].attempt = attempt;
+                self.pending_uplinks[i].record_id = Some(record_id);
+                return;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.pending_uplinks.len() {
+            if !self.pending_uplinks[j].occupied {
+                self.pending_uplinks[j] = PendingUplink {
+                    occupied: true,
+                    event_id,
+                    priority,
+                    dst_uid: dst,
+                    is_direct_p2p: false,
+                    acked: false,
+                    attempt,
+                    is_pli: false,
+                    payload_len: 0,
+                    payload: [0u8; 64],
+                    record_id: Some(record_id),
+                };
+                return;
+            }
+            j += 1;
+        }
+        self.pending_uplinks[0] = PendingUplink {
+            occupied: true,
+            event_id,
+            priority,
+            dst_uid: dst,
+            is_direct_p2p: false,
+            acked: false,
+            attempt,
+            is_pli: false,
+            payload_len: 0,
+            payload: [0u8; 64],
+            record_id: Some(record_id),
         };
     }
 
@@ -711,6 +1119,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     is_pli,
                     payload_len: len as u8,
                     payload: buf,
+                    record_id: None,
                 };
                 return;
             }
@@ -729,14 +1138,19 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         None
     }
 
-    pub(super) fn mark_uplink_acked(&mut self, event_id: u32) {
+    pub(super) fn mark_uplink_acked(&mut self, event_id: u32) -> bool {
+        let mut newly_acked = false;
         let mut i = 0;
         while i < self.pending_uplinks.len() {
             if self.pending_uplinks[i].occupied && self.pending_uplinks[i].event_id == event_id {
+                if !self.pending_uplinks[i].acked {
+                    newly_acked = true;
+                }
                 self.pending_uplinks[i].acked = true;
             }
             i += 1;
         }
+        newly_acked
     }
 
     pub(super) fn send_link_ack(

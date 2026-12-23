@@ -4,26 +4,34 @@
 //! `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]` cryptographic provider for Meshanthrope:
 //! - Real `Ed25519` (`ed25519-dalek`) implementing `meshanthrope_core::identity::CryptoVerifier`
 //! - Real `SHA-256` (`sha2`) implementing `meshanthrope_core::identity::CryptoHash`
-//! - Real RFC 8439 `ChaCha20-Poly1305` (`chacha20poly1305`, `chacha20`, `poly1305`) implementing
+//! - Real RFC 8439 `ChaCha20-Poly1305` (`chacha20poly1305`, `chacha20`, `poly1305`) and
+//!   NIST SP 800-38D `AES-256-GCM` (`aes-gcm`, `aes`, `ghash`, `ctr`) implementing
 //!   `meshanthrope_core::crypto::AeadCipher`
+//! - Hardware-accelerator trait boundaries ([`Sha256Engine`], [`Aes256BlockEngine`]) and
+//!   [`AcceleratedCryptoProvider`] for `nRF52840` CC310 and `ESP32-S3` SHA/AES peripherals
 //! - Real `X25519` (`x25519-dalek`) + FIPS 203 `ML-KEM-768` (`ml-kem`) + `HKDF-SHA256`
 //!   producing exact `1,280 B` `KEM_INIT` and `1,184 B` `KEM_RESP` wire payloads.
 
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use chacha20::ChaCha20;
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+pub mod hw;
+
+pub use hw::{
+    aes256_gcm_decrypt_in_place_detached, aes256_gcm_decrypt_in_place_truncated_4b,
+    aes256_gcm_encrypt_in_place_detached, hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract,
+    hmac_sha256_parts, verify_aes256_engine_matches_software,
+    verify_sha256_engine_matches_software, AcceleratedCryptoProvider, AeadSuite, Aes256BlockEngine,
+    Aes256GcmCipher, HardwareCryptoProvider, Sha256Engine, SoftwareAes256Engine, SoftwareAesEngine,
+    SoftwareSha256Engine, HKDF_SHA256_MAX_OUTPUT_LEN, MAX_HMAC_PARTS,
+};
+
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use hkdf::Hkdf;
 use meshanthrope_core::crypto::{AeadCipher, CryptoError, KEM_INIT_BYTES, KEM_RESP_BYTES};
 use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
-use poly1305::universal_hash::UniversalHash;
-use poly1305::Poly1305;
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+use zeroize::Zeroize;
 
 /// Production `#![no_std]` RustCrypto provider (`Ed25519`, `SHA-256`, `ChaCha20-Poly1305`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,11 +57,7 @@ impl AeadCipher for RustCryptoProvider {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> [u8; 16] {
-        let cipher = ChaCha20Poly1305::new(key.into());
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(nonce12), aad, buffer)
-            .expect("ChaCha20-Poly1305 encryption cannot fail on bounded <=237B payload");
-        tag.into()
+        hw::chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer)
     }
 
     fn decrypt_in_place_detached(
@@ -64,10 +68,7 @@ impl AeadCipher for RustCryptoProvider {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), CryptoError> {
-        let cipher = ChaCha20Poly1305::new(key.into());
-        cipher
-            .decrypt_in_place_detached(Nonce::from_slice(nonce12), aad, buffer, tag.into())
-            .map_err(|_| CryptoError::AuthenticationFailed)
+        hw::chacha20_poly1305_decrypt_in_place_detached(key, nonce12, aad, buffer, tag)
     }
 
     fn decrypt_in_place_truncated_4b(
@@ -78,33 +79,7 @@ impl AeadCipher for RustCryptoProvider {
         buffer: &mut [u8],
         tag4: &[u8; 4],
     ) -> Result<(), CryptoError> {
-        // Compute full RFC 8439 Poly1305 tag via RustCrypto `chacha20` + `poly1305`,
-        // constant-time verify its first 4 bytes, then decrypt starting at counter=1 (64 B).
-        let mut otk = [0u8; 32];
-        let mut chacha = ChaCha20::new(key.into(), nonce12.into());
-        chacha.apply_keystream(&mut otk);
-
-        let mut poly = Poly1305::new((&otk).into());
-        poly.update_padded(aad);
-        poly.update_padded(buffer);
-        let mut lens = [0u8; 16];
-        lens[0..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
-        lens[8..16].copy_from_slice(&(buffer.len() as u64).to_le_bytes());
-        poly.update_padded(&lens);
-        let expected: [u8; 16] = poly.finalize().into();
-
-        if (expected[0] ^ tag4[0])
-            | (expected[1] ^ tag4[1])
-            | (expected[2] ^ tag4[2])
-            | (expected[3] ^ tag4[3])
-            != 0
-        {
-            return Err(CryptoError::AuthenticationFailed);
-        }
-
-        chacha.seek(64u32);
-        chacha.apply_keystream(buffer);
-        Ok(())
+        hw::chacha20_poly1305_decrypt_in_place_truncated_4b(key, nonce12, aad, buffer, tag4)
     }
 }
 
@@ -181,6 +156,25 @@ impl HybridKemInitiatorState {
         epoch: u16,
         resp_buf: &[u8; KEM_RESP_BYTES],
     ) -> Result<[u8; 32], CryptoError> {
+        self.finish_with_sha256(
+            peer_ed25519_pk,
+            scope_id,
+            epoch,
+            resp_buf,
+            &SoftwareSha256Engine,
+        )
+    }
+
+    /// Decapsulate the responder's `1,184 B` `KEM_RESP` frame, routing transcript SHA-256
+    /// and `HKDF-SHA256` key derivation through the injected [`Sha256Engine`].
+    pub fn finish_with_sha256(
+        self,
+        peer_ed25519_pk: &[u8; 32],
+        scope_id: u32,
+        epoch: u16,
+        resp_buf: &[u8; KEM_RESP_BYTES],
+        sha256: &dyn Sha256Engine,
+    ) -> Result<[u8; 32], CryptoError> {
         let mut resp_sig = [0u8; 64];
         resp_sig.copy_from_slice(&resp_buf[1_120..1_184]);
         let mut signed_transcript = [0u8; 1_152];
@@ -203,7 +197,8 @@ impl HybridKemInitiatorState {
             .x25519_secret
             .diffie_hellman(&X25519Public::from(peer_x_pk));
 
-        Ok(derive_hybrid_scope_key(
+        Ok(derive_hybrid_scope_key_with_sha256(
+            sha256,
             mlkem_ss.as_slice(),
             x_ss.as_bytes(),
             scope_id,
@@ -223,6 +218,28 @@ pub fn hybrid_kem_respond(
     scope_id: u32,
     epoch: u16,
     init_buf: &[u8; KEM_INIT_BYTES],
+) -> Result<([u8; KEM_RESP_BYTES], [u8; 32]), CryptoError> {
+    hybrid_kem_respond_with_sha256(
+        rng,
+        responder_ed25519_sk,
+        initiator_ed25519_pk,
+        scope_id,
+        epoch,
+        init_buf,
+        &SoftwareSha256Engine,
+    )
+}
+
+/// Responder step routing transcript SHA-256 and `HKDF-SHA256` key derivation through
+/// the injected [`Sha256Engine`].
+pub fn hybrid_kem_respond_with_sha256(
+    rng: &mut impl CryptoRngCore,
+    responder_ed25519_sk: &[u8; 32],
+    initiator_ed25519_pk: &[u8; 32],
+    scope_id: u32,
+    epoch: u16,
+    init_buf: &[u8; KEM_INIT_BYTES],
+    sha256: &dyn Sha256Engine,
 ) -> Result<([u8; KEM_RESP_BYTES], [u8; 32]), CryptoError> {
     let mut init_sig = [0u8; 64];
     init_sig.copy_from_slice(&init_buf[1_216..1_280]);
@@ -256,7 +273,8 @@ pub fn hybrid_kem_respond(
     let (_, sig) = Ed25519Verifier::sign(responder_ed25519_sk, &signed_transcript);
     resp_buf[1_120..1_184].copy_from_slice(&sig);
 
-    let key = derive_hybrid_scope_key(
+    let key = derive_hybrid_scope_key_with_sha256(
+        sha256,
         mlkem_ss.as_slice(),
         x_ss.as_bytes(),
         scope_id,
@@ -267,7 +285,8 @@ pub fn hybrid_kem_respond(
     Ok((resp_buf, key))
 }
 
-fn derive_hybrid_scope_key(
+fn derive_hybrid_scope_key_with_sha256(
+    sha256: &dyn Sha256Engine,
     mlkem_ss: &[u8],
     x25519_ss: &[u8; 32],
     scope_id: u32,
@@ -278,18 +297,15 @@ fn derive_hybrid_scope_key(
     let mut ikm = [0u8; 64];
     ikm[0..32].copy_from_slice(mlkem_ss);
     ikm[32..64].copy_from_slice(x25519_ss);
-    let hk = Hkdf::<Sha256>::new(Some(b"MSH-HYBRID-KEM768-V1"), &ikm);
     let mut info = [0u8; 6 + 32];
     info[0..4].copy_from_slice(&scope_id.to_le_bytes());
     info[4..6].copy_from_slice(&epoch.to_le_bytes());
-    let mut tr_hasher = <Sha256 as sha2::Digest>::new();
-    sha2::Digest::update(&mut tr_hasher, ek_bytes);
-    sha2::Digest::update(&mut tr_hasher, ct_bytes);
-    let tr: [u8; 32] = sha2::Digest::finalize(tr_hasher).into();
+    let tr = sha256.sha256_parts(&[ek_bytes, ct_bytes]);
     info[6..38].copy_from_slice(&tr);
 
     let mut out = [0u8; 32];
-    let _ = hk.expand(&info, &mut out);
+    let _ = hw::hkdf_sha256(sha256, Some(b"MSH-HYBRID-KEM768-V1"), &ikm, &info, &mut out);
+    ikm.zeroize();
     out
 }
 

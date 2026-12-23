@@ -1,6 +1,8 @@
 use super::*;
 
-impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
+    AnchorBeaconedAgent<W, H, R>
+{
     pub(super) fn handle_timer(
         &mut self,
         now_ms: u64,
@@ -141,6 +143,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     if up.acked {
                         return;
                     }
+                    if let Some(rid) = up.record_id {
+                        let fetched = self.record_store.get(&rid).map(|(idx, body)| {
+                            let mut buf = [0u8; MAX_INNER_MTU];
+                            let n = body.len().min(MAX_INNER_MTU);
+                            buf[..n].copy_from_slice(&body[..n]);
+                            (*idx, buf, n)
+                        });
+                        if let Some((idx, buf, n)) = fetched {
+                            self.handle_record_tx_attempt(
+                                now_ms,
+                                event_id,
+                                up.priority,
+                                up.dst_uid,
+                                idx,
+                                &buf[..n],
+                                attempt,
+                                out,
+                            );
+                        }
+                        return;
+                    }
                     let mut p = [0u8; 64];
                     let plen = (up.payload_len as usize).min(64);
                     p[..plen].copy_from_slice(&up.payload[..plen]);
@@ -172,21 +195,36 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     let next_attempt = attempt.saturating_add(1);
                     let backoff =
                         350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
-                    self.store_pending_uplink(
-                        event_id,
-                        up.priority,
-                        up.dst_uid,
-                        false,
-                        next_attempt,
-                        up.is_pli,
-                        &up.payload[..(up.payload_len as usize).min(64)],
-                    );
+                    if let Some(rid) = up.record_id {
+                        self.store_pending_record_uplink(
+                            event_id,
+                            up.priority,
+                            up.dst_uid,
+                            next_attempt,
+                            rid,
+                        );
+                    } else {
+                        self.store_pending_uplink(
+                            event_id,
+                            up.priority,
+                            up.dst_uid,
+                            false,
+                            next_attempt,
+                            up.is_pli,
+                            &up.payload[..(up.payload_len as usize).min(64)],
+                        );
+                    }
                     let _ = out.push(NodeOutput::SetTimer {
                         at_ms: now_ms.saturating_add(backoff),
                         timer_id: TimerId::AppOriginRetry {
                             event_id,
                             attempt: next_attempt,
                         },
+                    });
+                } else {
+                    let _ = out.push(NodeOutput::UplinkStatus {
+                        event_id,
+                        status: UplinkDeliveryStatus::Failed,
                     });
                 }
             }
@@ -201,6 +239,27 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 }
                 // 1-attempt fallback to anchor (send without DirectP2p)
                 self.mark_uplink_acked(event_id); // prevent further P2P retries
+                if let Some(rid) = up.record_id {
+                    let fetched = self.record_store.get(&rid).map(|(idx, body)| {
+                        let mut buf = [0u8; MAX_INNER_MTU];
+                        let n = body.len().min(MAX_INNER_MTU);
+                        buf[..n].copy_from_slice(&body[..n]);
+                        (*idx, buf, n)
+                    });
+                    if let Some((idx, buf, n)) = fetched {
+                        self.handle_record_tx_attempt(
+                            now_ms,
+                            event_id,
+                            up.priority,
+                            None,
+                            idx,
+                            &buf[..n],
+                            0,
+                            out,
+                        );
+                    }
+                    return;
+                }
                 let plen = (up.payload_len as usize).min(64);
                 let mut p = [0u8; 64];
                 p[..plen].copy_from_slice(&up.payload[..plen]);
@@ -262,6 +321,38 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
+            TimerId::ActiveChatEnd { until_ms } => {
+                if self.active_chat_until_ms == Some(until_ms) && now_ms >= until_ms {
+                    self.active_chat_until_ms = None;
+                    self.maybe_enter_sleep(now_ms, out);
+                }
+            }
+            TimerId::LocalGroupWake { scope_id } => {
+                let clock = self.effective_clock_source();
+                if let Some(sched) = self.local_group_schedule(scope_id) {
+                    let guard = sched.guard_ms(clock, now_ms) as u64;
+                    let win_until = now_ms
+                        .saturating_add(sched.slot_duration_ms as u64)
+                        .saturating_add(guard.saturating_mul(2));
+                    if !self.is_always_on() {
+                        self.open_rx_listen(
+                            now_ms,
+                            self.cfg.working_freq_hz,
+                            self.cfg.base_phy,
+                            win_until,
+                            false,
+                            out,
+                        );
+                    }
+                    let (next_wake, _) = sched.next_wake_window(clock, win_until);
+                    if self.cfg.sim_duration_ms == 0 || next_wake < self.cfg.sim_duration_ms {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: next_wake,
+                            timer_id: TimerId::LocalGroupWake { scope_id },
+                        });
+                    }
+                }
+            }
             TimerId::BurstPump { burst } => {
                 if self
                     .radio
@@ -281,6 +372,10 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 tag: TIMER_TAG_CTRL_PUMP,
                 ..
             } => self.pump_queues(now_ms, out),
+            TimerId::Custom {
+                tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
+                arg,
+            } => self.on_body_fetch_timeout(now_ms, arg as usize, out),
             TimerId::Custom { .. } => {}
         }
     }

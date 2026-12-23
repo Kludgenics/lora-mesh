@@ -1,0 +1,3 @@
+# `mesh-forwarding-api` architecture
+
+Follow the [repository architecture and anti-apotheosis rule](../../AGENTS.md#6-anti-apotheosis-covenant--self-maintaining-architecturemd-registry). Read [ARCHITECTURE.md](ARCHITECTURE.md) before editing this crate. Keep `mesh-forwarding-api` `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]`, and completely protocol-neutral. Update [ARCHITECTURE.md](ARCHITECTURE.md) (and downstream [`meshtastic-forwarding`](../meshtastic-forwarding/ARCHITECTURE.md) / [`mesh-sim`](../mesh-sim/ARCHITECTURE.md)) in the same change whenever traits, transaction semantics, or envelope layouts change.

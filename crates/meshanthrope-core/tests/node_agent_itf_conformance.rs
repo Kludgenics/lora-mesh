@@ -697,6 +697,13 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     assert!(agent.is_event_delivered(*event_id));
                     actual_out_tags.insert("OutAppDeliver");
                 }
+                NodeOutput::RecordDeliver { event_id, .. } => {
+                    assert!(agent.is_event_delivered(*event_id));
+                    actual_out_tags.insert("OutAppDeliver");
+                }
+                NodeOutput::HistoryGap { .. }
+                | NodeOutput::RecordBodyMissing { .. }
+                | NodeOutput::UplinkStatus { .. } => {}
             }
         }
 

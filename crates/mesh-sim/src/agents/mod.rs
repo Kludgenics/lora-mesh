@@ -25,6 +25,19 @@ pub enum RadioAdmission {
     BeyondSimulation,
 }
 
+/// Read-only post-hoc snapshot of a node's internal record store for Parquet reporting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NodeBrainSnapshot {
+    pub record_store_live: u32,
+    pub record_store_arena_used: u32,
+    pub record_store_inserts: u32,
+    pub record_store_supersedes: u32,
+    pub record_store_tombstones: u32,
+    pub record_store_stale_rejects: u32,
+    pub record_store_evictions_cap: u32,
+    pub record_store_evictions_arena: u32,
+}
+
 /// Simulator lifecycle extension over `meshanthrope_core::agent::NodeAgent` for initial
 /// boot-time timer/radio setup at `t = 0`.
 pub trait SimProtocolAgent: NodeAgent + Send {
@@ -44,6 +57,11 @@ pub trait SimProtocolAgent: NodeAgent + Send {
         _result: RadioAdmission,
         _out: &mut dyn OutputSink,
     ) {
+    }
+
+    /// Read-only post-hoc inspection of internal cache/store counters for trace export.
+    fn inspect_brain(&self) -> NodeBrainSnapshot {
+        NodeBrainSnapshot::default()
     }
 }
 

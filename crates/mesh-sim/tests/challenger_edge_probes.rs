@@ -75,6 +75,8 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 40,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: None,
         },
         AppEvent {
             event_id: 11,
@@ -85,6 +87,8 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 40,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: None,
         },
     ];
     let scenario = Scenario {
@@ -407,6 +411,8 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 32,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: None,
         },
         AppEvent {
             event_id: 2,
@@ -417,6 +423,8 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 32,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: None,
         },
     ];
     let scenario = Scenario {

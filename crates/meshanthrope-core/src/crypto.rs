@@ -595,10 +595,10 @@ impl Default for KemHandshakeBuffer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct DeterministicTestAead;
+    pub(crate) struct DeterministicTestAead;
 
     impl DeterministicTestAead {
         fn ks(key: &[u8; 32], nonce12: &[u8; 12], idx: usize) -> u8 {

@@ -630,6 +630,56 @@ pub fn run_protocol(
     SimEther::run_agents(proto, terrain, scenario, cfg, agents)
 }
 
+/// Run a single protocol while collecting full post-hoc Parquet trace tables.
+pub fn run_protocol_with_trace(
+    proto: ProtocolKind,
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+) -> (ProtocolRunResult, crate::parquet_report::SimTraceCollector) {
+    let agents = build_agents_for_protocol(proto, scenario, cfg);
+    let mut trace = crate::parquet_report::SimTraceCollector::new();
+    let res = SimEther::run_agents_with_trace(proto, terrain, scenario, cfg, agents, &mut trace);
+    (res, trace)
+}
+
+/// Run all three protocols head-to-head while collecting full post-hoc Parquet trace tables
+/// for each protocol (sharing precomputed RF terrain matrices).
+pub fn run_head_to_head_with_traces(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+) -> (
+    HeadToHeadResult,
+    Vec<(ProtocolKind, crate::parquet_report::SimTraceCollector)>,
+) {
+    let pairs: Vec<(ProtocolRunResult, crate::parquet_report::SimTraceCollector)> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| run_protocol_with_trace(proto, terrain, scenario, cfg))
+    .collect();
+
+    let mut runs = Vec::with_capacity(pairs.len());
+    let mut traces = Vec::with_capacity(pairs.len());
+    for (run, trace) in pairs {
+        let proto = run.summary.protocol;
+        runs.push(run);
+        traces.push((proto, trace));
+    }
+
+    (
+        HeadToHeadResult {
+            config: cfg.clone(),
+            duration_s: scenario.duration_ms / 1000,
+            runs,
+        },
+        traces,
+    )
+}
+
 /// Run all three protocols head-to-head over the exact same scenario and terrain.
 pub fn run_head_to_head(
     terrain: &TerrainGrid,

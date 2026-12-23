@@ -1,0 +1,17 @@
+[package]
+name = "meshanthrope-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure #![no_std], zero-heap mesh application extensions (NodeRoster, MessageBoard, Location, KeyExchange, TelemetryRpc) over meshanthrope-core record primitives"
+
+[dependencies]
+meshanthrope-core = { path = "../meshanthrope-core", default-features = false }
+
+[dev-dependencies]
+meshanthrope-crypto = { path = "../meshanthrope-crypto" }
+serde_json = "1"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[lints.rust]
+unsafe_code = "forbid"

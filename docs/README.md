@@ -85,6 +85,7 @@ This `docs/` directory is pure **GitHub-Flavored Markdown** (relative links, Mer
 | **18** | [Meshtastic Forwarding Crate Specification](./18-meshtastic-forwarding-crate.md) | Planned bounded `no_std` forwarding, next-hop routing and reliability, simulator and eBPF host boundaries, application-module extension points, and upstream conformance gates |
 | **19** | [Layered Protocol Composition and Compatibility Roadmap](./19-layered-protocol-composition.md) | Packet and forwarding foundations, optional channel/identity/messaging services, compiled-in and future VM capability composition, feature status and verification gates |
 | **20** | [Cross-Protocol Owner Identities and Device Claims](./20-cross-protocol-identity-claims.md) | Namespaced multi-device ownership, out-of-band identity exchange, evidence and verifiable claiming approaches for Meshanthrope, Meshtastic and MeshCore |
+| **21** | [HF Profile and Transport Generalization Plan](./21-hf-profile-and-transport-generalization.md) | Design/roadmap for HF (3 kHz `codec2` OFDM sub-channels, ALE probes, batch channel digest), per-transport MTU (`237 B` LoRa / HF / `1500 B` Ethernet), per-message crypto/auth policy + `check_tx_legal` gating, "Decode Anywhere" IQ/SDR DTN, BPv7/APRS/Lazy IMAP gateways, and mutual LoRa benefits |
 
 ---
 

@@ -15,6 +15,16 @@ WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
 
 class CiPolicyTests(unittest.TestCase):
+    def test_solver_checks_enforce_individual_30_second_limits(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("--harness-timeout 30s", workflow)
+        self.assertIn("cargo kani -p mesh-forwarding-api", workflow)
+        self.assertIn("cargo kani -p meshtastic-forwarding", workflow)
+        verifications = [line.strip() for line in workflow.splitlines() if "quint verify " in line]
+        self.assertTrue(verifications)
+        for line in verifications:
+            self.assertTrue(line.startswith("timeout 30s "), line)
+
     def test_new_runs_cancel_older_runs_for_same_source_branch(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn(

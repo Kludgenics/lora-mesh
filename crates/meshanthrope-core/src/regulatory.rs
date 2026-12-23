@@ -383,7 +383,7 @@ pub const fn legal_fhss_channels_for_phy(regime: SimRegime, phy: crate::toa::Phy
         SimRegime::Us915 => match phy {
             crate::toa::PhyModulation::Lora { sf, bw, .. } => match bw {
                 crate::toa::BandwidthKhz::Bw500 => 1, // 500 kHz DTS
-                crate::toa::BandwidthKhz::Bw125 => match sf {
+                crate::toa::BandwidthKhz::Bw62_5 | crate::toa::BandwidthKhz::Bw125 => match sf {
                     crate::toa::SpreadingFactor::Sf11 | crate::toa::SpreadingFactor::Sf12 => 1,
                     _ => 50,
                 },

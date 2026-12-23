@@ -1,0 +1,3 @@
+# `meshtastic-forwarding` architecture
+
+Follow the [repository architecture and anti-apotheosis rule](../../AGENTS.md#6-anti-apotheosis-covenant--self-maintaining-architecturemd-registry). Read [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/18-meshtastic-forwarding-crate.md](../../docs/18-meshtastic-forwarding-crate.md) before editing this crate. Keep `meshtastic-forwarding` `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]`, and free of channel keys or RF compliance bypasses. Update [ARCHITECTURE.md](ARCHITECTURE.md) (and paired [`mesh-forwarding-api`](../mesh-forwarding-api/ARCHITECTURE.md) / [`mesh-sim`](../mesh-sim/ARCHITECTURE.md) docs) in the same change whenever wire decoders, router state tables, or Kani/Quint/Alloy checks change.

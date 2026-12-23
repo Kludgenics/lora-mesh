@@ -25,7 +25,7 @@ use meshtastic_forwarding::{
     transactional::{AckPolicy, TransactionalRouter},
     Config, Header, Role, BROADCAST, HEADER_LEN,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const TIMER_TAG: u16 = 0x4d54;
 const HISTORY: u32 = 64;
@@ -73,6 +73,7 @@ pub struct ExperimentalMeshtasticAgent {
     next_ack_id: u32,
     channel_utilization: u8,
     used_application_ids: HashSet<u32>,
+    received_payloads: HashMap<u32, Vec<u8>>,
     provisional_poll: Option<Box<Host>>,
     radio_denials: u64,
     last_radio_denial: Option<RadioAdmission>,
@@ -128,6 +129,7 @@ impl ExperimentalMeshtasticAgent {
             next_ack_id: u32::MAX,
             channel_utilization: 0,
             used_application_ids: HashSet::new(),
+            received_payloads: HashMap::new(),
             provisional_poll: None,
             radio_denials: 0,
             last_radio_denial: None,
@@ -148,6 +150,10 @@ impl ExperimentalMeshtasticAgent {
     }
     pub const fn last_radio_denial(&self) -> Option<RadioAdmission> {
         self.last_radio_denial
+    }
+    /// Inspect the decrypted/decoded application payload delivered for `event_id`.
+    pub fn received_payload(&self, event_id: u32) -> Option<&[u8]> {
+        self.received_payloads.get(&event_id).map(Vec::as_slice)
     }
     fn context(&self, now_ms: u64, ingress: Ingress) -> Context {
         let mixed = now_ms
@@ -313,22 +319,41 @@ impl ExperimentalMeshtasticAgent {
             let accepted = match effect.kind() {
                 EffectKind::Deliver => match Header::decode(effect.bytes()) {
                     Ok(header) => {
-                        let deliver = self.channel.as_ref().is_none_or(|channel| {
-                            if channel.hash() != header.channel {
-                                return false;
-                            }
-                            let mut plain = [0; MAX_INNER_MTU];
-                            let payload = &effect.bytes()[HEADER_LEN..];
-                            plain[..payload.len()].copy_from_slice(payload);
-                            channel.apply(header.origin, header.id, &mut plain[..payload.len()]);
-                            control::decode_data(&plain[..payload.len()]).is_ok_and(|data| {
-                                data.port != 0 && data.port != control::ROUTING_APP
-                            })
-                        });
-                        !deliver
-                            || out.push(NodeOutput::AppDeliver {
+                        let delivered_payload: Option<Vec<u8>> =
+                            if let Some(channel) = self.channel.as_ref() {
+                                if channel.hash() != header.channel {
+                                    None
+                                } else {
+                                    let mut plain = [0; MAX_INNER_MTU];
+                                    let payload = &effect.bytes()[HEADER_LEN..];
+                                    plain[..payload.len()].copy_from_slice(payload);
+                                    channel.apply(
+                                        header.origin,
+                                        header.id,
+                                        &mut plain[..payload.len()],
+                                    );
+                                    control::decode_data(&plain[..payload.len()])
+                                        .ok()
+                                        .filter(|data| {
+                                            data.port != 0 && data.port != control::ROUTING_APP
+                                        })
+                                        .map(|data| data.payload.to_vec())
+                                }
+                            } else {
+                                Some(effect.bytes()[HEADER_LEN..].to_vec())
+                            };
+                        if let Some(bytes) = delivered_payload {
+                            if out.push(NodeOutput::AppDeliver {
                                 event_id: header.id,
-                            })
+                            }) {
+                                self.received_payloads.insert(header.id, bytes);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
                     }
                     Err(_) => {
                         self.stats.ctrl_queue_full_drops =
@@ -481,6 +506,7 @@ impl NodeAgent for ExperimentalMeshtasticAgent {
         let now_ms = match input {
             NodeInput::Timer { now_ms, .. }
             | NodeInput::AppTx { now_ms, .. }
+            | NodeInput::RecordTx { now_ms, .. }
             | NodeInput::RadioRx { now_ms, .. }
             | NodeInput::TxDone { now_ms, .. }
             | NodeInput::CadActivity { now_ms, .. } => now_ms,
@@ -492,6 +518,13 @@ impl NodeAgent for ExperimentalMeshtasticAgent {
                 event_id,
                 dst,
                 payload,
+                ..
+            }
+            | NodeInput::RecordTx {
+                now_ms,
+                event_id,
+                dst,
+                body: payload,
                 ..
             } if now_ms >= self.join_ms => {
                 if self.channel.is_some()

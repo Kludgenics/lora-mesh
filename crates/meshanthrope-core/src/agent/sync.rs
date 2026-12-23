@@ -1,6 +1,8 @@
 use super::*;
 
-impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
+    AnchorBeaconedAgent<W, H, R>
+{
     pub(super) fn record_item_in_mmr(
         &mut self,
         event_id: u32,
@@ -8,6 +10,25 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         ts_delta_ms: u32,
         priority: Priority,
         is_pli: bool,
+    ) -> u32 {
+        self.record_item_in_mmr_with_record(
+            event_id,
+            origin_uid,
+            ts_delta_ms,
+            priority,
+            is_pli,
+            None,
+        )
+    }
+
+    pub(super) fn record_item_in_mmr_with_record(
+        &mut self,
+        event_id: u32,
+        origin_uid: u32,
+        ts_delta_ms: u32,
+        priority: Priority,
+        is_pli: bool,
+        record_id: Option<[u8; 16]>,
     ) -> u32 {
         // Check if already present in MMR/Negentropy
         let mut id16 = [0u8; 16];
@@ -66,6 +87,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
                 ts_delta_ms: item.ts_delta_ms,
                 priority_flags: pf,
                 occupied: true,
+                record_id,
             };
         }
         seq
@@ -85,6 +107,7 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             ts_delta_ms: (self.now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1)),
             priority_flags: priority_to_u8(Priority::P1Standard),
             occupied: true,
+            record_id: None,
         }
     }
 
@@ -273,21 +296,97 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 
     fn pack_burst_items(&self, header_word: u32, eids: &[u32]) -> ([u8; 384], usize) {
+        let mut has_record = false;
+        let mut check = 0;
+        while check < eids.len() {
+            let meta = self.lookup_item_meta(eids[check]);
+            if let Some(rid) = meta.record_id {
+                if self.record_store.contains(&rid) {
+                    has_record = true;
+                    break;
+                }
+            }
+            check += 1;
+        }
+
         let mut payload = [0u8; 384];
         let mut plen = 7usize;
         payload[0..4].copy_from_slice(&header_word.to_le_bytes());
-        payload[4..6].copy_from_slice(&(eids.len() as u16).to_le_bytes());
-        payload[6] = 9;
+
+        if !has_record {
+            payload[4..6].copy_from_slice(&(eids.len() as u16).to_le_bytes());
+            payload[6] = 9;
+            let mut i = 0;
+            while i < eids.len() {
+                let meta = self.lookup_item_meta(eids[i]);
+                payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
+                payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
+                payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+                payload[plen + 12] = meta.priority_flags;
+                plen += 13;
+                i += 1;
+            }
+            return (payload, plen);
+        }
+
+        payload[6] = BUNDLE_PAD_RECORD_V1;
+        let mut actual_count: u16 = 0;
+        let mut prev_scope_id: Option<u32> = None;
+        let mut prev_ts_delta_ms: Option<u32> = None;
         let mut i = 0;
         while i < eids.len() {
             let meta = self.lookup_item_meta(eids[i]);
+            if let Some(rid) = meta.record_id {
+                if let Some((idx, body)) = self.record_store.get(&rid) {
+                    let inline_body = body.len() <= INLINE_BODY_MAX_LEN;
+                    let extra = if inline_body { body.len() } else { 0 };
+                    let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
+                    let (entry_tag, written) = match idx.encode_compact(
+                        prev_scope_id,
+                        prev_ts_delta_ms,
+                        &self.crypto,
+                        &mut tmp_idx,
+                    ) {
+                        Ok(Some(n)) => (if inline_body { 3u8 } else { 4u8 }, n),
+                        _ => match idx.encode(&mut tmp_idx) {
+                            Ok(n) => (if inline_body { 1u8 } else { 2u8 }, n),
+                            Err(_) => {
+                                i += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    if plen + 5 + written + extra > 384 {
+                        break;
+                    }
+                    payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
+                    payload[plen + 4] = entry_tag;
+                    payload[plen + 5..plen + 5 + written].copy_from_slice(&tmp_idx[..written]);
+                    plen += 5 + written;
+                    if inline_body && !body.is_empty() {
+                        payload[plen..plen + body.len()].copy_from_slice(body);
+                        plen += body.len();
+                    }
+                    prev_scope_id = Some(idx.scope_id);
+                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                    actual_count = actual_count.saturating_add(1);
+                    i += 1;
+                    continue;
+                }
+            }
+            if plen + 4 + 1 + 9 > 384 {
+                break;
+            }
             payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-            payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
-            payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-            payload[plen + 12] = meta.priority_flags;
-            plen += 13;
+            payload[plen + 4] = 0;
+            payload[plen + 5..plen + 9].copy_from_slice(&meta.origin_uid.to_le_bytes());
+            payload[plen + 9..plen + 13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+            payload[plen + 13] = meta.priority_flags;
+            plen += 14;
+            actual_count = actual_count.saturating_add(1);
             i += 1;
         }
+        payload[4..6].copy_from_slice(&actual_count.to_le_bytes());
         (payload, plen)
     }
 

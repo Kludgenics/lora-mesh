@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/meshanthrope-core",
     "crates/meshanthrope-crypto",
+    "crates/meshanthrope-apps",
     "crates/meshtastic-forwarding",
     "crates/mesh-forwarding-api",
     "crates/mesh-sim",

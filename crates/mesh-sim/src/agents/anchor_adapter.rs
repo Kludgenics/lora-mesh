@@ -11,12 +11,19 @@ use meshanthrope_core::codec::BEACON_EXT_LEN;
 use meshanthrope_core::reconcile::NodeRoleKind;
 use meshanthrope_crypto::RustCryptoProvider;
 
-const PLACEHOLDER_AGENT: AnchorBeaconedAgent<ANCHOR_MMR_CAPACITY, RustCryptoProvider> =
-    AnchorBeaconedAgent::zeroed_placeholder(RustCryptoProvider);
+const SIM_RECORD_ARENA_BYTES: usize = 32_768;
 
-/// Heap-boxed wrapper around `#![no_std]` `AnchorBeaconedAgent<512, RustCryptoProvider>`.
+#[allow(clippy::large_const_arrays)]
+const PLACEHOLDER_AGENT: AnchorBeaconedAgent<
+    ANCHOR_MMR_CAPACITY,
+    RustCryptoProvider,
+    SIM_RECORD_ARENA_BYTES,
+> = AnchorBeaconedAgent::zeroed_placeholder(RustCryptoProvider);
+
+/// Heap-boxed wrapper around `#![no_std]` `AnchorBeaconedAgent<512, RustCryptoProvider, 16384>`.
 pub struct AnchorBeaconedSimAgent {
-    inner: Box<AnchorBeaconedAgent<ANCHOR_MMR_CAPACITY, RustCryptoProvider>>,
+    inner:
+        Box<AnchorBeaconedAgent<ANCHOR_MMR_CAPACITY, RustCryptoProvider, SIM_RECORD_ARENA_BYTES>>,
     allow_beacons: bool,
 }
 
@@ -115,6 +122,10 @@ impl AnchorBeaconedSimAgent {
             direct_p2p_snr_margin_db_x4: (prof.leaf_handheld_battery.direct_p2p_snr_margin_db * 4.0)
                 .round() as i16,
             alligator_cooldown_ms: 30_000,
+            active_chat_hold_ms: 0,
+            clock_source: meshanthrope_core::rtc_margin::ClockSource::Xtal32k {
+                ppm: 20 + ((nd.id as u32 * 7) % 31),
+            },
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);
@@ -123,6 +134,19 @@ impl AnchorBeaconedSimAgent {
             inner,
             allow_beacons,
         }
+    }
+
+    pub fn inner(
+        &self,
+    ) -> &AnchorBeaconedAgent<ANCHOR_MMR_CAPACITY, RustCryptoProvider, SIM_RECORD_ARENA_BYTES> {
+        &self.inner
+    }
+
+    pub fn inner_mut(
+        &mut self,
+    ) -> &mut AnchorBeaconedAgent<ANCHOR_MMR_CAPACITY, RustCryptoProvider, SIM_RECORD_ARENA_BYTES>
+    {
+        &mut self.inner
     }
 }
 
@@ -175,6 +199,21 @@ impl SimProtocolAgent for AnchorBeaconedSimAgent {
             }
             let mut filtered = FilterSink { dst: out };
             self.inner.bootstrap(now_ms, &mut filtered);
+        }
+    }
+
+    fn inspect_brain(&self) -> crate::agents::NodeBrainSnapshot {
+        let store = self.inner.record_store();
+        let st = store.stats();
+        crate::agents::NodeBrainSnapshot {
+            record_store_live: store.live_count() as u32,
+            record_store_arena_used: store.arena_used() as u32,
+            record_store_inserts: st.inserts,
+            record_store_supersedes: st.supersedes,
+            record_store_tombstones: st.tombstones,
+            record_store_stale_rejects: st.stale_version_rejects,
+            record_store_evictions_cap: st.evictions_capacity,
+            record_store_evictions_arena: st.evictions_arena,
         }
     }
 }

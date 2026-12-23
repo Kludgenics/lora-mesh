@@ -8,6 +8,8 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+#[cfg(any(kani, test))]
+pub(crate) mod kani_fixtures;
 pub mod radio_power;
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
@@ -20,13 +22,18 @@ use crate::codec::{
     HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
     BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
-use crate::crypto::CipherSuite;
+use crate::crypto::{
+    open_frame_header, seal_frame_header, AeadCipher, CipherSuite, RebootNonceGuard, ReplayWindow,
+};
 use crate::discovery::{
-    drift_guard_ms, required_pow_bits, JoinAdmissionTable, RendezvousPhase, RendezvousState,
-    SignedDiscoveryAdvert, SIGNED_DISCOVERY_ADVERT_LEN,
+    drift_guard_ms, required_pow_bits, solve_join_pow, verify_join_pow, JoinAck,
+    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, SignedDiscoveryAdvert,
+    JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN, SIGNED_DISCOVERY_ADVERT_LEN,
 };
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue, Priority, P2_UTIL_SUPPRESS_PCT};
-use crate::identity::{CryptoHash, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole};
+use crate::identity::{
+    CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole,
+};
 use crate::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier};
 use crate::persistence::{
     restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
@@ -38,10 +45,19 @@ use crate::reconcile::{
     max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
     NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
+use crate::records::{
+    decode_inline_record, encode_inline_record, BodyChunk, BodyReq, RecordEnvelope, RecordIndex,
+    ScopedRecordStore, StorePolicy, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, RECORD_FLAG_INLINE_BODY,
+    SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ, SUBTYPE_RECORD_INLINE,
+};
 use crate::regulatory::{
     check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
     legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
     SimRegime,
+};
+use crate::rtc_margin::{
+    ClockSource, Confidence, Coverage, LocalGroupSchedule, RtcEstimate, RtcMarginEstimator,
+    RtcPolicy, DEFAULT_OBSERVE_MAX_GAP_MS,
 };
 use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
@@ -68,10 +84,23 @@ const FLAG_NEG_FERRY: u8 = 0x20;
 const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
 const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
 
+const PROTO_VER_BASELINE: u8 = 1;
+const PROTO_VER_SCOPED_AEAD: u8 = 2;
+const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
+
+const DEFAULT_RECORD_ARENA_BYTES: usize = 1024;
+const MAX_SCOPE_KEYS: usize = 4;
+const MAX_PEER_PUBKEYS: usize = 4;
+const MAX_PENDING_BODY_FETCHES: usize = 8;
+const MAX_LOCAL_GROUPS: usize = 2;
+/// Maximum active-chat continuous `RxListen` hold window (`180_000` ms = 3 min).
+pub const MAX_ACTIVE_CHAT_HOLD_MS: u64 = 180_000;
+
 const ITEM_FLAG_IS_PLI: u8 = 0x04;
 const ITEM_FLAG_SUPERSEDED: u8 = 0x08;
 
 const TIMER_TAG_CTRL_PUMP: u16 = 2;
+const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
@@ -91,6 +120,10 @@ pub struct TxId(u64);
 impl TxId {
     pub const fn from_sequence(sequence: u64) -> Self {
         Self(sequence)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
     }
 
     pub const fn next(self) -> Self {
@@ -150,6 +183,12 @@ pub enum TimerId {
     CadPoll {
         wake_until_ms: u64,
     },
+    ActiveChatEnd {
+        until_ms: u64,
+    },
+    LocalGroupWake {
+        scope_id: u32,
+    },
     Custom {
         tag: u16,
         arg: u64,
@@ -175,6 +214,14 @@ pub enum NodeInput<'a> {
         dst: Option<u32>,
         payload: &'a [u8],
     },
+    RecordTx {
+        now_ms: u64,
+        event_id: u32,
+        priority: Priority,
+        dst: Option<u32>,
+        index: RecordIndex,
+        body: &'a [u8],
+    },
     RadioRx {
         now_ms: u64,
         freq_hz: u32,
@@ -196,6 +243,14 @@ pub enum NodeInput<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UplinkDeliveryStatus {
+    /// Confirmed on a hilltop anchor (or P2P recipient) via `LinkAck`.
+    Acked,
+    /// Exhausted all `AppOriginRetry` attempts without receiving a `LinkAck`.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum NodeOutput {
     RadioTx {
@@ -212,6 +267,28 @@ pub enum NodeOutput {
     },
     AppDeliver {
         event_id: u32,
+    },
+    RecordDeliver {
+        event_id: u32,
+        envelope: RecordEnvelope,
+    },
+    /// Emitted when an anchor pruned history older than the leaf's cursor while offline,
+    /// snapping the leaf forward from `skipped_from_seq` to `skipped_to_seq`.
+    HistoryGap {
+        cell_id: u32,
+        skipped_from_seq: u32,
+        skipped_to_seq: u32,
+    },
+    /// Emitted when a `> 160 B` record's `BODY_REQ` fetch exhausts retries and is dropped,
+    /// allowing the UI to render a missing-body placeholder or offer manual retry.
+    RecordBodyMissing {
+        index: RecordIndex,
+    },
+    /// Emitted when an originated `AppTx`/`RecordTx` uplink is confirmed (`Acked`) or
+    /// exhausts retries (`Failed`).
+    UplinkStatus {
+        event_id: u32,
+        status: UplinkDeliveryStatus,
     },
 }
 
@@ -402,6 +479,12 @@ pub struct AnchorAgentConfig {
     pub p2_defer_backoff_ms: u64,
     pub direct_p2p_snr_margin_db_x4: i16,
     pub alligator_cooldown_ms: u64,
+    /// Optional automatic Active Chat `RxListen` hold duration (ms) armed when a battery leaf
+    /// transmits a record (`0` disables auto-hold; host can always call `enter_active_chat`).
+    pub active_chat_hold_ms: u32,
+    /// Explicit oscillator/clock source (`Xtal32k`, `CalibratedRc`, or `UncalibratedRc`) used to
+    /// size beacon & local-group wake guard bands.
+    pub clock_source: ClockSource,
 }
 
 impl AnchorAgentConfig {
@@ -466,6 +549,8 @@ impl AnchorAgentConfig {
             p2_defer_backoff_ms: 2_000,
             direct_p2p_snr_margin_db_x4: 28, // 7.0 dB
             alligator_cooldown_ms: 30_000,
+            active_chat_hold_ms: 0,
+            clock_source: ClockSource::Xtal32k { ppm: 30 },
         }
     }
 
@@ -513,6 +598,8 @@ impl AnchorAgentConfig {
             p2_defer_backoff_ms: 2_500,
             direct_p2p_snr_margin_db_x4: 28, // 7.0 dB
             alligator_cooldown_ms: 30_000,
+            active_chat_hold_ms: 0,
+            clock_source: ClockSource::Xtal32k { ppm: 30 },
         }
     }
 }
@@ -524,6 +611,7 @@ pub struct CompactItemMeta {
     pub ts_delta_ms: u32,
     pub priority_flags: u8,
     pub occupied: bool,
+    pub record_id: Option<[u8; 16]>,
 }
 
 impl CompactItemMeta {
@@ -533,6 +621,36 @@ impl CompactItemMeta {
         ts_delta_ms: 0,
         priority_flags: 0,
         occupied: false,
+        record_id: None,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingBodyFetch {
+    occupied: bool,
+    in_flight: bool,
+    retries: u8,
+    peer_uid: u32,
+    event_id: u32,
+    index: RecordIndex,
+    received_mask: u8,
+    total_chunks: u8,
+    total_len: u16,
+    requested_at_ms: u64,
+}
+
+impl PendingBodyFetch {
+    const EMPTY: Self = Self {
+        occupied: false,
+        in_flight: false,
+        retries: 0,
+        peer_uid: 0,
+        event_id: 0,
+        index: RecordIndex::EMPTY,
+        received_mask: 0,
+        total_chunks: 0,
+        total_len: 0,
+        requested_at_ms: 0,
     };
 }
 
@@ -674,6 +792,7 @@ struct PendingUplink {
     is_pli: bool,
     payload_len: u8,
     payload: [u8; 64],
+    record_id: Option<[u8; 16]>,
 }
 
 impl PendingUplink {
@@ -688,6 +807,7 @@ impl PendingUplink {
         is_pli: false,
         payload_len: 0,
         payload: [0u8; 64],
+        record_id: None,
     };
 }
 
@@ -1057,7 +1177,11 @@ impl Centibel {
     }
 }
 
-pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
+pub struct AnchorBeaconedAgent<
+    const W: usize,
+    H: CryptoHash + CryptoVerifier + AeadCipher,
+    const R: usize = DEFAULT_RECORD_ARENA_BYTES,
+> {
     cfg: AnchorAgentConfig,
     crypto: H,
     cell_id: CellId,
@@ -1076,6 +1200,17 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
     item_meta: [CompactItemMeta; W],
+    record_store: ScopedRecordStore<W, R>,
+    pending_body_fetches: [PendingBodyFetch; MAX_PENDING_BODY_FETCHES],
+    active_body_buf: [u8; MAX_INNER_MTU],
+    active_chat_until_ms: Option<u64>,
+    local_groups: [LocalGroupSchedule; MAX_LOCAL_GROUPS],
+    rtc_estimator: RtcMarginEstimator,
+    scope_keys: [(u32, [u8; 32], bool); MAX_SCOPE_KEYS],
+    peer_pubkeys: [(u32, [u8; 32], bool); MAX_PEER_PUBKEYS],
+    require_signed_discovery: bool,
+    nonce_guard: RebootNonceGuard,
+    rx_replay: ReplayWindow,
     latest_pli_by_origin: [(u32, u32); 16],
     seen_bitmap: EventSeenBitmap,
     mailbox: [MailboxSlot; 16],
@@ -1117,7 +1252,9 @@ pub struct AnchorBeaconedAgent<const W: usize, H: CryptoHash> {
     stats: AgentStats,
 }
 
-impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
+impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
+    AnchorBeaconedAgent<W, H, R>
+{
     #[cfg(kani)]
     pub(crate) fn seed_queued_tx_for_proof(&mut self, len: u8) {
         let tx_id = self.next_tx_id;
@@ -1190,6 +1327,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
+            record_store: ScopedRecordStore::new(),
+            pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
+            active_body_buf: [0u8; MAX_INNER_MTU],
+            active_chat_until_ms: None,
+            local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
+            rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
+                coverage: Coverage::P99,
+                confidence: Confidence::C95,
+            }),
+            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
+            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            require_signed_discovery: false,
+            nonce_guard: RebootNonceGuard::new(1),
+            rx_replay: ReplayWindow::new(),
             latest_pli_by_origin: [(0, 0); 16],
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
@@ -1278,6 +1429,20 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
+            record_store: ScopedRecordStore::new(),
+            pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
+            active_body_buf: [0u8; MAX_INNER_MTU],
+            active_chat_until_ms: None,
+            local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
+            rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
+                coverage: Coverage::P99,
+                confidence: Confidence::C95,
+            }),
+            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
+            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            require_signed_discovery: false,
+            nonce_guard: RebootNonceGuard::new(1),
+            rx_replay: ReplayWindow::new(),
             latest_pli_by_origin: [(0, 0); 16],
             seen_bitmap: EventSeenBitmap::new(),
             mailbox: [MailboxSlot::EMPTY; 16],
@@ -1366,6 +1531,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
         self.mmr = MmrLog::new(cell_id);
         self.neg = NegentropyStore::new();
         self.item_meta = [CompactItemMeta::EMPTY; W];
+        self.record_store.clear();
+        self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
+        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.active_chat_until_ms = None;
+        self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
+        self.rtc_estimator.reset();
+        self.scope_keys = [(0, [0u8; 32], false); MAX_SCOPE_KEYS];
+        self.peer_pubkeys = [(0, [0u8; 32], false); MAX_PEER_PUBKEYS];
+        self.require_signed_discovery = false;
+        self.nonce_guard = RebootNonceGuard::new(1);
+        self.rx_replay = ReplayWindow::new();
         self.latest_pli_by_origin = [(0, 0); 16];
         self.seen_bitmap = EventSeenBitmap::new();
         self.mailbox = [MailboxSlot::EMPTY; 16];
@@ -1536,6 +1712,13 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             r += 1;
         }
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
+        self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
+        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.active_chat_until_ms = None;
+        self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
+        self.rtc_estimator.reset();
+        self.nonce_guard.bump_reboot_epoch();
+        self.rx_replay = ReplayWindow::new();
         self.start_discovery_scan(now_ms, out);
     }
 
@@ -1560,6 +1743,383 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     pub const fn power_state(&self) -> PowerState {
         self.radio.ctrl.power_state()
+    }
+
+    /// Read-only view of this node's local `ScopedRecordStore`.
+    pub const fn record_store(&self) -> &ScopedRecordStore<W, R> {
+        &self.record_store
+    }
+
+    /// Read-only check of whether the radio currently has an active transmission in flight.
+    pub const fn is_tx_active(&self) -> bool {
+        self.radio.tx_active()
+    }
+
+    /// Returns `true` if this leaf is currently inside an Active Chat continuous-RX window.
+    pub const fn is_active_chat(&self, now_ms: u64) -> bool {
+        match self.active_chat_until_ms {
+            Some(until_ms) => now_ms < until_ms,
+            None => false,
+        }
+    }
+
+    /// Hold the radio in continuous `RxListen` for up to `MAX_ACTIVE_CHAT_HOLD_MS` (3 min)
+    /// while the user has the chat UI open or just sent a message, then settle back to `DeepSleep`.
+    pub fn enter_active_chat(&mut self, now_ms: u64, duration_ms: u64, out: &mut dyn OutputSink) {
+        if self.is_always_on() || duration_ms == 0 {
+            return;
+        }
+        let clamped = duration_ms.min(MAX_ACTIVE_CHAT_HOLD_MS);
+        let until_ms = now_ms.saturating_add(clamped);
+        let prev = self.active_chat_until_ms.unwrap_or(0);
+        let effective_until = prev.max(until_ms);
+        self.active_chat_until_ms = Some(effective_until);
+        if !self.radio.tx_active() {
+            self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                effective_until,
+                false,
+                out,
+            );
+        }
+        let _ = out.push(NodeOutput::SetTimer {
+            at_ms: effective_until,
+            timer_id: TimerId::ActiveChatEnd {
+                until_ms: effective_until,
+            },
+        });
+    }
+
+    /// Current effective oscillator/clock source (combining `cfg.clock_source` with Rodie's
+    /// [`RtcMarginEstimator`] when running on a calibrated internal RC oscillator).
+    pub const fn effective_clock_source(&self) -> ClockSource {
+        match self.cfg.clock_source {
+            ClockSource::Xtal32k { ppm } => ClockSource::Xtal32k { ppm },
+            ClockSource::CalibratedRc { .. } => ClockSource::CalibratedRc {
+                margin_ppm: self.rtc_estimator.effective_ppm(),
+            },
+            ClockSource::UncalibratedRc => ClockSource::UncalibratedRc,
+        }
+    }
+
+    /// Feed a completed RC oscillator calibration period into Rodie's [`RtcMarginEstimator`],
+    /// tightening wake guards under 1% (`< 10,000 ppm`) when stable and failing closed to 7% on glitches.
+    pub fn observe_rc_calibration(
+        &mut self,
+        now_ms: u32,
+        old_period: u32,
+        new_period: u32,
+    ) -> RtcEstimate {
+        let est = self.rtc_estimator.observe_at(
+            now_ms,
+            old_period,
+            new_period,
+            DEFAULT_OBSERVE_MAX_GAP_MS,
+        );
+        if matches!(
+            self.cfg.clock_source,
+            ClockSource::CalibratedRc { .. } | ClockSource::UncalibratedRc
+        ) {
+            self.cfg.clock_source = ClockSource::CalibratedRc {
+                margin_ppm: self.rtc_estimator.effective_ppm(),
+            };
+        }
+        est
+    }
+
+    /// Join or update a deterministic local-group wake schedule for direct peer-to-peer group sync
+    /// without requiring a hilltop anchor.
+    pub fn join_local_group_schedule(
+        &mut self,
+        now_ms: u64,
+        scope_id: u32,
+        period_ms: u32,
+        slot_offset_ms: u32,
+        slot_duration_ms: u32,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        let Some(sched) = LocalGroupSchedule::new(
+            scope_id,
+            period_ms,
+            slot_offset_ms,
+            slot_duration_ms,
+            now_ms,
+        ) else {
+            return false;
+        };
+        let mut slot_idx = None;
+        let mut i = 0;
+        while i < MAX_LOCAL_GROUPS {
+            if self.local_groups[i].active && self.local_groups[i].scope_id == scope_id {
+                slot_idx = Some(i);
+                break;
+            }
+            if !self.local_groups[i].active && slot_idx.is_none() {
+                slot_idx = Some(i);
+            }
+            i += 1;
+        }
+        let Some(idx) = slot_idx else {
+            return false;
+        };
+        self.local_groups[idx] = sched;
+        let clock = self.effective_clock_source();
+        let (wake_at, _) = sched.next_wake_window(clock, now_ms);
+        if self.cfg.sim_duration_ms == 0 || wake_at < self.cfg.sim_duration_ms {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: wake_at,
+                timer_id: TimerId::LocalGroupWake { scope_id },
+            });
+        }
+        true
+    }
+
+    /// Read-only view of a joined local-group wake schedule.
+    pub fn local_group_schedule(&self, scope_id: u32) -> Option<LocalGroupSchedule> {
+        let mut i = 0;
+        while i < MAX_LOCAL_GROUPS {
+            if self.local_groups[i].active && self.local_groups[i].scope_id == scope_id {
+                return Some(self.local_groups[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(super) fn resync_local_group_phase(&mut self, scope_id: u32, observed_ms: u64) {
+        let mut i = 0;
+        while i < MAX_LOCAL_GROUPS {
+            if self.local_groups[i].active && self.local_groups[i].scope_id == scope_id {
+                self.local_groups[i].resync_phase(observed_ms);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Register a 256-bit AEAD key for `scope_id` (leaves/authorized members only;
+    /// anchors do not register user scope keys and remain cryptographically opaque).
+    pub fn register_scope_key(&mut self, scope_id: u32, key: [u8; 32]) -> bool {
+        let mut i = 0;
+        while i < MAX_SCOPE_KEYS {
+            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
+                self.scope_keys[i].1 = key;
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < MAX_SCOPE_KEYS {
+            if !self.scope_keys[j].2 {
+                self.scope_keys[j] = (scope_id, key, true);
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    pub(super) fn lookup_scope_key(&self, scope_id: u32) -> Option<[u8; 32]> {
+        let mut i = 0;
+        while i < MAX_SCOPE_KEYS {
+            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
+                return Some(self.scope_keys[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Register a peer's Ed25519 verifying key for `SignedDiscoveryAdvert` authentication.
+    pub fn register_peer_pubkey(&mut self, peer_uid: u32, pubkey: [u8; 32]) -> bool {
+        let mut i = 0;
+        while i < MAX_PEER_PUBKEYS {
+            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
+                self.peer_pubkeys[i].1 = pubkey;
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < MAX_PEER_PUBKEYS {
+            if !self.peer_pubkeys[j].2 {
+                self.peer_pubkeys[j] = (peer_uid, pubkey, true);
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    pub(super) fn lookup_peer_pubkey(&self, peer_uid: u32) -> Option<[u8; 32]> {
+        let mut i = 0;
+        while i < MAX_PEER_PUBKEYS {
+            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
+                return Some(self.peer_pubkeys[i].1);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Admit an allowlisted or PoW-backed peer into `JoinAdmissionTable` explicitly.
+    pub fn admit_peer(&mut self, peer_uid: u32, tier: RepTier, now_s: u64) -> bool {
+        self.join_admission.admit(peer_uid, tier, now_s, 0x0F)
+    }
+
+    /// Transmit an AEAD-sealed `HeaderProfile::ScopedAead` frame using the registered `scope_key`.
+    /// Fails closed (`false`) if no key is registered for `scope_id` or if `check_tx_legal` blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_scoped_aead_frame(
+        &mut self,
+        now_ms: u64,
+        msg_type: MsgType,
+        dst_uid: u32,
+        scope_id: u32,
+        payload: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        let Some(key) = self.lookup_scope_key(scope_id) else {
+            return false;
+        };
+        let Ok(wire_nonce) = self.nonce_guard.next_wire_nonce() else {
+            return false;
+        };
+        let hdr = FrameHeader {
+            msg_type: msg_type as u8,
+            proto_ver: PROTO_VER_SCOPED_AEAD,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite: CipherSuite::X25519ChaCha20Poly1305 as u8,
+            scope_id: Some(scope_id),
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Ok(len) = seal_frame_header(
+            HeaderProfile::ScopedAead,
+            &hdr,
+            wire_nonce,
+            &key,
+            payload,
+            &mut frame,
+            &self.crypto,
+        ) else {
+            return false;
+        };
+        let dst_opt = if dst_uid == u32::MAX {
+            None
+        } else {
+            Some(dst_uid)
+        };
+        self.try_transmit_frame(
+            now_ms,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            TxTrafficClass::P1,
+            dst_opt,
+            &frame[..len],
+            out,
+        )
+        .is_ok()
+    }
+
+    /// Enable or disable fail-closed Ed25519 signature verification on `SignedDiscoveryAdvert`.
+    /// When `true`, adverts from peers without a registered pubkey are rejected.
+    pub fn set_require_signed_discovery(&mut self, require: bool) {
+        self.require_signed_discovery = require;
+    }
+
+    /// Transmit a host-signed `SignedDiscoveryAdvert` on the regional discovery channel.
+    pub fn emit_signed_discovery_advert(
+        &mut self,
+        now_ms: u64,
+        adv: SignedDiscoveryAdvert,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        let mut body = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
+        adv.encode(&mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::DiscoveryAdvert as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: self.cfg.node_uid,
+            dst_node: u32::MAX,
+            epoch: self.active_epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            return false;
+        };
+        self.try_transmit_frame(
+            now_ms,
+            PhyLeaseToken::Discovery,
+            true,
+            false,
+            TxTrafficClass::Discovery,
+            None,
+            &frame[..len],
+            out,
+        )
+        .is_ok()
+    }
+
+    /// Request a record's body chunks (`BODY_REQ`) from `peer_uid` over `DirectP2p`.
+    pub fn request_record_body(
+        &mut self,
+        now_ms: u64,
+        peer_uid: u32,
+        record_id: [u8; 16],
+        start_chunk: u8,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        if !self.is_always_on() {
+            let _ = self.open_rx_listen(
+                now_ms,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                now_ms.saturating_add(1_500),
+                false,
+                out,
+            );
+        }
+        let req = BodyReq {
+            record_id,
+            start_chunk,
+            max_chunk_bytes: 192,
+        };
+        let mut body = [0u8; BODY_REQ_LEN];
+        let Ok(blen) = req.encode(&mut body) else {
+            return false;
+        };
+        let hdr = FrameHeader {
+            msg_type: MsgType::DirectP2p as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: self.cfg.node_uid,
+            dst_node: peer_uid,
+            epoch: self.active_epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame)
+        else {
+            return false;
+        };
+        self.try_transmit_frame(
+            now_ms,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            TxTrafficClass::ControlSync,
+            Some(peer_uid),
+            &frame[..flen],
+            out,
+        )
+        .is_ok()
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
@@ -1637,6 +2197,28 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
             i += 1;
         }
         best
+    }
+
+    /// Number of out-of-order `DataBundle` batches currently buffered behind an unhealed RF hole
+    /// across tracked anchors (non-zero indicates transient gap-healing is in progress).
+    pub fn pending_gap_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut i = 0;
+        while i < MAX_TRACKED_ANCHORS {
+            if self.tracked_anchors[i].occupied {
+                let cur = self.tracked_anchors[i].leaf_cursor;
+                let mut b = 0;
+                while b < 8 {
+                    let (b_start, b_end) = self.tracked_anchors[i].pending_batches[b];
+                    if b_end > cur && b_start > cur {
+                        count += 1;
+                    }
+                    b += 1;
+                }
+            }
+            i += 1;
+        }
+        count
     }
 
     pub fn alligator_cooldown_until_ms(&self, peer_cell_id: u32) -> u64 {
@@ -1939,6 +2521,17 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
 
     fn always_on_idle_rx(&mut self, now_ms: u64) -> Option<AlwaysOnIdleRx<Option<RxPhyLease>>> {
         if !self.is_always_on() {
+            if let Some(until_ms) = self.active_chat_until_ms {
+                if now_ms < until_ms {
+                    return Some(AlwaysOnIdleRx {
+                        freq_hz: self.cfg.working_freq_hz,
+                        phy: self.cfg.base_phy,
+                        until_ms,
+                        meta: None,
+                    });
+                }
+                self.active_chat_until_ms = None;
+            }
             return None;
         }
         let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
@@ -2121,6 +2714,23 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     fn emit_app_deliver_once(&mut self, event_id: u32, out: &mut dyn OutputSink) {
         if self.seen_bitmap.insert(event_id) {
             let _ = out.push(NodeOutput::AppDeliver { event_id });
+        }
+    }
+
+    pub(super) fn emit_record_deliver(
+        &mut self,
+        event_id: u32,
+        index: RecordIndex,
+        body: &[u8],
+        out: &mut dyn OutputSink,
+    ) {
+        if !self.seen_bitmap.insert(event_id) {
+            return;
+        }
+        let _ = out.push(NodeOutput::AppDeliver { event_id });
+        let copy_len = body.len().min(MAX_INNER_MTU);
+        if let Ok(envelope) = RecordEnvelope::new(index, &body[..copy_len]) {
+            let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
         }
     }
 
@@ -2476,7 +3086,9 @@ impl<const W: usize, H: CryptoHash> AnchorBeaconedAgent<W, H> {
     }
 }
 
-impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
+impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize> NodeAgent
+    for AnchorBeaconedAgent<W, H, R>
+{
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
         match input {
             NodeInput::Timer { now_ms, timer_id } => {
@@ -2491,6 +3103,17 @@ impl<const W: usize, H: CryptoHash> NodeAgent for AnchorBeaconedAgent<W, H> {
                 payload,
             } => {
                 self.step_app_tx(now_ms, event_id, priority, dst, payload, out);
+            }
+            NodeInput::RecordTx {
+                now_ms,
+                event_id,
+                priority,
+                dst,
+                index,
+                body,
+            } => {
+                self.advance_time(now_ms);
+                self.handle_record_tx(now_ms, event_id, priority, dst, index, body, out);
             }
             NodeInput::RadioRx {
                 now_ms,

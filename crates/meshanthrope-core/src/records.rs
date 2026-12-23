@@ -1,0 +1,1449 @@
+//! Generic, schema-blind `#![no_std]` scoped record index, envelope, body-fetch codec,
+//! and fixed-capacity `ScopedRecordStore` (append-only & supersede-by-key latest-wins).
+//!
+//! Zero heap, `#![forbid(unsafe_code)]`, integer-only math. Application schemas (`NodeInfo`,
+//! `MessageBoard`, `Location`, `KeyExchange`, `TelemetryRpc`) live outside `meshanthrope-core`.
+//!
+//! Spec: `docs/22-mesh-data-records-and-stores.md`
+//! Formal: `kani_proofs.rs` (`proof_record_index_codec_roundtrip_and_bounds`,
+//!                           `proof_scoped_record_store_latest_wins_monotonic`,
+//!                           `proof_scoped_record_store_arena_compaction_and_eviction`)
+
+use crate::codec::{CodecError, MAX_INNER_MTU};
+use crate::identity::CryptoHash;
+
+/// Minimum wire length of a `RecordIndex` (no optional `key`/`version` or `recipient_tag`).
+pub const RECORD_INDEX_MIN_LEN: usize = 32;
+/// Maximum wire length of a `RecordIndex` (with `key`, `version`, and `recipient_tag`).
+pub const RECORD_INDEX_MAX_LEN: usize = 42;
+/// Minimum compact bundle wire length (`1 B` compact_flags + `4 B` origin + `2 B` ts_delta16 + `1 B` kind + `1 B` flags + `1 B` body_len8 = `10 B`).
+pub const RECORD_INDEX_COMPACT_MIN_LEN: usize = 10;
+/// Maximum compact bundle wire length (`1 + 4 + 4 + 1 + 4 + 1 + 2 + 6 + 4 = 27 B`).
+pub const RECORD_INDEX_COMPACT_MAX_LEN: usize = 27;
+/// Small-body inline threshold (`<= 160 B` bodies ride inline in broadcast `DataBundle`s,
+/// eliminating unicast `BODY_REQ`/`BODY_CHUNK` storms for NodeInfo, Chat, KeyAnnounce, DM, and TelemetryResp).
+pub const INLINE_BODY_MAX_LEN: usize = 160;
+/// Maximum supported record body size across single-frame and multi-chunk `BODY_CHUNK` transfer.
+pub const MAX_RECORD_BODY_BYTES: usize = 512;
+
+const COMPACT_FLAG_SAME_SCOPE: u8 = 0x01;
+const COMPACT_FLAG_DELTA_TS16: u8 = 0x02;
+const COMPACT_FLAG_BODY_LEN8: u8 = 0x04;
+
+/// Fixed wire length of a `BODY_REQ` control payload (`1 + 16 + 1 + 2 = 20 B`).
+pub const BODY_REQ_LEN: usize = 20;
+/// Fixed wire header length of a `BODY_CHUNK` payload (`1 + 16 + 1 + 1 + 2 = 21 B`).
+pub const BODY_CHUNK_HDR_LEN: usize = 21;
+
+/// Subtype byte for `BODY_REQ` frames carried over `DataBundle` / `DirectP2p`.
+pub const SUBTYPE_BODY_REQ: u8 = 0xB1;
+/// Subtype byte for `BODY_CHUNK` frames carried over `DataBundle` / `DirectP2p`.
+pub const SUBTYPE_BODY_CHUNK: u8 = 0xB2;
+/// Subtype byte for inline record frames (`RecordIndex` + optional `<= 48 B` or frame-fit body).
+pub const SUBTYPE_RECORD_INLINE: u8 = 0xB3;
+
+/// `RecordIndex.flags` bit 0: `key` (4 B) and `version` (2 B) are present on wire.
+pub const RECORD_FLAG_HAS_KEY: u8 = 0x01;
+/// `RecordIndex.flags` bit 1: `recipient_tag` (4 B) is present on wire.
+pub const RECORD_FLAG_HAS_RECIPIENT: u8 = 0x02;
+/// `RecordIndex.flags` bit 2: body is AEAD-encrypted (opaque to anchors).
+pub const RECORD_FLAG_ENCRYPTED: u8 = 0x04;
+/// `RecordIndex.flags` bit 3: body/index carries cryptographic authentication.
+pub const RECORD_FLAG_AUTHENTICATED: u8 = 0x08;
+/// `RecordIndex.flags` bit 4: record is a tombstone superseding prior versions of `(origin, kind, scope, key)`.
+pub const RECORD_FLAG_TOMBSTONE: u8 = 0x10;
+/// `RecordIndex.flags` bit 5: small body is carried inline alongside the index.
+pub const RECORD_FLAG_INLINE_BODY: u8 = 0x20;
+/// `RecordIndex.flags` bit 6: store policy is latest-wins (`StorePolicy::LatestWins`).
+pub const RECORD_FLAG_LATEST_WINS: u8 = 0x40;
+/// `RecordIndex.flags` bit 7: high-priority (`P0`) record.
+pub const RECORD_FLAG_PRIORITY_P0: u8 = 0x80;
+
+/// Retention/update policy for a stored record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StorePolicy {
+    /// Append-only record (e.g., group chat message, telemetry event, DM).
+    AppendOnly = 0,
+    /// Latest-wins per `(origin_uid, kind, scope_id, key)` with monotonic `version`.
+    LatestWins = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    TruncatedInput,
+    BufferTooSmall,
+    BodyTooLarge,
+    StaleVersion,
+    DuplicateRecord,
+    StoreFull,
+    NotFound,
+    InvalidChunk,
+    Codec(CodecError),
+}
+
+impl From<CodecError> for RecordError {
+    fn from(value: CodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+/// Compact, schema-blind record index reconciled across anchors, ferries, and leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordIndex {
+    pub origin_uid: u32,
+    pub ts_delta_ms: u32,
+    pub scope_id: u32,
+    pub key: u32,
+    pub recipient_tag: u32,
+    pub version: u16,
+    pub body_len: u16,
+    pub record_id: [u8; 16],
+    pub kind: u8,
+    pub flags: u8,
+}
+
+impl RecordIndex {
+    pub const EMPTY: Self = Self {
+        record_id: [0u8; 16],
+        origin_uid: 0,
+        ts_delta_ms: 0,
+        kind: 0,
+        scope_id: 0,
+        key: 0,
+        version: 0,
+        recipient_tag: 0,
+        flags: 0,
+        body_len: 0,
+    };
+
+    /// Derive deterministic 16-byte `record_id = Trunc128(SHA256(origin_uid || kind || scope_id || key || version))`.
+    pub fn compute_record_id(
+        origin_uid: u32,
+        kind: u8,
+        scope_id: u32,
+        key: u32,
+        version: u16,
+        hasher: &impl CryptoHash,
+    ) -> [u8; 16] {
+        let mut pre = [0u8; 15];
+        pre[0..4].copy_from_slice(&origin_uid.to_le_bytes());
+        pre[4] = kind;
+        pre[5..9].copy_from_slice(&scope_id.to_le_bytes());
+        pre[9..13].copy_from_slice(&key.to_le_bytes());
+        pre[13..15].copy_from_slice(&version.to_le_bytes());
+        let digest = hasher.sha256(&pre);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+
+    pub const fn has_key(&self) -> bool {
+        (self.flags & RECORD_FLAG_HAS_KEY) != 0
+    }
+
+    pub const fn has_recipient(&self) -> bool {
+        (self.flags & RECORD_FLAG_HAS_RECIPIENT) != 0
+    }
+
+    pub const fn is_encrypted(&self) -> bool {
+        (self.flags & RECORD_FLAG_ENCRYPTED) != 0
+    }
+
+    pub const fn is_tombstone(&self) -> bool {
+        (self.flags & RECORD_FLAG_TOMBSTONE) != 0
+    }
+
+    pub const fn is_inline_body(&self) -> bool {
+        (self.flags & RECORD_FLAG_INLINE_BODY) != 0
+    }
+
+    pub const fn is_latest_wins(&self) -> bool {
+        (self.flags & RECORD_FLAG_LATEST_WINS) != 0
+    }
+
+    pub const fn wire_len(&self) -> usize {
+        let mut n = RECORD_INDEX_MIN_LEN;
+        if self.has_key() {
+            n += 6;
+        }
+        if self.has_recipient() {
+            n += 4;
+        }
+        n
+    }
+
+    /// Encode this `RecordIndex` into `out` (`32..=42 B`, always `<= MAX_INNER_MTU`).
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, RecordError> {
+        if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        let need = self.wire_len();
+        if out.len() < need {
+            return Err(RecordError::BufferTooSmall);
+        }
+        out[0..16].copy_from_slice(&self.record_id);
+        out[16..20].copy_from_slice(&self.origin_uid.to_le_bytes());
+        out[20..24].copy_from_slice(&self.ts_delta_ms.to_le_bytes());
+        out[24] = self.kind;
+        out[25..29].copy_from_slice(&self.scope_id.to_le_bytes());
+        out[29] = self.flags;
+        out[30..32].copy_from_slice(&self.body_len.to_le_bytes());
+        let mut off = RECORD_INDEX_MIN_LEN;
+        if self.has_key() {
+            out[off..off + 4].copy_from_slice(&self.key.to_le_bytes());
+            out[off + 4..off + 6].copy_from_slice(&self.version.to_le_bytes());
+            off += 6;
+        }
+        if self.has_recipient() {
+            out[off..off + 4].copy_from_slice(&self.recipient_tag.to_le_bytes());
+            off += 4;
+        }
+        Ok(off)
+    }
+
+    /// Decode a `RecordIndex` from `buf`, returning `(index, bytes_consumed)`.
+    pub fn decode(buf: &[u8]) -> Result<(Self, usize), RecordError> {
+        if buf.len() < RECORD_INDEX_MIN_LEN {
+            return Err(RecordError::TruncatedInput);
+        }
+        let mut record_id = [0u8; 16];
+        record_id.copy_from_slice(&buf[0..16]);
+        let origin_uid = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let ts_delta_ms = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        let kind = buf[24];
+        let scope_id = u32::from_le_bytes([buf[25], buf[26], buf[27], buf[28]]);
+        let flags = buf[29];
+        let body_len = u16::from_le_bytes([buf[30], buf[31]]);
+        if (body_len as usize) > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        let has_key = (flags & RECORD_FLAG_HAS_KEY) != 0;
+        let has_recipient = (flags & RECORD_FLAG_HAS_RECIPIENT) != 0;
+        let mut need = RECORD_INDEX_MIN_LEN;
+        if has_key {
+            need += 6;
+        }
+        if has_recipient {
+            need += 4;
+        }
+        if buf.len() < need {
+            return Err(RecordError::TruncatedInput);
+        }
+        let mut off = RECORD_INDEX_MIN_LEN;
+        let (key, version) = if has_key {
+            let k = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let v = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+            off += 6;
+            (k, v)
+        } else {
+            (0, 0)
+        };
+        let recipient_tag = if has_recipient {
+            let r = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            off += 4;
+            r
+        } else {
+            0
+        };
+        Ok((
+            Self {
+                record_id,
+                origin_uid,
+                ts_delta_ms,
+                kind,
+                scope_id,
+                key,
+                version,
+                recipient_tag,
+                flags,
+                body_len,
+            },
+            off,
+        ))
+    }
+
+    /// Encode this `RecordIndex` in lossless compact form (`10..=27 B`) for `DataBundle` packing:
+    /// omits the 16 B `record_id` (recomputed on decode when `record_id == compute_record_id`),
+    /// omits `scope_id` (4 B) when equal to `prev_scope_id`, delta-encodes `ts_delta_ms` as `u16`
+    /// when within `0..=65535` of `prev_ts_delta_ms`, and encodes `body_len <= 255` in 1 byte.
+    /// Returns `Ok(None)` if `self.record_id` is custom (not derived by `compute_record_id`),
+    /// signaling the caller to fall back to canonical `encode()`.
+    pub fn encode_compact(
+        &self,
+        prev_scope_id: Option<u32>,
+        prev_ts_delta_ms: Option<u32>,
+        hasher: &impl CryptoHash,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, RecordError> {
+        if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        let derived = Self::compute_record_id(
+            self.origin_uid,
+            self.kind,
+            self.scope_id,
+            self.key,
+            self.version,
+            hasher,
+        );
+        if self.record_id != derived {
+            return Ok(None);
+        }
+
+        let same_scope = prev_scope_id == Some(self.scope_id);
+        let delta_ts = prev_ts_delta_ms.and_then(|prev| {
+            self.ts_delta_ms
+                .checked_sub(prev)
+                .and_then(|d| u16::try_from(d).ok())
+        });
+        let len8 = self.body_len <= u8::MAX as u16;
+
+        let mut cflags = 0u8;
+        if same_scope {
+            cflags |= COMPACT_FLAG_SAME_SCOPE;
+        }
+        if delta_ts.is_some() {
+            cflags |= COMPACT_FLAG_DELTA_TS16;
+        }
+        if len8 {
+            cflags |= COMPACT_FLAG_BODY_LEN8;
+        }
+
+        let need = 1
+            + 4
+            + if delta_ts.is_some() { 2 } else { 4 }
+            + 1
+            + if same_scope { 0 } else { 4 }
+            + 1
+            + if len8 { 1 } else { 2 }
+            + if self.has_key() { 6 } else { 0 }
+            + if self.has_recipient() { 4 } else { 0 };
+        if out.len() < need {
+            return Err(RecordError::BufferTooSmall);
+        }
+
+        let mut off = 0usize;
+        out[off] = cflags;
+        off += 1;
+        out[off..off + 4].copy_from_slice(&self.origin_uid.to_le_bytes());
+        off += 4;
+        if let Some(d16) = delta_ts {
+            out[off..off + 2].copy_from_slice(&d16.to_le_bytes());
+            off += 2;
+        } else {
+            out[off..off + 4].copy_from_slice(&self.ts_delta_ms.to_le_bytes());
+            off += 4;
+        }
+        out[off] = self.kind;
+        off += 1;
+        if !same_scope {
+            out[off..off + 4].copy_from_slice(&self.scope_id.to_le_bytes());
+            off += 4;
+        }
+        out[off] = self.flags;
+        off += 1;
+        if len8 {
+            out[off] = self.body_len as u8;
+            off += 1;
+        } else {
+            out[off..off + 2].copy_from_slice(&self.body_len.to_le_bytes());
+            off += 2;
+        }
+        if self.has_key() {
+            out[off..off + 4].copy_from_slice(&self.key.to_le_bytes());
+            out[off + 4..off + 6].copy_from_slice(&self.version.to_le_bytes());
+            off += 6;
+        }
+        if self.has_recipient() {
+            out[off..off + 4].copy_from_slice(&self.recipient_tag.to_le_bytes());
+            off += 4;
+        }
+        Ok(Some(off))
+    }
+
+    /// Decode a compact `RecordIndex` encoded by [`Self::encode_compact`], deterministically
+    /// reconstructing `record_id` via `compute_record_id`.
+    pub fn decode_compact(
+        buf: &[u8],
+        prev_scope_id: Option<u32>,
+        prev_ts_delta_ms: Option<u32>,
+        hasher: &impl CryptoHash,
+    ) -> Result<(Self, usize), RecordError> {
+        if buf.len() < RECORD_INDEX_COMPACT_MIN_LEN {
+            return Err(RecordError::TruncatedInput);
+        }
+        let cflags = buf[0];
+        if (cflags & !(COMPACT_FLAG_SAME_SCOPE | COMPACT_FLAG_DELTA_TS16 | COMPACT_FLAG_BODY_LEN8))
+            != 0
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        let same_scope = (cflags & COMPACT_FLAG_SAME_SCOPE) != 0;
+        let delta_ts = (cflags & COMPACT_FLAG_DELTA_TS16) != 0;
+        let len8 = (cflags & COMPACT_FLAG_BODY_LEN8) != 0;
+
+        let mut off = 1usize;
+        if buf.len() < off + 4 {
+            return Err(RecordError::TruncatedInput);
+        }
+        let origin_uid = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        off += 4;
+
+        let ts_delta_ms = if delta_ts {
+            let prev = prev_ts_delta_ms.ok_or(RecordError::TruncatedInput)?;
+            if buf.len() < off + 2 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let d16 = u16::from_le_bytes([buf[off], buf[off + 1]]) as u32;
+            off += 2;
+            prev.wrapping_add(d16)
+        } else {
+            if buf.len() < off + 4 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let ts = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            off += 4;
+            ts
+        };
+
+        if buf.len() < off + 1 {
+            return Err(RecordError::TruncatedInput);
+        }
+        let kind = buf[off];
+        off += 1;
+
+        let scope_id = if same_scope {
+            prev_scope_id.ok_or(RecordError::TruncatedInput)?
+        } else {
+            if buf.len() < off + 4 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let s = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            off += 4;
+            s
+        };
+
+        if buf.len() < off + 1 {
+            return Err(RecordError::TruncatedInput);
+        }
+        let flags = buf[off];
+        off += 1;
+
+        let body_len = if len8 {
+            if buf.len() < off + 1 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let n = buf[off] as u16;
+            off += 1;
+            n
+        } else {
+            if buf.len() < off + 2 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let n = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            off += 2;
+            n
+        };
+        if (body_len as usize) > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+
+        let has_key = (flags & RECORD_FLAG_HAS_KEY) != 0;
+        let has_recipient = (flags & RECORD_FLAG_HAS_RECIPIENT) != 0;
+        let (key, version) = if has_key {
+            if buf.len() < off + 6 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let k = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let v = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+            off += 6;
+            (k, v)
+        } else {
+            (0, 0)
+        };
+        let recipient_tag = if has_recipient {
+            if buf.len() < off + 4 {
+                return Err(RecordError::TruncatedInput);
+            }
+            let r = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            off += 4;
+            r
+        } else {
+            0
+        };
+
+        let record_id = Self::compute_record_id(origin_uid, kind, scope_id, key, version, hasher);
+        Ok((
+            Self {
+                record_id,
+                origin_uid,
+                ts_delta_ms,
+                kind,
+                scope_id,
+                key,
+                version,
+                recipient_tag,
+                flags,
+                body_len,
+            },
+            off,
+        ))
+    }
+}
+
+/// Bounded `#![no_std]` record delivery envelope carrying `RecordIndex` + up to `MAX_INNER_MTU` body bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordEnvelope {
+    pub index: RecordIndex,
+    pub body: [u8; MAX_INNER_MTU],
+    pub body_len: u16,
+}
+
+impl RecordEnvelope {
+    pub const EMPTY: Self = Self {
+        index: RecordIndex::EMPTY,
+        body: [0u8; MAX_INNER_MTU],
+        body_len: 0,
+    };
+
+    pub fn new(mut index: RecordIndex, body: &[u8]) -> Result<Self, RecordError> {
+        if body.len() > MAX_INNER_MTU {
+            return Err(RecordError::BodyTooLarge);
+        }
+        let mut buf = [0u8; MAX_INNER_MTU];
+        buf[..body.len()].copy_from_slice(body);
+        index.body_len = body.len() as u16;
+        Ok(Self {
+            index,
+            body: buf,
+            body_len: body.len() as u16,
+        })
+    }
+
+    pub fn body_slice(&self) -> &[u8] {
+        let len = (self.body_len as usize).min(MAX_INNER_MTU);
+        &self.body[..len]
+    }
+}
+
+/// `BODY_REQ` control payload (`20 B`) requesting body chunks for a `record_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyReq {
+    pub record_id: [u8; 16],
+    pub start_chunk: u8,
+    pub max_chunk_bytes: u16,
+}
+
+impl BodyReq {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, RecordError> {
+        if out.len() < BODY_REQ_LEN {
+            return Err(RecordError::BufferTooSmall);
+        }
+        out[0] = SUBTYPE_BODY_REQ;
+        out[1..17].copy_from_slice(&self.record_id);
+        out[17] = self.start_chunk;
+        out[18..20].copy_from_slice(&self.max_chunk_bytes.to_le_bytes());
+        Ok(BODY_REQ_LEN)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, RecordError> {
+        if buf.len() < BODY_REQ_LEN || buf[0] != SUBTYPE_BODY_REQ {
+            return Err(RecordError::TruncatedInput);
+        }
+        let mut record_id = [0u8; 16];
+        record_id.copy_from_slice(&buf[1..17]);
+        Ok(Self {
+            record_id,
+            start_chunk: buf[17],
+            max_chunk_bytes: u16::from_le_bytes([buf[18], buf[19]]),
+        })
+    }
+}
+
+/// `BODY_CHUNK` payload header (`21 B` + chunk data slice) transferring record bodies over `<= 237 B` frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyChunk {
+    pub record_id: [u8; 16],
+    pub chunk_idx: u8,
+    pub total_chunks: u8,
+    pub total_body_len: u16,
+}
+
+impl BodyChunk {
+    pub fn total_chunks_for(body_len: usize, max_chunk_bytes: usize) -> Result<u8, RecordError> {
+        if body_len > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        if max_chunk_bytes == 0 {
+            return Err(RecordError::InvalidChunk);
+        }
+        if body_len == 0 {
+            return Ok(1);
+        }
+        let chunks = body_len.div_ceil(max_chunk_bytes);
+        if chunks > u8::MAX as usize {
+            return Err(RecordError::InvalidChunk);
+        }
+        Ok(chunks as u8)
+    }
+
+    pub fn chunk_slice(body: &[u8], chunk_idx: u8, max_chunk_bytes: usize) -> Option<&[u8]> {
+        if max_chunk_bytes == 0 {
+            return None;
+        }
+        if body.is_empty() {
+            return if chunk_idx == 0 { Some(&[]) } else { None };
+        }
+        let start = (chunk_idx as usize).checked_mul(max_chunk_bytes)?;
+        if start >= body.len() {
+            return None;
+        }
+        let end = start.saturating_add(max_chunk_bytes).min(body.len());
+        Some(&body[start..end])
+    }
+
+    pub fn encode_with_data(
+        &self,
+        chunk_data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, RecordError> {
+        if self.total_chunks == 0
+            || self.chunk_idx >= self.total_chunks
+            || (self.total_body_len as usize) > MAX_RECORD_BODY_BYTES
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        let total = BODY_CHUNK_HDR_LEN.saturating_add(chunk_data.len());
+        if total > MAX_INNER_MTU || out.len() < total {
+            return Err(RecordError::BufferTooSmall);
+        }
+        out[0] = SUBTYPE_BODY_CHUNK;
+        out[1..17].copy_from_slice(&self.record_id);
+        out[17] = self.chunk_idx;
+        out[18] = self.total_chunks;
+        out[19..21].copy_from_slice(&self.total_body_len.to_le_bytes());
+        out[BODY_CHUNK_HDR_LEN..total].copy_from_slice(chunk_data);
+        Ok(total)
+    }
+
+    pub fn decode_with_data(buf: &[u8]) -> Result<(Self, &[u8]), RecordError> {
+        if buf.len() < BODY_CHUNK_HDR_LEN
+            || buf.len() > MAX_INNER_MTU
+            || buf[0] != SUBTYPE_BODY_CHUNK
+        {
+            return Err(RecordError::TruncatedInput);
+        }
+        let mut record_id = [0u8; 16];
+        record_id.copy_from_slice(&buf[1..17]);
+        let chunk_idx = buf[17];
+        let total_chunks = buf[18];
+        let total_body_len = u16::from_le_bytes([buf[19], buf[20]]);
+        if total_chunks == 0
+            || chunk_idx >= total_chunks
+            || (total_body_len as usize) > MAX_RECORD_BODY_BYTES
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        Ok((
+            Self {
+                record_id,
+                chunk_idx,
+                total_chunks,
+                total_body_len,
+            },
+            &buf[BODY_CHUNK_HDR_LEN..],
+        ))
+    }
+}
+
+/// Encode an inline record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body[..inline_len]`).
+pub fn encode_inline_record(
+    index: &RecordIndex,
+    body: &[u8],
+    out: &mut [u8],
+) -> Result<usize, RecordError> {
+    if out.is_empty() {
+        return Err(RecordError::BufferTooSmall);
+    }
+    let idx_len = index.wire_len();
+    let total = 1usize.saturating_add(idx_len).saturating_add(body.len());
+    if total > MAX_INNER_MTU || out.len() < total {
+        return Err(RecordError::BufferTooSmall);
+    }
+    out[0] = SUBTYPE_RECORD_INLINE;
+    let written = index.encode(&mut out[1..])?;
+    out[1 + written..1 + written + body.len()].copy_from_slice(body);
+    Ok(1 + written + body.len())
+}
+
+/// Decode an inline record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body`).
+pub fn decode_inline_record(buf: &[u8]) -> Result<(RecordIndex, &[u8]), RecordError> {
+    if buf.is_empty() || buf[0] != SUBTYPE_RECORD_INLINE {
+        return Err(RecordError::TruncatedInput);
+    }
+    let (index, used) = RecordIndex::decode(&buf[1..])?;
+    let body = &buf[1 + used..];
+    Ok((index, body))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordStoreStats {
+    pub inserts: u32,
+    pub supersedes: u32,
+    pub tombstones: u32,
+    pub stale_version_rejects: u32,
+    pub evictions_capacity: u32,
+    pub evictions_arena: u32,
+    pub oversize_rejects: u32,
+}
+
+impl RecordStoreStats {
+    pub const fn new() -> Self {
+        Self {
+            inserts: 0,
+            supersedes: 0,
+            tombstones: 0,
+            stale_version_rejects: 0,
+            evictions_capacity: 0,
+            evictions_arena: 0,
+            oversize_rejects: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordSlot {
+    occupied: bool,
+    policy: StorePolicy,
+    index: RecordIndex,
+    arena_offset: u16,
+    arena_len: u16,
+    seq: u32,
+}
+
+impl RecordSlot {
+    const EMPTY: Self = Self {
+        occupied: false,
+        policy: StorePolicy::AppendOnly,
+        index: RecordIndex::EMPTY,
+        arena_offset: 0,
+        arena_len: 0,
+        seq: 0,
+    };
+}
+
+/// Fixed-capacity, zero-heap, fragmentation-free scoped record store supporting both
+/// `StorePolicy::AppendOnly` and `StorePolicy::LatestWins` (monotonic version + tombstones).
+pub struct ScopedRecordStore<const MAX_RECORDS: usize, const ARENA_BYTES: usize> {
+    slots: [RecordSlot; MAX_RECORDS],
+    arena: [u8; ARENA_BYTES],
+    arena_head: usize,
+    next_seq: u32,
+    stats: RecordStoreStats,
+}
+
+impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
+    ScopedRecordStore<MAX_RECORDS, ARENA_BYTES>
+{
+    pub const fn new() -> Self {
+        Self {
+            slots: [RecordSlot::EMPTY; MAX_RECORDS],
+            arena: [0u8; ARENA_BYTES],
+            arena_head: 0,
+            next_seq: 1,
+            stats: RecordStoreStats::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            self.slots[i] = RecordSlot::EMPTY;
+            i += 1;
+        }
+        self.arena_head = 0;
+        self.next_seq = 1;
+        self.stats = RecordStoreStats::new();
+    }
+
+    pub const fn stats(&self) -> RecordStoreStats {
+        self.stats
+    }
+
+    pub const fn arena_used(&self) -> usize {
+        self.arena_head
+    }
+
+    pub fn live_count(&self) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    pub fn contains(&self, record_id: &[u8; 16]) -> bool {
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn get(&self, record_id: &[u8; 16]) -> Option<(&RecordIndex, &[u8])> {
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            let slot = &self.slots[i];
+            if slot.occupied && slot.index.record_id == *record_id {
+                let start = slot.arena_offset as usize;
+                let end = start.saturating_add(slot.arena_len as usize);
+                if end <= ARENA_BYTES {
+                    return Some((&slot.index, &self.arena[start..end]));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Touch a record in the LRU cache (bumping its recency so hot records stay cached),
+    /// returning `true` if present.
+    pub fn touch(&mut self, record_id: &[u8; 16]) -> bool {
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+                self.slots[i].seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Retrieve a record and bump its LRU recency so frequently-served items stay cached.
+    pub fn get_lru(&mut self, record_id: &[u8; 16]) -> Option<(&RecordIndex, &[u8])> {
+        let mut found: Option<usize> = None;
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let idx = found?;
+        self.slots[idx].seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let slot = &self.slots[idx];
+        let start = slot.arena_offset as usize;
+        let end = start.saturating_add(slot.arena_len as usize);
+        if end <= ARENA_BYTES {
+            Some((&slot.index, &self.arena[start..end]))
+        } else {
+            None
+        }
+    }
+
+    /// Retrieve the latest live record for `(origin_uid, kind, scope_id, key)`.
+    pub fn get_latest(
+        &self,
+        origin_uid: u32,
+        kind: u8,
+        scope_id: u32,
+        key: u32,
+    ) -> Option<(&RecordIndex, &[u8])> {
+        let mut best: Option<usize> = None;
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            let slot = &self.slots[i];
+            if slot.occupied
+                && slot.index.origin_uid == origin_uid
+                && slot.index.kind == kind
+                && slot.index.scope_id == scope_id
+                && slot.index.key == key
+            {
+                let better = match best {
+                    None => true,
+                    Some(b) => slot.index.version >= self.slots[b].index.version,
+                };
+                if better {
+                    best = Some(i);
+                }
+            }
+            i += 1;
+        }
+        let idx = best?;
+        let slot = &self.slots[idx];
+        let start = slot.arena_offset as usize;
+        let end = start.saturating_add(slot.arena_len as usize);
+        if end <= ARENA_BYTES {
+            Some((&slot.index, &self.arena[start..end]))
+        } else {
+            None
+        }
+    }
+
+    /// Collect indices belonging to `scope_id` into `out`, returning count written.
+    pub fn collect_scope_indices(&self, scope_id: u32, out: &mut [RecordIndex]) -> usize {
+        let mut written = 0;
+        let mut i = 0;
+        while i < MAX_RECORDS && written < out.len() {
+            if self.slots[i].occupied && self.slots[i].index.scope_id == scope_id {
+                out[written] = self.slots[i].index;
+                written += 1;
+            }
+            i += 1;
+        }
+        written
+    }
+
+    /// Collect indices addressed to `recipient_tag` into `out`, returning count written.
+    pub fn collect_recipient_indices(&self, recipient_tag: u32, out: &mut [RecordIndex]) -> usize {
+        let mut written = 0;
+        let mut i = 0;
+        while i < MAX_RECORDS && written < out.len() {
+            if self.slots[i].occupied
+                && self.slots[i].index.has_recipient()
+                && self.slots[i].index.recipient_tag == recipient_tag
+            {
+                out[written] = self.slots[i].index;
+                written += 1;
+            }
+            i += 1;
+        }
+        written
+    }
+
+    /// Insert a record and its opaque body slice, enforcing monotonic versions for `LatestWins`
+    /// and bounded eviction + copy-forward arena compaction when full.
+    pub fn insert(
+        &mut self,
+        mut index: RecordIndex,
+        body: &[u8],
+        policy: StorePolicy,
+    ) -> Result<(), RecordError> {
+        if MAX_RECORDS == 0 {
+            return Err(RecordError::StoreFull);
+        }
+        let effective_body: &[u8] = if index.is_tombstone() { &[] } else { body };
+        if effective_body.len() > MAX_RECORD_BODY_BYTES || effective_body.len() > ARENA_BYTES {
+            self.stats.oversize_rejects = self.stats.oversize_rejects.saturating_add(1);
+            return Err(RecordError::BodyTooLarge);
+        }
+        index.body_len = effective_body.len() as u16;
+        let effective_policy = if index.is_latest_wins() {
+            StorePolicy::LatestWins
+        } else {
+            policy
+        };
+
+        // 1. Duplicate check
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied && self.slots[i].index.record_id == index.record_id {
+                return Err(RecordError::DuplicateRecord);
+            }
+            i += 1;
+        }
+
+        // 2. Latest-wins monotonic version enforcement
+        let mut superseded_slot: Option<usize> = None;
+        if effective_policy == StorePolicy::LatestWins {
+            let mut j = 0;
+            while j < MAX_RECORDS {
+                let s = &self.slots[j];
+                if s.occupied
+                    && s.index.origin_uid == index.origin_uid
+                    && s.index.kind == index.kind
+                    && s.index.scope_id == index.scope_id
+                    && s.index.key == index.key
+                {
+                    if index.version <= s.index.version {
+                        self.stats.stale_version_rejects =
+                            self.stats.stale_version_rejects.saturating_add(1);
+                        return Err(RecordError::StaleVersion);
+                    }
+                    superseded_slot = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+        }
+
+        if let Some(old_idx) = superseded_slot {
+            self.slots[old_idx] = RecordSlot::EMPTY;
+            self.stats.supersedes = self.stats.supersedes.saturating_add(1);
+        }
+
+        // 3. Ensure a free slot (evict oldest by seq if full)
+        let target_slot = match self.find_free_slot() {
+            Some(idx) => idx,
+            None => {
+                let victim = self
+                    .find_oldest_occupied_slot()
+                    .ok_or(RecordError::StoreFull)?;
+                self.slots[victim] = RecordSlot::EMPTY;
+                self.stats.evictions_capacity = self.stats.evictions_capacity.saturating_add(1);
+                victim
+            }
+        };
+
+        // 4. Ensure contiguous arena space: evict oldest until total live bytes + need <= ARENA_BYTES,
+        //    then compact once (O(1) compactions per insert instead of O(MAX_RECORDS)).
+        let need = effective_body.len();
+        if self.arena_head.saturating_add(need) > ARENA_BYTES {
+            let mut live_bytes = self.live_arena_bytes();
+            let mut evict_guard = 0;
+            while live_bytes.saturating_add(need) > ARENA_BYTES && evict_guard < MAX_RECORDS {
+                let Some(victim) = self.find_oldest_occupied_slot() else {
+                    break;
+                };
+                live_bytes = live_bytes.saturating_sub(self.slots[victim].arena_len as usize);
+                self.slots[victim] = RecordSlot::EMPTY;
+                self.stats.evictions_arena = self.stats.evictions_arena.saturating_add(1);
+                evict_guard += 1;
+            }
+            self.compact_arena();
+            if self.arena_head.saturating_add(need) > ARENA_BYTES {
+                return Err(RecordError::BodyTooLarge);
+            }
+        }
+
+        // Re-check target slot in case eviction freed another slot (target_slot is guaranteed empty)
+        let write_off = self.arena_head;
+        if need > 0 {
+            let mut c = 0usize;
+            while c < need && c < ARENA_BYTES {
+                self.arena[write_off + c] = effective_body[c];
+                c += 1;
+            }
+            self.arena_head = write_off + need;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.slots[target_slot] = RecordSlot {
+            occupied: true,
+            policy: effective_policy,
+            index,
+            arena_offset: write_off as u16,
+            arena_len: need as u16,
+            seq,
+        };
+        self.stats.inserts = self.stats.inserts.saturating_add(1);
+        if index.is_tombstone() {
+            self.stats.tombstones = self.stats.tombstones.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn live_arena_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied {
+                total = total.saturating_add(self.slots[i].arena_len as usize);
+            }
+            i += 1;
+        }
+        total
+    }
+
+    fn find_free_slot(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if !self.slots[i].occupied {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_oldest_occupied_slot(&self) -> Option<usize> {
+        let mut victim: Option<usize> = None;
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            if self.slots[i].occupied {
+                let older = match victim {
+                    None => true,
+                    Some(v) => self.slots[i].seq < self.slots[v].seq,
+                };
+                if older {
+                    victim = Some(i);
+                }
+            }
+            i += 1;
+        }
+        victim
+    }
+
+    /// Slide all live non-empty arena allocations left in ascending offset order,
+    /// eliminating all fragmentation with zero heap allocation.
+    fn compact_arena(&mut self) {
+        let mut processed = [false; MAX_RECORDS];
+        let mut write_cursor = 0usize;
+        let mut step = 0usize;
+        while step < MAX_RECORDS {
+            // Find unprocessed occupied slot with smallest arena_offset
+            let mut next_slot: Option<usize> = None;
+            let mut i = 0usize;
+            while i < MAX_RECORDS {
+                if !processed[i] && self.slots[i].occupied && self.slots[i].arena_len > 0 {
+                    let smaller = match next_slot {
+                        None => true,
+                        Some(best) => self.slots[i].arena_offset < self.slots[best].arena_offset,
+                    };
+                    if smaller {
+                        next_slot = Some(i);
+                    }
+                }
+                i += 1;
+            }
+            let Some(idx) = next_slot else {
+                break;
+            };
+            processed[idx] = true;
+            let old_off = self.slots[idx].arena_offset as usize;
+            let len = (self.slots[idx].arena_len as usize).min(ARENA_BYTES);
+            if write_cursor < old_off && old_off + len <= ARENA_BYTES {
+                let mut b = 0usize;
+                while b < len && b < ARENA_BYTES {
+                    self.arena[write_cursor + b] = self.arena[old_off + b];
+                    b += 1;
+                }
+                self.slots[idx].arena_offset = write_cursor as u16;
+            }
+            write_cursor = write_cursor.saturating_add(len);
+            step += 1;
+        }
+        // Reset zero-length occupied slots' offsets to 0 for cleanliness
+        let mut z = 0;
+        while z < MAX_RECORDS {
+            if self.slots[z].occupied && self.slots[z].arena_len == 0 {
+                self.slots[z].arena_offset = 0;
+            }
+            z += 1;
+        }
+        self.arena_head = write_cursor;
+    }
+
+    /// Verify internal bounds and non-overlap invariants across all live slots.
+    pub fn invariants_hold(&self) -> bool {
+        if self.arena_head > ARENA_BYTES {
+            return false;
+        }
+        let mut i = 0;
+        while i < MAX_RECORDS {
+            let a = &self.slots[i];
+            if a.occupied {
+                let a_start = a.arena_offset as usize;
+                let a_len = a.arena_len as usize;
+                let a_end = a_start.saturating_add(a_len);
+                if a_len != a.index.body_len as usize || a_end > self.arena_head {
+                    return false;
+                }
+                if a_len > 0 {
+                    let mut j = i + 1;
+                    while j < MAX_RECORDS {
+                        let b = &self.slots[j];
+                        if b.occupied && b.arena_len > 0 {
+                            let b_start = b.arena_offset as usize;
+                            let b_end = b_start.saturating_add(b.arena_len as usize);
+                            if a_start < b_end && b_start < a_end {
+                                return false;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize> Default
+    for ScopedRecordStore<MAX_RECORDS, ARENA_BYTES>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::DeterministicTestHash;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_index(
+        origin_uid: u32,
+        kind: u8,
+        scope_id: u32,
+        key: u32,
+        version: u16,
+        recipient_tag: Option<u32>,
+        flags: u8,
+        body_len: u16,
+    ) -> RecordIndex {
+        let mut f = flags | RECORD_FLAG_HAS_KEY;
+        let rtag = if let Some(r) = recipient_tag {
+            f |= RECORD_FLAG_HAS_RECIPIENT;
+            r
+        } else {
+            0
+        };
+        RecordIndex {
+            record_id: RecordIndex::compute_record_id(
+                origin_uid,
+                kind,
+                scope_id,
+                key,
+                version,
+                &DeterministicTestHash,
+            ),
+            origin_uid,
+            ts_delta_ms: 1_000,
+            kind,
+            scope_id,
+            key,
+            version,
+            recipient_tag: rtag,
+            flags: f,
+            body_len,
+        }
+    }
+
+    #[test]
+    fn record_index_encode_decode_roundtrip_minimal_and_full() {
+        let minimal = RecordIndex {
+            record_id: [0x11; 16],
+            origin_uid: 42,
+            ts_delta_ms: 12_345,
+            kind: 2,
+            scope_id: 7,
+            key: 0,
+            version: 0,
+            recipient_tag: 0,
+            flags: RECORD_FLAG_ENCRYPTED,
+            body_len: 30,
+        };
+        let mut buf = [0u8; RECORD_INDEX_MAX_LEN];
+        let n = minimal.encode(&mut buf).unwrap();
+        assert_eq!(n, RECORD_INDEX_MIN_LEN);
+        let (dec, used) = RecordIndex::decode(&buf[..n]).unwrap();
+        assert_eq!(used, RECORD_INDEX_MIN_LEN);
+        assert_eq!(dec, minimal);
+
+        let full = make_index(99, 3, 10, 55, 4, Some(0xABCD), RECORD_FLAG_LATEST_WINS, 128);
+        let n2 = full.encode(&mut buf).unwrap();
+        assert_eq!(n2, RECORD_INDEX_MAX_LEN);
+        let (dec2, used2) = RecordIndex::decode(&buf[..n2]).unwrap();
+        assert_eq!(used2, RECORD_INDEX_MAX_LEN);
+        assert_eq!(dec2, full);
+    }
+
+    #[test]
+    fn scoped_record_store_latest_wins_monotonic_tombstone_and_compaction() {
+        let mut store = ScopedRecordStore::<4, 64>::new();
+        let idx1 = make_index(10, 4, 1, 10, 1, None, RECORD_FLAG_LATEST_WINS, 20);
+        store
+            .insert(idx1, &[0xAA; 20], StorePolicy::LatestWins)
+            .unwrap();
+        assert!(store.invariants_hold());
+
+        // Stale version rejected
+        let stale = make_index(10, 4, 1, 10, 1, None, RECORD_FLAG_LATEST_WINS, 20);
+        assert_eq!(
+            store.insert(stale, &[0xBB; 20], StorePolicy::LatestWins),
+            Err(RecordError::DuplicateRecord)
+        );
+        let older = make_index(10, 4, 1, 10, 0, None, RECORD_FLAG_LATEST_WINS, 20);
+        assert_eq!(
+            store.insert(older, &[0xBB; 20], StorePolicy::LatestWins),
+            Err(RecordError::StaleVersion)
+        );
+        assert_eq!(store.stats().stale_version_rejects, 1);
+
+        // Newer version supersedes
+        let idx2 = make_index(10, 4, 1, 10, 2, None, RECORD_FLAG_LATEST_WINS, 24);
+        store
+            .insert(idx2, &[0xCC; 24], StorePolicy::LatestWins)
+            .unwrap();
+        assert_eq!(store.stats().supersedes, 1);
+        assert_eq!(store.live_count(), 1);
+        let (got_idx, got_body) = store.get_latest(10, 4, 1, 10).unwrap();
+        assert_eq!(got_idx.version, 2);
+        assert_eq!(got_body, &[0xCC; 24]);
+
+        // Fill arena and force compaction + eviction
+        let a1 = make_index(20, 2, 2, 1, 1, None, 0, 30);
+        let a2 = make_index(21, 2, 2, 2, 1, None, 0, 30);
+        store
+            .insert(a1, &[0x11; 30], StorePolicy::AppendOnly)
+            .unwrap();
+        store
+            .insert(a2, &[0x22; 30], StorePolicy::AppendOnly)
+            .unwrap();
+        assert!(store.invariants_hold());
+        assert!(store.stats().evictions_arena >= 1);
+
+        // Tombstone supersedes latest-wins entry with 0-byte body
+        let idx3 = make_index(
+            10,
+            4,
+            1,
+            10,
+            3,
+            None,
+            RECORD_FLAG_LATEST_WINS | RECORD_FLAG_TOMBSTONE,
+            0,
+        );
+        store
+            .insert(idx3, &[0xFF; 10], StorePolicy::LatestWins)
+            .unwrap();
+        let (tomb_idx, tomb_body) = store.get_latest(10, 4, 1, 10).unwrap();
+        assert!(tomb_idx.is_tombstone());
+        assert!(tomb_body.is_empty());
+        assert!(store.invariants_hold());
+    }
+
+    #[test]
+    fn body_req_and_body_chunk_roundtrip() {
+        let req = BodyReq {
+            record_id: [0x5A; 16],
+            start_chunk: 1,
+            max_chunk_bytes: 160,
+        };
+        let mut wire = [0u8; MAX_INNER_MTU];
+        let n = req.encode(&mut wire).unwrap();
+        assert_eq!(BodyReq::decode(&wire[..n]).unwrap(), req);
+
+        let body = [0x77u8; 300];
+        let total_chunks = BodyChunk::total_chunks_for(body.len(), 160).unwrap();
+        assert_eq!(total_chunks, 2);
+        let slice0 = BodyChunk::chunk_slice(&body, 0, 160).unwrap();
+        let slice1 = BodyChunk::chunk_slice(&body, 1, 160).unwrap();
+        assert_eq!(slice0.len(), 160);
+        assert_eq!(slice1.len(), 140);
+
+        let hdr = BodyChunk {
+            record_id: [0x5A; 16],
+            chunk_idx: 0,
+            total_chunks,
+            total_body_len: body.len() as u16,
+        };
+        let wn = hdr.encode_with_data(slice0, &mut wire).unwrap();
+        let (dec_hdr, dec_slice) = BodyChunk::decode_with_data(&wire[..wn]).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(dec_slice, slice0);
+    }
+
+    #[test]
+    fn compact_record_index_roundtrip_and_lru_eviction() {
+        let h = DeterministicTestHash;
+        let rid1 = RecordIndex::compute_record_id(42, 4, 0x0000_0002, 42, 1, &h);
+        let idx1 = RecordIndex {
+            record_id: rid1,
+            origin_uid: 42,
+            ts_delta_ms: 10_000,
+            kind: 4,
+            scope_id: 0x0000_0002,
+            key: 42,
+            version: 1,
+            recipient_tag: 0,
+            flags: RECORD_FLAG_HAS_KEY | RECORD_FLAG_LATEST_WINS | RECORD_FLAG_INLINE_BODY,
+            body_len: 20,
+        };
+        let rid2 = RecordIndex::compute_record_id(43, 4, 0x0000_0002, 43, 1, &h);
+        let idx2 = RecordIndex {
+            record_id: rid2,
+            origin_uid: 43,
+            ts_delta_ms: 12_500,
+            kind: 4,
+            scope_id: 0x0000_0002,
+            key: 43,
+            version: 1,
+            recipient_tag: 0,
+            flags: RECORD_FLAG_HAS_KEY | RECORD_FLAG_LATEST_WINS | RECORD_FLAG_INLINE_BODY,
+            body_len: 20,
+        };
+
+        let mut buf = [0u8; RECORD_INDEX_MAX_LEN];
+        let n1 = idx1
+            .encode_compact(None, None, &h, &mut buf)
+            .unwrap()
+            .expect("derived record_id encodes compactly");
+        assert!(
+            n1 < idx1.wire_len() - 10,
+            "first compact index ({n1} B) must save >10 B vs full ({} B)",
+            idx1.wire_len()
+        );
+        let (dec1, u1) = RecordIndex::decode_compact(&buf[..n1], None, None, &h).unwrap();
+        assert_eq!(u1, n1);
+        assert_eq!(dec1, idx1);
+
+        // Second item in same scope & within 65s delta saves scope_id (4B) + ts_delta (2B) + record_id (16B)!
+        let n2 = idx2
+            .encode_compact(Some(idx1.scope_id), Some(idx1.ts_delta_ms), &h, &mut buf)
+            .unwrap()
+            .expect("second derived record_id encodes compactly");
+        assert!(
+            n2 <= 16,
+            "same-scope delta-ts compact index must be <=16 B (got {n2} B vs full {} B)",
+            idx2.wire_len()
+        );
+        let (dec2, u2) = RecordIndex::decode_compact(
+            &buf[..n2],
+            Some(idx1.scope_id),
+            Some(idx1.ts_delta_ms),
+            &h,
+        )
+        .unwrap();
+        assert_eq!(u2, n2);
+        assert_eq!(dec2, idx2);
+
+        // True LRU eviction: insert A, insert B, touch A via get_lru, insert C into cap=2 -> B evicted, A stays!
+        let mut store: ScopedRecordStore<2, 128> = ScopedRecordStore::new();
+        store
+            .insert(idx1, &[1u8; 20], StorePolicy::AppendOnly)
+            .unwrap();
+        store
+            .insert(idx2, &[2u8; 20], StorePolicy::AppendOnly)
+            .unwrap();
+        assert!(store.get_lru(&rid1).is_some());
+        let rid3 = RecordIndex::compute_record_id(44, 4, 0x0000_0002, 44, 1, &h);
+        let idx3 = RecordIndex {
+            record_id: rid3,
+            origin_uid: 44,
+            ts_delta_ms: 15_000,
+            kind: 4,
+            scope_id: 0x0000_0002,
+            key: 44,
+            version: 1,
+            recipient_tag: 0,
+            flags: RECORD_FLAG_HAS_KEY | RECORD_FLAG_LATEST_WINS | RECORD_FLAG_INLINE_BODY,
+            body_len: 20,
+        };
+        store
+            .insert(idx3, &[3u8; 20], StorePolicy::AppendOnly)
+            .unwrap();
+        assert!(store.contains(&rid1), "hot LRU entry A must stay cached");
+        assert!(!store.contains(&rid2), "cold LRU entry B must be evicted");
+        assert!(
+            store.contains(&rid3),
+            "newly inserted entry C must be cached"
+        );
+        assert!(store.invariants_hold());
+    }
+}

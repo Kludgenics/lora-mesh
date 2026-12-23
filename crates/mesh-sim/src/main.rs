@@ -5,13 +5,13 @@
 
 use clap::{Parser, Subcommand};
 use mesh_sim::protocols::{
-    run_execution_plans, run_head_to_head, run_protocol, ExecutionPlan, ProtocolKind,
-    RoleTuningProfileSet, SimConfig,
+    run_execution_plans, run_head_to_head, run_head_to_head_with_traces, run_protocol,
+    ExecutionPlan, ProtocolKind, RoleTuningProfileSet, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
-use mesh_sim::workload::{build_scenario, ScenarioOptions};
+use mesh_sim::workload::{build_realistic_scenario, build_scenario, ScenarioOptions};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -74,6 +74,12 @@ enum Commands {
         profile_json: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// Export per-protocol Parquet report directories (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`).
+        #[arg(long)]
+        parquet_dir: Option<PathBuf>,
+        /// Use realistic application-layer scenario (`NodeInfo`, `Board`, `Position`, `KeyAnnounce`, on-demand `Telemetry`, 0 unsolicited `TELEMETRY_APP`).
+        #[arg(long, default_value_t = false)]
+        realistic: bool,
         #[arg(long, default_value_t = false)]
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
@@ -273,6 +279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_spammer,
             profile_json,
             out_json,
+            parquet_dir,
+            realistic,
             fsk_local,
             no_fsk_local,
             cad_wake,
@@ -324,8 +332,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 beacon_interval_s,
                 profiles,
             };
-            let scenario = build_scenario(&terrain, &opts, trace.as_deref());
-            let result = run_head_to_head(&terrain, &scenario, &cfg);
+            let scenario = if realistic && trace.is_none() {
+                build_realistic_scenario(&terrain, &opts)
+            } else {
+                build_scenario(&terrain, &opts, trace.as_deref())
+            };
+            let (result, traces) = if parquet_dir.is_some() {
+                let (res, tr) = run_head_to_head_with_traces(&terrain, &scenario, &cfg);
+                (res, Some(tr))
+            } else {
+                (run_head_to_head(&terrain, &scenario, &cfg), None)
+            };
 
             println!(
                 "=== LoRa Mesh 3-Protocol Head-to-Head Benchmark (200 nodes, {}s, {:?}, {:?}, terrain={:?}) ===",
@@ -374,6 +391,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let json = serde_json::to_string_pretty(&result)?;
                 std::fs::write(&out, json)?;
                 println!("Wrote full playback & summary JSON to {}", out.display());
+            }
+            if let (Some(dir), Some(traces)) = (parquet_dir, traces) {
+                for (proto, trace) in traces {
+                    let sub = match proto {
+                        ProtocolKind::ManagedFlooding => "managed_flooding",
+                        ProtocolKind::MeshCore => "meshcore",
+                        ProtocolKind::AnchorBeaconed => "anchor_beaconed",
+                        ProtocolKind::ExperimentalMeshtastic => "experimental_meshtastic",
+                    };
+                    let out_sub = dir.join(sub);
+                    let stats = trace.write_parquet_dir(&out_sub)?;
+                    println!(
+                        "Wrote Parquet report to {} (nodes={}, events={}, tx_frames={}, rx_outcomes={}, deliveries={}, missing_state={})",
+                        out_sub.display(),
+                        stats.nodes_rows,
+                        stats.events_rows,
+                        stats.tx_frames_rows,
+                        stats.rx_outcomes_rows,
+                        stats.deliveries_rows,
+                        stats.missing_state_rows,
+                    );
+                }
             }
         }
         Commands::Serve {

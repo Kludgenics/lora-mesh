@@ -7,6 +7,7 @@ description = "Terrain-aware discrete-event LoRa RF simulator and interactive we
 
 [dependencies]
 meshanthrope-core = { path = "../meshanthrope-core" }
+meshanthrope-apps = { path = "../meshanthrope-apps" }
 meshanthrope-crypto = { path = "../meshanthrope-crypto" }
 meshtastic-forwarding = { path = "../meshtastic-forwarding" }
 mesh-forwarding-api = { path = "../mesh-forwarding-api" }
@@ -20,3 +21,10 @@ tiny_http = "0.12"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 png = "0.18"
 rayon = "1"
+arrow-array = "54"
+arrow-schema = "54"
+parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
+
+[dev-dependencies]
+rand_core = "0.6"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }

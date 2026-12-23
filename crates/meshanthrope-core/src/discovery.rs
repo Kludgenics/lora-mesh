@@ -16,6 +16,10 @@ use crate::regulatory::{validate_rf_compliance, RfTxRequest};
 
 pub const SIGNED_DISCOVERY_ADVERT_LEN: usize = 90;
 pub const SIGNED_DISCOVERY_BODY_LEN: usize = 26;
+pub const JOIN_REQ_LEN: usize = 59;
+pub const JOIN_REQ_WITH_ROLE_LEN: usize = 60;
+pub const JOIN_ACK_LEN: usize = 20;
+pub const JOIN_ACK_WITH_HEAD_SEQ_LEN: usize = 24;
 pub const T_DISC_DWELL_MS: u32 = 1_000;
 pub const MAX_PENDING_PEERS: usize = 64;
 pub const ADMISSION_PUBKEY_COOLDOWN_S: u64 = 60;
@@ -109,6 +113,52 @@ pub struct JoinReq {
     pub cap_bitmap: u32,
 }
 
+impl JoinReq {
+    pub fn encode(&self, out: &mut [u8; JOIN_REQ_LEN]) {
+        out[0..4].copy_from_slice(&self.repeater_id.to_le_bytes());
+        out[4..36].copy_from_slice(&self.src_pubkey);
+        out[36..44].copy_from_slice(&self.cert_digest);
+        out[44..47].copy_from_slice(&self.epoch_challenge);
+        out[47..55].copy_from_slice(&self.pow_nonce.to_le_bytes());
+        out[55..59].copy_from_slice(&self.cap_bitmap.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < JOIN_REQ_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let mut src_pubkey = [0u8; 32];
+        src_pubkey.copy_from_slice(&buf[4..36]);
+        let mut cert_digest = [0u8; 8];
+        cert_digest.copy_from_slice(&buf[36..44]);
+        Ok(Self {
+            repeater_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            src_pubkey,
+            cert_digest,
+            epoch_challenge: [buf[44], buf[45], buf[46]],
+            pow_nonce: u64::from_le_bytes([
+                buf[47], buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54],
+            ]),
+            cap_bitmap: u32::from_le_bytes([buf[55], buf[56], buf[57], buf[58]]),
+        })
+    }
+
+    pub fn encode_with_role(&self, sender_role: u8, out: &mut [u8; JOIN_REQ_WITH_ROLE_LEN]) {
+        let mut base = [0u8; JOIN_REQ_LEN];
+        self.encode(&mut base);
+        out[0..JOIN_REQ_LEN].copy_from_slice(&base);
+        out[JOIN_REQ_LEN] = sender_role;
+    }
+
+    pub fn decode_with_role(buf: &[u8]) -> Result<(Self, u8), CodecError> {
+        if buf.len() < JOIN_REQ_WITH_ROLE_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let req = Self::decode(&buf[..JOIN_REQ_LEN])?;
+        Ok((req, buf[JOIN_REQ_LEN]))
+    }
+}
+
 /// `JOIN_ACK` (`MsgType = 0x09`) frame payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinAck {
@@ -118,6 +168,47 @@ pub struct JoinAck {
     pub tdma_phase_ms: u32,
     pub active_epoch: u16,
     pub lease_ttl_s: u32,
+}
+
+impl JoinAck {
+    pub fn encode(&self, out: &mut [u8; JOIN_ACK_LEN]) {
+        out[0..4].copy_from_slice(&self.repeater_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.working_freq_hz.to_le_bytes());
+        out[8..10].copy_from_slice(&self.working_phy.to_le_bytes());
+        out[10..14].copy_from_slice(&self.tdma_phase_ms.to_le_bytes());
+        out[14..16].copy_from_slice(&self.active_epoch.to_le_bytes());
+        out[16..20].copy_from_slice(&self.lease_ttl_s.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < JOIN_ACK_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            repeater_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            working_freq_hz: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            working_phy: u16::from_le_bytes([buf[8], buf[9]]),
+            tdma_phase_ms: u32::from_le_bytes([buf[10], buf[11], buf[12], buf[13]]),
+            active_epoch: u16::from_le_bytes([buf[14], buf[15]]),
+            lease_ttl_s: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        })
+    }
+
+    pub fn encode_with_head_seq(&self, head_seq: u32, out: &mut [u8; JOIN_ACK_WITH_HEAD_SEQ_LEN]) {
+        let mut base = [0u8; JOIN_ACK_LEN];
+        self.encode(&mut base);
+        out[0..JOIN_ACK_LEN].copy_from_slice(&base);
+        out[JOIN_ACK_LEN..JOIN_ACK_WITH_HEAD_SEQ_LEN].copy_from_slice(&head_seq.to_le_bytes());
+    }
+
+    pub fn decode_with_head_seq(buf: &[u8]) -> Result<(Self, u32), CodecError> {
+        if buf.len() < JOIN_ACK_WITH_HEAD_SEQ_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let ack = Self::decode(&buf[..JOIN_ACK_LEN])?;
+        let head_seq = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        Ok((ack, head_seq))
+    }
 }
 
 /// Adaptive Hashcash PoW difficulty: `8` bits baseline, scaling to `16` bits when `disc_util_pct > 25%`.
@@ -156,6 +247,25 @@ pub fn verify_join_pow(req: &JoinReq, pow_bits: u8, hasher: &impl CryptoHash) ->
     preimage[39..47].copy_from_slice(&req.pow_nonce.to_le_bytes());
     let digest = hasher.sha256(&preimage);
     leading_zero_bits(&digest) >= pow_bits
+}
+
+/// Bounded deterministic Hashcash PoW solver for `JoinReq`.
+/// Increments `req.pow_nonce` up to `max_iters` times until `verify_join_pow` succeeds.
+pub fn solve_join_pow(
+    req: &mut JoinReq,
+    pow_bits: u8,
+    max_iters: u32,
+    hasher: &impl CryptoHash,
+) -> bool {
+    let mut i = 0u32;
+    while i < max_iters {
+        if verify_join_pow(req, pow_bits, hasher) {
+            return true;
+        }
+        req.pow_nonce = req.pow_nonce.wrapping_add(1);
+        i += 1;
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +309,19 @@ impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
             i += 1;
         }
         c
+    }
+
+    /// Look up the admitted `RepTier` for `pubkey_hash`, defaulting to `RepTier::Unverified`.
+    pub fn lookup_tier(&self, pubkey_hash: u32) -> RepTier {
+        let mut i = 0;
+        while i < MAX_PENDING {
+            let e = &self.entries[i];
+            if e.occupied && e.pubkey_hash == pubkey_hash {
+                return e.tier;
+            }
+            i += 1;
+        }
+        RepTier::Unverified
     }
 
     /// Admit a joining peer enforcing `1` session per pubkey per `60 s` and strict `RepTier` eviction.

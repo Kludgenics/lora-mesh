@@ -331,6 +331,8 @@ fn make_single_tx_scenario(
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: None,
         }],
         roadways: Vec::new(),
     }
