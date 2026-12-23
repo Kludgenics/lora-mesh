@@ -1218,7 +1218,11 @@ impl<'a> SimEther<'a> {
                             }
                             continue;
                         }
-                        if !self.node_timing[rx].is_listening_for(&tx, self.cfg.region) {
+                        let is_concentrator_rx = self.cfg.enable_concentrator_anchors
+                            && self.scenario.nodes[rx].role == NodeRole::RepeaterHilltop;
+                        if !is_concentrator_rx
+                            && !self.node_timing[rx].is_listening_for(&tx, self.cfg.region)
+                        {
                             let is_phy_mis =
                                 self.node_timing[rx].is_phy_mismatch_for(&tx, self.cfg.region);
                             if is_phy_mis {

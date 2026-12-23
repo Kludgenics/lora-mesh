@@ -3670,3 +3670,84 @@ fn proof_compact_bundle_zigzag_varint_roundtrip() {
     assert_eq!(dec, zz);
     assert_eq!(next, end);
 }
+
+/// Proof #52: Patent-free Single-Parity XOR FEC in `DataBundleReassembler` losslessly
+/// reconstructs any single dropped chunk (chunk 0 or chunk 1) of a 2-chunk bundle (`< 1 s`).
+#[kani::proof]
+fn proof_single_parity_xor_fec_recovers_any_single_drop() {
+    use crate::codec::{
+        ChunkHeader, DataBundleHeader, DataBundleReassembler, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN,
+        FLAG_CHUNKED,
+    };
+
+    let orig: [u8; 10] = kani::any();
+    let drop_idx: usize = kani::any();
+    kani::assume(drop_idx < 2);
+    let stride = 6usize; // chunk 0 = orig[0..6], chunk 1 = orig[6..10]
+
+    let bh = DataBundleHeader {
+        cell_id: 7,
+        base_seq: 1,
+        count: 1,
+        flags: FLAG_CHUNKED,
+    };
+    let mut bh_b = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut bh_b);
+
+    let mut reasm = DataBundleReassembler::<16, 4>::new();
+    if drop_idx == 1 {
+        let mut body0 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6];
+        body0[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        let mut ch0 = [0u8; CHUNK_HDR_LEN];
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 0,
+            total_chunks: 2,
+        }
+        .encode(&mut ch0);
+        body0[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch0);
+        body0[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[0..6]);
+        assert_eq!(reasm.ingest_body(&body0), Ok(None));
+    } else {
+        let mut body1 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 4];
+        body1[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        let mut ch1 = [0u8; CHUNK_HDR_LEN];
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 1,
+            total_chunks: 2,
+        }
+        .encode(&mut ch1);
+        body1[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch1);
+        body1[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[6..10]);
+        assert_eq!(reasm.ingest_body(&body1), Ok(None));
+    }
+
+    // Build and ingest XOR parity chunk (chunk_idx == total_chunks == 2)
+    let mut parity_body = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 2 + 6];
+    parity_body[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+    let mut chp = [0u8; CHUNK_HDR_LEN];
+    ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 2,
+        total_chunks: 2,
+    }
+    .encode(&mut chp);
+    parity_body[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&chp);
+    let off = DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN;
+    parity_body[off..off + 2].copy_from_slice(&(10u16).to_le_bytes());
+    let mut j = 0;
+    while j < stride {
+        let b0 = orig[j];
+        let b1 = if stride + j < orig.len() {
+            orig[stride + j]
+        } else {
+            0
+        };
+        parity_body[off + 2 + j] = b0 ^ b1;
+        j += 1;
+    }
+
+    assert_eq!(reasm.ingest_body(&parity_body), Ok(Some(10)));
+    assert_eq!(reasm.reassembled_bytes(), &orig);
+}

@@ -110,6 +110,7 @@ pub fn serve_web(
                         enable_uplink_ack: true,
                         enable_cell_tdma: true,
                         tdma_overlap_beacons: 2,
+                        enable_concentrator_anchors: false,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };

@@ -123,6 +123,7 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
         trial.suggest_int("circuit_p2_suppress_util_pct", 15, 50, step=5) if enable_c else 30
     )
     enable_d = trial.suggest_categorical("enable_compact_bundle", [False, True])
+    enable_e = trial.suggest_categorical("enable_xor_fec", [False, True])
 
     # Core scheduling & leaf knobs
     beacon_interval_s = trial.suggest_int("beacon_interval_s", 45, 90, step=5)
@@ -164,6 +165,7 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
                 "enable_sync_circuit": enable_c,
                 "circuit_p2_suppress_util_pct": circuit_p2_suppress,
                 "enable_compact_bundle": enable_d,
+                "enable_xor_fec": enable_e,
             },
             "micro_anchor_proxy": {
                 "upstream_sync_interval_s": upstream_sync_s,

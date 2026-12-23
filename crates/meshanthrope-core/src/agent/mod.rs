@@ -543,6 +543,8 @@ pub struct AnchorAgentConfig {
     pub circuit_p2_suppress_util_pct: u8,
     /// Feature D: compact zig-zag varint + origin back-ref `DataBundle` wire packing (`0xFD`).
     pub enable_compact_bundle: bool,
+    /// Feature E: patent-free Single-Parity XOR FEC chunk appended to multi-chunk `DataBundle`s.
+    pub enable_xor_fec: bool,
 }
 
 impl AnchorAgentConfig {
@@ -618,6 +620,7 @@ impl AnchorAgentConfig {
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
+            enable_xor_fec: false,
         }
     }
 
@@ -676,6 +679,7 @@ impl AnchorAgentConfig {
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
+            enable_xor_fec: false,
         }
     }
 }

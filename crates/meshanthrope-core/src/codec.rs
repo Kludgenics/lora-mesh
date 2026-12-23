@@ -648,6 +648,100 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
             return Err(CodecError::TruncatedInput);
         }
         let ch = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..])?;
+        // Patent-free Single-Parity XOR FEC chunk (`chunk_idx == total_chunks`, `total_chunks >= 2`).
+        // Payload layout: `[orig_total_len_le: u16][xor_parity_bytes; stride]`.
+        if ch.total_chunks >= 2
+            && ch.chunk_idx == ch.total_chunks
+            && (ch.total_chunks as usize) <= MAX_CHUNKS
+            && MAX_CHUNKS <= 256
+        {
+            let payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+            if payload.len() < 3 {
+                return Ok(None);
+            }
+            if !self.active
+                || self.bundle_id != ch.bundle_id
+                || self.total_chunks != ch.total_chunks
+                || self.cell_id != bh.cell_id
+                || self.base_seq != bh.base_seq
+                || self.item_count != bh.count
+                || self.received_count.saturating_add(1) != self.total_chunks
+            {
+                return Ok(None);
+            }
+            let orig_total_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            let parity = &payload[2..];
+            let stride = parity.len();
+            if stride == 0 || orig_total_len == 0 || orig_total_len > MAX_BUF {
+                return Ok(None);
+            }
+            if self.chunk_stride != 0 && self.chunk_stride != stride {
+                return Ok(None);
+            }
+            // Find the single missing chunk index.
+            let mut missing_idx: Option<usize> = None;
+            let mut c = 0usize;
+            while c < self.total_chunks as usize {
+                if !self.is_received(c as u8) {
+                    missing_idx = Some(c);
+                    break;
+                }
+                c += 1;
+            }
+            let Some(miss) = missing_idx else {
+                return Ok(None);
+            };
+            // Unstash last chunk if it arrived alone earlier.
+            if self.last_chunk_stashed {
+                if self.last_chunk_len > stride {
+                    return Ok(None);
+                }
+                let last_off = ((self.total_chunks as usize) - 1).saturating_mul(stride);
+                let last_end = match last_off.checked_add(self.last_chunk_len) {
+                    Some(v) if v <= MAX_BUF => v,
+                    _ => return Ok(None),
+                };
+                let stash_start = MAX_BUF.saturating_sub(self.last_chunk_len);
+                if last_off != stash_start {
+                    self.buf.copy_within(stash_start..MAX_BUF, last_off);
+                }
+                self.chunk_stride = stride;
+                self.last_chunk_stashed = false;
+                if last_end > self.total_len {
+                    self.total_len = last_end;
+                }
+            }
+            let miss_off = miss.saturating_mul(stride);
+            let miss_len = if miss + 1 == self.total_chunks as usize {
+                orig_total_len.saturating_sub(miss_off)
+            } else {
+                stride
+            };
+            if miss_len > stride || miss_off.saturating_add(miss_len) > MAX_BUF {
+                return Ok(None);
+            }
+            let mut j = 0usize;
+            while j < miss_len && j < MAX_BUF {
+                let mut acc = parity[j];
+                let mut k = 0usize;
+                while k < self.total_chunks as usize && k < MAX_CHUNKS {
+                    if k != miss {
+                        let k_off = k.saturating_mul(stride) + j;
+                        if k_off < orig_total_len && k_off < MAX_BUF {
+                            acc ^= self.buf[k_off];
+                        }
+                    }
+                    k += 1;
+                }
+                self.buf[miss_off + j] = acc;
+                j += 1;
+            }
+            self.chunk_stride = stride;
+            self.total_len = orig_total_len;
+            self.mark_received(miss as u8);
+            self.received_count = self.total_chunks;
+            return Ok(Some(self.total_len));
+        }
         if ch.total_chunks == 0
             || ch.chunk_idx >= ch.total_chunks
             || (ch.total_chunks as usize) > MAX_CHUNKS

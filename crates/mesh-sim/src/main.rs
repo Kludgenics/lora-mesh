@@ -101,6 +101,9 @@ enum Commands {
         no_cell_tdma: bool,
         #[arg(long, default_value_t = 2)]
         tdma_overlap: u8,
+        /// Standalone investigation: model `HilltopAnchor`s on SX1302 multi-channel/multi-SF concentrators.
+        #[arg(long, default_value_t = false)]
+        concentrator_anchors: bool,
         #[arg(long, default_value = "austin")]
         terrain: String,
     },
@@ -342,6 +345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cell_tdma,
             no_cell_tdma,
             tdma_overlap,
+            concentrator_anchors,
             terrain,
         } => {
             let terrain = match terrain.to_ascii_lowercase().as_str() {
@@ -380,6 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_uplink_ack: uplink_ack || !no_uplink_ack,
                 enable_cell_tdma: cell_tdma || !no_cell_tdma,
                 tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
+                enable_concentrator_anchors: concentrator_anchors,
                 beacon_interval_s,
                 profiles,
             };
@@ -524,6 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         phy: phy_cfg,
                         enable_cell_tdma: c.enable_cell_tdma,
                         tdma_overlap_beacons: c.tdma_overlap_beacons.clamp(1, 3),
+                        enable_concentrator_anchors: false,
                         enable_uplink_ack: c.enable_uplink_ack,
                         enable_adaptive_phy: c.enable_adaptive_phy,
                         enable_fsk_local: c.enable_fsk_local,

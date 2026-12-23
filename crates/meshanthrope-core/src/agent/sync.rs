@@ -943,7 +943,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
         let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-        let stride = max_body - overhead;
+        let stride = if self.cfg.enable_xor_fec {
+            // Reserve 2 bytes in XOR parity chunk for `orig_total_len: u16`.
+            max_body - overhead - 2
+        } else {
+            max_body - overhead
+        };
         let total = if payload_len == 0 {
             1
         } else {
@@ -986,12 +991,33 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let idx = chunk.idx as usize;
         let stride = chunk.stride;
         let plen = chunk.payload_len;
-        let start = idx.saturating_mul(stride);
-        let end = start.saturating_add(stride).min(plen);
-        let slice = if start <= plen {
-            &chunk.payload[start..end]
+        let is_parity_chunk = self.cfg.enable_xor_fec && chunk.total >= 2 && chunk.idx == chunk.total;
+        let mut parity_buf = [0u8; MAX_INNER_MTU];
+        let slice: &[u8] = if is_parity_chunk {
+            parity_buf[0..2].copy_from_slice(&(plen as u16).to_le_bytes());
+            let mut j = 0usize;
+            while j < stride && 2 + j < parity_buf.len() {
+                let mut acc = 0u8;
+                let mut c = 0usize;
+                while c < chunk.total as usize {
+                    let off = c.saturating_mul(stride) + j;
+                    if off < plen {
+                        acc ^= chunk.payload[off];
+                    }
+                    c += 1;
+                }
+                parity_buf[2 + j] = acc;
+                j += 1;
+            }
+            &parity_buf[..2 + stride]
         } else {
-            &[]
+            let start = idx.saturating_mul(stride);
+            let end = start.saturating_add(stride).min(plen);
+            if start <= plen {
+                &chunk.payload[start..end]
+            } else {
+                &[]
+            }
         };
 
         let mut body = [0u8; MAX_INNER_MTU];
@@ -1034,7 +1060,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if chunk.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
-        if chunk.at_head && chunk.idx + 1 == chunk.total {
+        let has_parity_tail = self.cfg.enable_xor_fec && chunk.total >= 2;
+        let last_chunk_idx = if has_parity_tail {
+            chunk.total
+        } else {
+            chunk.total.saturating_sub(1)
+        };
+        if chunk.at_head && chunk.idx >= last_chunk_idx {
             flags_suite |= FLAG_BUNDLE_AT_HEAD;
         }
 
@@ -1076,8 +1108,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
                 }
                 if let Some(active_chunk) = &mut active.chunk {
+                    let end_idx = if self.cfg.enable_xor_fec && active_chunk.total >= 2 {
+                        active_chunk.total.saturating_add(1)
+                    } else {
+                        active_chunk.total
+                    };
                     active_chunk.idx = active_chunk.idx.saturating_add(1);
-                    if active_chunk.idx >= active_chunk.total {
+                    if active_chunk.idx >= end_idx {
                         active.chunk = None;
                         keep_running = match active.progress {
                             BurstProgress::NegentropyPush { pos, count, .. }

@@ -76,6 +76,8 @@ pub struct AnchorAlwaysOnProfile {
     pub circuit_p2_suppress_util_pct: u8,
     #[serde(default)]
     pub enable_compact_bundle: bool,
+    #[serde(default)]
+    pub enable_xor_fec: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +141,7 @@ impl RoleTuningProfileSet {
                     enable_sync_circuit: false,
                     circuit_p2_suppress_util_pct: 30,
                     enable_compact_bundle: false,
+                    enable_xor_fec: false,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 26,
@@ -178,6 +181,7 @@ impl RoleTuningProfileSet {
                     enable_sync_circuit: false,
                     circuit_p2_suppress_util_pct: 30,
                     enable_compact_bundle: false,
+                    enable_xor_fec: false,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 20,
@@ -227,6 +231,11 @@ pub struct SimConfig {
     pub enable_cell_tdma: bool,
     #[serde(default = "default_tdma_overlap")]
     pub tdma_overlap_beacons: u8,
+    /// Standalone architectural investigation flag (kept outside Optuna):
+    /// models `HilltopAnchor`s on SX1302/SX1303 multi-channel/multi-SF LoRaWAN concentrators
+    /// (simultaneous RX across all channels/SFs, still half-duplex on TX & `check_tx_legal`-gated).
+    #[serde(default)]
+    pub enable_concentrator_anchors: bool,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
@@ -244,6 +253,7 @@ impl SimConfig {
             enable_uplink_ack: true,
             enable_cell_tdma: true,
             tdma_overlap_beacons: 2,
+            enable_concentrator_anchors: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         }
@@ -261,6 +271,7 @@ impl Default for SimConfig {
             enable_uplink_ack: true,
             enable_cell_tdma: true,
             tdma_overlap_beacons: 2,
+            enable_concentrator_anchors: false,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
         }
