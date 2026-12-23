@@ -27,6 +27,8 @@ pub use sync::{
 };
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
+#[cfg(kani)]
+pub(crate) use tx::resolve_tx_subband_or_ch;
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
 use crate::boards::BoardTarget;

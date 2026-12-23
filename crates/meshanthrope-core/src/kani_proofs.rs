@@ -3751,3 +3751,68 @@ fn proof_single_parity_xor_fec_recovers_any_single_drop() {
     assert_eq!(reasm.ingest_body(&parity_body), Ok(Some(10)));
     assert_eq!(reasm.reassembled_bytes(), &orig);
 }
+
+/// Proof #53: `resolve_tx_subband_or_ch` in `agent::tx` NEVER silently defaults `None` to `0`
+/// on out-of-subband or off-grid frequencies (both `Us915` and `Eu868` fail closed), and every
+/// channel in the EU868 concentrator uplink bank (`h1.3`/`h1.4`) resolves to a legal `+14 dBm`
+/// sub-band (`< 1 s`).
+#[kani::proof]
+fn proof_tx_subband_resolution_fails_closed_no_zero_fallback() {
+    use crate::agent::resolve_tx_subband_or_ch;
+    use crate::regulatory::{
+        check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, subband_or_ch_for_freq,
+        SimRegime,
+    };
+
+    // 1. Exact fail-closed equivalence with `subband_or_ch_for_freq` for arbitrary inputs.
+    let is_eu: bool = kani::any();
+    let region = if is_eu {
+        SimRegime::Eu868
+    } else {
+        SimRegime::Us915
+    };
+    let bw_khz: u32 = if kani::any() { 125 } else { 250 };
+    let num_fhss: u8 = if is_eu { 1 } else { 50 };
+    let freq_hz: u32 = kani::any();
+    let expected = subband_or_ch_for_freq(region, bw_khz, num_fhss, freq_hz);
+    let actual = resolve_tx_subband_or_ch(region, bw_khz, num_fhss, freq_hz);
+    assert_eq!(actual, expected);
+
+    // 2. Regression witnesses: out-of-band EU868 (860 MHz) and US915 (901 MHz) MUST return None.
+    assert!(resolve_tx_subband_or_ch(SimRegime::Eu868, 125, 1, 860_000_000).is_none());
+    assert!(resolve_tx_subband_or_ch(SimRegime::Us915, 250, 50, 901_000_000).is_none());
+
+    // 3. Every EU868 concentrator uplink channel passes `check_tx_legal` at +14 dBm (1_400 cb).
+    const EU868_CONC_CH: [u32; 8] = [
+        868_100_000,
+        868_200_000,
+        868_300_000,
+        868_400_000,
+        868_500_000,
+        868_800_000,
+        868_900_000,
+        869_100_000,
+    ];
+    let idx: usize = kani::any();
+    kani::assume(idx < 8);
+    let freq = EU868_CONC_CH[idx];
+    let sb = resolve_tx_subband_or_ch(SimRegime::Eu868, 125, 1, freq)
+        .expect("EU868 concentrator channel must resolve to a legal subband");
+    let mut eu = default_eu868_buckets();
+    let mut us = default_us915_dwell_buckets();
+    assert!(check_tx_legal(
+        SimRegime::Eu868,
+        freq,
+        sb,
+        1,
+        125,
+        100_000,
+        1_400,
+        0,
+        10,
+        false,
+        &mut eu,
+        &mut us,
+    )
+    .is_ok());
+}

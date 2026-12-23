@@ -1206,17 +1206,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     869_100_000,
                 ];
                 let freq_hz = EU868_CONC_CH[ch];
-                let phy = if weak_link {
-                    PhyModulation::Lora {
-                        sf: SpreadingFactor::Sf9,
-                        bw: BandwidthKhz::Bw125,
-                        cr_reg: 1,
-                        preamble_syms: 8,
-                    }
-                } else {
-                    self.cfg.base_phy
-                };
-                PhyLeaseToken::ConcentratorUplink { phy, freq_hz }
+                PhyLeaseToken::ConcentratorUplink {
+                    phy: self.cfg.base_phy,
+                    freq_hz,
+                }
             }
             SimRegime::Unknown => PhyLeaseToken::Base,
         }

@@ -1587,7 +1587,7 @@ impl<'a> SimEther<'a> {
                     let phy_preset = PhyPreset::from_modulation(phy);
                     let util_pct = self.calc_util_pct(start_ms);
                     let eff_power_dbm = if matches!(self.cfg.region, RegionConfig::Eu868)
-                        && freq_hz == self.cfg.region.discovery_freq_hz()
+                        && !(869_400_000..=869_650_000).contains(&freq_hz)
                     {
                         (16 - nd.antenna_gain_dbi.ceil() as i32).clamp(0, nd.tx_power_dbm)
                     } else {

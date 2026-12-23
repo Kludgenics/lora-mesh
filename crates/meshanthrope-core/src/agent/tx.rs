@@ -1,5 +1,19 @@
 use super::*;
 
+/// Authoritative fail-closed sub-band / FHSS channel resolver for `transmit_mtu_frame`.
+///
+/// Never silently defaults `None` to `0`: any out-of-band or off-grid frequency returns `None`
+/// so `transmit_mtu_frame` blocks the transmission before reaching the radio driver.
+#[inline]
+pub(crate) fn resolve_tx_subband_or_ch(
+    region: SimRegime,
+    bw_khz: u32,
+    num_fhss: u8,
+    freq_hz: u32,
+) -> Option<usize> {
+    subband_or_ch_for_freq(region, bw_khz, num_fhss, freq_hz)
+}
+
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
     AnchorBeaconedAgent<W, H, R>
 {
@@ -115,27 +129,42 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let (subband_or_ch, phys_freq_hz) = if self.cfg.region == SimRegime::Unknown
             || !is_freq_in_regional_band(self.cfg.region, bw_khz as u32, nominal_freq)
         {
-            (0, nominal_freq)
-        } else if let Some(cf) = concentrator_freq {
-            match self.cfg.region {
-                SimRegime::Eu868 => {
-                    let sb =
-                        subband_or_ch_for_freq(SimRegime::Eu868, bw_khz as u32, 1, cf).unwrap_or(0);
-                    (sb, cf)
-                }
-                SimRegime::Us915 => {
-                    let ch = subband_or_ch_for_freq(SimRegime::Us915, bw_khz as u32, num_fhss, cf)
-                        .unwrap_or(0);
-                    (ch, cf)
-                }
-                SimRegime::Unknown => (0, cf),
+            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+            if self.cfg.is_spammer {
+                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
+            return Err(TxError::Blocked);
+        } else if let Some(cf) = concentrator_freq {
+            let Some(idx) = resolve_tx_subband_or_ch(
+                self.cfg.region,
+                bw_khz as u32,
+                if self.cfg.region == SimRegime::Eu868 {
+                    1
+                } else {
+                    num_fhss
+                },
+                cf,
+            ) else {
+                self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+                if self.cfg.is_spammer {
+                    self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+                }
+                return Err(TxError::Blocked);
+            };
+            (idx, cf)
         } else {
             match self.cfg.region {
                 SimRegime::Eu868 => {
-                    let sb =
-                        subband_or_ch_for_freq(SimRegime::Eu868, bw_khz as u32, 1, nominal_freq)
-                            .unwrap_or(0);
+                    let Some(sb) =
+                        resolve_tx_subband_or_ch(SimRegime::Eu868, bw_khz as u32, 1, nominal_freq)
+                    else {
+                        self.stats.legal_tx_blocked =
+                            self.stats.legal_tx_blocked.saturating_add(1);
+                        if self.cfg.is_spammer {
+                            self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+                        }
+                        return Err(TxError::Blocked);
+                    };
                     (sb, nominal_freq)
                 }
                 SimRegime::Us915 => {
@@ -151,7 +180,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                     (ch, hop_freq)
                 }
-                SimRegime::Unknown => (0, nominal_freq),
+                SimRegime::Unknown => {
+                    self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+                    return Err(TxError::Blocked);
+                }
             }
         };
 
