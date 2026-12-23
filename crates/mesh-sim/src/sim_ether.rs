@@ -630,6 +630,7 @@ pub struct SimEther<'a> {
     tick_txs: Vec<Vec<TxFlash>>,
     tick_airtime_ms: Vec<u64>,
     tick_snapshots: Vec<Option<LiveTickSnapshot>>,
+    collect_ticks: bool,
     next_snapshot_s: usize,
     new_client_idx: Option<usize>,
     new_client_catchup_ms: Option<u64>,
@@ -703,6 +704,7 @@ impl<'a> SimEther<'a> {
             observe_tx,
             observe_record_deliver,
             None,
+            true,
         )
     }
 
@@ -744,6 +746,7 @@ impl<'a> SimEther<'a> {
             None,
             None,
             Some(trace),
+            true,
         )
     }
 
@@ -831,7 +834,40 @@ impl<'a> SimEther<'a> {
             observe_tx,
             None,
             None,
+            true,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_summary_only(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+    ) -> ProtocolSummary {
+        Self::run_with_record_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            false,
+        )
+        .summary
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -849,6 +885,7 @@ impl<'a> SimEther<'a> {
         observe_tx: ObserveTx<'a>,
         observe_record_deliver: ObserveRecordDeliver<'a>,
         mut trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
@@ -964,9 +1001,18 @@ impl<'a> SimEther<'a> {
             airtime_p2_ms: 0,
             airtime_ctrl_ms: 0,
             beacon_airtime_ms: 0,
-            tick_txs: vec![Vec::new(); total_ticks],
+            tick_txs: if collect_ticks {
+                vec![Vec::new(); total_ticks]
+            } else {
+                Vec::new()
+            },
             tick_airtime_ms: vec![0; total_ticks],
-            tick_snapshots: vec![None; total_ticks],
+            tick_snapshots: if collect_ticks {
+                vec![None; total_ticks]
+            } else {
+                Vec::new()
+            },
+            collect_ticks,
             next_snapshot_s: 0,
             new_client_idx,
             new_client_catchup_ms: None,
@@ -1332,15 +1378,17 @@ impl<'a> SimEther<'a> {
                         self.out_buf.0 = sink;
                     }
 
-                    let tick_i = cur_s.min(self.tick_txs.len() - 1);
-                    if self.tick_txs[tick_i].len() < 18 {
-                        self.tick_txs[tick_i].push(TxFlash {
-                            src,
-                            dst: flash_dst,
-                            kind: flash_kind.to_string(),
-                            collided: any_collision,
-                            radius_m: flash_radius_m,
-                        });
+                    if self.collect_ticks {
+                        let tick_i = cur_s.min(self.tick_txs.len() - 1);
+                        if self.tick_txs[tick_i].len() < 18 {
+                            self.tick_txs[tick_i].push(TxFlash {
+                                src,
+                                dst: flash_dst,
+                                kind: flash_kind.to_string(),
+                                collided: any_collision,
+                                radius_m: flash_radius_m,
+                            });
+                        }
                     }
                 }
             }
@@ -1826,6 +1874,9 @@ impl<'a> SimEther<'a> {
     }
 
     fn record_live_snapshots_up_to(&mut self, up_to_s: usize) {
+        if !self.collect_ticks {
+            return;
+        }
         let limit = up_to_s.min(self.tick_snapshots.len().saturating_sub(1));
         while self.next_snapshot_s <= limit {
             let t_ms = (self.next_snapshot_s as u64 + 1) * 1000;
@@ -2070,7 +2121,11 @@ impl<'a> SimEther<'a> {
             .filter(|nd| nd.role == NodeRole::MobileVehicle)
             .map(|nd| nd.id)
             .collect();
-        let total_ticks = self.tick_snapshots.len();
+        let total_ticks = if self.collect_ticks {
+            self.tick_snapshots.len()
+        } else {
+            0
+        };
         let mut ticks = Vec::with_capacity(total_ticks);
         for t_s in 0..total_ticks {
             let t_ms = (t_s as u64) * 1000;

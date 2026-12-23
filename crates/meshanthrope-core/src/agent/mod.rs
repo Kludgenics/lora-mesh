@@ -25,6 +25,8 @@ pub use sync::{
     coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
     SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
 };
+#[cfg(kani)]
+pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
 use crate::boards::BoardTarget;
@@ -100,6 +102,7 @@ const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
 const PROTO_VER_BASELINE: u8 = 1;
 const PROTO_VER_SCOPED_AEAD: u8 = 2;
 const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
+const BUNDLE_PAD_COMPACT_V1: u8 = 0xFD;
 
 const DEFAULT_RECORD_ARENA_BYTES: usize = 1024;
 const MAX_SCOPE_KEYS: usize = 4;
@@ -538,6 +541,8 @@ pub struct AnchorAgentConfig {
     pub enable_sync_circuit: bool,
     /// Feature C: channel utilization % threshold above which off-circuit items are deprioritized.
     pub circuit_p2_suppress_util_pct: u8,
+    /// Feature D: compact zig-zag varint + origin back-ref `DataBundle` wire packing (`0xFD`).
+    pub enable_compact_bundle: bool,
 }
 
 impl AnchorAgentConfig {
@@ -612,6 +617,7 @@ impl AnchorAgentConfig {
             backbone_window_ms: 1_500,
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
+            enable_compact_bundle: false,
         }
     }
 
@@ -669,6 +675,7 @@ impl AnchorAgentConfig {
             backbone_window_ms: 1_500,
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
+            enable_compact_bundle: false,
         }
     }
 }
@@ -1723,13 +1730,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     at_ms: disc_at,
                     timer_id: TimerId::DiscoveryBeaconTick,
                 });
-                let ia_at = now_ms
-                    .saturating_add(3_000)
-                    .saturating_add(self.cfg.beacon_slot_offset_ms);
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: ia_at,
-                    timer_id: TimerId::InterAnchorSync,
-                });
                 if self.cfg.enable_fast_backbone {
                     let period = (self.cfg.backbone_period_ms as u64).max(4_000);
                     let _ = out.push(NodeOutput::SetTimer {
@@ -1738,6 +1738,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             tag: TIMER_TAG_BACKBONE_START,
                             arg: period,
                         },
+                    });
+                } else {
+                    let ia_at = now_ms
+                        .saturating_add(3_000)
+                        .saturating_add(self.cfg.beacon_slot_offset_ms);
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: ia_at,
+                        timer_id: TimerId::InterAnchorSync,
                     });
                 }
             } else if self.cfg.role == NodeRoleKind::MicroAnchor

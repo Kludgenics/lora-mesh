@@ -1,5 +1,54 @@
 use super::*;
 
+/// Zig-zag encode a signed 32-bit delta into an unsigned `u32` for compact varint encoding.
+#[inline]
+pub(crate) const fn zigzag_encode_i32(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
+}
+
+/// Zig-zag decode an unsigned `u32` back to a signed 32-bit delta.
+#[inline]
+pub(crate) const fn zigzag_decode_u32(z: u32) -> i32 {
+    ((z >> 1) as i32) ^ -((z & 1) as i32)
+}
+
+/// Encode `val` as LEB128 varint into `buf[pos..]`; returns new position or `None` if full.
+#[inline]
+pub(crate) fn encode_varint_u32(mut val: u32, buf: &mut [u8], mut pos: usize) -> Option<usize> {
+    loop {
+        if pos >= buf.len() {
+            return None;
+        }
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf[pos] = byte;
+        pos += 1;
+        if val == 0 {
+            return Some(pos);
+        }
+    }
+}
+
+/// Decode LEB128 varint from `buf[pos..]`; returns `(val, new_pos)` or `None` if truncated/overflow.
+#[inline]
+pub(crate) fn decode_varint_u32(buf: &[u8], mut pos: usize) -> Option<(u32, usize)> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while pos < buf.len() && shift < 35 {
+        let b = buf[pos];
+        pos += 1;
+        val |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
 /// Maximum `DataBundle` payload bytes that fit in a single unchunked `Baseline` LoRa frame
 /// (`237 B MTU - 19 B max Baseline header - 9 B DataBundleHeader = 209 B`), saving `4 B`
 /// `ChunkHeader` and eliminating 2-frame reassembly loss.
@@ -534,6 +583,58 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         payload[0..4].copy_from_slice(&header_word.to_le_bytes());
 
         if !has_record {
+            if self.cfg.enable_compact_bundle && !eids.is_empty() {
+                payload[6] = BUNDLE_PAD_COMPACT_V1;
+                let mut prev_eid = 0u32;
+                let mut prev_ts = 0u32;
+                let mut origins = [0u32; 24];
+                let mut actual_count = 0usize;
+                let mut i = 0;
+                while i < eids.len() && actual_count < 24 {
+                    let meta = self.lookup_item_meta(eids[i]);
+                    let eid_zz = zigzag_encode_i32(meta.event_id.wrapping_sub(prev_eid) as i32);
+                    let ts_zz = zigzag_encode_i32(meta.ts_delta_ms.wrapping_sub(prev_ts) as i32);
+                    let mut backref: Option<u8> = None;
+                    let mut o = 0usize;
+                    while o < actual_count {
+                        if origins[o] == meta.origin_uid {
+                            backref = Some(o as u8);
+                            break;
+                        }
+                        o += 1;
+                    }
+                    let mut tmp = [0u8; 16];
+                    let Some(p1) = encode_varint_u32(eid_zz, &mut tmp, 0) else {
+                        break;
+                    };
+                    let Some(p2) = encode_varint_u32(ts_zz, &mut tmp, p1) else {
+                        break;
+                    };
+                    let (pf_byte, extra_len) = if let Some(idx) = backref {
+                        tmp[p2] = (meta.priority_flags & 0x7F) | 0x80;
+                        tmp[p2 + 1] = idx;
+                        (tmp[p2], 2usize)
+                    } else {
+                        tmp[p2] = meta.priority_flags & 0x7F;
+                        tmp[p2 + 1..p2 + 5].copy_from_slice(&meta.origin_uid.to_le_bytes());
+                        (tmp[p2], 5usize)
+                    };
+                    let _ = pf_byte;
+                    let item_len = p2 + extra_len;
+                    if plen + item_len > 384 {
+                        break;
+                    }
+                    payload[plen..plen + item_len].copy_from_slice(&tmp[..item_len]);
+                    plen += item_len;
+                    origins[actual_count] = meta.origin_uid;
+                    prev_eid = meta.event_id;
+                    prev_ts = meta.ts_delta_ms;
+                    actual_count += 1;
+                    i += 1;
+                }
+                payload[4..6].copy_from_slice(&(actual_count as u16).to_le_bytes());
+                return (payload, plen, actual_count);
+            }
             let mut actual_count = 0usize;
             let mut i = 0;
             while i < eids.len() {
@@ -1254,14 +1355,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role != NodeRoleKind::HilltopAnchor {
             return;
         }
-        let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
-        if self.cfg.sim_duration_ms == 0
-            || now_ms.saturating_add(inter_ms) < self.cfg.sim_duration_ms
-        {
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(inter_ms),
-                timer_id: TimerId::InterAnchorSync,
-            });
+        if !self.cfg.enable_fast_backbone {
+            let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
+            if self.cfg.sim_duration_ms == 0
+                || now_ms.saturating_add(inter_ms) < self.cfg.sim_duration_ms
+            {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(inter_ms),
+                    timer_id: TimerId::InterAnchorSync,
+                });
+            }
         }
         if self.cfg.enable_inter_anchor_state_sync
             && !self.state_plane.is_empty()

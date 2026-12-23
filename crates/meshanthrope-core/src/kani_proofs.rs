@@ -3650,3 +3650,23 @@ fn proof_eu868_discovery_fallback_and_toa_scaled_ack_window() {
     assert!(us_ack_wait >= 650);
     assert!(us_ack_wait >= us_toa * 2);
 }
+
+/// Proof #51: Compact `DataBundle` (`0xFD`) zig-zag + LEB128 varint codec is strictly lossless
+/// for arbitrary 32-bit signed deltas and never writes out of bounds (`< 1 s`).
+#[kani::proof]
+fn proof_compact_bundle_zigzag_varint_roundtrip() {
+    use crate::agent::{
+        decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32,
+    };
+
+    let delta: i32 = kani::any();
+    let zz = zigzag_encode_i32(delta);
+    assert_eq!(zigzag_decode_u32(zz), delta);
+
+    let mut buf = [0u8; 5];
+    let end = encode_varint_u32(zz, &mut buf, 0).expect("5 bytes always fits u32 LEB128");
+    assert!((1..=5).contains(&end));
+    let (dec, next) = decode_varint_u32(&buf[..end], 0).expect("valid varint decodes");
+    assert_eq!(dec, zz);
+    assert_eq!(next, end);
+}

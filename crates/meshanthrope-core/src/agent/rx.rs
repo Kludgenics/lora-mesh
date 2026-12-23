@@ -1157,6 +1157,58 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     _ => break,
                 }
             }
+        } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
+            let mut prev_eid = 0u32;
+            let mut prev_ts = 0u32;
+            while unpacked_cnt < cnt && unpacked_cnt < 24 && pos < raw.len() {
+                let Some((eid_zz, p1)) = sync::decode_varint_u32(raw, pos) else {
+                    break;
+                };
+                let Some((ts_zz, p2)) = sync::decode_varint_u32(raw, p1) else {
+                    break;
+                };
+                if p2 >= raw.len() {
+                    break;
+                }
+                let pf_raw = raw[p2];
+                let is_backref = (pf_raw & 0x80) != 0;
+                let pf = pf_raw & 0x7F;
+                let (origin_uid, next_pos) = if is_backref {
+                    if p2 + 1 >= raw.len() {
+                        break;
+                    }
+                    let idx = raw[p2 + 1] as usize;
+                    if idx >= unpacked_cnt {
+                        break;
+                    }
+                    (unpacked[idx].origin_uid, p2 + 2)
+                } else {
+                    if p2 + 5 > raw.len() {
+                        break;
+                    }
+                    let uid = u32::from_le_bytes([
+                        raw[p2 + 1],
+                        raw[p2 + 2],
+                        raw[p2 + 3],
+                        raw[p2 + 4],
+                    ]);
+                    (uid, p2 + 5)
+                };
+                let eid = prev_eid.wrapping_add(sync::zigzag_decode_u32(eid_zz) as u32);
+                let ts_delta_ms = prev_ts.wrapping_add(sync::zigzag_decode_u32(ts_zz) as u32);
+                unpacked[unpacked_cnt] = CompactItemMeta {
+                    event_id: eid,
+                    origin_uid,
+                    ts_delta_ms,
+                    priority_flags: pf,
+                    occupied: true,
+                    record_id: None,
+                };
+                prev_eid = eid;
+                prev_ts = ts_delta_ms;
+                unpacked_cnt += 1;
+                pos = next_pos;
+            }
         } else {
             let stride = 4usize.saturating_add(pad);
             while unpacked_cnt < cnt && unpacked_cnt < 24 && pos + 4 <= raw.len() {
@@ -1544,7 +1596,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 );
             }
 
-            if is_hilltop {
+            if is_hilltop && !self.cfg.enable_fast_backbone {
                 let min_gap = self
                     .cfg
                     .inter_anchor_sync_interval_s
@@ -2099,7 +2151,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.send_link_ack(now_ms, hdr.src_node, up.event_id, last_seq, false, out);
             }
 
-            if is_hilltop {
+            if is_hilltop && !self.cfg.enable_fast_backbone {
                 let min_gap = self
                     .cfg
                     .inter_anchor_sync_interval_s

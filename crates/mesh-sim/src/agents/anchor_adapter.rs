@@ -134,6 +134,7 @@ impl AnchorBeaconedSimAgent {
             backbone_window_ms: prof.anchor_always_on.backbone_window_ms,
             enable_sync_circuit: prof.anchor_always_on.enable_sync_circuit,
             circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
+            enable_compact_bundle: prof.anchor_always_on.enable_compact_bundle,
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);

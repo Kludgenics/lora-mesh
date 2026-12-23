@@ -74,6 +74,8 @@ pub struct AnchorAlwaysOnProfile {
     pub enable_sync_circuit: bool,
     #[serde(default = "default_circuit_p2_suppress_util_pct")]
     pub circuit_p2_suppress_util_pct: u8,
+    #[serde(default)]
+    pub enable_compact_bundle: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,6 +138,7 @@ impl RoleTuningProfileSet {
                     backbone_window_ms: 1_500,
                     enable_sync_circuit: false,
                     circuit_p2_suppress_util_pct: 30,
+                    enable_compact_bundle: false,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 26,
@@ -174,6 +177,7 @@ impl RoleTuningProfileSet {
                     backbone_window_ms: 1_500,
                     enable_sync_circuit: false,
                     circuit_p2_suppress_util_pct: 30,
+                    enable_compact_bundle: false,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 20,
@@ -835,7 +839,7 @@ pub fn run_anchor_batch_precomputed(
     cfgs.par_iter()
         .map(|cfg| {
             let agents = build_agents_for_protocol(ProtocolKind::AnchorBeaconed, scenario, cfg);
-            let res = SimEther::run(
+            SimEther::run_summary_only(
                 ProtocolKind::AnchorBeaconed,
                 terrain,
                 scenario,
@@ -846,9 +850,7 @@ pub fn run_anchor_batch_precomputed(
                 Arc::clone(&pre.mobile_patches),
                 agents,
                 vec![ProtocolKind::AnchorBeaconed; scenario.nodes.len()],
-                None,
-            );
-            res.summary
+            )
         })
         .collect()
 }
