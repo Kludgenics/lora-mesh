@@ -251,28 +251,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_pli: bool,
         record_id: Option<[u8; 16]>,
     ) -> u32 {
+        // Isolate replaceable latest-wins PLI (`POSITION_APP` / `NODEINFO_APP`) into
+        // `LatestStateTable<W>` so high-frequency state churn NEVER evicts or bloats
+        // immutable messages in `MmrLog<W>` / `NegentropyStore<W>`.
+        if is_pli {
+            let pf = priority_to_u8(priority) | ITEM_FLAG_IS_PLI;
+            let clamped_ts = ts_delta_ms.min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
+            let mark_dirty = self.cfg.role == NodeRoleKind::HilltopAnchor;
+            let kind_tag = record_id
+                .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
+                .unwrap_or(0);
+            let _ = self.state_plane.upsert(
+                origin_uid,
+                kind_tag,
+                event_id,
+                clamped_ts,
+                pf,
+                record_id,
+                mark_dirty,
+            );
+            return self.mmr.head_seq;
+        }
+
         // Check if already present in MMR/Negentropy
         let mut id16 = [0u8; 16];
         id16[0..4].copy_from_slice(&event_id.to_le_bytes());
         id16[4..8].copy_from_slice(&origin_uid.to_le_bytes());
         if self.neg.contains_id(&id16) {
             return self.mmr.head_seq;
-        }
-
-        // Unlimited-origin latest-wins PLI superseding directly over `item_meta[0..W]` (SSOT):
-        // any `is_pli` (`POSITION_APP` / `NODEINFO_APP`) supersedes all prior `is_pli` entries
-        // from the same `origin_uid`, without ever touching non-PLI / append-only records.
-        if is_pli {
-            let mut m = 0;
-            while m < W {
-                if self.item_meta[m].occupied
-                    && self.item_meta[m].origin_uid == origin_uid
-                    && (self.item_meta[m].priority_flags & ITEM_FLAG_IS_PLI) != 0
-                {
-                    self.item_meta[m].priority_flags |= ITEM_FLAG_SUPERSEDED;
-                }
-                m += 1;
-            }
         }
 
         let item = SyncItem {
@@ -287,10 +293,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let seq = self.mmr.append(item, &self.crypto);
         self.neg.insert(item);
         if W > 0 {
-            let mut pf = priority_to_u8(priority);
-            if is_pli {
-                pf |= ITEM_FLAG_IS_PLI;
-            }
+            let pf = priority_to_u8(priority);
             self.item_meta[slot] = CompactItemMeta {
                 event_id,
                 origin_uid,
@@ -310,6 +313,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 return self.item_meta[i];
             }
             i += 1;
+        }
+        if let Some(slot) = self.state_plane.lookup_by_event_id(event_id) {
+            return CompactItemMeta {
+                event_id: slot.event_id,
+                origin_uid: slot.origin_uid,
+                ts_delta_ms: slot.ts_delta_ms,
+                priority_flags: slot.priority_flags,
+                occupied: true,
+                record_id: slot.record_id,
+            };
         }
         CompactItemMeta {
             event_id,
@@ -722,7 +735,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
         match burst.progress {
-            BurstProgress::NegentropyPush { eids, count, pos } => {
+            BurstProgress::NegentropyPush { eids, count, pos }
+            | BurstProgress::StateSync { eids, count, pos } => {
                 let pos_usize = pos as usize;
                 let total = count as usize;
                 if pos_usize >= total {
@@ -744,8 +758,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     false,
                 );
                 if let Some(active) = &mut self.radio.pending_burst {
-                    if let BurstProgress::NegentropyPush { pos: ref mut p, .. } = active.progress {
-                        *p = (pos_usize + advance) as u8;
+                    match active.progress {
+                        BurstProgress::NegentropyPush { pos: ref mut p, .. }
+                        | BurstProgress::StateSync { pos: ref mut p, .. } => {
+                            *p = (pos_usize + advance) as u8;
+                        }
+                        BurstProgress::CursorReply { .. } => {}
                     }
                     active.chunk = Some(chunk);
                 }
@@ -899,6 +917,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .copy_from_slice(slice);
 
         let mut flags_suite = 0x01u8;
+        if matches!(burst.progress, BurstProgress::StateSync { .. }) {
+            flags_suite |= FLAG_BUNDLE_STATE_SYNC;
+        }
         if burst.is_micro_anchor_pull {
             flags_suite |= FLAG_BUNDLE_MICRO_ANCHOR_PULL;
         }
@@ -954,7 +975,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     if active_chunk.idx >= active_chunk.total {
                         active.chunk = None;
                         keep_running = match active.progress {
-                            BurstProgress::NegentropyPush { pos, count, .. } => pos < count,
+                            BurstProgress::NegentropyPush { pos, count, .. }
+                            | BurstProgress::StateSync { pos, count, .. } => pos < count,
                             BurstProgress::CursorReply {
                                 remaining_cap,
                                 cur_base_seq,
@@ -966,7 +988,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
             if !keep_running {
+                let chain_state_sync = self.cfg.role == NodeRoleKind::HilltopAnchor
+                    && burst.dst_uid == u32::MAX
+                    && matches!(burst.progress, BurstProgress::CursorReply { .. })
+                    && !self.state_plane.is_empty();
                 self.radio.pending_burst = None;
+                if chain_state_sync {
+                    if let Some(next_id) = self.enqueue_state_sync_burst(false) {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
+                            timer_id: TimerId::BurstPump { burst: next_id },
+                        });
+                    }
+                }
             } else {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
@@ -977,6 +1011,47 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             false
         }
+    }
+
+    fn enqueue_state_sync_burst(&mut self, dirty_only: bool) -> Option<BurstId> {
+        let mut slots = [LatestStateSlot::EMPTY; 24];
+        let mut count = self.state_plane.drain_dirty_batch(&mut slots);
+        if count == 0 && !dirty_only && !self.state_plane.is_empty() {
+            // Pack up to 15 entries (1 single LoRa frame) across consecutive 16-buckets
+            // so even short 3–5 minute sessions rotate through all buckets quickly.
+            let target_fill = 15usize;
+            let mut tries = 0usize;
+            while tries < crate::state_plane::STATE_PLANE_BUCKETS && count < target_fill {
+                let bucket = (self.state_rr_bucket & 0x0F) as usize;
+                self.state_rr_bucket = self.state_rr_bucket.wrapping_add(1) & 0x0F;
+                let added = self
+                    .state_plane
+                    .collect_bucket_entries(1u16 << bucket, &mut slots[count..target_fill]);
+                count += added;
+                tries += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut eids = [0u32; 24];
+        let mut i = 0;
+        while i < count {
+            eids[i] = slots[i].event_id;
+            i += 1;
+        }
+        self.begin_burst(
+            u32::MAX,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            BurstProgress::StateSync {
+                eids,
+                count: count as u8,
+                pos: 0,
+            },
+        );
+        self.radio.pending_burst.map(|b| b.id)
     }
 
     pub(super) fn on_post_beacon_broadcast(
@@ -993,6 +1068,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let new_head = self.bcast_hist[0].max(end_seq);
             self.bcast_hist.rotate_right(1);
             self.bcast_hist[0] = new_head;
+            if self.enqueue_state_sync_burst(false).is_some() {
+                let _ = self.pump_burst_frame(now_ms, out);
+            }
             return;
         }
         let started = self.start_bundle_burst(
@@ -1031,6 +1109,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         };
         if head <= base_seq {
+            if self.cfg.role == NodeRoleKind::HilltopAnchor
+                && self.enqueue_state_sync_burst(false).is_some()
+            {
+                let _ = self.pump_burst_frame(now_ms, out);
+            }
             return;
         }
         // Broadcast (`u32::MAX`) so every leaf coalesced into this window clears

@@ -99,7 +99,7 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     );
 
     // Exact RX interval union must never exceed wall-clock simulation duration.
-    let dur_ms = (opts.duration_s as u64) * 1_000;
+    let dur_ms = opts.duration_s * 1_000;
     assert!(
         trace.nodes.iter().all(|n| n.rx_ms <= dur_ms),
         "nodes.parquet rx_ms must never exceed wall-clock duration ({dur_ms} ms)"

@@ -25,6 +25,7 @@ pub mod records;
 pub mod regulatory;
 pub mod rtc_margin;
 pub mod sram;
+pub mod state_plane;
 pub mod toa;
 pub mod ulp;
 

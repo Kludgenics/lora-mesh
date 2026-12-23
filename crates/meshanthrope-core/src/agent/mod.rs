@@ -70,6 +70,7 @@ use crate::rtc_margin::{
     ClockSource, Confidence, Coverage, LocalGroupSchedule, RtcEstimate, RtcMarginEstimator,
     RtcPolicy, DEFAULT_OBSERVE_MAX_GAP_MS,
 };
+use crate::state_plane::{LatestStateSlot, LatestStateTable};
 use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
 
@@ -83,6 +84,7 @@ pub const APP_PAYLOAD_PLI_PREFIX: &[u8; 4] = b"PLI\x01";
 const FLAG_SYNC_MICRO_ANCHOR_PULL: u8 = 0x08;
 const FLAG_SYNC_SENDER_MICRO_ANCHOR: u8 = 0x10;
 
+const FLAG_BUNDLE_STATE_SYNC: u8 = 0x04;
 const FLAG_BUNDLE_MICRO_ANCHOR_PULL: u8 = 0x08;
 const FLAG_BUNDLE_INTER_ANCHOR: u8 = 0x10;
 const FLAG_BUNDLE_SPARSE_FALLBACK: u8 = 0x20;
@@ -944,6 +946,11 @@ enum BurstProgress {
         count: u8,
         pos: u8,
     },
+    StateSync {
+        eids: [u32; 24],
+        count: u8,
+        pos: u8,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1244,6 +1251,8 @@ pub struct AnchorBeaconedAgent<
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
     item_meta: [CompactItemMeta; W],
+    state_plane: LatestStateTable<W>,
+    state_rr_bucket: u8,
     record_store: ScopedRecordStore<W, R>,
     pending_body_fetches: [PendingBodyFetch; MAX_PENDING_BODY_FETCHES],
     active_body_buf: [u8; MAX_INNER_MTU],
@@ -1370,6 +1379,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
+            state_plane: LatestStateTable::new(),
+            state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
             active_body_buf: [0u8; MAX_INNER_MTU],
@@ -1471,6 +1482,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
+            state_plane: LatestStateTable::new(),
+            state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
             active_body_buf: [0u8; MAX_INNER_MTU],
@@ -1569,6 +1582,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.dtn_bucket = AirtimeBucket::new(dtn_cap);
         self.dtn_queue = DtnPriorityQueue::new();
         self.deferred_items = [PendingUplink::EMPTY; 8];
+        self.state_plane.clear();
+        self.state_rr_bucket = 0;
         self.mmr = MmrLog::new(cell_id);
         self.neg = NegentropyStore::new();
         self.item_meta = [CompactItemMeta::EMPTY; W];
@@ -1742,6 +1757,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.dtn_queue = DtnPriorityQueue::new();
         self.deferred_items = [PendingUplink::EMPTY; 8];
+        self.state_plane.clear();
+        self.state_rr_bucket = 0;
         let mut r = 0;
         while r < MAX_ACTIVE_REASSEMBLERS {
             self.reassemblers[r].occupied = false;

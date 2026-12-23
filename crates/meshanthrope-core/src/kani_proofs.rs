@@ -3549,3 +3549,66 @@ fn proof_single_frame_bundle_mtu_and_compact_inline_fit() {
     kani::assume(legacy_cnt <= 15);
     assert!(7 + legacy_cnt * 13 <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX);
 }
+
+/// Proof #49: `LatestStateTable<4>` enforces strict monotonic `(ts_delta_ms, event_id)`
+/// superseding, rejects stale/duplicate updates without dirtying or altering `state_fp`,
+/// recomputes `dirty_bucket_mask` accurately across partial `drain_dirty_batch` calls,
+/// and resets atomically on `clear()` (`~1 s`).
+#[kani::proof]
+fn proof_latest_state_table_monotonic_dirty_and_clear() {
+    use crate::state_plane::{
+        state_bucket_for_origin, LatestStateSlot, LatestStateTable, StateUpsertOutcome,
+    };
+
+    let mut t: LatestStateTable<4> = LatestStateTable::new();
+    let uid1: u32 = kani::any();
+    let uid2: u32 = kani::any();
+    let kind: u8 = kani::any();
+    let ts1: u32 = kani::any();
+    let ts2: u32 = kani::any();
+    let eid1: u32 = kani::any();
+    let eid2: u32 = kani::any();
+    kani::assume(uid1 != uid2);
+
+    assert_eq!(
+        t.upsert(uid1, kind, eid1, ts1, 0x05, None, true),
+        StateUpsertOutcome::Inserted
+    );
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.dirty_bucket_mask(), 1u16 << state_bucket_for_origin(uid1));
+
+    // Stale or duplicate update for same (uid1, kind) must be rejected and leave state_fp unchanged.
+    let fp_after_1 = t.state_fp();
+    let stale_ts: u32 = kani::any();
+    let stale_eid: u32 = kani::any();
+    kani::assume(stale_ts < ts1 || (stale_ts == ts1 && stale_eid <= eid1));
+    assert_eq!(
+        t.upsert(uid1, kind, stale_eid, stale_ts, 0x05, None, true),
+        StateUpsertOutcome::StaleOrDuplicate
+    );
+    assert_eq!(t.state_fp(), fp_after_1);
+
+    // Second distinct origin inserts cleanly.
+    assert_eq!(
+        t.upsert(uid2, kind, eid2, ts2, 0x05, None, true),
+        StateUpsertOutcome::Inserted
+    );
+    assert_eq!(t.len(), 2);
+    let expected_both =
+        (1u16 << state_bucket_for_origin(uid1)) | (1u16 << state_bucket_for_origin(uid2));
+    assert_eq!(t.dirty_bucket_mask(), expected_both);
+
+    // Partial drain of 1 item leaves exactly the remaining dirty bucket set.
+    let mut one = [LatestStateSlot::EMPTY; 1];
+    assert_eq!(t.drain_dirty_batch(&mut one), 1);
+    assert_eq!(t.dirty_bucket_mask(), 1u16 << state_bucket_for_origin(uid2));
+    assert_eq!(t.drain_dirty_batch(&mut one), 1);
+    assert_eq!(t.dirty_bucket_mask(), 0);
+    assert!(!t.has_dirty());
+
+    // Atomic clear resets len, dirty mask, and state_fp.
+    t.clear();
+    assert!(t.is_empty());
+    assert_eq!(t.dirty_bucket_mask(), 0);
+    assert_eq!(t.state_fp(), 0);
+}

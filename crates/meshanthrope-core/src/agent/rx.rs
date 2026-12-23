@@ -904,6 +904,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let is_target = hdr.dst_node == self.cfg.node_uid;
         let is_broadcast = hdr.dst_node == u32::MAX;
+        let is_state_sync = (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0;
         let is_inter_anchor = (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0;
         let is_micro_pull = (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0;
         let is_sparse_fallback = (hdr.flags_suite & FLAG_BUNDLE_SPARSE_FALLBACK) != 0;
@@ -1248,7 +1249,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         // Contiguous batch cursor advancement (never skips an unreceived earlier batch!)
-        if batch_end_seq > 0 && !is_inter_anchor && !is_uplink && !is_hilltop {
+        if batch_end_seq > 0 && !is_state_sync && !is_inter_anchor && !is_uplink && !is_hilltop {
             if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull)
             {
                 let mut cur = self.tracked_anchors[a_idx].leaf_cursor;
@@ -1386,6 +1387,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     } else if leased_response && !at_head {
                         self.refresh_rx_lease(now_ms, phy, out);
                     }
+                }
+            }
+        }
+        // On final `StateSync` broadcast, update ULP fingerprint cache if MMR cursor is also caught up.
+        if is_state_sync && at_head && !is_hilltop {
+            if let Some(a_idx) = self.find_anchor_idx(CellId(bh.cell_id)) {
+                if self.tracked_anchors[a_idx].leaf_cursor
+                    >= self.tracked_anchors[a_idx].last_known_head_seq
+                    && self.tracked_anchors[a_idx].last_beacon_fp != 0
+                    && (self.best_anchor_cell_id == Some(bh.cell_id)
+                        || self.micro_upstream_cell_id == Some(bh.cell_id))
+                {
+                    self.ulp_cache.cached_state_fp = self.tracked_anchors[a_idx].last_beacon_fp;
                 }
             }
         }

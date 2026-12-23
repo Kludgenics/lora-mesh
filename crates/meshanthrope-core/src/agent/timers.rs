@@ -555,10 +555,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let latest_bcast = self.bcast_hist[0];
         let raw_base = self.bcast_hist[overlap_idx];
+        let has_state_work = !self.state_plane.is_empty();
         let bcast_base_seq = if self.cfg.enable_cell_tdma
             && (head_seq > latest_bcast || (allow_overlap && latest_bcast > raw_base))
         {
             Some(raw_base.max(head_seq.saturating_sub(self.cfg.bundle_burst_cap as u32)))
+        } else if has_state_work {
+            Some(head_seq)
         } else {
             None
         };
@@ -575,7 +578,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             epoch: self.active_epoch,
             util_pct: self.util_pct,
             active_cnt: (head_seq & 0xFFFF) as u16,
-            cell_state_fp: self.mmr.state_fp,
+            cell_state_fp: self.mmr.state_fp ^ self.state_plane.state_fp(),
             mac_trunc: 0xA5A5_5A5A,
             ext_mailbox_bloom: if self.mailbox_bloom.0 != 0 {
                 Some(self.mailbox_bloom.0)
