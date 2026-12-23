@@ -1176,21 +1176,32 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return PhyLeaseToken::Base;
         }
         let ch = ((self.cfg.node_uid ^ salt.wrapping_mul(2_654_435_761)) & 0x07) as usize;
-        let weak_link = anchor.last_snr_db_x4.0 < -12; // < -3.0 dB SNR -> step up uplink SF
+        let snr_x4 = anchor.last_snr_db_x4.0;
         match self.cfg.region {
             SimRegime::Us915 => {
-                let phy = if weak_link {
-                    PhyModulation::SF8_250
-                } else {
+                // 4-tier SNR-adaptive US915 SX1302 uplink ladder (all legal FCC §15.247):
+                //   >= +12 dB -> FSK_50K (5x faster, dedicated FSK demod on SX1302)
+                //   >= +2  dB -> SHORT_TURBO (SF7/500 kHz DTS, 2x faster, standalone LoRa demod)
+                //   >= -3  dB -> base_phy (SHORT_FAST SF7/250 kHz)
+                //   <  -3  dB -> SF8_250 (+2.5 dB sensitivity for shadowed indoor leaves)
+                let phy = if snr_x4 >= 48 {
+                    PhyModulation::FSK_50K
+                } else if snr_x4 >= 8 {
+                    PhyModulation::SHORT_TURBO
+                } else if snr_x4 >= -12 {
                     self.cfg.base_phy
+                } else {
+                    PhyModulation::SF8_250
                 };
                 let bw_khz = match phy {
                     PhyModulation::Lora { bw, .. } => bw.as_khz() as u32,
                     PhyModulation::Fsk { .. } => 125,
                 };
                 let num_fhss = legal_fhss_channels_for_phy(SimRegime::Us915, phy);
+                let hop_idx = ((self.cfg.node_uid ^ salt.wrapping_mul(2_654_435_761)) as usize)
+                    % (num_fhss as usize).max(1);
                 let (_ch_idx, freq_hz) =
-                    select_tx_channel(SimRegime::Us915, false, bw_khz, num_fhss, ch);
+                    select_tx_channel(SimRegime::Us915, false, bw_khz, num_fhss, hop_idx);
                 PhyLeaseToken::ConcentratorUplink { phy, freq_hz }
             }
             SimRegime::Eu868 => {
