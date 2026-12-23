@@ -236,12 +236,58 @@ pub struct SimConfig {
     /// (simultaneous RX across all channels/SFs, still half-duplex on TX & `check_tx_legal`-gated).
     #[serde(default)]
     pub enable_concentrator_anchors: bool,
+    /// Optional partial-deployment percentage (`0..=100`, default `0`) of `HilltopAnchor`s
+    /// equipped with SX1302 concentrators. When `0` and `enable_concentrator_anchors == true`,
+    /// treated as `100%`. Spatially strided across hilltop anchors via `is_hilltop_concentrator`.
+    #[serde(default)]
+    pub concentrator_anchor_pct: u8,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
 }
 
 impl SimConfig {
+    /// Effective concentrator deployment percentage (`0..=100`).
+    pub fn effective_concentrator_pct(&self) -> u8 {
+        if self.concentrator_anchor_pct > 0 {
+            self.concentrator_anchor_pct.min(100)
+        } else if self.enable_concentrator_anchors {
+            100
+        } else {
+            0
+        }
+    }
+
+    /// Single source of truth for whether `node_idx` is an SX1302 concentrator hilltop anchor.
+    /// Uses evenly strided selection across all `RepeaterHilltop` nodes so partial deployments
+    /// (e.g., 10%, 25%, 75%, 90%) are spatially distributed rather than clustered.
+    pub fn is_hilltop_concentrator(&self, scenario: &Scenario, node_idx: usize) -> bool {
+        let pct = self.effective_concentrator_pct();
+        if pct == 0 || node_idx >= scenario.nodes.len() {
+            return false;
+        }
+        if scenario.nodes[node_idx].role != NodeRole::RepeaterHilltop {
+            return false;
+        }
+        if pct >= 100 {
+            return true;
+        }
+        let total = scenario
+            .nodes
+            .iter()
+            .filter(|n| n.role == NodeRole::RepeaterHilltop)
+            .count();
+        if total == 0 {
+            return false;
+        }
+        let rank = scenario.nodes[..node_idx]
+            .iter()
+            .filter(|n| n.role == NodeRole::RepeaterHilltop)
+            .count();
+        let k = (((total * pct as usize) + 50) / 100).clamp(1, total);
+        ((rank + 1) * k) / total > (rank * k) / total
+    }
+
     pub fn for_region(region: RegionConfig, phy: PhyPreset) -> Self {
         let profiles = RoleTuningProfileSet::for_region(region);
         Self {
@@ -254,6 +300,7 @@ impl SimConfig {
             enable_cell_tdma: true,
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
+            concentrator_anchor_pct: 0,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         }
@@ -272,6 +319,7 @@ impl Default for SimConfig {
             enable_cell_tdma: true,
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
+            concentrator_anchor_pct: 0,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
         }

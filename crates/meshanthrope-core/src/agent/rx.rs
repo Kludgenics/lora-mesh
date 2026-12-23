@@ -36,7 +36,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn handle_radio_rx(
         &mut self,
         now_ms: u64,
-        _freq_hz: u32,
+        freq_hz: u32,
         phy: PhyModulation,
         _rssi_dbm: i16,
         snr_db_x4: i16,
@@ -135,7 +135,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.on_rx_direct_p2p(now_ms, snr_db_x4, &hdr, body, out);
             }
             Some(MsgType::AppUplink) => {
-                self.on_rx_app_uplink(now_ms, snr_db_x4, &hdr, body, out);
+                self.on_rx_app_uplink(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
             }
             _ => {}
         }
@@ -1595,6 +1595,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     unpacked[0].event_id,
                     last_seq,
                     false,
+                    PhyLeaseToken::Base,
+                    0,
                     out,
                 );
             }
@@ -1912,7 +1914,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 } else {
                     self.emit_app_deliver_once(event_id, out);
                 }
-                self.send_link_ack(now_ms, hdr.src_node, event_id, 0, true, out);
+                self.send_link_ack(
+                    now_ms,
+                    hdr.src_node,
+                    event_id,
+                    0,
+                    true,
+                    PhyLeaseToken::Base,
+                    0,
+                    out,
+                );
             }
             SUBTYPE_BODY_REQ => {
                 if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
@@ -2010,6 +2021,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {
                         let cid = self.tracked_anchors[a_idx].cell_id;
                         self.reward_uplink_ewma(cid);
+                        if self.tracked_anchors[a_idx].is_concentrator
+                            && body.len() >= 10
+                            && body[9] != 0
+                        {
+                            let (tier, backoff_cb) = decode_concentrator_adr_tpc(body[9]);
+                            self.concentrator_adr_tier = tier;
+                            self.concentrator_adr_backoff_2db = (backoff_cb / 200) as u8;
+                        }
                         if head_seq > 0 {
                             if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
                                 self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
@@ -2050,9 +2069,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_rx_app_uplink(
         &mut self,
         now_ms: u64,
+        rx_freq_hz: u32,
+        rx_phy: PhyModulation,
         snr_db_x4: i16,
         hdr: &FrameHeader,
         body: &[u8],
@@ -2151,7 +2173,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     Priority::P0Sos | Priority::P1Standard
                 )
             {
-                self.send_link_ack(now_ms, hdr.src_node, up.event_id, last_seq, false, out);
+                let (rx1_token, adr_tpc) = if self.cfg.is_concentrator
+                    && (rx_freq_hz != self.cfg.working_freq_hz || rx_phy != self.cfg.base_phy)
+                {
+                    (
+                        PhyLeaseToken::ConcentratorRx1 {
+                            phy: rx_phy,
+                            freq_hz: rx_freq_hz,
+                        },
+                        encode_concentrator_adr_tpc(self.cfg.region, snr_db_x4),
+                    )
+                } else {
+                    (PhyLeaseToken::Base, 0)
+                };
+                self.send_link_ack(
+                    now_ms,
+                    hdr.src_node,
+                    up.event_id,
+                    last_seq,
+                    false,
+                    rx1_token,
+                    adr_tpc,
+                    out,
+                );
             }
 
             if is_hilltop && !self.cfg.enable_fast_backbone {
@@ -2394,7 +2438,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     Some(done.index.record_id),
                 );
                 if self.is_infra_role() && self.cfg.enable_uplink_ack {
-                    self.send_link_ack(now_ms, sender_uid, done.event_id, last_seq, false, out);
+                    self.send_link_ack(
+                        now_ms,
+                        sender_uid,
+                        done.event_id,
+                        last_seq,
+                        false,
+                        PhyLeaseToken::Base,
+                        0,
+                        out,
+                    );
                 }
             }
             self.emit_record_deliver(done.event_id, done.index, &body_copy[..total_len], out);

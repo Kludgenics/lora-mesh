@@ -256,6 +256,7 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             enable_cell_tdma: false,
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
+            concentrator_anchor_pct: 0,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         };

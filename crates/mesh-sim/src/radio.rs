@@ -75,6 +75,8 @@ pub enum PhyPreset {
     ShortFast,  // SF7 / 250 kHz
     ShortTurbo, // SF7 / 500 kHz
     Sf8_250,    // SF8 / 250 kHz
+    Sf8_125,    // SF8 / 125 kHz (SX1302 8x multi-SF bank)
+    Sf9_125,    // SF9 / 125 kHz (SX1302 8x multi-SF bank)
     EuDefFast,  // SF7 / 125 kHz
     MeshCoreUs, // SF7 / 62.5 kHz (MeshCore USA/Canada preset)
     LongFast,   // SF11 / 250 kHz
@@ -100,6 +102,16 @@ impl PhyPreset {
                 ..
             } => Self::Sf8_250,
             PhyModulation::Lora {
+                sf: SpreadingFactor::Sf8,
+                bw: BandwidthKhz::Bw125,
+                ..
+            } => Self::Sf8_125,
+            PhyModulation::Lora {
+                sf: SpreadingFactor::Sf9,
+                bw: BandwidthKhz::Bw125,
+                ..
+            } => Self::Sf9_125,
+            PhyModulation::Lora {
                 sf: SpreadingFactor::Sf7,
                 bw: BandwidthKhz::Bw125,
                 ..
@@ -124,6 +136,8 @@ impl PhyPreset {
             Self::ShortFast => PhyModulation::SHORT_FAST,
             Self::ShortTurbo => PhyModulation::SHORT_TURBO,
             Self::Sf8_250 => PhyModulation::SF8_250,
+            Self::Sf8_125 => PhyModulation::SF8_125,
+            Self::Sf9_125 => PhyModulation::SF9_125,
             Self::EuDefFast => PhyModulation::EU_DEF_FAST,
             Self::MeshCoreUs => PhyModulation::MESHCORE_US,
             Self::LongFast => PhyModulation::LONG_FAST,
@@ -211,7 +225,9 @@ impl PhyPreset {
             RegionConfig::Eu868 => 1,
             RegionConfig::Us915 => match self {
                 Self::ShortTurbo => 1, // 500 kHz DTS
-                Self::EuDefFast | Self::MeshCoreUs | Self::Fsk50k => 50,
+                Self::EuDefFast | Self::Sf8_125 | Self::Sf9_125 | Self::MeshCoreUs | Self::Fsk50k => {
+                    50
+                }
                 Self::ShortFast | Self::Sf8_250 => 25,
                 Self::LongFast => 1, // Legacy fixed-channel LongFast (fails FCC check!)
             },

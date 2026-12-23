@@ -1218,8 +1218,8 @@ impl<'a> SimEther<'a> {
                             }
                             continue;
                         }
-                        let is_concentrator_rx = self.cfg.enable_concentrator_anchors
-                            && self.scenario.nodes[rx].role == NodeRole::RepeaterHilltop;
+                        let is_concentrator_rx =
+                            self.cfg.is_hilltop_concentrator(self.scenario, rx);
                         if !is_concentrator_rx
                             && !self.node_timing[rx].is_listening_for(&tx, self.cfg.region)
                         {

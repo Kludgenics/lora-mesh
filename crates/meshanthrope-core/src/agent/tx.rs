@@ -91,6 +91,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 Some(phy)
             }
             (PhyLeaseToken::ConcentratorUplink { phy, .. }, false) => Some(phy),
+            (PhyLeaseToken::ConcentratorRx1 { phy, .. }, false) if self.cfg.is_concentrator => {
+                Some(phy)
+            }
             _ => None,
         };
         let Some(phy) = phy else {
@@ -114,7 +117,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let bw_khz = phy.bw_khz();
         let num_fhss = legal_fhss_channels_for_phy(self.cfg.region, phy);
         let concentrator_freq = match phy_token {
-            PhyLeaseToken::ConcentratorUplink { freq_hz, .. } => Some(freq_hz),
+            PhyLeaseToken::ConcentratorUplink { freq_hz, .. }
+            | PhyLeaseToken::ConcentratorRx1 { freq_hz, .. } => Some(freq_hz),
             _ => None,
         };
         let nominal_freq = if let Some(cf) = concentrator_freq {
@@ -195,6 +199,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             && (is_discovery || concentrator_freq.is_some())
         {
             configured_power.eu868_discovery_power(antenna_gain)
+        } else if matches!(phy_token, PhyLeaseToken::ConcentratorUplink { .. })
+            && self.concentrator_adr_backoff_2db > 0
+        {
+            let backoff_cb = (self.concentrator_adr_backoff_2db.min(10) as i32) * 200;
+            Centibel(configured_power.0.saturating_sub(backoff_cb).max(200))
         } else {
             configured_power
         };
@@ -691,6 +700,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let wants_uplink_ack = !self.is_always_on()
             && self.cfg.enable_uplink_ack
             && matches!(priority, Priority::P0Sos | Priority::P1Standard);
+        let uplink_tok = if !self.is_infra_role() && !is_direct_p2p {
+            self.negotiated_concentrator_uplink_token(event_id.wrapping_add(attempt as u32))
+        } else {
+            PhyLeaseToken::Base
+        };
+        let (rx1_freq, rx1_phy) = match uplink_tok {
+            PhyLeaseToken::ConcentratorUplink { phy, freq_hz } => (freq_hz, phy),
+            _ => (self.cfg.working_freq_hz, self.cfg.base_phy),
+        };
         if needs_body_serve_rx {
             self.open_rx_listen(
                 now_ms,
@@ -702,7 +720,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
         } else if wants_uplink_ack {
             let ack_wait_ms = if self.cfg.region == SimRegime::Eu868 {
-                u64::from(phy_toa_ms_ceil(self.cfg.base_phy, MAX_INNER_MTU))
+                u64::from(phy_toa_ms_ceil(rx1_phy, MAX_INNER_MTU))
                     .saturating_mul(2)
                     .saturating_add(300)
                     .max(650)
@@ -711,19 +729,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             };
             self.open_rx_listen(
                 now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
+                rx1_freq,
+                rx1_phy,
                 now_ms.saturating_add(ack_wait_ms),
                 false,
                 out,
             );
         }
-
-        let uplink_tok = if !self.is_infra_role() && !is_direct_p2p {
-            self.negotiated_concentrator_uplink_token(event_id.wrapping_add(attempt as u32))
-        } else {
-            PhyLeaseToken::Base
-        };
         let tx_result = self.try_transmit_frame(
             now_ms,
             uplink_tok,
@@ -1022,10 +1034,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 && matches!(priority, Priority::P0Sos | Priority::P1Standard)
             {
                 self.store_pending_uplink(event_id, priority, dst, false, attempt, is_pli, payload);
+                let (rx1_freq, rx1_phy) = match uplink_tok {
+                    PhyLeaseToken::ConcentratorUplink { phy, freq_hz } => (freq_hz, phy),
+                    _ => (self.cfg.working_freq_hz, self.cfg.base_phy),
+                };
                 self.open_rx_listen(
                     now_ms,
-                    self.cfg.working_freq_hz,
-                    self.cfg.base_phy,
+                    rx1_freq,
+                    rx1_phy,
                     now_ms.saturating_add(actual_toa).saturating_add(250),
                     false,
                     out,
@@ -1234,6 +1250,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         newly_acked
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_link_ack(
         &mut self,
         now_ms: u64,
@@ -1241,13 +1258,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         event_id: u32,
         head_seq: u32,
         is_direct_p2p: bool,
+        rx1_token: PhyLeaseToken,
+        adr_tpc_byte: u8,
         out: &mut dyn OutputSink,
     ) {
-        // 21 B FrameHeader + 9 B body = 30 B LinkAck
-        let mut body = [0u8; 9];
+        // 21 B FrameHeader + 9 B (single-radio) or 10 B (concentrator ADR/TPC) body
+        let mut body = [0u8; 10];
         body[0] = DIRECT_P2P_SUBTYPE_LINK_ACK;
         body[1..5].copy_from_slice(&event_id.to_le_bytes());
         body[5..9].copy_from_slice(&head_seq.to_le_bytes());
+        body[9] = adr_tpc_byte;
+        let body_len = if self.cfg.is_concentrator { 10 } else { 9 };
         let hdr = FrameHeader {
             msg_type: MsgType::DirectP2p as u8,
             proto_ver: 1,
@@ -1258,10 +1279,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
-        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
+        {
             let _ = self.try_transmit_frame(
                 now_ms,
-                PhyLeaseToken::Base,
+                rx1_token,
                 false,
                 false,
                 TxTrafficClass::ControlSync,

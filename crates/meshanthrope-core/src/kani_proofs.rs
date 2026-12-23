@@ -3816,3 +3816,81 @@ fn proof_tx_subband_resolution_fails_closed_no_zero_fallback() {
     )
     .is_ok());
 }
+
+/// Proof #54: Closed-loop SX1302 concentrator ADR/TPC codec (`encode_concentrator_adr_tpc` /
+/// `decode_concentrator_adr_tpc`) enforces strict bounds (`tier <= 5`, `backoff_cb <= 2_000`,
+/// effective TX power `>= 200 cb`), and every US915 SX1302 silicon channel tier (`FSK_50K`,
+/// `SHORT_TURBO`, `SHORT_FAST`, `SF8_125`, `SF9_125`) passes `check_tx_legal` (`< 1 s`).
+#[kani::proof]
+fn proof_concentrator_adr_tpc_and_sx1302_channel_plan_bounds() {
+    use crate::agent::{decode_concentrator_adr_tpc, encode_concentrator_adr_tpc};
+    use crate::regulatory::{
+        check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets,
+        legal_fhss_channels_for_phy, select_tx_channel, SimRegime,
+    };
+    use crate::toa::{phy_toa_us, PhyModulation};
+
+    // 1. Any arbitrary byte decodes to bounded tier (0..=5) and bounded backoff (0..=2_000 cb).
+    let raw_byte: u8 = kani::any();
+    let (dec_tier, dec_backoff_cb) = decode_concentrator_adr_tpc(raw_byte);
+    assert!(dec_tier <= 5);
+    assert!(dec_backoff_cb <= 2_000);
+    assert_eq!(dec_backoff_cb % 200, 0);
+
+    // 2. Roundtrip bounds for arbitrary SNR across US915, EU868, and Unknown.
+    let region_sel: u8 = kani::any();
+    kani::assume(region_sel < 3);
+    let region = match region_sel {
+        0 => SimRegime::Us915,
+        1 => SimRegime::Eu868,
+        _ => SimRegime::Unknown,
+    };
+    let snr_x4: i16 = kani::any();
+    let enc = encode_concentrator_adr_tpc(region, snr_x4);
+    let (tier, backoff_cb) = decode_concentrator_adr_tpc(enc);
+    assert!(tier <= 5);
+    assert!(backoff_cb <= 1_000);
+    if region == SimRegime::Unknown {
+        assert_eq!(tier, 0);
+    }
+
+    // 3. Every US915 SX1302 silicon tier resolves to a legal FCC §15.247 channel & passes check_tx_legal.
+    let phy_idx: u8 = kani::any();
+    kani::assume(phy_idx < 5);
+    let phy = match phy_idx {
+        0 => PhyModulation::FSK_50K,
+        1 => PhyModulation::SHORT_TURBO,
+        2 => PhyModulation::SHORT_FAST,
+        3 => PhyModulation::SF8_125,
+        _ => PhyModulation::SF9_125,
+    };
+    let bw_khz = match phy {
+        PhyModulation::Lora { bw, .. } => bw.as_khz() as u32,
+        PhyModulation::Fsk { .. } => 125,
+    };
+    let num_fhss = legal_fhss_channels_for_phy(SimRegime::Us915, phy);
+    let hop_idx: usize = kani::any();
+    kani::assume(hop_idx < num_fhss as usize);
+    let (ch_idx, freq_hz) = select_tx_channel(SimRegime::Us915, false, bw_khz, num_fhss, hop_idx);
+    // 64 B uplink frame on all 5 tiers must stay well under the 400 ms FCC dwell limit.
+    let toa_us = phy_toa_us(phy, 64);
+    let mut eu = default_eu868_buckets();
+    let mut us = default_us915_dwell_buckets();
+    let eff_power = 2_200i32.saturating_sub(backoff_cb as i32).max(200);
+    assert!(eff_power >= 200);
+    assert!(check_tx_legal(
+        SimRegime::Us915,
+        freq_hz,
+        ch_idx,
+        num_fhss as u16,
+        bw_khz as u16,
+        toa_us,
+        eff_power,
+        0,
+        10,
+        false,
+        &mut eu,
+        &mut us,
+    )
+    .is_ok());
+}

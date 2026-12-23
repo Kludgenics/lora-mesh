@@ -124,6 +124,20 @@ impl PhyModulation {
         preamble_syms: 8,
     };
 
+    pub const SF8_125: Self = Self::Lora {
+        sf: SpreadingFactor::Sf8,
+        bw: BandwidthKhz::Bw125,
+        cr_reg: 1,
+        preamble_syms: 8,
+    };
+
+    pub const SF9_125: Self = Self::Lora {
+        sf: SpreadingFactor::Sf9,
+        bw: BandwidthKhz::Bw125,
+        cr_reg: 1,
+        preamble_syms: 8,
+    };
+
     pub const MEDIUM_FAST: Self = Self::Lora {
         sf: SpreadingFactor::Sf9,
         bw: BandwidthKhz::Bw250,

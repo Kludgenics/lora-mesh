@@ -111,6 +111,7 @@ pub fn serve_web(
                         enable_cell_tdma: true,
                         tdma_overlap_beacons: 2,
                         enable_concentrator_anchors: false,
+                        concentrator_anchor_pct: 0,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };

@@ -104,6 +104,9 @@ enum Commands {
         /// Standalone investigation: model `HilltopAnchor`s on SX1302 multi-channel/multi-SF concentrators.
         #[arg(long, default_value_t = false)]
         concentrator_anchors: bool,
+        /// Partial SX1302 concentrator deployment percentage (`0..=100`, default `0`).
+        #[arg(long, default_value_t = 0)]
+        concentrator_pct: u8,
         #[arg(long, default_value = "austin")]
         terrain: String,
     },
@@ -218,6 +221,8 @@ fn parse_phy(s: &str) -> PhyPreset {
     match s.to_lowercase().as_str() {
         "short_turbo" => PhyPreset::ShortTurbo,
         "sf8_250" => PhyPreset::Sf8_250,
+        "sf8_125" => PhyPreset::Sf8_125,
+        "sf9_125" => PhyPreset::Sf9_125,
         "eu_def_fast" => PhyPreset::EuDefFast,
         "long_fast" => PhyPreset::LongFast,
         "fsk_50k" => PhyPreset::Fsk50k,
@@ -346,6 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_cell_tdma,
             tdma_overlap,
             concentrator_anchors,
+            concentrator_pct,
             terrain,
         } => {
             let terrain = match terrain.to_ascii_lowercase().as_str() {
@@ -384,7 +390,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_uplink_ack: uplink_ack || !no_uplink_ack,
                 enable_cell_tdma: cell_tdma || !no_cell_tdma,
                 tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
-                enable_concentrator_anchors: concentrator_anchors,
+                enable_concentrator_anchors: concentrator_anchors || concentrator_pct > 0,
+                concentrator_anchor_pct: if concentrator_pct > 0 {
+                    concentrator_pct.min(100)
+                } else if concentrator_anchors {
+                    100
+                } else {
+                    0
+                },
                 beacon_interval_s,
                 profiles,
             };
@@ -530,6 +543,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         enable_cell_tdma: c.enable_cell_tdma,
                         tdma_overlap_beacons: c.tdma_overlap_beacons.clamp(1, 3),
                         enable_concentrator_anchors: false,
+                        concentrator_anchor_pct: 0,
                         enable_uplink_ack: c.enable_uplink_ack,
                         enable_adaptive_phy: c.enable_adaptive_phy,
                         enable_fsk_local: c.enable_fsk_local,

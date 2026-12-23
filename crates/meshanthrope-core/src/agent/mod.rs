@@ -941,6 +941,61 @@ enum PhyLeaseToken {
         phy: PhyModulation,
         freq_hz: u32,
     },
+    /// Reply-only RX1 token minted exclusively by an `is_concentrator` hilltop anchor
+    /// matching the exact `(phy, freq_hz)` of a received off-channel leaf uplink.
+    ConcentratorRx1 {
+        phy: PhyModulation,
+        freq_hz: u32,
+    },
+}
+
+/// Encode closed-loop concentrator ADR tier + TX power backoff (2 dB steps) into 1 byte
+/// carried in `LinkAck` (`body[9]`). High nibble = backoff in 2 dB steps (`0..=10`),
+/// low nibble = recommended uplink PHY tier (`0..=5`).
+pub const fn encode_concentrator_adr_tpc(region: SimRegime, snr_db_x4: i16) -> u8 {
+    let backoff_2db: u8 = if snr_db_x4 >= 56 {
+        5 // 10 dB backoff for >= +14 dB SNR
+    } else if snr_db_x4 >= 40 {
+        3 // 6 dB backoff for >= +10 dB SNR
+    } else if snr_db_x4 >= 24 {
+        2 // 4 dB backoff for >= +6 dB SNR
+    } else {
+        0
+    };
+    let tier: u8 = match region {
+        SimRegime::Us915 => {
+            if snr_db_x4 >= 48 {
+                1 // FSK_50K
+            } else if snr_db_x4 >= 16 {
+                2 // SHORT_TURBO (SF7/500)
+            } else if snr_db_x4 >= -12 {
+                3 // base_phy (SF7/250)
+            } else if snr_db_x4 >= -32 {
+                4 // SF8/125 (SX1302 8x multi-SF bank)
+            } else {
+                5 // SF9/125 (SX1302 8x multi-SF bank)
+            }
+        }
+        SimRegime::Eu868 => {
+            if snr_db_x4 >= 16 {
+                3 // EU_DEF_FAST (SF7/125 on h1.3/h1.4)
+            } else {
+                0 // Stay on +27 dBm h1.6
+            }
+        }
+        SimRegime::Unknown => 0,
+    };
+    ((backoff_2db & 0x0F) << 4) | (tier & 0x0F)
+}
+
+/// Decode closed-loop concentrator ADR tier (`0..=5`) and bounded TX power backoff in centibels
+/// (`0..=2_000 cb`, i.e., `0..=20 dB`).
+pub const fn decode_concentrator_adr_tpc(byte: u8) -> (u8, u16) {
+    let raw_tier = byte & 0x0F;
+    let tier = if raw_tier > 5 { 5 } else { raw_tier };
+    let raw_backoff = (byte >> 4) & 0x0F;
+    let backoff_2db = if raw_backoff > 10 { 10 } else { raw_backoff };
+    (tier, (backoff_2db as u16) * 200)
 }
 
 #[derive(Clone, Copy)]
@@ -1366,6 +1421,8 @@ pub struct AnchorBeaconedAgent<
     disc_attempts: u8,
     inter_anchor_rr: usize,
     last_inter_anchor_sync_ms: u64,
+    concentrator_adr_tier: u8,
+    concentrator_adr_backoff_2db: u8,
     last_ma_sync_sched_ms: u64,
     last_telemetry: Option<TxTelemetry>,
     stats: AgentStats,
@@ -1500,6 +1557,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
+            concentrator_adr_tier: 0,
+            concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
             last_telemetry: None,
             stats: AgentStats::new(),
@@ -1606,6 +1665,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
+            concentrator_adr_tier: 0,
+            concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
             last_telemetry: None,
             stats: AgentStats::new(),
@@ -1710,8 +1771,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.disc_attempts = 0;
         self.inter_anchor_rr = 0;
         self.last_inter_anchor_sync_ms = 0;
+        self.concentrator_adr_tier = 0;
+        self.concentrator_adr_backoff_2db = 0;
         self.last_ma_sync_sched_ms = 0;
         self.last_telemetry = None;
+        self.concentrator_adr_tier = 0;
+        self.concentrator_adr_backoff_2db = 0;
         self.stats = AgentStats::default();
     }
 
@@ -1836,6 +1901,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
         self.pending_uplinks = [PendingUplink::EMPTY; 8];
         self.last_telemetry = None;
+        self.concentrator_adr_tier = 0;
+        self.concentrator_adr_backoff_2db = 0;
         for anchor in &mut self.tracked_anchors {
             anchor.pending_cursor_tx = None;
             anchor.pending_cursor_target_seq = 0;

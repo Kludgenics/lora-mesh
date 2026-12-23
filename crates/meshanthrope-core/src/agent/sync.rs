@@ -1177,21 +1177,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let ch = ((self.cfg.node_uid ^ salt.wrapping_mul(2_654_435_761)) & 0x07) as usize;
         let snr_x4 = anchor.last_snr_db_x4.0;
+        let adr_tier = self.concentrator_adr_tier;
         match self.cfg.region {
             SimRegime::Us915 => {
-                // 4-tier SNR-adaptive US915 SX1302 uplink ladder (all legal FCC §15.247):
-                //   >= +12 dB -> FSK_50K (5x faster, dedicated FSK demod on SX1302)
-                //   >= +2  dB -> SHORT_TURBO (SF7/500 kHz DTS, 2x faster, standalone LoRa demod)
-                //   >= -3  dB -> base_phy (SHORT_FAST SF7/250 kHz)
-                //   <  -3  dB -> SF8_250 (+2.5 dB sensitivity for shadowed indoor leaves)
-                let phy = if snr_x4 >= 48 {
-                    PhyModulation::FSK_50K
-                } else if snr_x4 >= 8 {
-                    PhyModulation::SHORT_TURBO
-                } else if snr_x4 >= -12 {
-                    self.cfg.base_phy
-                } else {
-                    PhyModulation::SF8_250
+                // Realistic SX1302 silicon channel plan + closed-loop ADR ladder (all FCC §15.247):
+                //   Tier 1 (>= +12 dB) -> FSK_50K (dedicated FSK demodulator)
+                //   Tier 2 (>= +4  dB) -> SHORT_TURBO (SF7/500 kHz, dedicated 500 kHz LoRa demod)
+                //   Tier 3 (>= -3  dB) -> base_phy (SF7/250 kHz)
+                //   Tier 4 (>= -8  dB) -> SF8_125 (SX1302 8x multi-SF 125 kHz bank, +5.5 dB margin)
+                //   Tier 5 (<  -8  dB) -> SF9_125 (SX1302 8x multi-SF 125 kHz bank, +8 dB margin)
+                let phy = match adr_tier {
+                    1 => PhyModulation::FSK_50K,
+                    2 => PhyModulation::SHORT_TURBO,
+                    3 => self.cfg.base_phy,
+                    4 => PhyModulation::SF8_125,
+                    5 => PhyModulation::SF9_125,
+                    _ => {
+                        if snr_x4 >= 48 {
+                            PhyModulation::FSK_50K
+                        } else if snr_x4 >= 16 {
+                            PhyModulation::SHORT_TURBO
+                        } else if snr_x4 >= -12 {
+                            self.cfg.base_phy
+                        } else if snr_x4 >= -32 {
+                            PhyModulation::SF8_125
+                        } else {
+                            PhyModulation::SF9_125
+                        }
+                    }
                 };
                 let bw_khz = match phy {
                     PhyModulation::Lora { bw, .. } => bw.as_khz() as u32,
@@ -1207,7 +1220,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             SimRegime::Eu868 => {
                 // SNR-gated opportunistic offload: weak/indoor leaves (< +4 dB SNR) stay on
                 // high-power h1.6 (869.525 MHz, +27 dBm, 10% DC) to preserve the +13 dB margin;
-                // strong leaves (>= +4 dB) offload onto legal +14 dBm h1.3/h1.4 channels.
+                // strong leaves (>= +4 dB) offload onto 8 legal +14 dBm h1.3/h1.4 125 kHz channels
+                // matching real SX1302 8x 125 kHz multi-SF silicon (with matching RX1 downlink!).
                 if anchor.last_snr_db_x4.0 < 16 {
                     return PhyLeaseToken::Base;
                 }
@@ -1223,7 +1237,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 ];
                 let freq_hz = EU868_CONC_CH[ch];
                 PhyLeaseToken::ConcentratorUplink {
-                    phy: self.cfg.base_phy,
+                    phy: PhyModulation::EU_DEF_FAST,
                     freq_hz,
                 }
             }
