@@ -180,6 +180,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.tracked_anchors[a_idx].last_heard_ms = now_ms;
         self.tracked_anchors[a_idx].last_beacon_seq = beacon.beacon_seq;
         self.tracked_anchors[a_idx].last_beacon_at_ms = now_ms;
+        if (beacon.ver_flags & FLAG_BEACON_CONCENTRATOR) != 0 {
+            self.tracked_anchors[a_idx].is_concentrator = true;
+        }
         let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
         self.tracked_anchors[a_idx].next_beacon_at_ms = now_ms.saturating_add(bcn_interval_ms);
         self.tracked_anchors[a_idx].last_beacon_fp = beacon.cell_state_fp;

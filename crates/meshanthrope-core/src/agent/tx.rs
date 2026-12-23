@@ -76,6 +76,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 Some(phy)
             }
+            (PhyLeaseToken::ConcentratorUplink { phy, .. }, false) => Some(phy),
             _ => None,
         };
         let Some(phy) = phy else {
@@ -98,7 +99,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         let bw_khz = phy.bw_khz();
         let num_fhss = legal_fhss_channels_for_phy(self.cfg.region, phy);
-        let nominal_freq = if is_discovery {
+        let concentrator_freq = match phy_token {
+            PhyLeaseToken::ConcentratorUplink { freq_hz, .. } => Some(freq_hz),
+            _ => None,
+        };
+        let nominal_freq = if let Some(cf) = concentrator_freq {
+            cf
+        } else if is_discovery {
             self.cfg.discovery_freq_hz
         } else {
             self.cfg.working_freq_hz
@@ -109,6 +116,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             || !is_freq_in_regional_band(self.cfg.region, bw_khz as u32, nominal_freq)
         {
             (0, nominal_freq)
+        } else if let Some(cf) = concentrator_freq {
+            match self.cfg.region {
+                SimRegime::Eu868 => {
+                    let sb =
+                        subband_or_ch_for_freq(SimRegime::Eu868, bw_khz as u32, 1, cf).unwrap_or(0);
+                    (sb, cf)
+                }
+                SimRegime::Us915 => {
+                    let ch = subband_or_ch_for_freq(SimRegime::Us915, bw_khz as u32, num_fhss, cf)
+                        .unwrap_or(0);
+                    (ch, cf)
+                }
+                SimRegime::Unknown => (0, cf),
+            }
         } else {
             match self.cfg.region {
                 SimRegime::Eu868 => {
@@ -138,7 +159,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let toa_ms = toa_us.div_ceil(1_000).max(1);
         let configured_power = Centibel(self.cfg.tx_power_cb);
         let antenna_gain = Centibel(self.cfg.antenna_gain_cb);
-        let eff_power = if is_discovery && self.cfg.region == SimRegime::Eu868 {
+        let eff_power = if self.cfg.region == SimRegime::Eu868
+            && (is_discovery || concentrator_freq.is_some())
+        {
             configured_power.eu868_discovery_power(antenna_gain)
         } else {
             configured_power
@@ -664,9 +687,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
         }
 
+        let uplink_tok = if !self.is_infra_role() && !is_direct_p2p {
+            self.negotiated_concentrator_uplink_token(event_id.wrapping_add(attempt as u32))
+        } else {
+            PhyLeaseToken::Base
+        };
         let tx_result = self.try_transmit_frame(
             now_ms,
-            PhyLeaseToken::Base,
+            uplink_tok,
             false,
             priority == Priority::P2Backfill,
             class,
@@ -915,9 +943,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             Some(dst_uid_wire)
         };
 
+        let uplink_tok = if !self.is_infra_role() && !is_direct_p2p {
+            self.negotiated_concentrator_uplink_token(event_id.wrapping_add(attempt as u32))
+        } else {
+            PhyLeaseToken::Base
+        };
         let tx_result = self.try_transmit_frame(
             now_ms,
-            PhyLeaseToken::Base,
+            uplink_tok,
             false,
             priority == Priority::P2Backfill,
             class,

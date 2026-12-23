@@ -81,6 +81,9 @@ pub const MAX_TRACKED_ANCHORS: usize = 16;
 pub const MAX_NEIGHBORS: usize = 16;
 pub const MAX_ACTIVE_REASSEMBLERS: usize = 4;
 pub const FLAG_BEACON_POST_BCAST: u8 = 0x01;
+/// Advertises in `BeaconFrame.ver_flags` that this `HilltopAnchor` is backed by an
+/// SX1302/SX1303 multi-channel/multi-SF concentrator (8 simultaneous uplink channels + all SFs).
+pub const FLAG_BEACON_CONCENTRATOR: u8 = 0x02;
 pub const APP_PAYLOAD_PLI_PREFIX: &[u8; 4] = b"PLI\x01";
 
 const FLAG_SYNC_MICRO_ANCHOR_PULL: u8 = 0x08;
@@ -545,6 +548,9 @@ pub struct AnchorAgentConfig {
     pub enable_compact_bundle: bool,
     /// Feature E: patent-free Single-Parity XOR FEC chunk appended to multi-chunk `DataBundle`s.
     pub enable_xor_fec: bool,
+    /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
+    /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
+    pub is_concentrator: bool,
 }
 
 impl AnchorAgentConfig {
@@ -621,6 +627,7 @@ impl AnchorAgentConfig {
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
             enable_xor_fec: false,
+            is_concentrator: false,
         }
     }
 
@@ -680,6 +687,7 @@ impl AnchorAgentConfig {
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: false,
             enable_xor_fec: false,
+            is_concentrator: false,
         }
     }
 }
@@ -800,6 +808,7 @@ struct TrackedAnchor {
     cell_id: u32,
     peer_uid: u32,
     is_micro_anchor: bool,
+    is_concentrator: bool,
     last_snr_db_x4: SnrQuarterDb,
     last_heard_ms: u64,
     last_beacon_seq: u16,
@@ -823,6 +832,7 @@ impl TrackedAnchor {
         cell_id: 0,
         peer_uid: 0,
         is_micro_anchor: false,
+        is_concentrator: false,
         last_snr_db_x4: SnrQuarterDb(i16::MIN),
         last_heard_ms: 0,
         last_beacon_seq: 0,
@@ -924,6 +934,10 @@ enum PhyLeaseToken {
     Peer(rx::PeerTxLease),
     ScheduledBackbone {
         phy: PhyModulation,
+    },
+    ConcentratorUplink {
+        phy: PhyModulation,
+        freq_hz: u32,
     },
 }
 

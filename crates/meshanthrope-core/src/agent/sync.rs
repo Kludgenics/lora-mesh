@@ -478,7 +478,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
 
         let phy_token = if requested_phy == self.cfg.base_phy {
-            PhyLeaseToken::Base
+            if !self.is_infra_role() && !is_micro_anchor_pull {
+                self.negotiated_concentrator_uplink_token(
+                    (now_ms as u32).wrapping_add(self.cfg.node_uid),
+                )
+            } else {
+                PhyLeaseToken::Base
+            }
         } else {
             PhyLeaseToken::Pull {
                 peer: NodeUid(peer_uid),
@@ -1152,6 +1158,67 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             true
         } else {
             false
+        }
+    }
+
+    /// Mint a negotiated 8-channel + multi-SF `PhyLeaseToken::ConcentratorUplink` if and only if
+    /// the leaf's best anchor advertised `FLAG_BEACON_CONCENTRATOR` (SX1302/SX1303 multi-channel
+    /// multi-SF RX bank). Falls back to `PhyLeaseToken::Base` for single-radio anchors.
+    pub(super) fn negotiated_concentrator_uplink_token(&self, salt: u32) -> PhyLeaseToken {
+        let Some(best_cid) = self.best_anchor_cell_id else {
+            return PhyLeaseToken::Base;
+        };
+        let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) else {
+            return PhyLeaseToken::Base;
+        };
+        let anchor = &self.tracked_anchors[a_idx];
+        if !anchor.is_concentrator {
+            return PhyLeaseToken::Base;
+        }
+        let ch = ((self.cfg.node_uid ^ salt.wrapping_mul(2_654_435_761)) & 0x07) as usize;
+        let weak_link = anchor.last_snr_db_x4.0 < -12; // < -3.0 dB SNR -> step up uplink SF
+        match self.cfg.region {
+            SimRegime::Us915 => {
+                let phy = if weak_link {
+                    PhyModulation::SF8_250
+                } else {
+                    self.cfg.base_phy
+                };
+                let bw_khz = match phy {
+                    PhyModulation::Lora { bw, .. } => bw.as_khz() as u32,
+                    PhyModulation::Fsk { .. } => 125,
+                };
+                let num_fhss = legal_fhss_channels_for_phy(SimRegime::Us915, phy);
+                let (_ch_idx, freq_hz) =
+                    select_tx_channel(SimRegime::Us915, false, bw_khz, num_fhss, ch);
+                PhyLeaseToken::ConcentratorUplink { phy, freq_hz }
+            }
+            SimRegime::Eu868 => {
+                // 8 legal +14 dBm EU868 125 kHz channels across h1.3/h1.4 (leaves h1.6 869.525 MHz clean!)
+                const EU868_CONC_CH: [u32; 8] = [
+                    868_100_000,
+                    868_200_000,
+                    868_300_000,
+                    868_400_000,
+                    868_500_000,
+                    868_800_000,
+                    868_900_000,
+                    869_100_000,
+                ];
+                let freq_hz = EU868_CONC_CH[ch];
+                let phy = if weak_link {
+                    PhyModulation::Lora {
+                        sf: SpreadingFactor::Sf9,
+                        bw: BandwidthKhz::Bw125,
+                        cr_reg: 1,
+                        preamble_syms: 8,
+                    }
+                } else {
+                    self.cfg.base_phy
+                };
+                PhyLeaseToken::ConcentratorUplink { phy, freq_hz }
+            }
+            SimRegime::Unknown => PhyLeaseToken::Base,
         }
     }
 

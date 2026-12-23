@@ -136,6 +136,7 @@ impl AnchorBeaconedSimAgent {
             circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
             enable_compact_bundle: prof.anchor_always_on.enable_compact_bundle,
             enable_xor_fec: prof.anchor_always_on.enable_xor_fec,
+            is_concentrator: cfg.enable_concentrator_anchors && role == NodeRoleKind::HilltopAnchor,
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);

@@ -574,11 +574,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             None
         };
 
-        let ver_flags = if bcast_base_seq.is_some() {
+        let mut ver_flags = if bcast_base_seq.is_some() {
             0x10 | FLAG_BEACON_POST_BCAST
         } else {
             0x10
         };
+        if self.cfg.is_concentrator {
+            ver_flags |= FLAG_BEACON_CONCENTRATOR;
+        }
         let beacon = BeaconFrame {
             ver_flags,
             cell_id: self.cell_id.0,
@@ -625,9 +628,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             });
         }
 
-        // Single-radio EU868 discovery time-sharing on h1.5 (868.1 MHz)
+        // Single-radio EU868 discovery time-sharing on h1.5 (868.1 MHz).
+        // SX1302 concentrators already monitor 868.1 MHz simultaneously across their 8-ch bank!
         let disc_phy = self.discovery_phy();
-        if self.cfg.region == SimRegime::Eu868 {
+        if self.cfg.region == SimRegime::Eu868 && !self.cfg.is_concentrator {
             let dwell = self.cfg.disc_dwell_ms.clamp(200, 2_000) as u64;
             let until_ms = now_ms.saturating_add(dwell);
             if self.open_rx_listen(
