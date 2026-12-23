@@ -719,8 +719,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 out,
             );
         } else if wants_uplink_ack {
-            let ack_wait_ms = if self.cfg.region == SimRegime::Eu868 {
-                u64::from(phy_toa_ms_ceil(rx1_phy, MAX_INNER_MTU))
+            let rx1_bundle_toa = phy_toa_ms_ceil(rx1_phy, MAX_INNER_MTU);
+            let ack_wait_ms = if matches!(uplink_tok, PhyLeaseToken::ConcentratorUplink { .. }) {
+                let extra_bundle = if rx1_bundle_toa <= 400 {
+                    u64::from(rx1_bundle_toa)
+                } else {
+                    0
+                };
+                u64::from(phy_toa_ms_ceil(rx1_phy, tx_len))
+                    .saturating_add(u64::from(phy_toa_ms_ceil(rx1_phy, 32)))
+                    .saturating_add(extra_bundle)
+                    .saturating_add(180)
+                    .max(350)
+            } else if self.cfg.region == SimRegime::Eu868 {
+                u64::from(rx1_bundle_toa)
                     .saturating_mul(2)
                     .saturating_add(300)
                     .max(650)
@@ -1034,20 +1046,37 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 && matches!(priority, Priority::P0Sos | Priority::P1Standard)
             {
                 self.store_pending_uplink(event_id, priority, dst, false, attempt, is_pli, payload);
-                let (rx1_freq, rx1_phy) = match uplink_tok {
-                    PhyLeaseToken::ConcentratorUplink { phy, freq_hz } => (freq_hz, phy),
-                    _ => (self.cfg.working_freq_hz, self.cfg.base_phy),
+                let (rx1_freq, rx1_phy, rx1_wait_ms) = match uplink_tok {
+                    PhyLeaseToken::ConcentratorUplink { phy, freq_hz } => {
+                        let bundle_toa = phy_toa_ms_ceil(phy, MAX_INNER_MTU);
+                        let extra_bundle = if bundle_toa <= 400 {
+                            u64::from(bundle_toa)
+                        } else {
+                            0
+                        };
+                        let win = actual_toa
+                            .saturating_add(u64::from(phy_toa_ms_ceil(phy, 32)))
+                            .saturating_add(extra_bundle)
+                            .saturating_add(180)
+                            .max(350);
+                        (freq_hz, phy, win)
+                    }
+                    _ => (
+                        self.cfg.working_freq_hz,
+                        self.cfg.base_phy,
+                        actual_toa.saturating_add(250),
+                    ),
                 };
                 self.open_rx_listen(
                     now_ms,
                     rx1_freq,
                     rx1_phy,
-                    now_ms.saturating_add(actual_toa).saturating_add(250),
+                    now_ms.saturating_add(rx1_wait_ms),
                     false,
                     out,
                 );
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(actual_toa).saturating_add(250),
+                    at_ms: now_ms.saturating_add(rx1_wait_ms),
                     timer_id: TimerId::UplinkAckCheck { event_id, attempt },
                 });
             }

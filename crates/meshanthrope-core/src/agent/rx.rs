@@ -2196,6 +2196,40 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     adr_tpc,
                     out,
                 );
+                // Piggyback a 1-frame compact delta bundle right behind the RX1 LinkAck ONLY
+                // during quiet inter-beacon idle periods and on fast PHYs (ToA <= 400 ms) so
+                // the concentrator's half-duplex TX chain never deafens its 8 RX channels during
+                // a post-beacon TDMA rush or for slow SF8/SF9 uplinks.
+                let beacon_interval_ms = self.cfg.beacon_interval_s.saturating_mul(1_000);
+                let last_bcn_ms = self.next_beacon_at_ms.saturating_sub(beacon_interval_ms);
+                let in_post_beacon_rush =
+                    now_ms >= last_bcn_ms && now_ms < last_bcn_ms.saturating_add(3_000);
+                let near_next_beacon =
+                    self.next_beacon_at_ms > now_ms && self.next_beacon_at_ms - now_ms < 1_000;
+                let rx1_bundle_toa_ms = phy_toa_ms_ceil(rx_phy, MAX_INNER_MTU);
+                if self.cfg.is_concentrator
+                    && matches!(rx1_token, PhyLeaseToken::ConcentratorRx1 { .. })
+                    && last_seq > 1
+                    && !in_post_beacon_rush
+                    && !near_next_beacon
+                    && rx1_bundle_toa_ms <= 400
+                    && self.radio.post_beacon.is_none()
+                    && self.radio.pending_burst.is_none()
+                    && self.radio.pending_coalesce.is_empty()
+                {
+                    let end_seq = last_seq.saturating_sub(1);
+                    let base_seq = end_seq.saturating_sub(8);
+                    let _ = self.start_bundle_burst(
+                        now_ms,
+                        base_seq,
+                        end_seq,
+                        1,
+                        hdr.src_node,
+                        rx1_token,
+                        false,
+                        out,
+                    );
+                }
             }
 
             if is_hilltop && !self.cfg.enable_fast_backbone {
