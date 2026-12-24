@@ -357,7 +357,7 @@ def check_forwarding_kani_floor() -> list[str]:
         (MESHTASTIC_KANI, 5),
         (FORWARD_API_KANI, 2),
         (DEVICE_KANI, 12),
-        (SIM_SCORING_KANI, 11),
+        (SIM_SCORING_KANI, 13),
     ):
         if not path.exists():
             errors.append(f"Missing forwarding Kani proofs: {path}")

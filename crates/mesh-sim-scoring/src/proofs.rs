@@ -1078,3 +1078,335 @@ fn proof_injective_identity_mapper_collision_freedom_and_conservation() {
     kani::cover!(mapped >= 2);
     kani::cover!(available_leaves == 0);
 }
+
+/// Proof 12: Deterministic cohort population allocation (`MA-42`).
+///
+/// Verifies exact 200-node preset counts against independent pinned literals, exact
+/// rejection arms for empty/no-leaf requests, conservation across all `u16` inputs,
+/// largest-remainder proportional bounds (`13:7:4 / 24`), balanced tactical squads,
+/// optional spammer/new-client civic-leaf replacement, and overflow-freedom at `u16::MAX`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_cohort_allocation_conservation_and_preset_counts() {
+    use crate::cohorts::{
+        allocate_cohort_counts, CohortAllocationError, CohortAllocationInput, CohortCounts,
+    };
+
+    let counts_match = |res: Result<CohortCounts, CohortAllocationError>,
+                        anchors: u16,
+                        civic_ord: u16,
+                        civic_new: u16,
+                        spam: u16,
+                        sq: [u16; 4],
+                        quiet: u16|
+     -> bool {
+        match res {
+            Ok(c) => {
+                c.anchors == anchors
+                    && c.civic_ordinary == civic_ord
+                    && c.civic_new_client == civic_new
+                    && c.spammer == spam
+                    && c.tactical_squads[0] == sq[0]
+                    && c.tactical_squads[1] == sq[1]
+                    && c.tactical_squads[2] == sq[2]
+                    && c.tactical_squads[3] == sq[3]
+                    && c.quiet_sensors == quiet
+            }
+            Err(_) => false,
+        }
+    };
+
+    // Independent pinned 200-node preset checks.
+    let preset_default = allocate_cohort_counts(CohortAllocationInput {
+        total_nodes: 200,
+        requested_anchors: 8,
+        inject_new_client: true,
+        inject_spammer: false,
+    });
+    assert!(counts_match(
+        preset_default,
+        8,
+        103,
+        1,
+        0,
+        [14, 14, 14, 14],
+        32
+    ));
+
+    let preset_spammer = allocate_cohort_counts(CohortAllocationInput {
+        total_nodes: 200,
+        requested_anchors: 8,
+        inject_new_client: true,
+        inject_spammer: true,
+    });
+    assert!(counts_match(
+        preset_spammer,
+        8,
+        102,
+        1,
+        1,
+        [14, 14, 14, 14],
+        32
+    ));
+
+    let preset_all_joined = allocate_cohort_counts(CohortAllocationInput {
+        total_nodes: 200,
+        requested_anchors: 8,
+        inject_new_client: false,
+        inject_spammer: false,
+    });
+    assert!(counts_match(
+        preset_all_joined,
+        8,
+        104,
+        0,
+        0,
+        [14, 14, 14, 14],
+        32
+    ));
+
+    let inp = CohortAllocationInput {
+        total_nodes: kani::any(),
+        requested_anchors: kani::any(),
+        inject_new_client: kani::any(),
+        inject_spammer: kani::any(),
+    };
+    let res = allocate_cohort_counts(inp);
+
+    if inp.total_nodes == 0 {
+        assert!(res == Err(CohortAllocationError::EmptyPopulation));
+    } else if inp.requested_anchors >= inp.total_nodes {
+        assert!(res == Err(CohortAllocationError::NoLeavesAvailable));
+    } else {
+        let Ok(c) = res else {
+            panic!("valid population must allocate");
+        };
+        let civic_pool =
+            u32::from(c.civic_ordinary) + u32::from(c.civic_new_client) + u32::from(c.spammer);
+        let tac_sum = u32::from(c.tactical_squads[0])
+            + u32::from(c.tactical_squads[1])
+            + u32::from(c.tactical_squads[2])
+            + u32::from(c.tactical_squads[3]);
+        let quiet = u32::from(c.quiet_sensors);
+        let total = u32::from(c.anchors) + civic_pool + tac_sum + quiet;
+
+        // Conservation and anchor exactness.
+        assert!(total == u32::from(inp.total_nodes));
+        assert!(c.anchors == inp.requested_anchors);
+
+        // Independent proportional floor..=floor+1 bounds (ratios 13:7:4 / 24),
+        // expressed via exact multiplication to avoid redundant SAT divider circuits.
+        let leaves = u32::from(inp.total_nodes - inp.requested_anchors);
+        let in_floor_or_ceil = |part: u32, weight: u32| -> bool {
+            let num = leaves * weight;
+            let p24 = part * 24;
+            let is_floor = p24 <= num && num < p24 + 24;
+            let is_ceil = part > 0 && (p24 - 24) < num && num < p24;
+            is_floor || is_ceil
+        };
+        assert!(in_floor_or_ceil(civic_pool, 13));
+        assert!(in_floor_or_ceil(tac_sum, 7));
+        assert!(in_floor_or_ceil(quiet, 4));
+        assert!(civic_pool >= tac_sum && tac_sum >= quiet);
+
+        // Balanced tactical squads in descending remainder order.
+        let s0 = c.tactical_squads[0];
+        let s1 = c.tactical_squads[1];
+        let s2 = c.tactical_squads[2];
+        let s3 = c.tactical_squads[3];
+        assert!(s0 >= s1 && s1 >= s2 && s2 >= s3);
+        assert!(s0 - s3 <= 1);
+
+        // Ordinary civic leaf invariant and optional role replacement.
+        assert!(c.civic_ordinary >= 1);
+        assert!(c.civic_new_client <= 1 && c.spammer <= 1);
+        if !inp.inject_new_client {
+            assert!(c.civic_new_client == 0);
+        }
+        if !inp.inject_spammer {
+            assert!(c.spammer == 0);
+            let mut with_spam = inp;
+            with_spam.inject_spammer = true;
+            let Ok(c2) = allocate_cohort_counts(with_spam) else {
+                panic!("spammer toggle must preserve feasibility");
+            };
+            if c.civic_ordinary >= 2 {
+                assert!(c2.spammer == 1);
+                assert!(c2.civic_ordinary == c.civic_ordinary - 1);
+                assert!(c2.anchors == c.anchors);
+                assert!(c2.civic_new_client == c.civic_new_client);
+                assert!(c2.tactical_squads[0] == c.tactical_squads[0]);
+                assert!(c2.tactical_squads[1] == c.tactical_squads[1]);
+                assert!(c2.tactical_squads[2] == c.tactical_squads[2]);
+                assert!(c2.tactical_squads[3] == c.tactical_squads[3]);
+                assert!(c2.quiet_sensors == c.quiet_sensors);
+            } else {
+                assert!(counts_match(
+                    Ok(c2),
+                    c.anchors,
+                    c.civic_ordinary,
+                    c.civic_new_client,
+                    c.spammer,
+                    c.tactical_squads,
+                    c.quiet_sensors
+                ));
+            }
+        }
+    }
+
+    kani::cover!(res == Err(CohortAllocationError::EmptyPopulation));
+    kani::cover!(
+        inp.total_nodes > 0
+            && inp.requested_anchors == inp.total_nodes
+            && res == Err(CohortAllocationError::NoLeavesAvailable)
+    );
+    kani::cover!(
+        inp.total_nodes == 200
+            && inp.requested_anchors == 8
+            && inp.inject_new_client
+            && !inp.inject_spammer
+    );
+    kani::cover!(
+        inp.total_nodes >= 2
+            && inp.requested_anchors == inp.total_nodes - 1
+            && inp.inject_new_client
+            && inp.inject_spammer
+    );
+    kani::cover!(
+        inp.inject_new_client
+            && inp.inject_spammer
+            && matches!(
+                res,
+                Ok(c) if c.civic_new_client == 1 && c.spammer == 0 && c.civic_ordinary == 1
+            )
+    );
+    kani::cover!(
+        inp.total_nodes == u16::MAX
+            && inp.requested_anchors == 8
+            && matches!(res, Ok(c) if c.total() == u16::MAX as u32)
+    );
+}
+
+/// Proof 12: Exhaustive CLI generator flag conflict matrix and overflow-free
+/// single-frame wire-fit preflight across all three simulator adapters (`MA-42`).
+///
+/// Uses independent pinned wire literals (`237`, `512`, `160`, `32`, `42`, `210`, `209`,
+/// `208`, `207`) rather than referencing production constants.
+#[kani::proof]
+fn proof_generator_flag_conflicts_and_mtu_fit() {
+    use crate::cohorts::{
+        validate_benchmark_generator_flags, validate_encoded_record_fit, BenchmarkGeneratorFlags,
+        GeneratorFlagError, GeneratorMode, RecordWireFitInput, WireFitError,
+    };
+
+    // Part A: All 16 combinations of the 4 generator flags.
+    let flags = BenchmarkGeneratorFlags {
+        cohorts: kani::any(),
+        cohorts_uniform: kani::any(),
+        realistic: kani::any(),
+        has_trace: kani::any(),
+    };
+    let flag_res = validate_benchmark_generator_flags(flags);
+    let enabled_count = u8::from(flags.cohorts)
+        + u8::from(flags.cohorts_uniform)
+        + u8::from(flags.realistic)
+        + u8::from(flags.has_trace);
+    assert!(flag_res.is_ok() == (enabled_count <= 1));
+
+    if flags.cohorts && flags.cohorts_uniform {
+        assert!(flag_res == Err(GeneratorFlagError::CohortsWithUniform));
+    } else if (flags.cohorts || flags.cohorts_uniform) && flags.realistic {
+        assert!(flag_res == Err(GeneratorFlagError::CohortsWithRealistic));
+    } else if (flags.cohorts || flags.cohorts_uniform) && flags.has_trace {
+        assert!(flag_res == Err(GeneratorFlagError::CohortsWithTrace));
+    } else if flags.realistic && flags.has_trace {
+        assert!(flag_res == Err(GeneratorFlagError::RealisticWithTrace));
+    } else if flags.cohorts {
+        assert!(flag_res == Ok(GeneratorMode::Cohorts));
+    } else if flags.cohorts_uniform {
+        assert!(flag_res == Ok(GeneratorMode::CohortsUniform));
+    } else if flags.realistic {
+        assert!(flag_res == Ok(GeneratorMode::Realistic));
+    } else if flags.has_trace {
+        assert!(flag_res == Ok(GeneratorMode::TraceReplay));
+    } else {
+        assert!(flag_res == Ok(GeneratorMode::Legacy));
+    }
+
+    kani::cover!(flag_res == Ok(GeneratorMode::Legacy));
+    kani::cover!(flag_res == Ok(GeneratorMode::Cohorts));
+    kani::cover!(flag_res == Ok(GeneratorMode::CohortsUniform));
+    kani::cover!(flag_res == Ok(GeneratorMode::Realistic));
+    kani::cover!(flag_res == Ok(GeneratorMode::TraceReplay));
+    kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithUniform));
+    kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithRealistic));
+    kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithTrace));
+    kani::cover!(flag_res == Err(GeneratorFlagError::RealisticWithTrace));
+
+    // Part B: Single-frame wire-fit preflight against independent pinned literals.
+    let fit_inp = RecordWireFitInput {
+        outer_header_len: kani::any(),
+        index_wire_len: kani::any(),
+        body_len: kani::any(),
+        is_record: kani::any(),
+        require_inline_single_frame: kani::any(),
+    };
+    let fit_res = validate_encoded_record_fit(fit_inp);
+    let encoded_u32 = if fit_inp.is_record {
+        u32::from(fit_inp.index_wire_len) + u32::from(fit_inp.body_len)
+    } else {
+        u32::from(fit_inp.body_len)
+    };
+    let total_u32 = u32::from(fit_inp.outer_header_len) + encoded_u32;
+
+    if fit_inp.body_len == 0 {
+        assert!(fit_res == Err(WireFitError::EmptyBody));
+    } else if fit_inp.is_record && (fit_inp.index_wire_len < 32 || fit_inp.index_wire_len > 42) {
+        assert!(fit_res == Err(WireFitError::InvalidIndexWireLen));
+    } else if fit_inp.is_record && fit_inp.body_len > 512 {
+        assert!(fit_res == Err(WireFitError::BodyExceedsRecordLimit));
+    } else if fit_inp.is_record && fit_inp.require_inline_single_frame && fit_inp.body_len > 160 {
+        assert!(fit_res == Err(WireFitError::BodyExceedsInlineLimit));
+    } else if total_u32 > 237 {
+        assert!(fit_res == Err(WireFitError::FrameExceedsLoraMtu));
+    } else if encoded_u32 > 210 {
+        assert!(fit_res == Err(WireFitError::ExceedsFloodingAdapter));
+    } else if encoded_u32 > 209 {
+        assert!(fit_res == Err(WireFitError::ExceedsMeshCoreAdapter));
+    } else if encoded_u32 + u32::from(fit_inp.is_record) > 208 {
+        assert!(fit_res == Err(WireFitError::ExceedsAnchorUplinkAdapter));
+    } else {
+        assert!(fit_res == Ok(total_u32 as u16));
+        assert!(total_u32 <= 237);
+        assert!(encoded_u32 <= 208);
+    }
+
+    kani::cover!(fit_res == Err(WireFitError::EmptyBody));
+    kani::cover!(fit_res == Err(WireFitError::InvalidIndexWireLen));
+    kani::cover!(fit_res == Err(WireFitError::BodyExceedsRecordLimit));
+    kani::cover!(fit_res == Err(WireFitError::BodyExceedsInlineLimit));
+    kani::cover!(fit_res == Err(WireFitError::FrameExceedsLoraMtu));
+    kani::cover!(fit_res == Err(WireFitError::ExceedsFloodingAdapter));
+    kani::cover!(fit_res == Err(WireFitError::ExceedsMeshCoreAdapter));
+    kani::cover!(fit_res == Err(WireFitError::ExceedsAnchorUplinkAdapter));
+    kani::cover!(
+        fit_inp.is_record
+            && fit_inp.outer_header_len == 19
+            && fit_inp.index_wire_len == 38
+            && fit_inp.body_len == 160
+            && fit_res == Ok(217)
+    );
+    kani::cover!(
+        fit_inp.is_record
+            && fit_inp.outer_header_len == 19
+            && fit_inp.index_wire_len == 42
+            && fit_inp.body_len == 160
+            && fit_res == Ok(221)
+    );
+    kani::cover!(
+        !fit_inp.is_record
+            && fit_inp.outer_header_len == 19
+            && fit_inp.body_len == 208
+            && fit_res == Ok(227)
+    );
+}

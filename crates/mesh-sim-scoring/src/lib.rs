@@ -10,7 +10,18 @@
 use meshanthrope_apps::KIND_POSITION;
 use meshanthrope_core::records::RECORD_FLAG_LATEST_WINS;
 
+pub mod cohorts;
 pub mod replay;
+
+pub use cohorts::{
+    allocate_cohort_counts, validate_benchmark_generator_flags, validate_encoded_record_fit,
+    BenchmarkGeneratorFlags, CohortAllocationError, CohortAllocationInput, CohortCounts,
+    GeneratorFlagError, GeneratorMode, RecordWireFitInput, WireFitError,
+    ADAPTER_ANCHOR_UPLINK_INLINE_OVERHEAD, ADAPTER_ANCHOR_UPLINK_MAX_PAYLOAD,
+    ADAPTER_FLOODING_MAX_PAYLOAD, ADAPTER_MESHCORE_MAX_PAYLOAD, COHORT_PRESET_ANCHORS,
+    COHORT_PRESET_CIVIC_TOTAL, COHORT_PRESET_QUIET_SENSORS, COHORT_PRESET_TACTICAL_TOTAL,
+    COHORT_PRESET_TOTAL, COHORT_TACTICAL_SQUADS,
+};
 
 #[cfg(kani)]
 mod proofs;
