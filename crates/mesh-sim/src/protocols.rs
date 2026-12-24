@@ -14,6 +14,7 @@ use crate::agents::{
     SimProtocolAgent,
 };
 use crate::radio::{PhyPreset, RegionConfig};
+use crate::scoped_scoring::{AudienceMetadata, ScopedScoreReport};
 use crate::sim_ether::{precompute_mobile_buckets, SimEther};
 use crate::terrain::TerrainGrid;
 use crate::workload::{NodeRole, Scenario};
@@ -511,6 +512,10 @@ pub struct ProtocolRunResult {
     pub node_freshness_s: Vec<Vec<i16>>,
     /// Per-node overall % of legit mesh events reconstructed (`0..=100`).
     pub node_reconstructed_pct: Vec<u8>,
+    /// Optional scoped delivery & freshness report, populated only when
+    /// read-only `AudienceMetadata` is provided to `SimEther`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_score: Option<ScopedScoreReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -901,11 +906,33 @@ pub fn run_head_to_head_with_traces(
     )
 }
 
+/// Run all three protocols head-to-head over the exact same scenario, terrain,
+/// read-only [`AudienceMetadata`], and sampling ticks.
+pub fn run_head_to_head_with_audience(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: &AudienceMetadata,
+    sample_ticks_ms: &[u64],
+) -> HeadToHeadResult {
+    run_comparison(terrain, scenario, cfg, Some(audience), sample_ticks_ms)
+}
+
 /// Run all three protocols head-to-head over the exact same scenario and terrain.
 pub fn run_head_to_head(
     terrain: &TerrainGrid,
     scenario: &Scenario,
     cfg: &SimConfig,
+) -> HeadToHeadResult {
+    run_comparison(terrain, scenario, cfg, None, &[])
+}
+
+fn run_comparison(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    sample_ticks_ms: &[u64],
 ) -> HeadToHeadResult {
     let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
     let mobile_indices: Vec<usize> = scenario
@@ -929,7 +956,7 @@ pub fn run_head_to_head(
     .into_par_iter()
     .map(|proto| {
         let agents = build_agents_for_protocol(proto, scenario, cfg);
-        SimEther::run(
+        SimEther::run_with_audience(
             proto,
             terrain,
             scenario,
@@ -940,7 +967,8 @@ pub fn run_head_to_head(
             Arc::clone(&mobile_patches),
             agents,
             vec![proto; scenario.nodes.len()],
-            None,
+            audience,
+            sample_ticks_ms,
         )
     })
     .collect();

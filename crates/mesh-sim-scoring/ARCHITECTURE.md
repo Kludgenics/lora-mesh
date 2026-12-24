@@ -1,0 +1,52 @@
+# `mesh-sim-scoring` Architecture & Ownership Registry
+
+Dependency-minimal, `#![forbid(unsafe_code)]` simulator scoring kernel extracted from [`mesh-sim`](../mesh-sim/ARCHITECTURE.md) (`MA-41`) so bounded `< 30 s` (`~1 s`) Kani CBMC harnesses prove the exact production recipient-eligibility, duplicate-receipt idempotence, `f64` percentage bounds, monotonic `RecordIndex.version` freshness precedence, and right-censored `AoI95` censoring rules without compiling heavy Parquet/HTTP simulator dependencies.
+
+Follows the [repository architecture rule](../../AGENTS.md#6-anti-apotheosis-covenant--self-maintaining-architecturemd-registry) and [docs/Deicide.md](../../docs/Deicide.md).
+
+**Single source of truth** — Record kind tags (`KIND_POSITION = 4`) and latest-wins record policy flags (`RECORD_FLAG_LATEST_WINS = 0x40`) originate from [`meshanthrope-apps`](../meshanthrope-apps/ARCHITECTURE.md) and [`meshanthrope-core`](../meshanthrope-core/ARCHITECTURE.md). All recipient-eligibility, version-precedence, `f64` ratio calculation, and right-censored `AoI95` rank rules live once in [`src/lib.rs`](src/lib.rs) and are delegated to directly by [`mesh-sim/src/scoped_scoring.rs`](../mesh-sim/src/scoped_scoring.rs).
+
+## Ownership & Responsibility Registry
+
+| Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / External Effects |
+| --- | --- | --- | --- | --- |
+| Authoritative recipient eligibility, event score classification, `f64` ratio calculation, version-precedence freshness, & right-censored `AoI95` rank | [`src/lib.rs`](src/lib.rs) (`RecipientCheckInput`, `RecipientDisposition`, `classify_recipient`, `EventClassInput`, `EventScoreClass`, `classify_event`, `VersionStamp`, `is_version_newer_or_equal`, `is_same_effective_version`, `FreshnessOutcome`, `evaluate_pair_freshness`, `aoi_p95_rank_index`, `ratio_pct`, `bit_has`) | Stateless pure transition & evaluation kernel (zero mutable state) | None | Delegated to by [`mesh-sim/src/scoped_scoring.rs`](../mesh-sim/src/scoped_scoring.rs) and verified directly by [`src/proofs.rs`](src/proofs.rs) |
+| Bounded `< 30 s` Kani CBMC proof harnesses & `kani::cover!` non-vacuity checks | [`src/proofs.rs`](src/proofs.rs) (`proof_recipient_eligibility_partition_and_exclusions`, `proof_delivery_idempotence_bounds_and_f64_ratios`, `proof_freshness_version_precedence_and_conservation`, `proof_aoi_p95_right_censoring_and_no_overflow`, `proof_position_sample_cutoff_and_missing_version`, `proof_recipient_freshness_isolation`, `proof_wire_key_version_semantics`, `proof_three_update_fold_equivalence`, `proof_version_total_preorder_and_mixed_key_isolation`, `proof_inductive_position_sample_and_delivery_counts_step`) | Compile-time `#[cfg(kani)]` verification module | None | Enforced by [`formal/verify_formal_sync.py`](../../formal/verify_formal_sync.py) (`SIM_SCORING_KANI` floor `= 10`) and `cargo kani -p mesh-sim-scoring` |
+| Pair counting and per-receiver position samples | [`src/lib.rs`](src/lib.rs) (`DeliveryCounts`, `PositionUpdate`, `PositionSample`, `receipt_visible`) | Fresh saturating counters per report and two version maxima per eligible receiver/key/tick (`RecipientDisposition` is `#[repr(u8)]` `1 B`) | `observe` / `observe_update` on each owner | Simulator supplies unique pairs and discards scratch after scoring. No persistence, async completions or output backpressure. |
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    Core["meshanthrope-core (RECORD_FLAG_LATEST_WINS)"] --> Scoring["mesh-sim-scoring::src/lib.rs (Eligibility, Freshness, AoI95, f64 Ratios)"]
+    Apps["meshanthrope-apps (KIND_POSITION)"] --> Scoring
+    Scoring --> Proofs["src/proofs.rs (10 Kani CBMC Harnesses + kani::cover!)"]
+    Scoring --> Sim["mesh-sim::scoped_scoring (AudienceMetadata & ScopedAudienceIndex)"]
+```
+
+## Stateful Flow Lifecycles
+
+### Event & Recipient Scoring Decision Table (`src/lib.rs`)
+
+| Stage | Condition | Output / Guarantee |
+| --- | --- | --- |
+| Horizon & Adversary Gate | `tx_time_ms >= horizon_ms \|\| origin_is_adversary` | `EventScoreClass::Excluded` and `RecipientDisposition::Excluded` (`0` denominator, `0` numerator, excluded from freshness). |
+| Event Schema Gate | Explicit wire `record_kind == Some(k)` vs. legacy unindexed `None` | When `record_kind` is `Some(k)`, wire schema is authoritative (`k == KIND_POSITION` -> `LatestWinsPosition`; `(record_flags & RECORD_FLAG_LATEST_WINS) != 0` -> `LatestWinsNonPosition`; else `ImmutableMessage`), ignoring stale fallback flags. Fallback `portnum` / `is_pli` flags apply only when `record_kind` is `None`. |
+| Recipient Gate | `candidate_idx == origin_idx \|\| !candidate_is_app_leaf` | `RecipientDisposition::Excluded` (excludes sender, repeaters, spammers, and `WorkloadPassive` relays). |
+| Audience Match | Directed `Some(dest)` (`candidate_idx == dest`) or Broadcast (`candidate_is_subscribed`) | Partitioned strictly by creation time: `candidate_join_time_ms <= tx_time_ms` -> `Eligible` (including sleeping nodes); `> tx_time_ms` -> `PreJoinBacklog`. |
+| Latest-Wins Freshness | `FreshnessKey(origin, scope, kind, key)` at `tick_ms < horizon_ms` (or final snapshot `duration_ms`) | Total preorder `(record_version.is_some(), record_version.unwrap_or(0), tx_time_ms, ev_order)` eliminates mixed keyed/unkeyed intransitivity. Missing state emits `FreshnessOutcome::Missing` (tallied into both `missing` and `stale`). |
+| Right-Censored `AoI95` & `f64` Ratios | `aoi_p95_rank_index(total, resolved)` & `ratio_pct(num, den)` | `ratio_pct` returns `None` when `den == 0` and finite `f64` in `[0.0, 100.0]` when `den > 0`. `aoi_p95_rank_index` uses the overflow-free identity `ceil(0.95 * N) = N - N / 20` and returns `None` whenever `total == 0` or unresolved/missing observations censor the 95th percentile (`rank >= resolved`). |
+
+## Invariants & Verification Evidence
+
+| Invariant | Enforcement Mechanism | Evidence | Gaps & Follow-Ups |
+| --- | --- | --- | --- |
+| Disjoint creation-time eligibility vs. pre-join backlog; authoritative wire `record_kind` precedence over fallback flags; exclusion of sender, repeaters, spammers, `WorkloadPassive` relays, outsiders, and post-horizon events | Pure `classify_recipient` & `classify_event` in `src/lib.rs` | Kani `proof_recipient_eligibility_partition_and_exclusions` (8 `kani::cover!` witnesses) + `mesh-sim` `tests/scoped_scoring_acceptance.rs` | Per-cohort radio energy & irrelevant-RX byte attribution deferred to `MA-43` |
+| Duplicate receipt idempotence, `deliveries <= eligible`, and NaN-free `[0.0, 100.0]` `f64` percentage bounds | Bitset intersection + saturating `DeliveryCounts::observe` + clamped `f64` `ratio_pct` (`None` on `den == 0`) | Kani `proof_delivery_idempotence_bounds_and_f64_ratios` & `proof_inductive_position_sample_and_delivery_counts_step` + `HashSet` oracle in `tests/scoped_scoring_acceptance.rs` | Deadline-window chat censoring (`5/15/30 s`) deferred to `MA-43` |
+| Total preorder transitivity on `VersionStamp` (`Some(v)` > `None`), out-of-order `RecordIndex.version` safety, `hits + stale == total` conservation, and `u128` overflow-free right-censored `AoI95` | `is_version_newer_or_equal`, `evaluate_pair_freshness`, `aoi_p95_rank_index` | Kani `proof_freshness_version_precedence_and_conservation`, `proof_version_total_preorder_and_mixed_key_isolation`, & `proof_aoi_p95_right_censoring_and_no_overflow` | Multi-step offline catch-up session horizons deferred to `MA-46` |
+| Eligibility of observations and exclusive cutoff | `receipt_visible` checks generation ≤ receipt ≤ tick and receipt < end. `PositionSample::observe_update` rejects non-eligible dispositions and mismatched logical keys before mutating either maximum. | `proof_position_sample_cutoff_and_missing_version` covers timestamp boundaries, unversioned update order and bitset row isolation. | Kani checks scalar rules, bounded 3-update permutations, and inductive arbitrary-length step preservation. Integration tests cover the simulator's map traversal, metadata and pair selection. |
+| Directed, outsider, adversarial and pre-join receipts leave both maxima unchanged | `classify_recipient` and `PositionSample::observe_update` | `proof_recipient_freshness_isolation` | Symbolic prior unkeyed maxima, fixed origin, receiver and generation time. Simulator tests cover map routing. |
+| Only keyed records carry versions. Key zero (`Some(0)`) differs from absent key (`None`) | `PositionUpdate::new` reads `RecordIndex::has_key` once for both fields | `proof_wire_key_version_semantics` & `proof_version_total_preorder_and_mixed_key_isolation` | Symbolic wire flags, key and versions, two generation times plus mixed `Some(0)` / `None` / `Some(k)` logical-key isolation. |
+| Duplicate, reordered, and arbitrary-length updates preserve structural invariants (`received <= required`) and yield the same freshness and age as independent maximum ranks | `PositionSample::observe_update`, `outcome`, and `DeliveryCounts::observe` | `proof_three_update_fold_equivalence` + inductive `proof_inductive_position_sample_and_delivery_counts_step` | `proof_three_update_fold_equivalence` checks 3 stable identities across all 6 permutations; `proof_inductive_position_sample_and_delivery_counts_step` proves single-step invariant preservation from any valid reachable state for arbitrary `N`. |
+
+The inductive step checks both maxima against independent full-width ranks and all six counter transitions against conditional increments, including saturation at u64::MAX. The base case checks zero counters and the empty sample with its chosen key. These checks assume one call per deduplicated delivery pair and a correctly routed position stream. Tick ordering and deduplication remain simulator responsibilities.

@@ -7,6 +7,7 @@ members = [
     "crates/meshanthrope-apps",
     "crates/meshtastic-forwarding",
     "crates/mesh-forwarding-api",
+    "crates/mesh-sim-scoring",
     "crates/mesh-sim",
 ]
 

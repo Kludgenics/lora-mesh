@@ -1078,6 +1078,7 @@ dependencies = [
  "clap",
  "ctr",
  "mesh-forwarding-api",
+ "mesh-sim-scoring",
  "meshanthrope-apps",
  "meshanthrope-core",
  "meshanthrope-crypto",
@@ -1092,6 +1093,14 @@ dependencies = [
  "tiny_http",
  "ureq",
  "x25519-dalek",
+]
+
+[[package]]
+name = "mesh-sim-scoring"
+version = "0.1.0"
+dependencies = [
+ "meshanthrope-apps",
+ "meshanthrope-core",
 ]
 
 [[package]]

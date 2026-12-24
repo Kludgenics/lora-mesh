@@ -26,8 +26,10 @@ use crate::protocols::{
 use crate::radio::{
     evaluate_reception_flat_mw, AirTransmission, NodeRadioState, PhyPreset, RegionConfig,
 };
+use crate::scoped_scoring::{AudienceMetadata, ScopedAudienceIndex};
 use crate::terrain::TerrainGrid;
 use crate::workload::{AppEvent, NodeRole, Scenario};
+use mesh_sim_scoring::bit_has;
 use meshanthrope_core::agent::{
     NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTrafficClass,
 };
@@ -439,11 +441,6 @@ fn bit_mark(bits: &mut [u64], words: usize, node: usize, ev_idx: usize) -> bool 
 }
 
 #[inline]
-fn bit_has(bits: &[u64], words: usize, node: usize, ev_idx: usize) -> bool {
-    (bits[node * words + (ev_idx >> 6)] & (1u64 << (ev_idx & 63))) != 0
-}
-
-#[inline]
 fn mark_rx(
     bits: &mut [u64],
     counts: &mut [usize],
@@ -641,6 +638,9 @@ pub struct SimEther<'a> {
     issued_events_scratch: Vec<(usize, bool)>,
     active_leaf_scratch: Vec<usize>,
     out_buf: VecOutputSink,
+    scoped_audience: Option<ScopedAudienceIndex>,
+    scoped_rx_times: Option<HashMap<(usize, usize), u64>>,
+    scoped_sample_ticks_ms: &'a [u64],
 }
 
 impl<'a> SimEther<'a> {
@@ -705,6 +705,50 @@ impl<'a> SimEther<'a> {
             observe_record_deliver,
             None,
             true,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with read-only scoped
+    /// audience scoring. `audience` is never exposed to any `SimProtocolAgent`.
+    pub fn run_agents_with_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: &'a AudienceMetadata,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            Some(audience),
+            sample_ticks_ms,
         )
     }
 
@@ -871,7 +915,79 @@ impl<'a> SimEther<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_with_record_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+        trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            observe_tx,
+            observe_record_deliver,
+            trace,
+            collect_ticks,
+            None,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_record_observer_and_audience(
         proto: ProtocolKind,
         terrain: &'a TerrainGrid,
         scenario: &'a Scenario,
@@ -886,6 +1002,8 @@ impl<'a> SimEther<'a> {
         observe_record_deliver: ObserveRecordDeliver<'a>,
         mut trace: Option<&'a mut SimTraceCollector>,
         collect_ticks: bool,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
@@ -963,6 +1081,9 @@ impl<'a> SimEther<'a> {
 
         let ev_words = num_events.div_ceil(64).max(1);
         let total_ticks = (scenario.duration_ms / 1000).max(1) as usize;
+        let scoped_audience = audience.map(|meta| {
+            ScopedAudienceIndex::build_with_active_leaves(scenario, meta, Some(&is_leaf_node))
+        });
 
         let mut ether = Self {
             proto,
@@ -1023,6 +1144,11 @@ impl<'a> SimEther<'a> {
             issued_events_scratch: Vec::with_capacity(num_events),
             active_leaf_scratch: Vec::with_capacity(n),
             out_buf: VecOutputSink(Vec::with_capacity(16)),
+            scoped_audience,
+            scoped_rx_times: audience
+                .filter(|_| !sample_ticks_ms.is_empty())
+                .map(|_| HashMap::new()),
+            scoped_sample_ticks_ms: sample_ticks_ms,
         };
 
         ether.bootstrap_and_run();
@@ -1445,6 +1571,9 @@ impl<'a> SimEther<'a> {
                 ev_idx,
             ) {
                 let lat = now_ms.saturating_sub(app.tx_time_ms);
+                if let Some(rx_times) = self.scoped_rx_times.as_mut() {
+                    rx_times.insert((node_idx, ev_idx), now_ms);
+                }
                 if node_idx != app.origin_idx {
                     if self.event_latencies[ev_idx].is_none() {
                         self.event_latencies[ev_idx] = Some(lat);
@@ -2498,6 +2627,20 @@ impl<'a> SimEther<'a> {
             }
         }
 
+        let scoped_score = self.scoped_audience.as_ref().map(|aud| {
+            if let Some(rx_times) = self.scoped_rx_times.as_ref() {
+                aud.score_at_ticks(
+                    &self.node_rx_bits,
+                    self.ev_words,
+                    rx_times,
+                    self.scoped_sample_ticks_ms,
+                    self.scenario.duration_ms,
+                )
+            } else {
+                aud.score_end_of_run(&self.node_rx_bits, self.ev_words)
+            }
+        });
+
         ProtocolRunResult {
             summary: ProtocolSummary {
                 protocol: self.proto,
@@ -2539,6 +2682,7 @@ impl<'a> SimEther<'a> {
             ticks,
             node_freshness_s,
             node_reconstructed_pct,
+            scoped_score,
         }
     }
 }

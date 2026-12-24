@@ -1,0 +1,867 @@
+//! Bounded `< 30 s` (`~1 s`) Kani CBMC proofs for `mesh-sim-scoring` (`MA-41`).
+//!
+//! Follows `.agents/skills/rust-formal-verification/SKILL.md`:
+//! - Explicit `while` loops, zero `Debug` formatting (`assert!(a == b)`),
+//! - `kani::cover!` non-vacuity checks on every boundary and rejection arm,
+//! - Independent relational & widened-integer oracles (never restating production helpers).
+
+use crate::{
+    aoi_p95_rank_index, bit_has, classify_event, classify_recipient, evaluate_pair_freshness,
+    is_version_newer_or_equal, ratio_pct, EventClassInput, EventScoreClass, FreshnessOutcome,
+    RecipientCheckInput, RecipientDisposition, VersionStamp,
+};
+use meshanthrope_apps::KIND_POSITION;
+use meshanthrope_core::records::RECORD_FLAG_LATEST_WINS;
+
+/// Proof 1: Across all symbolic `(origin, candidate, dest, tx_time, horizon, role, join_time)`
+/// combinations, `classify_recipient` and `classify_event` match an independent flat predicate,
+/// partition matching leaves disjointly into `Eligible` vs. `PreJoinBacklog`, keep sleeping
+/// joined leaves `Eligible`, and admit at most 1 recipient on directed DMs.
+#[kani::proof]
+fn proof_recipient_eligibility_partition_and_exclusions() {
+    let inp = RecipientCheckInput {
+        origin_idx: kani::any(),
+        candidate_idx: kani::any(),
+        dest_idx: kani::any(),
+        tx_time_ms: kani::any(),
+        horizon_ms: kani::any(),
+        origin_is_adversary: kani::any(),
+        candidate_is_app_leaf: kani::any(),
+        candidate_is_subscribed: kani::any(),
+        candidate_join_time_ms: kani::any(),
+    };
+
+    let disp = classify_recipient(inp);
+
+    // Independent flat boolean oracle.
+    let valid_event_and_peer = inp.tx_time_ms < inp.horizon_ms
+        && !inp.origin_is_adversary
+        && inp.candidate_idx != inp.origin_idx
+        && inp.candidate_is_app_leaf;
+    let audience_hit = match inp.dest_idx {
+        Some(d) => inp.candidate_idx == d,
+        None => inp.candidate_is_subscribed,
+    };
+    let expected_eligible =
+        valid_event_and_peer && audience_hit && inp.candidate_join_time_ms <= inp.tx_time_ms;
+    let expected_prejoin =
+        valid_event_and_peer && audience_hit && inp.candidate_join_time_ms > inp.tx_time_ms;
+
+    assert!((disp == RecipientDisposition::Eligible) == expected_eligible);
+    assert!((disp == RecipientDisposition::PreJoinBacklog) == expected_prejoin);
+    assert!((disp == RecipientDisposition::Excluded) == (!expected_eligible && !expected_prejoin));
+
+    // Directed DM exclusivity: two distinct candidates cannot both be Eligible for one DM.
+    if inp.dest_idx.is_some() && disp == RecipientDisposition::Eligible {
+        let other: u16 = kani::any();
+        kani::assume(other != inp.candidate_idx);
+        let mut inp2 = inp;
+        inp2.candidate_idx = other;
+        assert!(classify_recipient(inp2) == RecipientDisposition::Excluded);
+    }
+
+    // Event classification check.
+    let ev_inp = EventClassInput {
+        tx_time_ms: inp.tx_time_ms,
+        horizon_ms: inp.horizon_ms,
+        origin_is_adversary: inp.origin_is_adversary,
+        record_kind: kani::any(),
+        record_flags: kani::any(),
+        fallback_is_position: kani::any(),
+        fallback_is_nodeinfo: kani::any(),
+    };
+    let ev_cls = classify_event(ev_inp);
+    if inp.tx_time_ms >= inp.horizon_ms || inp.origin_is_adversary {
+        assert!(ev_cls == EventScoreClass::Excluded);
+    } else if let Some(kind) = ev_inp.record_kind {
+        if kind == KIND_POSITION {
+            assert!(ev_cls == EventScoreClass::LatestWinsPosition);
+        } else if (ev_inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0 {
+            assert!(ev_cls == EventScoreClass::LatestWinsNonPosition);
+        } else {
+            assert!(ev_cls == EventScoreClass::ImmutableMessage);
+        }
+    } else if ev_inp.fallback_is_position && !ev_inp.fallback_is_nodeinfo {
+        assert!(ev_cls == EventScoreClass::LatestWinsPosition);
+    } else if (ev_inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0
+        || ev_inp.fallback_is_nodeinfo
+        || ev_inp.fallback_is_position
+    {
+        assert!(ev_cls == EventScoreClass::LatestWinsNonPosition);
+    } else {
+        assert!(ev_cls == EventScoreClass::ImmutableMessage);
+    }
+
+    // Non-vacuity reachability witnesses across every boundary & rejection arm.
+    kani::cover!(
+        inp.dest_idx.is_none()
+            && inp.candidate_join_time_ms == inp.tx_time_ms
+            && disp == RecipientDisposition::Eligible
+    );
+    kani::cover!(inp.dest_idx.is_some() && disp == RecipientDisposition::Eligible);
+    kani::cover!(inp.dest_idx.is_none() && disp == RecipientDisposition::PreJoinBacklog);
+    kani::cover!(inp.dest_idx.is_some() && disp == RecipientDisposition::PreJoinBacklog);
+    kani::cover!(inp.tx_time_ms == inp.horizon_ms && disp == RecipientDisposition::Excluded);
+    kani::cover!(inp.origin_is_adversary && disp == RecipientDisposition::Excluded);
+    kani::cover!(inp.candidate_idx == inp.origin_idx && disp == RecipientDisposition::Excluded);
+    kani::cover!(!inp.candidate_is_app_leaf && disp == RecipientDisposition::Excluded);
+}
+
+/// Proof 2: Across a symbolic 4-node, 2-event trace with arbitrary duplicate receipts,
+/// sender self-receipts, outsider receipts, and `f64` ratio conversion:
+/// - `deliveries <= eligible` for total, immutable message, and pre-join counters,
+/// - Replaying any duplicate receipt is strictly idempotent,
+/// - Outsider / sender / pre-join receipts add 0 to `scoped_deliveries`,
+/// - `ratio_pct` returns `None` iff `den == 0` and a finite, non-NaN `f64` in `[0.0, 100.0]` otherwise.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_delivery_idempotence_bounds_and_f64_ratios() {
+    const NODES: usize = 4;
+    const EVENTS: usize = 2;
+
+    let horizon_ms: u64 = kani::any();
+    kani::assume(horizon_ms > 0 && horizon_ms <= 100_000);
+
+    let is_leaf: [bool; NODES] = kani::any();
+    let join_ms: [u64; NODES] = kani::any();
+    let sub_mask: [u8; NODES] = kani::any(); // bit 0 = scope 0, bit 1 = scope 1
+
+    let origins: [u8; EVENTS] = kani::any();
+    let dests: [u8; EVENTS] = kani::any(); // 0..4 = directed, >=4 = broadcast
+    let scopes: [u8; EVENTS] = kani::any(); // 0 or 1
+    let tx_ms: [u64; EVENTS] = kani::any();
+    let adv_orig: [bool; EVENTS] = kani::any();
+    let is_pos: [bool; EVENTS] = kani::any();
+
+    kani::assume((origins[0] as usize) < NODES && (origins[1] as usize) < NODES);
+
+    // Arbitrary receipt sequence of 4 deliveries (may contain duplicates, senders, outsiders).
+    let rx_nodes: [u8; 4] = kani::any();
+    let rx_evs: [u8; 4] = kani::any();
+    let mut bits = [0u64; NODES];
+    let mut step = 0usize;
+    while step < 4 {
+        let u = (rx_nodes[step] as usize) & 3;
+        let e = (rx_evs[step] as usize) & 1;
+        bits[u] |= 1u64 << e;
+        step += 1;
+    }
+
+    let score_once = |b: &[u64; NODES]| -> (u64, u64, u64, u64, u64, u64) {
+        let mut counts = crate::DeliveryCounts::default();
+        let mut e = 0usize;
+        while e < EVENTS {
+            let cls = classify_event(EventClassInput {
+                tx_time_ms: tx_ms[e],
+                horizon_ms,
+                origin_is_adversary: adv_orig[e],
+                record_kind: if is_pos[e] { Some(KIND_POSITION) } else { None },
+                record_flags: 0,
+                fallback_is_position: is_pos[e],
+                fallback_is_nodeinfo: false,
+            });
+            if cls != EventScoreClass::Excluded {
+                let dest_opt = if (dests[e] as usize) < NODES {
+                    Some(dests[e] as u16)
+                } else {
+                    None
+                };
+                let sc_bit = scopes[e] & 1;
+                let mut u = 0usize;
+                while u < NODES {
+                    let disp = classify_recipient(RecipientCheckInput {
+                        origin_idx: origins[e] as u16,
+                        candidate_idx: u as u16,
+                        dest_idx: dest_opt,
+                        tx_time_ms: tx_ms[e],
+                        horizon_ms,
+                        origin_is_adversary: adv_orig[e],
+                        candidate_is_app_leaf: is_leaf[u],
+                        candidate_is_subscribed: ((sub_mask[u] >> sc_bit) & 1) != 0,
+                        candidate_join_time_ms: join_ms[u],
+                    });
+                    let got = bit_has(b, 1, u, e);
+                    counts.observe(cls, disp, got);
+                    u += 1;
+                }
+            }
+            e += 1;
+        }
+        (
+            counts.scoped_deliveries,
+            counts.scoped_eligible,
+            counts.scoped_msg_deliveries,
+            counts.scoped_msg_eligible,
+            counts.pre_join_backlog_deliveries,
+            counts.pre_join_backlog_eligible,
+        )
+    };
+
+    let (d1, e1, md1, me1, pd1, pe1) = score_once(&bits);
+    assert!(d1 <= e1);
+    assert!(md1 <= me1);
+    assert!(pd1 <= pe1);
+
+    // Duplicate receipt idempotence: re-inserting an already-received pair leaves counts identical.
+    let dup_u = (rx_nodes[0] as usize) & 3;
+    let dup_e = (rx_evs[0] as usize) & 1;
+    let mut bits_dup = bits;
+    bits_dup[dup_u] |= 1u64 << dup_e;
+    let (d2, e2, md2, me2, pd2, pe2) = score_once(&bits_dup);
+    assert!(d1 == d2 && e1 == e2 && md1 == md2 && me1 == me2 && pd1 == pd2 && pe1 == pe2);
+
+    // Injecting a receipt on a node classified as Excluded must not change `deliv` or `pre_deliv`.
+    let probe_u: usize = kani::any();
+    let probe_e: usize = kani::any();
+    kani::assume(probe_u < NODES && probe_e < EVENTS);
+    let probe_dest = if (dests[probe_e] as usize) < NODES {
+        Some(dests[probe_e] as u16)
+    } else {
+        None
+    };
+    let probe_disp = classify_recipient(RecipientCheckInput {
+        origin_idx: origins[probe_e] as u16,
+        candidate_idx: probe_u as u16,
+        dest_idx: probe_dest,
+        tx_time_ms: tx_ms[probe_e],
+        horizon_ms,
+        origin_is_adversary: adv_orig[probe_e],
+        candidate_is_app_leaf: is_leaf[probe_u],
+        candidate_is_subscribed: ((sub_mask[probe_u] >> (scopes[probe_e] & 1)) & 1) != 0,
+        candidate_join_time_ms: join_ms[probe_u],
+    });
+    if probe_disp == RecipientDisposition::Excluded {
+        let mut bits_excl = bits;
+        bits_excl[probe_u] |= 1u64 << probe_e;
+        let (d3, _, md3, _, pd3, _) = score_once(&bits_excl);
+        assert!(d3 == d1 && md3 == md1 && pd3 == pd1);
+    }
+
+    // Floating-point `f64` ratio properties: None iff den == 0; finite & in [0.0, 100.0] when den > 0.
+    let pct = ratio_pct(d1, e1);
+    if e1 == 0 {
+        assert!(pct.is_none());
+    } else {
+        let Some(val) = pct else {
+            panic!("non-zero denominator must yield Some");
+        };
+        assert!(!val.is_nan() && val.is_finite());
+        assert!(val >= 0.0 && val <= 100.0);
+        if d1 == 0 {
+            assert!(val == 0.0);
+        }
+        if d1 == e1 {
+            assert!(val == 100.0);
+        }
+    }
+
+    kani::cover!(e1 == 0 && pct.is_none());
+    kani::cover!(e1 == 2 && d1 == 1);
+    kani::cover!(pe1 >= 1 && pd1 >= 1);
+}
+
+/// Proof 3: Monotonic `RecordIndex.version` precedence under out-of-order timestamps
+/// and accounting conservation (`fresh + stale == total`, `missing <= stale`).
+#[kani::proof]
+fn proof_freshness_version_precedence_and_conservation() {
+    let v_hi: u16 = kani::any();
+    let v_lo: u16 = kani::any();
+    kani::assume(v_hi > v_lo);
+
+    let t_early: u64 = kani::any();
+    let t_late: u64 = kani::any();
+    let tick_ms: u64 = kani::any();
+    kani::assume(t_early < t_late && t_late <= tick_ms);
+
+    // Even when `v_lo` has a LATER timestamp (`t_late > t_early`, out-of-order replay),
+    // `v_hi` MUST strictly dominate `v_lo`.
+    let newer_ver = VersionStamp {
+        record_version: Some(v_hi),
+        tx_time_ms: t_early,
+        ev_order: 0,
+    };
+    let older_ver_replayed = VersionStamp {
+        record_version: Some(v_lo),
+        tx_time_ms: t_late,
+        ev_order: 1,
+    };
+    assert!(is_version_newer_or_equal(newer_ver, older_ver_replayed));
+    assert!(!is_version_newer_or_equal(older_ver_replayed, newer_ver));
+
+    // Evaluate arbitrary pair freshness and verify conservation + generation-time age.
+    let latest = VersionStamp {
+        record_version: kani::any(),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    let has_rx: bool = kani::any();
+    let rx_stamp = VersionStamp {
+        record_version: kani::any(),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    kani::assume(latest.tx_time_ms <= tick_ms && rx_stamp.tx_time_ms <= tick_ms);
+
+    let out = evaluate_pair_freshness(tick_ms, latest, if has_rx { Some(rx_stamp) } else { None });
+    let mut hits = 0u64;
+    let mut stale = 0u64;
+    let mut missing = 0u64;
+    match out {
+        FreshnessOutcome::Fresh { age_ms } => {
+            assert!(age_ms == tick_ms - rx_stamp.tx_time_ms);
+            hits += 1;
+        }
+        FreshnessOutcome::Stale { age_ms } => {
+            assert!(age_ms == tick_ms - rx_stamp.tx_time_ms);
+            stale += 1;
+        }
+        FreshnessOutcome::Missing => {
+            missing += 1;
+            stale += 1;
+        }
+    }
+    assert!(hits + stale == 1);
+    assert!(missing <= stale);
+
+    kani::cover!(matches!(out, FreshnessOutcome::Fresh { .. }));
+    kani::cover!(matches!(out, FreshnessOutcome::Stale { .. }));
+    kani::cover!(matches!(out, FreshnessOutcome::Missing));
+}
+
+/// Proof 4: Right-censored `aoi_p95_rank_index` matches `ceil(0.95 * total)` and
+/// censoring `95 * total <= 100 * resolved` across `[0..=65_535]`, and never overflows
+/// at the top of the `u64` range (`u64::MAX - 4096 ..= u64::MAX`).
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_aoi_p95_right_censoring_and_no_overflow() {
+    // Part A: Exact 95th-percentile & right-censoring equivalence over 16-bit counts
+    // (avoiding 64-bit SAT multiplier-divider circuit blowup while covering all residue
+    // classes mod 20/100 exhaustively).
+    let total_u16: u16 = kani::any();
+    let resolved_u16: u16 = kani::any();
+    kani::assume(resolved_u16 <= total_u16);
+
+    let total = total_u16 as u64;
+    let resolved = resolved_u16 as usize;
+    let res = aoi_p95_rank_index(total, resolved);
+
+    let expected_available = total > 0 && (total * 95) <= ((resolved as u64) * 100);
+    assert!(res.is_some() == expected_available);
+    if let Some(idx) = res {
+        assert!(idx < resolved);
+        let r1 = (idx as u64) + 1;
+        let lhs = total * 95;
+        assert!(100 * (r1 - 1) < lhs && lhs <= 100 * r1);
+    }
+
+    // Part B: Top-of-range u64 overflow & monotonicity check near `u64::MAX`.
+    let hi_offset: u16 = kani::any();
+    kani::assume(hi_offset <= 4096);
+    let hi_total = u64::MAX - (hi_offset as u64);
+    let hi_res = aoi_p95_rank_index(hi_total, usize::MAX);
+    if usize::BITS == 64 {
+        assert!(hi_res.is_some());
+    }
+
+    kani::cover!(total == 0 && res.is_none());
+    kani::cover!(total == 20 && resolved == 18 && res.is_none()); // 10% missing => censored!
+    kani::cover!(total == 20 && resolved == 19 && res == Some(18)); // 5% missing => exact boundary!
+    kani::cover!(hi_total == u64::MAX);
+}
+
+#[kani::proof]
+fn proof_position_sample_cutoff_and_missing_version() {
+    let tx: u64 = kani::any();
+    let rx: u64 = kani::any();
+    let tick: u64 = kani::any();
+    let end: u64 = kani::any();
+    let visible = crate::receipt_visible(tx, rx, tick, end);
+    assert!(visible == !(rx < tx || rx > tick || end <= rx));
+    kani::cover!(rx == end && tx < rx && tick == end && !visible);
+    kani::cover!(tx == rx && rx == tick && visible);
+    kani::cover!(rx < tx && tick >= tx && end > tick && !visible);
+    kani::cover!(rx > tick && end > rx && tx <= tick && !visible);
+
+    let mut sample = crate::PositionSample::default();
+    assert!(sample.outcome(30).is_none());
+    let old = VersionStamp {
+        record_version: None,
+        tx_time_ms: 10,
+        ev_order: 0,
+    };
+    let new = VersionStamp {
+        record_version: None,
+        tx_time_ms: 20,
+        ev_order: 1,
+    };
+    let got_old: bool = kani::any();
+    let got_new: bool = kani::any();
+    let reverse: bool = kani::any();
+    if reverse {
+        sample.observe(new, got_new);
+        sample.observe(old, got_old);
+    } else {
+        sample.observe(old, got_old);
+        sample.observe(new, got_new);
+    }
+    let expected = if got_new {
+        FreshnessOutcome::Fresh { age_ms: 10 }
+    } else if got_old {
+        FreshnessOutcome::Stale { age_ms: 20 }
+    } else {
+        FreshnessOutcome::Missing
+    };
+    assert!(sample.outcome(30) == Some(expected));
+    kani::cover!(got_old && !got_new && reverse);
+    kani::cover!(got_new && got_old && !reverse);
+    kani::cover!(!got_old && !got_new);
+    let bits = [0, u64::MAX];
+    let offset: usize = kani::any();
+    assert!(!bit_has(&bits, 1, 0, offset));
+    kani::cover!(offset == 64);
+}
+
+use crate::{PositionSample, PositionUpdate};
+use meshanthrope_core::records::RecordIndex;
+
+#[kani::proof]
+fn proof_recipient_freshness_isolation() {
+    let input = RecipientCheckInput {
+        origin_idx: 0,
+        candidate_idx: 1,
+        dest_idx: kani::any(),
+        tx_time_ms: 20,
+        horizon_ms: 30,
+        origin_is_adversary: kani::any(),
+        candidate_is_app_leaf: kani::any(),
+        candidate_is_subscribed: kani::any(),
+        candidate_join_time_ms: kani::any(),
+    };
+    let disp = classify_recipient(input);
+    let mut sample = PositionSample {
+        key: None,
+        required: kani::any::<Option<u64>>().map(|t| VersionStamp {
+            record_version: None,
+            tx_time_ms: t,
+            ev_order: 0,
+        }),
+        received: kani::any::<Option<u64>>().map(|t| VersionStamp {
+            record_version: None,
+            tx_time_ms: t,
+            ev_order: 1,
+        }),
+    };
+    let before = PositionSample { ..sample };
+    let got: bool = kani::any();
+    sample.observe_update(disp, PositionUpdate::new(None, 20, 2), got);
+    let addressed = match input.dest_idx {
+        Some(d) => d == 1,
+        None => input.candidate_is_subscribed,
+    };
+    if !addressed
+        || input.origin_is_adversary
+        || !input.candidate_is_app_leaf
+        || input.candidate_join_time_ms > 20
+    {
+        assert!(sample == before);
+    }
+    let joined = input.candidate_is_app_leaf
+        && input.candidate_join_time_ms <= 20
+        && !input.origin_is_adversary;
+    kani::cover!(joined && got && input.dest_idx == Some(2) && before.required.is_some());
+    kani::cover!(joined && got && input.dest_idx.is_none() && !addressed);
+    kani::cover!(got && disp == RecipientDisposition::PreJoinBacklog);
+    kani::cover!(got && addressed && input.origin_is_adversary);
+    kani::cover!(got && sample != before);
+}
+
+#[kani::proof]
+fn proof_wire_key_version_semantics() {
+    let mut a = RecordIndex::EMPTY;
+    a.flags = kani::any();
+    a.key = kani::any();
+    a.version = kani::any();
+    let mut b = a;
+    b.version = kani::any();
+    let x = PositionUpdate::new(Some(&a), 10, 0);
+    let y = PositionUpdate::new(Some(&b), 20, 1);
+    let keyed = a.flags & 1 != 0;
+    assert!(x.logical_key() == if keyed { Some(a.key) } else { None });
+    assert!(x.stamp.record_version == if keyed { Some(a.version) } else { None });
+    let mut sample = PositionSample::for_key(x.logical_key());
+    sample.observe_update(RecipientDisposition::Eligible, x, true);
+    sample.observe_update(RecipientDisposition::Eligible, y, false);
+    let fresh = keyed && a.version >= b.version;
+    assert!(
+        sample.outcome(30)
+            == Some(if fresh {
+                FreshnessOutcome::Fresh { age_ms: 20 }
+            } else {
+                FreshnessOutcome::Stale { age_ms: 20 }
+            })
+    );
+    let before = PositionSample { ..sample };
+    b.flags |= 1;
+    b.key ^= 1;
+    sample.observe_update(
+        RecipientDisposition::Eligible,
+        PositionUpdate::new(Some(&b), 25, 2),
+        true,
+    );
+    assert!(sample == before);
+    kani::cover!(keyed && a.version == b.version);
+    kani::cover!(keyed && a.version > b.version);
+    kani::cover!(keyed && a.version < b.version);
+    kani::cover!(!keyed && a.version == 0 && b.version == 0);
+}
+
+// Independent lexicographic oracle. Pack version, time and stable identity
+// into disjoint fields. Zero denotes absence; event IDs start at one.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_three_update_fold_equivalence() {
+    let keyed: bool = kani::any();
+    let inputs: [u8; 3] = kani::any();
+    let mut items = [(
+        RecipientDisposition::Excluded,
+        PositionUpdate::new(None, 0, 0),
+        false,
+    ); 3];
+    let mut target = 0u16;
+    let mut best = 0u16;
+    for i in 0..3 {
+        let raw = inputs[i];
+        let eligible = raw & 128 != 0;
+        let got = raw & 64 != 0;
+        let time = raw & 15;
+        let version = (raw >> 4) & 3;
+        let id = i as u32 + 1;
+        let mut r = RecordIndex::EMPTY;
+        r.flags = u8::from(keyed);
+        r.version = version as u16;
+        let disp = if eligible {
+            RecipientDisposition::Eligible
+        } else if kani::any() {
+            RecipientDisposition::PreJoinBacklog
+        } else {
+            RecipientDisposition::Excluded
+        };
+        items[i] = (disp, PositionUpdate::new(Some(&r), time as u64, id), got);
+        if eligible {
+            let rank = (if keyed { version as u16 } else { 0 }) * 64 + time as u16 * 4 + id as u16;
+            target = target.max(rank);
+            if got {
+                best = best.max(rank);
+            }
+        }
+    }
+    // Three optional adjacent swaps span every permutation.
+    if kani::any() {
+        items.swap(0, 1);
+    }
+    if kani::any() {
+        items.swap(1, 2);
+    }
+    if kani::any() {
+        items.swap(0, 1);
+    }
+    let mut sample = PositionSample::for_key(keyed.then_some(0));
+    for (disp, update, got) in items {
+        sample.observe_update(disp, update, got);
+        sample.observe_update(disp, update, got);
+    }
+    let age_ms = 16 - u64::from((best >> 2) & 15);
+    let expected = if target == 0 {
+        None
+    } else if best == 0 {
+        Some(FreshnessOutcome::Missing)
+    } else if best == target || (keyed && best / 64 == target / 64) {
+        Some(FreshnessOutcome::Fresh { age_ms })
+    } else {
+        Some(FreshnessOutcome::Stale { age_ms })
+    };
+    assert!(sample.outcome(16) == expected);
+    kani::cover!(target == 0);
+    kani::cover!(target > 0 && best == 0);
+    kani::cover!(best > 0 && best < target && keyed && best / 64 == target / 64);
+    kani::cover!(!keyed && best > 0 && best < target);
+    kani::cover!(
+        items[0].1.stamp.ev_order == 3
+            && items[2].1.stamp.ev_order == 1
+            && best == target
+            && best > 0
+    );
+}
+
+/// Proof 9: `is_version_newer_or_equal` forms a total preorder (reflexive, total, transitive,
+/// and antisymmetric on distinct `ev_order`) across all combinations of keyed (`Some(version)`)
+/// and unkeyed (`None`) stamps, and `PositionSample::observe_update` preserves logical-key
+/// isolation across mixed keyed (`Some(0)`, `Some(k)`) and unkeyed (`None`) streams in any order.
+#[kani::proof]
+fn proof_version_total_preorder_and_mixed_key_isolation() {
+    let a = VersionStamp {
+        record_version: kani::any(),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    let b = VersionStamp {
+        record_version: kani::any(),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    let c = VersionStamp {
+        record_version: kani::any(),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+
+    // Reflexivity & totality.
+    assert!(is_version_newer_or_equal(a, a));
+    assert!(is_version_newer_or_equal(a, b) || is_version_newer_or_equal(b, a));
+
+    // Antisymmetry (total order on unique event stamps).
+    if is_version_newer_or_equal(a, b) && is_version_newer_or_equal(b, a) {
+        assert!(a == b);
+    }
+
+    // Transitivity across arbitrary mixed `Some(v)` and `None` stamps.
+    if is_version_newer_or_equal(a, b) && is_version_newer_or_equal(b, c) {
+        assert!(is_version_newer_or_equal(a, c));
+    }
+
+    // Mixed keyed (`Some(0)`) vs unkeyed (`None`) isolation inside `PositionSample`.
+    let target_key: Option<u32> = kani::any();
+    let mut r_idx = RecordIndex::EMPTY;
+    r_idx.flags = kani::any();
+    r_idx.key = kani::any();
+    r_idx.version = kani::any();
+    let tx_ms: u64 = kani::any();
+    let ev_ord: u32 = kani::any();
+    let disp = match kani::any::<u8>() % 3 {
+        0 => RecipientDisposition::Excluded,
+        1 => RecipientDisposition::Eligible,
+        _ => RecipientDisposition::PreJoinBacklog,
+    };
+    let got: bool = kani::any();
+
+    let upd = PositionUpdate::new(Some(&r_idx), tx_ms, ev_ord);
+    let mut sample = PositionSample::for_key(target_key);
+    sample.observe_update(disp, upd, got);
+
+    let effective_key = if (r_idx.flags & 1) != 0 {
+        Some(r_idx.key)
+    } else {
+        None
+    };
+    if disp != RecipientDisposition::Eligible || effective_key != target_key {
+        assert!(sample == PositionSample::for_key(target_key));
+    } else {
+        assert!(sample.required == Some(upd.stamp));
+        assert!(sample.received == if got { Some(upd.stamp) } else { None });
+    }
+
+    kani::cover!(
+        a.record_version.is_some() && b.record_version.is_none() && c.record_version.is_some()
+    );
+    kani::cover!(
+        target_key == Some(0) && effective_key.is_none() && disp == RecipientDisposition::Eligible
+    );
+    kani::cover!(
+        target_key.is_none() && effective_key == Some(0) && disp == RecipientDisposition::Eligible
+    );
+    kani::cover!(target_key == effective_key && disp == RecipientDisposition::Eligible && got);
+}
+
+/// Proof 10: Inductive arbitrary-length step proof for `PositionSample` and `DeliveryCounts`.
+///
+/// Starting from an arbitrary valid reachable `PositionSample` (`received <= required` when both
+/// exist, and `key` fixed) and an arbitrary valid `DeliveryCounts` (`deliveries <= eligible`),
+/// applying one arbitrary symbolic update preserves the structural representation invariants
+/// and matches an independent single-step relational specification for **all** fold lengths `N`.
+#[kani::proof]
+fn proof_inductive_position_sample_and_delivery_counts_step() {
+    let sample_key: Option<u32> = kani::any();
+    let has_req: bool = kani::any();
+    let has_got: bool = kani::any();
+    kani::assume(!has_got || has_req);
+
+    let req_ver: u16 = kani::any();
+    let got_ver: u16 = kani::any();
+    let req_stamp = VersionStamp {
+        record_version: sample_key.map(|_| req_ver),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    let got_stamp = VersionStamp {
+        record_version: sample_key.map(|_| got_ver),
+        tx_time_ms: kani::any(),
+        ev_order: kani::any(),
+    };
+    if has_got {
+        kani::assume(is_version_newer_or_equal(req_stamp, got_stamp));
+    }
+
+    // Base case check.
+    assert!(
+        crate::DeliveryCounts::default()
+            == crate::DeliveryCounts {
+                scoped_deliveries: 0,
+                scoped_eligible: 0,
+                scoped_msg_deliveries: 0,
+                scoped_msg_eligible: 0,
+                pre_join_backlog_deliveries: 0,
+                pre_join_backlog_eligible: 0,
+            }
+    );
+    let empty_sample = PositionSample::for_key(sample_key);
+    assert!(empty_sample.key == sample_key);
+    assert!(empty_sample.required.is_none() && empty_sample.received.is_none());
+
+    // Arbitrary valid inductive pre-state.
+    let mut sample = PositionSample {
+        key: sample_key,
+        required: if has_req { Some(req_stamp) } else { None },
+        received: if has_got { Some(got_stamp) } else { None },
+    };
+    let before = PositionSample { ..sample };
+
+    let mut r_idx = RecordIndex::EMPTY;
+    r_idx.flags = kani::any();
+    r_idx.key = kani::any();
+    r_idx.version = kani::any();
+    let use_index: bool = kani::any();
+    let upd = PositionUpdate::new(
+        if use_index { Some(&r_idx) } else { None },
+        kani::any(),
+        kani::any(),
+    );
+    let disp = match kani::any::<u8>() % 3 {
+        0 => RecipientDisposition::Excluded,
+        1 => RecipientDisposition::Eligible,
+        _ => RecipientDisposition::PreJoinBacklog,
+    };
+    let got_now: bool = kani::any();
+
+    sample.observe_update(disp, upd, got_now);
+
+    // Independent full-width rank. Reserve zero for absence and encode a
+    // present version as 1..=65536 above the time and stable event identity.
+    let rank = |v: Option<VersionStamp>| {
+        v.map_or(0, |s| {
+            let version = s.record_version.map_or(0, |n| u128::from(n) + 1);
+            1 + ((version << 96) | (u128::from(s.tx_time_ms) << 32) | u128::from(s.ev_order))
+        })
+    };
+    let accepted = disp == RecipientDisposition::Eligible && upd.logical_key() == sample_key;
+    let candidate = if accepted { rank(Some(upd.stamp)) } else { 0 };
+    assert!(rank(sample.required) == rank(before.required).max(candidate));
+    assert!(
+        rank(sample.received) == rank(before.received).max(if got_now { candidate } else { 0 })
+    );
+    kani::cover!(got_now && before.received.is_some() && candidate > rank(before.received));
+
+    // Post-step structural invariant: key never mutates, `received.is_some()` implies
+    // `required.is_some()`, `required >= received`, and neither maximum ever regresses.
+    assert!(sample.key == sample_key);
+    if let Some(rx_after) = sample.received {
+        let Some(req_after) = sample.required else {
+            panic!("received cannot exist without required");
+        };
+        assert!(is_version_newer_or_equal(req_after, rx_after));
+    }
+    if let Some(req_before) = before.required {
+        let Some(req_after) = sample.required else {
+            panic!("required maximum cannot disappear");
+        };
+        assert!(is_version_newer_or_equal(req_after, req_before));
+    }
+    if let Some(rx_before) = before.received {
+        let Some(rx_after) = sample.received else {
+            panic!("received maximum cannot disappear");
+        };
+        assert!(is_version_newer_or_equal(rx_after, rx_before));
+    }
+    if disp != RecipientDisposition::Eligible || upd.logical_key() != sample_key {
+        assert!(sample == before);
+    }
+
+    // Inductive step on `DeliveryCounts`: preserves `deliveries <= eligible` and `msg <= total`.
+    let mut counts = crate::DeliveryCounts {
+        scoped_deliveries: kani::any(),
+        scoped_eligible: kani::any(),
+        scoped_msg_deliveries: kani::any(),
+        scoped_msg_eligible: kani::any(),
+        pre_join_backlog_deliveries: kani::any(),
+        pre_join_backlog_eligible: kani::any(),
+    };
+    kani::assume(counts.scoped_deliveries <= counts.scoped_eligible);
+    kani::assume(counts.scoped_msg_deliveries <= counts.scoped_msg_eligible);
+    kani::assume(counts.scoped_msg_eligible <= counts.scoped_eligible);
+    kani::assume(counts.scoped_msg_deliveries <= counts.scoped_deliveries);
+    kani::assume(counts.pre_join_backlog_deliveries <= counts.pre_join_backlog_eligible);
+
+    let cls = match kani::any::<u8>() & 3 {
+        0 => EventScoreClass::Excluded,
+        1 => EventScoreClass::ImmutableMessage,
+        2 => EventScoreClass::LatestWinsNonPosition,
+        _ => EventScoreClass::LatestWinsPosition,
+    };
+    let before_counts = counts;
+    counts.observe(cls, disp, got_now);
+    let eligible = cls != EventScoreClass::Excluded && disp == RecipientDisposition::Eligible;
+    let message = eligible && cls == EventScoreClass::ImmutableMessage;
+    let backlog = cls != EventScoreClass::Excluded && disp == RecipientDisposition::PreJoinBacklog;
+    let next = |n: u64, inc: bool| if inc && n != u64::MAX { n + 1 } else { n };
+    assert!(counts.scoped_eligible == next(before_counts.scoped_eligible, eligible));
+    assert!(counts.scoped_deliveries == next(before_counts.scoped_deliveries, eligible && got_now));
+    assert!(counts.scoped_msg_eligible == next(before_counts.scoped_msg_eligible, message));
+    assert!(
+        counts.scoped_msg_deliveries
+            == next(before_counts.scoped_msg_deliveries, message && got_now)
+    );
+    assert!(
+        counts.pre_join_backlog_eligible == next(before_counts.pre_join_backlog_eligible, backlog)
+    );
+    assert!(
+        counts.pre_join_backlog_deliveries
+            == next(
+                before_counts.pre_join_backlog_deliveries,
+                backlog && got_now
+            )
+    );
+    kani::cover!(message && got_now && before_counts.scoped_msg_deliveries == u64::MAX);
+    kani::cover!(backlog && got_now && before_counts.pre_join_backlog_deliveries == u64::MAX);
+
+    assert!(counts.scoped_deliveries <= counts.scoped_eligible);
+    assert!(counts.scoped_msg_deliveries <= counts.scoped_msg_eligible);
+    assert!(counts.scoped_msg_eligible <= counts.scoped_eligible);
+    assert!(counts.scoped_msg_deliveries <= counts.scoped_deliveries);
+    assert!(counts.pre_join_backlog_deliveries <= counts.pre_join_backlog_eligible);
+    if cls == EventScoreClass::Excluded || disp == RecipientDisposition::Excluded {
+        assert!(counts == before_counts);
+    }
+
+    kani::cover!(
+        has_req
+            && has_got
+            && disp == RecipientDisposition::Eligible
+            && upd.logical_key() == sample_key
+            && sample != before
+    );
+    kani::cover!(
+        has_req
+            && disp == RecipientDisposition::Eligible
+            && upd.logical_key() != sample_key
+            && sample == before
+    );
+    kani::cover!(
+        cls == EventScoreClass::ImmutableMessage
+            && disp == RecipientDisposition::Eligible
+            && got_now
+    );
+    kani::cover!(
+        cls == EventScoreClass::LatestWinsPosition
+            && disp == RecipientDisposition::PreJoinBacklog
+            && !got_now
+    );
+}

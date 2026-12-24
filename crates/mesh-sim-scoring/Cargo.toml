@@ -1,0 +1,14 @@
+[package]
+name = "mesh-sim-scoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Formally verified (Kani CBMC) recipient-eligibility, scoped delivery, version-precedence freshness, and right-censored AoI95 scoring kernel for mesh-sim"
+
+[dependencies]
+meshanthrope-core = { path = "../meshanthrope-core", default-features = false }
+meshanthrope-apps = { path = "../meshanthrope-apps" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

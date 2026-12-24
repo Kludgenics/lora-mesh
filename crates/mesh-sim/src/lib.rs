@@ -7,6 +7,7 @@ pub mod agents;
 pub mod parquet_report;
 pub mod protocols;
 pub mod radio;
+pub mod scoped_scoring;
 pub mod server;
 pub mod sim_ether;
 pub mod terrain;

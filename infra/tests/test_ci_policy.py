@@ -20,6 +20,7 @@ class CiPolicyTests(unittest.TestCase):
         self.assertIn("--harness-timeout 30s", workflow)
         self.assertIn("cargo kani -p mesh-forwarding-api", workflow)
         self.assertIn("cargo kani -p meshtastic-forwarding", workflow)
+        self.assertIn("cargo kani -p mesh-sim-scoring", workflow)
         verifications = [line.strip() for line in workflow.splitlines() if "quint verify " in line]
         self.assertTrue(verifications)
         for line in verifications:
