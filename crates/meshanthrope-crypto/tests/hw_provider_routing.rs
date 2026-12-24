@@ -23,10 +23,12 @@ use meshanthrope_core::crypto::{
 use meshanthrope_core::identity::{verify_sender_binding, CryptoHash, CryptoVerifier, DeviceId};
 use meshanthrope_core::reconcile::{MmrLog, NegentropyStore, SyncItem};
 use meshanthrope_crypto::{
-    hybrid_kem_respond, hybrid_kem_respond_with_sha256, verify_aes256_engine_matches_software,
-    verify_sha256_engine_matches_software, AcceleratedCryptoProvider, AeadSuite, Aes256BlockEngine,
-    Aes256GcmCipher, Ed25519Verifier, HybridKemInitiatorState, RustCryptoProvider, Sha256Engine,
-    SoftwareAes256Engine, SoftwareSha256Engine,
+    hybrid_kem_respond, hybrid_kem_respond_with_sha256, verify_aes128_engine_kat,
+    verify_aes256_engine_kat, verify_aes256_engine_matches_software, verify_sha256_engine_kat,
+    verify_sha256_engine_matches_software, AcceleratedCryptoProvider, AeadSuite, Aes128BlockEngine,
+    Aes256BlockEngine, Aes256GcmCipher, Ed25519Verifier, HybridKemInitiatorState,
+    RustCryptoProvider, Sha256Engine, SoftwareAes128Engine, SoftwareAes256Engine,
+    SoftwareSha256Engine,
 };
 use rand_core::{CryptoRng, Error as RandError, RngCore};
 use sha2::Sha256;
@@ -481,4 +483,20 @@ fn hardware_self_test_helpers_pass_valid_engines_and_reject_faulted_engines() {
 
     assert!(!verify_sha256_engine_matches_software(&FaultedSha256));
     assert!(!verify_aes256_engine_matches_software(&FaultedAes256));
+
+    // Zero-SW-dep KAT verifiers (safe in hardware-only builds without sw-* features).
+    assert!(verify_sha256_engine_kat(&sha));
+    assert!(!verify_sha256_engine_kat(&FaultedSha256));
+    assert!(verify_aes256_engine_kat(&aes));
+    assert!(!verify_aes256_engine_kat(&FaultedAes256));
+    assert!(verify_aes128_engine_kat(&SoftwareAes128Engine));
+
+    struct FaultedAes128;
+    impl Aes128BlockEngine for FaultedAes128 {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            SoftwareAes128Engine.encrypt_block(key, block);
+            block[0] ^= 0x80;
+        }
+    }
+    assert!(!verify_aes128_engine_kat(&FaultedAes128));
 }

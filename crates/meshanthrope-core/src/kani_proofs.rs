@@ -43,10 +43,7 @@ use crate::persistence::{
     restore_after_wake, ColdState, NeighborSnrEntry, PhyLeaseEntry, TtlLeaseMeta, WakeKind,
     WarmState, WorkingCellLease,
 };
-use crate::power::{
-    BlePowerMode, FlashPowerMode, PowerRail, PowerState, RailDemand, SleepController,
-    SleepControllerError, SleepLockKind, SleepLockTable, WifiPowerMode,
-};
+use crate::power::{PowerState, SleepLockKind, SleepLockTable};
 use crate::reconcile::{
     decode_neg_mode2, encode_neg_mode2, negentropy_mode1_wire_bytes, negentropy_mode2_wire_bytes,
     split_range_mid, MicroAnchorProxyPolicy, MmrError, MmrLog, NegentropyStore, NodeRoleKind,
@@ -2620,101 +2617,6 @@ fn proof_radio_controller_unified_state_and_rejection_atomicity() {
     assert!(ctrl
         .sleep_locks()
         .has_lock(SleepLockKind::PeripheralDisplayOrBle));
-}
-
-/// Proof #37: `SleepController` enforces WiFi ModemSleep/Active floors, BLE/Display/GNSS
-/// board-capability fail-closed gates, Flash DeepPowerDown protection (never DPD while
-/// `ExtFlash` is active or MCU is `Active`), bounded-TTL expiry, and `SleepLockTable` parity.
-/// Spec: `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` §1.2.2
-/// Formal: `SleepLockPreventsLowerPowerState`, `inv_sleep_lock_min_needed_now`
-#[kani::proof]
-#[kani::solver(kissat)]
-fn proof_sleep_controller_rail_modes_and_flash_safety() {
-    let board_sel: u8 = kani::any();
-    let board = match board_sel % 6 {
-        0 => BoardTarget::XiaoNrf52840Sx1262,
-        1 => BoardTarget::XiaoEsp32S3WioSx1262,
-        2 => BoardTarget::HeltecV3,
-        3 => BoardTarget::Rak4631WisBlock,
-        4 => BoardTarget::LilyGoTBeam,
-        _ => BoardTarget::LilyGoTEcho,
-    };
-    let mut ctrl = SleepController::new(board);
-    let now_ms: u64 = kani::any();
-    kani::assume(now_ms <= 50_000);
-    let wifi_active: bool = kani::any();
-    let wifi_ttl: u32 = kani::any();
-    kani::assume(wifi_ttl >= 1 && wifi_ttl <= 5_000);
-    let flash_write: bool = kani::any();
-    let ble_low: bool = kani::any();
-
-    // 1. WiFi fails closed on non-WiFi boards (nRF52840) and holds >= WarmSleep on ESP32-S3.
-    let wifi_demand = if wifi_active {
-        RailDemand::Active
-    } else {
-        RailDemand::LowPower
-    };
-    let wifi_res = ctrl.acquire_rail(PowerRail::Wifi, wifi_demand, now_ms, wifi_ttl);
-    if board.profile().has_wifi() {
-        assert!(wifi_res.is_ok());
-    } else {
-        assert!(wifi_res == Err(SleepControllerError::UnsupportedOnBoard));
-    }
-
-    if ble_low {
-        assert!(ctrl
-            .acquire_rail(PowerRail::Ble, RailDemand::LowPower, now_ms, 2_000)
-            .is_ok());
-    }
-    if flash_write {
-        assert!(ctrl
-            .acquire_rail(PowerRail::ExtFlash, RailDemand::Active, now_ms, 500)
-            .is_ok());
-    }
-
-    let plan = ctrl.evaluate(now_ms, None, false, false, true);
-    if board.profile().has_wifi() {
-        if wifi_active {
-            assert!(plan.wifi == WifiPowerMode::Active);
-            assert!(plan.mcu_state == PowerState::Active);
-        } else {
-            assert!(plan.wifi == WifiPowerMode::ModemSleep);
-            assert!(plan.mcu_state >= PowerState::WarmSleep);
-            assert!(!plan.apply_amnesia);
-        }
-    } else {
-        assert!(plan.wifi == WifiPowerMode::Off);
-    }
-    if ble_low {
-        assert!(plan.ble == BlePowerMode::LowPower);
-        assert!(plan.mcu_state >= PowerState::WarmSleep);
-    }
-
-    // Flash safety: NEVER DeepPowerDown while ExtFlash write lease is active or MCU is Active.
-    if flash_write {
-        assert!(plan.flash == FlashPowerMode::Active);
-        assert!(plan.mcu_state == PowerState::Active);
-    }
-    if plan.flash == FlashPowerMode::DeepPowerDown {
-        assert!(!flash_write);
-        assert!(plan.mcu_state.is_low_power());
-    }
-
-    // Projected SleepLockTable reflects PeripheralDisplayOrBle whenever any peripheral rail is active.
-    let projected = ctrl.project_sleep_locks(now_ms, SleepLockTable::new());
-    if board.profile().has_wifi() || ble_low || flash_write {
-        assert!(projected.has_lock(SleepLockKind::PeripheralDisplayOrBle));
-    }
-
-    // After all bounded TTLs expire, all rails power off and Flash enters DeepPowerDown.
-    let later = now_ms + 6_000;
-    let settled = ctrl.evaluate(later, None, false, false, true);
-    assert!(settled.mcu_state == PowerState::DeepSleep);
-    assert!(settled.wifi == WifiPowerMode::Off);
-    assert!(settled.ble == BlePowerMode::Off);
-    assert!(settled.flash == FlashPowerMode::DeepPowerDown);
-    assert!(settled.apply_gpio_holds);
-    assert!(settled.apply_amnesia);
 }
 
 /// Proof #38: Compact `AppUplinkHeader` (8 B) and `pack_ts_prio`/`unpack_ts_prio` roundtrip

@@ -48,6 +48,7 @@ SCOPED_RECORDS_RUST_ITF = (
 MESHTASTIC_REPLAY = ROOT / "crates" / "meshtastic-forwarding" / "tests" / "transactional.rs"
 MESHTASTIC_KANI = ROOT / "crates" / "meshtastic-forwarding" / "src" / "proofs.rs"
 FORWARD_API_KANI = ROOT / "crates" / "mesh-forwarding-api" / "src" / "proofs.rs"
+DEVICE_KANI = ROOT / "crates" / "meshanthrope-device" / "src" / "kani_proofs.rs"
 ITF_TRACE = ROOT / "formal" / "quint" / "traces" / "lora_reconcile.itf.json"
 NODE_AGENT_ITF = ROOT / "formal" / "quint" / "traces" / "node_agent.itf.json"
 ITF_REPLAY_PY = ROOT / "formal" / "quint" / "test_itf_replay.py"
@@ -351,7 +352,7 @@ def check_kani_floor() -> list[str]:
 
 def check_forwarding_kani_floor() -> list[str]:
     errors = []
-    for path, floor in ((MESHTASTIC_KANI, 5), (FORWARD_API_KANI, 2)):
+    for path, floor in ((MESHTASTIC_KANI, 5), (FORWARD_API_KANI, 2), (DEVICE_KANI, 12)):
         if not path.exists():
             errors.append(f"Missing forwarding Kani proofs: {path}")
             continue

@@ -14,41 +14,63 @@
 
 pub mod hw;
 
+#[cfg(feature = "sw-aes128")]
+pub use hw::SoftwareAes128Engine;
+#[cfg(feature = "sw-aes256")]
+pub use hw::{verify_aes256_engine_matches_software, SoftwareAes256Engine, SoftwareAesEngine};
+#[cfg(feature = "sw-sha256")]
+pub use hw::{verify_sha256_engine_matches_software, SoftwareSha256Engine};
 pub use hw::{
     aes256_gcm_decrypt_in_place_detached, aes256_gcm_decrypt_in_place_truncated_4b,
     aes256_gcm_encrypt_in_place_detached, hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract,
-    hmac_sha256_parts, verify_aes256_engine_matches_software,
-    verify_sha256_engine_matches_software, AcceleratedCryptoProvider, AeadSuite, Aes256BlockEngine,
-    Aes256GcmCipher, HardwareCryptoProvider, Sha256Engine, SoftwareAes256Engine, SoftwareAesEngine,
-    SoftwareSha256Engine, HKDF_SHA256_MAX_OUTPUT_LEN, MAX_HMAC_PARTS,
+    hmac_sha256_parts, verify_aes128_engine_kat, verify_aes256_engine_kat, verify_sha256_engine_kat,
+    AcceleratedCryptoProvider, AeadSuite, Aes128BlockEngine, Aes256BlockEngine, Aes256GcmCipher,
+    HardwareCryptoProvider, Sha256Engine, HKDF_SHA256_MAX_OUTPUT_LEN, MAX_HMAC_PARTS,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use meshanthrope_core::crypto::{AeadCipher, CryptoError, KEM_INIT_BYTES, KEM_RESP_BYTES};
-use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
+use meshanthrope_core::crypto::AeadCipher;
+#[cfg(any(feature = "pq-kem", all(feature = "sw-sha256", feature = "sw-chacha")))]
+use meshanthrope_core::crypto::CryptoError;
+#[cfg(feature = "pq-kem")]
+use meshanthrope_core::crypto::{KEM_INIT_BYTES, KEM_RESP_BYTES};
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
+use meshanthrope_core::identity::CryptoHash;
+use meshanthrope_core::identity::CryptoVerifier;
+#[cfg(feature = "pq-kem")]
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
+#[cfg(feature = "pq-kem")]
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+#[cfg(feature = "pq-kem")]
 use rand_core::CryptoRngCore;
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "pq-kem")]
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+#[cfg(feature = "pq-kem")]
 use zeroize::Zeroize;
 
 /// Production `#![no_std]` RustCrypto provider (`Ed25519`, `SHA-256`, `ChaCha20-Poly1305`).
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RustCryptoProvider;
 
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
 impl CryptoVerifier for RustCryptoProvider {
     fn verify_ed25519(&self, pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
         Ed25519Verifier.verify_ed25519(pubkey, message, signature)
     }
 }
 
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
 impl CryptoHash for RustCryptoProvider {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
         Sha256::digest(data).into()
     }
 }
 
+#[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]
 impl AeadCipher for RustCryptoProvider {
     fn encrypt_in_place_detached(
         &self,
@@ -106,6 +128,7 @@ impl CryptoVerifier for Ed25519Verifier {
 }
 
 /// Initiator ephemeral state for a `Hybrid-X25519-MLKEM768` (`CipherSuite 0x10`) epoch handshake.
+#[cfg(feature = "pq-kem")]
 pub struct HybridKemInitiatorState {
     x25519_secret: X25519Secret,
     x25519_pub: [u8; 32],
@@ -113,6 +136,7 @@ pub struct HybridKemInitiatorState {
     mlkem_ek_bytes: [u8; 1_184],
 }
 
+#[cfg(feature = "pq-kem")]
 impl HybridKemInitiatorState {
     /// Generate fresh `X25519` + FIPS 203 `ML-KEM-768` keypairs and serialize the `1,280 B` `KEM_INIT` frame:
     /// `mlkem768_ek (1,184 B) || x25519_pk (32 B) || ed25519_sig (64 B)`.
@@ -149,6 +173,7 @@ impl HybridKemInitiatorState {
 
     /// Decapsulate the responder's `1,184 B` `KEM_RESP` frame after verifying the peer's `Ed25519` signature,
     /// returning the derived 256-bit `scope_key`.
+    #[cfg(feature = "sw-sha256")]
     pub fn finish(
         self,
         peer_ed25519_pk: &[u8; 32],
@@ -211,6 +236,7 @@ impl HybridKemInitiatorState {
 
 /// Responder step: verify `1,280 B` `KEM_INIT`, encapsulate against `ML-KEM-768` + `X25519`,
 /// returning `(1,184 B KEM_RESP, derived 32 B scope_key)`.
+#[cfg(all(feature = "pq-kem", feature = "sw-sha256"))]
 pub fn hybrid_kem_respond(
     rng: &mut impl CryptoRngCore,
     responder_ed25519_sk: &[u8; 32],
@@ -232,6 +258,7 @@ pub fn hybrid_kem_respond(
 
 /// Responder step routing transcript SHA-256 and `HKDF-SHA256` key derivation through
 /// the injected [`Sha256Engine`].
+#[cfg(feature = "pq-kem")]
 pub fn hybrid_kem_respond_with_sha256(
     rng: &mut impl CryptoRngCore,
     responder_ed25519_sk: &[u8; 32],
@@ -285,6 +312,7 @@ pub fn hybrid_kem_respond_with_sha256(
     Ok((resp_buf, key))
 }
 
+#[cfg(feature = "pq-kem")]
 fn derive_hybrid_scope_key_with_sha256(
     sha256: &dyn Sha256Engine,
     mlkem_ss: &[u8],
@@ -309,7 +337,7 @@ fn derive_hybrid_scope_key_with_sha256(
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sw-sha256", feature = "sw-chacha", feature = "pq-kem"))]
 mod tests {
     use super::*;
     use meshanthrope_core::codec::{FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU};

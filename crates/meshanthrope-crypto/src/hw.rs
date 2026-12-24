@@ -2,35 +2,48 @@
 //! boundaries and generic crypto provider for Meshanthrope.
 //!
 //! Adapted from OpenDisplay/Rodie's `OD-184` / `OD-193` hardware-crypto architecture:
-//! - Narrow, object-safe primitive traits ([`Sha256Engine`], [`Aes256BlockEngine`]) allow
-//!   silicon drivers (`nRF52840` ARM CryptoCell CC310, `ESP32-S3` SHA/AES peripherals) to
-//!   accelerate SHA-256, HKDF-SHA256, and AES-256-GCM (`CipherSuite::X25519Aes256Gcm = 0x02`)
-//!   without implementing custom cryptographic math.
-//! - Software defaults ([`SoftwareSha256Engine`], [`SoftwareAes256Engine`]) delegate
-//!   exclusively to audited RustCrypto crates (`sha2`, `aes`, `aes-gcm`, `ghash`, `ctr`).
+//! - Narrow, object-safe primitive traits ([`Sha256Engine`], [`Aes256BlockEngine`],
+//!   [`Aes128BlockEngine`]) allow silicon drivers (`ESP32-S3`/`C6` SHA/AES, `nRF52840`
+//!   `ECB` AES-128, `nRF54L15` CRACEN) to accelerate SHA-256, HKDF-SHA256, AES-128, and
+//!   AES-256-GCM (`CipherSuite::X25519Aes256Gcm = 0x02`) without implementing custom crypto.
+//! - Software defaults (`SoftwareSha256Engine`, `SoftwareAes256Engine`,
+//!   `SoftwareAes128Engine`, ChaCha20-Poly1305) are gated behind `sw-sha256`, `sw-aes256`,
+//!   `sw-aes128`, and `sw-chacha` Cargo features (`OD-193`) so hardware-only firmware omits
+//!   software cipher crates from flash completely.
 //! - [`AcceleratedCryptoProvider`] (aliased as [`HardwareCryptoProvider`]) implements
 //!   `meshanthrope_core::identity::{CryptoHash, CryptoVerifier}` and
 //!   `meshanthrope_core::crypto::AeadCipher`, routing every SHA-256 / HKDF / AES-256-GCM
 //!   operation through the injected engines.
 
+#[cfg(feature = "sw-aes128")]
+use aes::Aes128;
+#[cfg(feature = "sw-aes256")]
 use aes::Aes256;
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::AesGcm;
+#[cfg(feature = "sw-chacha")]
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+#[cfg(feature = "sw-chacha")]
 use chacha20::ChaCha20;
-use chacha20poly1305::aead::KeyInit as _;
+#[cfg(feature = "sw-chacha")]
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use cipher::consts::{U1, U12, U16};
 use cipher::inout::InOut;
+#[cfg(any(feature = "sw-aes128", feature = "sw-aes256", feature = "sw-chacha"))]
+use cipher::KeyInit as _;
 use cipher::{
     Block, BlockBackend, BlockCipher, BlockClosure, BlockEncrypt, BlockSizeUser, InnerIvInit,
     ParBlocksSizeUser, StreamCipherCore,
 };
+#[cfg(not(any(feature = "sw-aes128", feature = "sw-aes256", feature = "sw-chacha")))]
+use ghash::universal_hash::KeyInit as _;
 use ghash::universal_hash::UniversalHash;
 use ghash::GHash;
 use meshanthrope_core::crypto::{AeadCipher, CipherSuite, CryptoError};
 use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
+#[cfg(feature = "sw-chacha")]
 use poly1305::Poly1305;
+#[cfg(feature = "sw-sha256")]
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -135,10 +148,50 @@ impl<T: Aes256BlockEngine> Aes256BlockEngine for &T {
     }
 }
 
+/// Pluggable AES-128 single-block encryptor (software default or MCU hardware peripheral
+/// such as `nRF52840` `ECB`, `ESP32-S3`/`C6` `AES`, or `nRF54L15` `CRACEN`).
+///
+/// Used by companion BLE SMP (`trouble-host`) and OpenThread (`otPlatCryptoAes*`) stacks;
+/// Meshanthrope packet AEAD uses 256-bit keys (`AES-256-GCM` or `ChaCha20-Poly1305`).
+pub trait Aes128BlockEngine {
+    /// Encrypts a single 16-byte block in place under a 128-bit key.
+    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]);
+
+    /// Coerces this engine to `&dyn Aes128BlockEngine` without double-indirection.
+    fn as_dyn(&self) -> &dyn Aes128BlockEngine
+    where
+        Self: Sized,
+    {
+        self
+    }
+}
+
+impl Aes128BlockEngine for &dyn Aes128BlockEngine {
+    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+        (**self).encrypt_block(key, block);
+    }
+
+    fn as_dyn(&self) -> &dyn Aes128BlockEngine {
+        *self
+    }
+}
+
+impl<T: Aes128BlockEngine> Aes128BlockEngine for &T {
+    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+        (**self).encrypt_block(key, block);
+    }
+
+    fn as_dyn(&self) -> &dyn Aes128BlockEngine {
+        *self
+    }
+}
+
 /// Default pure-Rust constant-time SHA-256 engine backed by RustCrypto `sha2::Sha256`.
+#[cfg(feature = "sw-sha256")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftwareSha256Engine;
 
+#[cfg(feature = "sw-sha256")]
 impl Sha256Engine for SoftwareSha256Engine {
     fn sha256_parts(&self, parts: &[&[u8]]) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -150,15 +203,31 @@ impl Sha256Engine for SoftwareSha256Engine {
 }
 
 /// Default pure-Rust constant-time AES-256 single-block encryptor backed by RustCrypto `aes::Aes256`.
+#[cfg(feature = "sw-aes256")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftwareAes256Engine;
 
 /// Ergonomic alias for [`SoftwareAes256Engine`].
+#[cfg(feature = "sw-aes256")]
 pub type SoftwareAesEngine = SoftwareAes256Engine;
 
+#[cfg(feature = "sw-aes256")]
 impl Aes256BlockEngine for SoftwareAes256Engine {
     fn encrypt_block(&self, key: &[u8; 32], block: &mut [u8; 16]) {
         let cipher = Aes256::new(key.into());
+        cipher.encrypt_block(block.into());
+    }
+}
+
+/// Default pure-Rust constant-time AES-128 single-block encryptor backed by RustCrypto `aes::Aes128`.
+#[cfg(feature = "sw-aes128")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoftwareAes128Engine;
+
+#[cfg(feature = "sw-aes128")]
+impl Aes128BlockEngine for SoftwareAes128Engine {
+    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+        let cipher = Aes128::new(key.into());
         cipher.encrypt_block(block.into());
     }
 }
@@ -432,6 +501,7 @@ pub fn hkdf_sha256(
 // ChaCha20-Poly1305 shared helpers (RFC 8439)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "sw-chacha")]
 pub(crate) fn chacha20_poly1305_encrypt_in_place_detached(
     key: &[u8; 32],
     nonce12: &[u8; 12],
@@ -445,6 +515,7 @@ pub(crate) fn chacha20_poly1305_encrypt_in_place_detached(
     tag.into()
 }
 
+#[cfg(feature = "sw-chacha")]
 pub(crate) fn chacha20_poly1305_decrypt_in_place_detached(
     key: &[u8; 32],
     nonce12: &[u8; 12],
@@ -458,6 +529,7 @@ pub(crate) fn chacha20_poly1305_decrypt_in_place_detached(
         .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
+#[cfg(feature = "sw-chacha")]
 pub(crate) fn chacha20_poly1305_decrypt_in_place_truncated_4b(
     key: &[u8; 32],
     nonce12: &[u8; 12],
@@ -497,6 +569,7 @@ pub(crate) fn chacha20_poly1305_decrypt_in_place_truncated_4b(
 pub enum AeadSuite {
     /// RFC 8439 ChaCha20-Poly1305 (`CipherSuite::X25519ChaCha20Poly1305 = 0x01`,
     /// `CipherSuite::HybridX25519MlKem768 = 0x10`).
+    #[cfg(feature = "sw-chacha")]
     ChaCha20Poly1305,
     /// NIST SP 800-38D AES-256-GCM (`CipherSuite::X25519Aes256Gcm = 0x02`),
     /// routed through the injected [`Aes256BlockEngine`].
@@ -505,8 +578,17 @@ pub enum AeadSuite {
 
 /// Lightweight [`AeadCipher`] adapter for `CipherSuite::X25519Aes256Gcm` (`0x02`)
 /// backed by any [`Aes256BlockEngine`].
+#[cfg(feature = "sw-aes256")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aes256GcmCipher<A = SoftwareAes256Engine> {
+    aes256: A,
+}
+
+/// Lightweight [`AeadCipher`] adapter for `CipherSuite::X25519Aes256Gcm` (`0x02`)
+/// backed by any [`Aes256BlockEngine`].
+#[cfg(not(feature = "sw-aes256"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Aes256GcmCipher<A> {
     aes256: A,
 }
 
@@ -567,6 +649,7 @@ impl<A: Aes256BlockEngine> AeadCipher for Aes256GcmCipher<A> {
 /// AES-256-GCM through caller-injected hardware (or software) primitive engines.
 ///
 /// Implements [`CryptoHash`], [`CryptoVerifier`], and [`AeadCipher`].
+#[cfg(all(feature = "sw-sha256", feature = "sw-aes256"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcceleratedCryptoProvider<S = SoftwareSha256Engine, A = SoftwareAes256Engine> {
     sha256: S,
@@ -574,16 +657,35 @@ pub struct AcceleratedCryptoProvider<S = SoftwareSha256Engine, A = SoftwareAes25
     suite: AeadSuite,
 }
 
+/// Generic `#![no_std]` cryptographic provider routing SHA-256, HKDF-SHA256, and
+/// AES-256-GCM through caller-injected hardware (or software) primitive engines.
+///
+/// Implements [`CryptoHash`], [`CryptoVerifier`], and [`AeadCipher`].
+#[cfg(not(all(feature = "sw-sha256", feature = "sw-aes256")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceleratedCryptoProvider<S, A> {
+    sha256: S,
+    aes256: A,
+    suite: AeadSuite,
+}
+
 /// Alias for [`AcceleratedCryptoProvider`].
+#[cfg(all(feature = "sw-sha256", feature = "sw-aes256"))]
 pub type HardwareCryptoProvider<S = SoftwareSha256Engine, A = SoftwareAes256Engine> =
     AcceleratedCryptoProvider<S, A>;
 
+/// Alias for [`AcceleratedCryptoProvider`].
+#[cfg(not(all(feature = "sw-sha256", feature = "sw-aes256")))]
+pub type HardwareCryptoProvider<S, A> = AcceleratedCryptoProvider<S, A>;
+
+#[cfg(all(feature = "sw-sha256", feature = "sw-aes256"))]
 impl Default for AcceleratedCryptoProvider<SoftwareSha256Engine, SoftwareAes256Engine> {
     fn default() -> Self {
         Self::software_aes256_gcm()
     }
 }
 
+#[cfg(all(feature = "sw-sha256", feature = "sw-aes256"))]
 impl AcceleratedCryptoProvider<SoftwareSha256Engine, SoftwareAes256Engine> {
     /// Creates a software-backed provider configured for `AES-256-GCM` (`0x02`).
     pub const fn software_aes256_gcm() -> Self {
@@ -591,6 +693,7 @@ impl AcceleratedCryptoProvider<SoftwareSha256Engine, SoftwareAes256Engine> {
     }
 
     /// Creates a software-backed provider configured for `ChaCha20-Poly1305` (`0x01` / `0x10`).
+    #[cfg(feature = "sw-chacha")]
     pub const fn software_chacha20_poly1305() -> Self {
         Self::new_chacha20_poly1305(SoftwareSha256Engine, SoftwareAes256Engine)
     }
@@ -618,6 +721,7 @@ impl<S, A> AcceleratedCryptoProvider<S, A> {
     }
 
     /// Creates a provider configured for `ChaCha20-Poly1305` (`0x01` / `0x10`).
+    #[cfg(feature = "sw-chacha")]
     pub const fn new_chacha20_poly1305(sha256: S, aes256: A) -> Self {
         Self::with_suite(sha256, aes256, AeadSuite::ChaCha20Poly1305)
     }
@@ -677,9 +781,15 @@ impl<S, A: Aes256BlockEngine> AcceleratedCryptoProvider<S, A> {
         buffer: &mut [u8],
     ) -> Result<[u8; 16], CryptoError> {
         match suite {
+            #[cfg(feature = "sw-chacha")]
             CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => Ok(
                 chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer),
             ),
+            #[cfg(not(feature = "sw-chacha"))]
+            CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
+                let _ = (key, nonce12, aad, buffer);
+                Err(CryptoError::UnsupportedSuite)
+            }
             CipherSuite::X25519Aes256Gcm => Ok(aes256_gcm_encrypt_in_place_detached(
                 self.aes256.as_dyn(),
                 key,
@@ -702,8 +812,14 @@ impl<S, A: Aes256BlockEngine> AcceleratedCryptoProvider<S, A> {
         tag: &[u8; 16],
     ) -> Result<(), CryptoError> {
         match suite {
+            #[cfg(feature = "sw-chacha")]
             CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
                 chacha20_poly1305_decrypt_in_place_detached(key, nonce12, aad, buffer, tag)
+            }
+            #[cfg(not(feature = "sw-chacha"))]
+            CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
+                let _ = (key, nonce12, aad, buffer, tag);
+                Err(CryptoError::UnsupportedSuite)
             }
             CipherSuite::X25519Aes256Gcm => aes256_gcm_decrypt_in_place_detached(
                 self.aes256.as_dyn(),
@@ -729,8 +845,14 @@ impl<S, A: Aes256BlockEngine> AcceleratedCryptoProvider<S, A> {
         tag4: &[u8; 4],
     ) -> Result<(), CryptoError> {
         match suite {
+            #[cfg(feature = "sw-chacha")]
             CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
                 chacha20_poly1305_decrypt_in_place_truncated_4b(key, nonce12, aad, buffer, tag4)
+            }
+            #[cfg(not(feature = "sw-chacha"))]
+            CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
+                let _ = (key, nonce12, aad, buffer, tag4);
+                Err(CryptoError::UnsupportedSuite)
             }
             CipherSuite::X25519Aes256Gcm => aes256_gcm_decrypt_in_place_truncated_4b(
                 self.aes256.as_dyn(),
@@ -766,6 +888,7 @@ impl<S, A: Aes256BlockEngine> AeadCipher for AcceleratedCryptoProvider<S, A> {
         buffer: &mut [u8],
     ) -> [u8; 16] {
         match self.suite {
+            #[cfg(feature = "sw-chacha")]
             AeadSuite::ChaCha20Poly1305 => {
                 chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer)
             }
@@ -788,6 +911,7 @@ impl<S, A: Aes256BlockEngine> AeadCipher for AcceleratedCryptoProvider<S, A> {
         tag: &[u8; 16],
     ) -> Result<(), CryptoError> {
         match self.suite {
+            #[cfg(feature = "sw-chacha")]
             AeadSuite::ChaCha20Poly1305 => {
                 chacha20_poly1305_decrypt_in_place_detached(key, nonce12, aad, buffer, tag)
             }
@@ -811,6 +935,7 @@ impl<S, A: Aes256BlockEngine> AeadCipher for AcceleratedCryptoProvider<S, A> {
         tag4: &[u8; 4],
     ) -> Result<(), CryptoError> {
         match self.suite {
+            #[cfg(feature = "sw-chacha")]
             AeadSuite::ChaCha20Poly1305 => {
                 chacha20_poly1305_decrypt_in_place_truncated_4b(key, nonce12, aad, buffer, tag4)
             }
@@ -827,12 +952,12 @@ impl<S, A: Aes256BlockEngine> AeadCipher for AcceleratedCryptoProvider<S, A> {
 }
 
 // ---------------------------------------------------------------------------
-// Hardware-vs-software self-test helpers (`OD-184` parity pattern)
+// Hardware self-test KAT helpers (zero software-cipher dependency, `OD-193`)
 // ---------------------------------------------------------------------------
 
-/// Verifies at boot or in host/integration tests that a [`Sha256Engine`] matches
-/// pure-Rust [`SoftwareSha256Engine`] bit-for-bit on FIPS 180-4 and HKDF-SHA256 vectors.
-pub fn verify_sha256_engine_matches_software(hw: &dyn Sha256Engine) -> bool {
+/// Verifies at boot that a [`Sha256Engine`] passes FIPS 180-4 (`"abc"`) and
+/// RFC 5869 Appendix A.1 HKDF-SHA256 known-answer vectors without compiling `sha2`.
+pub fn verify_sha256_engine_kat(hw: &dyn Sha256Engine) -> bool {
     const EXPECTED_ABC: [u8; 32] = [
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
         0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
@@ -841,26 +966,53 @@ pub fn verify_sha256_engine_matches_software(hw: &dyn Sha256Engine) -> bool {
     if hw.sha256(b"abc") != EXPECTED_ABC {
         return false;
     }
-    let sw = SoftwareSha256Engine;
-    if hw.sha256_parts(&[b"mesh", b"-hw-", b"parity"])
-        != sw.sha256_parts(&[b"mesh", b"-hw-", b"parity"])
-    {
+    // RFC 5869 Appendix A.1 (Basic test case with SHA-256)
+    const IKM: [u8; 22] = [0x0bu8; 22];
+    const SALT: [u8; 13] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    ];
+    const INFO: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+    const EXPECTED_PRK: [u8; 32] = [
+        0x07, 0x77, 0x09, 0x36, 0x2c, 0x2e, 0x32, 0xdf, 0x0d, 0xdc, 0x3f, 0x0d, 0xc4, 0x7b, 0xba,
+        0x63, 0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31, 0x22, 0xec, 0x84, 0x4a, 0xd7, 0xc2,
+        0xb3, 0xe5,
+    ];
+    const EXPECTED_OKM: [u8; 42] = [
+        0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f,
+        0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4,
+        0xc5, 0xbf, 0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18, 0x58, 0x65,
+    ];
+    let prk = hkdf_sha256_extract(hw, Some(&SALT), &IKM);
+    if prk != EXPECTED_PRK {
         return false;
     }
-    let mut hw_okm = [0u8; 32];
-    let mut sw_okm = [0u8; 32];
-    if hkdf_sha256(hw, Some(b"salt"), b"ikm-data", b"info-ctx", &mut hw_okm).is_err()
-        || hkdf_sha256(&sw, Some(b"salt"), b"ikm-data", b"info-ctx", &mut sw_okm).is_err()
-    {
-        return false;
-    }
-    hw_okm == sw_okm
+    let mut okm = [0u8; 42];
+    hkdf_sha256_expand(hw, &prk, &INFO, &mut okm).is_ok() && okm == EXPECTED_OKM
 }
 
-/// Verifies at boot or in host/integration tests that an [`Aes256BlockEngine`] matches
-/// pure-Rust [`SoftwareAes256Engine`] bit-for-bit on NIST SP 800-38D AES-256-GCM (Test Case 16).
-pub fn verify_aes256_engine_matches_software(hw: &dyn Aes256BlockEngine) -> bool {
-    // NIST SP 800-38D GCM Test Case 16 (256-bit key, 96-bit IV, 20 B AAD, 60 B PT).
+/// Verifies at boot that an [`Aes128BlockEngine`] passes FIPS 197 Appendix B
+/// without compiling the software `aes` crate.
+pub fn verify_aes128_engine_kat(hw: &dyn Aes128BlockEngine) -> bool {
+    const KEY: [u8; 16] = [
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
+        0x3c,
+    ];
+    const PT: [u8; 16] = [
+        0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07,
+        0x34,
+    ];
+    const EXPECTED_CT: [u8; 16] = [
+        0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b,
+        0x32,
+    ];
+    let mut block = PT;
+    hw.encrypt_block(&KEY, &mut block);
+    block == EXPECTED_CT
+}
+
+/// Verifies at boot that an [`Aes256BlockEngine`] passes NIST SP 800-38D AES-256-GCM
+/// Test Case 16 (full 16 B tag + 4 B truncated tag) without compiling the software `aes` crate.
+pub fn verify_aes256_engine_kat(hw: &dyn Aes256BlockEngine) -> bool {
     const KEY: [u8; 32] = [
         0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83,
         0x08, 0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30,
@@ -890,12 +1042,9 @@ pub fn verify_aes256_engine_matches_software(hw: &dyn Aes256BlockEngine) -> bool
         0x1b,
     ];
 
-    let sw = SoftwareAes256Engine;
     let mut hw_buf = PT;
     let hw_tag = aes256_gcm_encrypt_in_place_detached(hw, &KEY, &NONCE, &AAD, &mut hw_buf);
-    let mut sw_buf = PT;
-    let sw_tag = aes256_gcm_encrypt_in_place_detached(&sw, &KEY, &NONCE, &AAD, &mut sw_buf);
-    if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG || hw_buf != sw_buf || hw_tag != sw_tag {
+    if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG {
         return false;
     }
     if aes256_gcm_decrypt_in_place_detached(hw, &KEY, &NONCE, &AAD, &mut hw_buf, &hw_tag).is_err()
@@ -903,11 +1052,50 @@ pub fn verify_aes256_engine_matches_software(hw: &dyn Aes256BlockEngine) -> bool
     {
         return false;
     }
-
-    // Verify 4-byte truncated tag roundtrip matches as well.
     let mut hw_trunc_buf = EXPECTED_CT;
     let tag4 = [hw_tag[0], hw_tag[1], hw_tag[2], hw_tag[3]];
     aes256_gcm_decrypt_in_place_truncated_4b(hw, &KEY, &NONCE, &AAD, &mut hw_trunc_buf, &tag4)
         .is_ok()
         && hw_trunc_buf == PT
+}
+
+/// Verifies at boot or in host/integration tests that a [`Sha256Engine`] matches
+/// pure-Rust [`SoftwareSha256Engine`] bit-for-bit on FIPS 180-4 and HKDF-SHA256 vectors.
+#[cfg(feature = "sw-sha256")]
+pub fn verify_sha256_engine_matches_software(hw: &dyn Sha256Engine) -> bool {
+    if !verify_sha256_engine_kat(hw) {
+        return false;
+    }
+    let sw = SoftwareSha256Engine;
+    if hw.sha256_parts(&[b"mesh", b"-hw-", b"parity"])
+        != sw.sha256_parts(&[b"mesh", b"-hw-", b"parity"])
+    {
+        return false;
+    }
+    let mut hw_okm = [0u8; 32];
+    let mut sw_okm = [0u8; 32];
+    if hkdf_sha256(hw, Some(b"salt"), b"ikm-data", b"info-ctx", &mut hw_okm).is_err()
+        || hkdf_sha256(&sw, Some(b"salt"), b"ikm-data", b"info-ctx", &mut sw_okm).is_err()
+    {
+        return false;
+    }
+    hw_okm == sw_okm
+}
+
+/// Verifies at boot or in host/integration tests that an [`Aes256BlockEngine`] matches
+/// pure-Rust [`SoftwareAes256Engine`] bit-for-bit on NIST SP 800-38D AES-256-GCM (Test Case 16).
+#[cfg(feature = "sw-aes256")]
+pub fn verify_aes256_engine_matches_software(hw: &dyn Aes256BlockEngine) -> bool {
+    if !verify_aes256_engine_kat(hw) {
+        return false;
+    }
+    let sw = SoftwareAes256Engine;
+    let key = [0x42u8; 32];
+    let nonce = [0x24u8; 12];
+    let aad = b"mesh-sw-parity";
+    let mut hw_buf = *b"aes256-gcm-parity-check";
+    let mut sw_buf = hw_buf;
+    let hw_tag = aes256_gcm_encrypt_in_place_detached(hw, &key, &nonce, aad, &mut hw_buf);
+    let sw_tag = aes256_gcm_encrypt_in_place_detached(&sw, &key, &nonce, aad, &mut sw_buf);
+    hw_buf == sw_buf && hw_tag == sw_tag
 }

@@ -1136,6 +1136,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshanthrope-device"
+version = "0.1.0"
+dependencies = [
+ "meshanthrope-core",
+ "meshanthrope-crypto",
+]
+
+[[package]]
 name = "meshtastic-forwarding"
 version = "0.1.0"
 dependencies = [
