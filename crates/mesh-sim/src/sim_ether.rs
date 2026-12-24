@@ -2113,39 +2113,41 @@ impl<'a> SimEther<'a> {
                         observe(node_idx, &bytes[..len]);
                     }
                     if let Some(obs) = self.repair_observer.as_deref_mut() {
-                        let probe_tx = AirTransmission {
-                            tx_id: 0,
-                            src_idx: node_idx,
-                            dst_idx: None,
-                            start_ms,
-                            end_ms,
-                            freq_hz: grant.freq_hz,
-                            phy: phy_preset,
-                            payload_bytes: len,
-                        };
-                        let mut audible_awake = Vec::new();
-                        for &rx in &self.rf.audible[node_idx] {
-                            if self.scenario.nodes[rx].join_time_ms <= start_ms {
-                                let is_conc =
-                                    self.cfg.is_hilltop_concentrator(self.scenario, rx);
-                                let listening = is_conc
-                                    || self.node_timing[rx]
-                                        .is_listening_for(&probe_tx, self.cfg.region);
-                                let hd_busy =
-                                    self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
-                                if listening && !hd_busy {
-                                    audible_awake.push(rx);
+                        if !self.is_spammer_node[node_idx] {
+                            let probe_tx = AirTransmission {
+                                tx_id: 0,
+                                src_idx: node_idx,
+                                dst_idx: None,
+                                start_ms,
+                                end_ms,
+                                freq_hz: grant.freq_hz,
+                                phy: phy_preset,
+                                payload_bytes: len,
+                            };
+                            let mut audible_awake = Vec::new();
+                            for &rx in &self.rf.audible[node_idx] {
+                                if self.scenario.nodes[rx].join_time_ms <= start_ms {
+                                    let is_conc =
+                                        self.cfg.is_hilltop_concentrator(self.scenario, rx);
+                                    let listening = is_conc
+                                        || self.node_timing[rx]
+                                            .is_listening_for(&probe_tx, self.cfg.region);
+                                    let hd_busy =
+                                        self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
+                                    if listening && !hd_busy {
+                                        audible_awake.push(rx);
+                                    }
                                 }
                             }
+                            obs.observe_tx_frame(
+                                node_idx,
+                                start_ms,
+                                phy_preset.to_modulation(),
+                                grant.freq_hz,
+                                &bytes[..len],
+                                audible_awake,
+                            );
                         }
-                        obs.observe_tx_frame(
-                            node_idx,
-                            start_ms,
-                            phy_preset.to_modulation(),
-                            grant.freq_hz,
-                            &bytes[..len],
-                            audible_awake,
-                        );
                     }
 
                     let telem = self.agents[node_idx].last_tx_telemetry();

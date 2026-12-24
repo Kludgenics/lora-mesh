@@ -30,7 +30,11 @@ use mesh_sim_scoring::{
     OpportunityRejection, TwoRecordOpportunityInput, MAX_CODED_FRAME_BYTES, XOR_OVERHEAD_BASELINE,
     XOR_OVERHEAD_HIGH, XOR_OVERHEAD_LOW,
 };
-use meshanthrope_core::codec::{encode_frame, FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU};
+use meshanthrope_core::codec::{
+    encode_frame, AppUplinkHeader, DataBundleHeader, FrameHeader, HeaderProfile, MsgType,
+    SyncCursorReq, DATA_BUNDLE_HDR_LEN, MAX_INNER_MTU,
+};
+use meshanthrope_core::records::{BodyReq, RecordIndex, BODY_REQ_LEN, SUBTYPE_BODY_REQ};
 use meshanthrope_core::toa::PhyModulation;
 
 fn make_node(id: usize, role: NodeRole) -> SimNode {
@@ -642,4 +646,181 @@ fn observer_on_vs_off_is_bit_for_bit_identical_across_all_three_protocols() {
         assert_eq!(rep.feedback_actionable_sensitivity.len(), 3);
         assert!(rep.records_seen > 0);
     }
+}
+
+fn encode_anchor_frame(msg_type: MsgType, src_uid: u32, dst_uid: u32, body: &[u8]) -> Vec<u8> {
+    let hdr = FrameHeader {
+        msg_type: msg_type as u8,
+        proto_ver: 1,
+        src_node: src_uid,
+        dst_node: dst_uid,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut out = [0u8; MAX_INNER_MTU];
+    let len = encode_frame(HeaderProfile::Baseline, &hdr, body, &mut out)
+        .expect("encode anchor frame");
+    out[..len].to_vec()
+}
+
+fn encode_record_bundle(src_uid: u32, entries: &[(u32, u8, RecordIndex, &[u8])]) -> Vec<u8> {
+    let bh = DataBundleHeader {
+        cell_id: 7,
+        base_seq: 1,
+        count: entries.len() as u8,
+        flags: 0,
+    };
+    let mut body = vec![0u8; DATA_BUNDLE_HDR_LEN + 7];
+    let mut hdr_bytes = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut hdr_bytes);
+    body[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&hdr_bytes);
+    let raw_off = DATA_BUNDLE_HDR_LEN;
+    body[raw_off..raw_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    body[raw_off + 4..raw_off + 6].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    body[raw_off + 6] = 0xFE; // BUNDLE_PAD_RECORD_V1
+    for &(eid, kind, idx, payload) in entries {
+        body.extend_from_slice(&eid.to_le_bytes());
+        body.push(kind);
+        let mut rbuf = [0u8; 64];
+        let used = idx.encode(&mut rbuf).expect("encode RecordIndex");
+        body.extend_from_slice(&rbuf[..used]);
+        if kind == 1 || kind == 3 {
+            body.extend_from_slice(payload);
+        }
+    }
+    encode_anchor_frame(MsgType::DataBundle, src_uid, 0xFFFF_FFFF, &body)
+}
+
+#[test]
+fn anchor_feedback_and_databundle_entry_kind_regressions() {
+    let mut ri_a = RecordIndex::EMPTY;
+    ri_a.record_id = [0xAA; 16];
+    ri_a.origin_uid = 0x1000;
+    ri_a.scope_id = 1;
+    ri_a.body_len = 8;
+
+    let mut ri_b = RecordIndex::EMPTY;
+    ri_b.record_id = [0xBB; 16];
+    ri_b.origin_uid = 0x1000;
+    ri_b.scope_id = 1;
+    ri_b.body_len = 8;
+
+    let mut ev_a = make_event(10, 1_000, 0, None, AppPriority::P1, 8);
+    ev_a.record_index = Some(ri_a);
+    let mut ev_b = make_event(20, 2_000, 0, None, AppPriority::P1, 8);
+    ev_b.record_index = Some(ri_b);
+
+    let scenario = Scenario {
+        duration_ms: 120_000,
+        nodes: vec![
+            make_node(0, NodeRole::RepeaterHilltop), // sender anchor
+            make_node(1, NodeRole::HandheldOutdoor), // peer 1
+            make_node(2, NodeRole::HandheldOutdoor), // peer 2
+        ],
+        events: vec![ev_a, ev_b],
+        roadways: Vec::new(),
+    };
+
+    let mut obs = RepairOpportunityObserver::new(
+        ProtocolKind::AnchorBeaconed,
+        &scenario,
+        None,
+        RepairObserverConfig::default(),
+    );
+    let phy = PhyModulation::EU_DEF_FAST;
+    let freq = 869_525_000;
+    let uid0 = scenario.nodes[0].node_uid;
+    let uid1 = scenario.nodes[1].node_uid;
+
+    // Anchor holds ev 0 and ev 1; peer 1 holds ev 0; peer 2 holds ev 1.
+    obs.observe_app_origin(0, 0);
+    obs.observe_app_origin(0, 1);
+    obs.observe_app_delivery(1, 0);
+    obs.observe_app_delivery(2, 1);
+
+    // 1. Overheard SyncCursorReq(last_seq == 0) MUST fail closed (0 feedback_lacks_entries).
+    let req0 = SyncCursorReq {
+        cell_id: 99,
+        last_seq: 0,
+        mmr_tip_trunc: 0,
+    };
+    let mut req0_body = [0u8; SyncCursorReq::BODY_LEN];
+    req0.encode_body(&mut req0_body);
+    let f_cursor = encode_anchor_frame(MsgType::SyncCursorReq, uid1, uid0, &req0_body);
+    obs.observe_rx_frame(1, 0, &f_cursor);
+    assert_eq!(obs.build_report().feedback_lacks_entries, 0);
+
+    // 2. Truncated 17 B SUBTYPE_BODY_REQ MUST be ignored by BodyReq::decode (0 feedback_lacks).
+    let mut trunc_req = [0u8; 17];
+    trunc_req[0] = SUBTYPE_BODY_REQ;
+    trunc_req[1..17].copy_from_slice(&ri_b.record_id);
+    let f_trunc = encode_anchor_frame(MsgType::DirectP2p, uid1, uid0, &trunc_req);
+    obs.observe_rx_frame(1, 0, &f_trunc);
+    assert_eq!(obs.build_report().feedback_lacks_entries, 0);
+
+    // 3. Valid 20 B BodyReq -> exactly 1 feedback_lacks entry.
+    let valid_req = BodyReq {
+        record_id: ri_b.record_id,
+        start_chunk: 0,
+        max_chunk_bytes: 120,
+    };
+    let mut valid_req_buf = [0u8; BODY_REQ_LEN];
+    let n = valid_req.encode(&mut valid_req_buf).expect("encode BodyReq");
+    let f_req = encode_anchor_frame(MsgType::DirectP2p, uid1, uid0, &valid_req_buf[..n]);
+    obs.observe_rx_frame(1, 0, &f_req);
+    assert_eq!(obs.build_report().feedback_lacks_entries, 1);
+
+    // 4. Index-only DataBundle entry (entry_kind == 2) MUST NOT credit feedback_has or repair TX count.
+    let f_idx_only = encode_record_bundle(uid1, &[(10, 2, ri_a, &[])]);
+    obs.observe_rx_frame(1, 0, &f_idx_only);
+    obs.observe_tx_frame(1, 10_000, phy, freq, &f_idx_only, vec![0, 2]);
+    let mid = obs.build_report();
+    assert_eq!(mid.feedback_has_entries, 0);
+    assert_eq!(mid.uncoded_repair_txs_observed, 0);
+
+    // 5. Carried inline AppUplink -> exactly 1 feedback_has entry.
+    let mut up_body = vec![0u8; 8 + 8];
+    let up_hdr = AppUplinkHeader {
+        event_id: 10,
+        ts_delta_ms: 0,
+        prio_flags: 1,
+    };
+    let mut up_hdr_b = [0u8; 8];
+    up_hdr.encode(&mut up_hdr_b);
+    up_body[..8].copy_from_slice(&up_hdr_b);
+    let f_up = encode_anchor_frame(MsgType::AppUplink, uid1, uid0, &up_body);
+    obs.observe_rx_frame(1, 0, &f_up);
+    assert_eq!(obs.build_report().feedback_has_entries, 1);
+
+    // 6. 2-item mixed bundle (1 inline known + 1 index-only) => omitted_multi_item_frames == 1.
+    let f_mixed = encode_record_bundle(
+        uid0,
+        &[(10, 1, ri_a, &[0x11; 8]), (20, 2, ri_b, &[])],
+    );
+    obs.observe_tx_frame(0, 11_000, phy, freq, &f_mixed, vec![1, 2]);
+
+    // 7. 2-item bundle (1 inline known + 1 inline unknown event ID) => omitted_multi_item_frames == 2.
+    let mut ri_u = RecordIndex::EMPTY;
+    ri_u.record_id = [0xCC; 16];
+    ri_u.body_len = 4;
+    let f_known_plus_unk = encode_record_bundle(
+        uid0,
+        &[(10, 1, ri_a, &[0x11; 8]), (9999, 1, ri_u, &[0x22; 4])],
+    );
+    obs.observe_tx_frame(0, 12_000, phy, freq, &f_known_plus_unk, vec![1, 2]);
+
+    // Confirm SyncCursorReq(last_seq == 0) did not fabricate feedback_lacks for peer 2 -> ev 0,
+    // so (ev 0, ev 1) stays omniscient-only (not feedback-actionable)!
+    let f_single_a = encode_record_bundle(uid0, &[(10, 1, ri_a, &[0x11; 8])]);
+    let f_single_b = encode_record_bundle(uid0, &[(20, 1, ri_b, &[0x33; 8])]);
+    obs.observe_tx_frame(0, 13_000, phy, freq, &f_single_a, vec![1, 2]);
+    obs.observe_tx_frame(0, 13_100, phy, freq, &f_single_b, vec![1, 2]);
+
+    let final_rep = obs.build_report();
+    assert_eq!(final_rep.omitted_multi_item_frames, 2);
+    assert_eq!(final_rep.uncoded_repair_txs_observed, 2);
+    assert_eq!(final_rep.disjoint_omniscient_pairs, 1);
+    assert_eq!(final_rep.disjoint_feedback_actionable_pairs, 0);
+    assert_eq!(final_rep.rejections.unknown_feedback, 1);
 }

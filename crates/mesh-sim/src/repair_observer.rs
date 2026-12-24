@@ -17,10 +17,10 @@ use mesh_sim_scoring::{
 };
 use meshanthrope_core::codec::{
     decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType,
-    SyncCursorReq, APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN,
-    CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
+    APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN,
+    DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
 };
-use meshanthrope_core::records::{RecordIndex, BodyChunk, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use meshanthrope_core::records::{BodyChunk, BodyReq, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
 use meshanthrope_core::toa::PhyModulation;
 use meshanthrope_crypto::RustCryptoProvider;
 use serde::{Deserialize, Serialize};
@@ -353,9 +353,9 @@ struct RecentRepairTx {
 
 struct DecodedRepairFrame {
     is_control_only: bool,
+    wire_item_count: usize,
     carried: Vec<(usize, usize)>,
     requested: Vec<usize>,
-    sync_cursor_is_zero: bool,
     unparseable: bool,
 }
 
@@ -545,6 +545,9 @@ impl RepairOpportunityObserver {
 
     /// Observe a physically received wire frame at `rx_idx` from `src_idx`, updating causal
     /// sender feedback strictly from what crossed RF.
+    ///
+    /// Note: `SyncCursorReq` (including `last_seq == 0`) fails closed because it is unicast and
+    /// cell/anchor-scoped; inferring global absence from it would fabricate feedback.
     pub fn observe_rx_frame(&mut self, src_idx: usize, rx_idx: usize, bytes: &[u8]) {
         if src_idx >= self.num_nodes || rx_idx >= self.num_nodes {
             return;
@@ -558,12 +561,6 @@ impl RepairOpportunityObserver {
         }
         for ev_idx in decoded.requested {
             self.record_feedback_lacks(rx_idx, src_idx, ev_idx);
-        }
-        if decoded.sync_cursor_is_zero {
-            let held: Vec<usize> = self.ground_truth_has[rx_idx].iter().copied().collect();
-            for ev_idx in held {
-                self.record_feedback_lacks(rx_idx, src_idx, ev_idx);
-            }
         }
     }
 
@@ -586,15 +583,19 @@ impl RepairOpportunityObserver {
             self.omitted_frames_unparseable = self.omitted_frames_unparseable.saturating_add(1);
             return;
         }
-        if decoded.is_control_only || decoded.carried.is_empty() {
+        if decoded.is_control_only {
             return;
         }
         for &(ev_idx, _) in &decoded.carried {
             self.ground_truth_has[src_idx].insert(ev_idx);
         }
-        if decoded.carried.len() > 1 {
-            // Multi-item uncoded bundles already amortize outer header overhead into 1 TX.
+        if decoded.wire_item_count > 1 {
+            // Multi-item uncoded bundles already amortize outer header overhead into 1 TX
+            // (including mixed bundles with index-only, unknown, or spammer entries).
             self.omitted_multi_item_frames = self.omitted_multi_item_frames.saturating_add(1);
+            return;
+        }
+        if decoded.carried.is_empty() {
             return;
         }
 
@@ -922,16 +923,16 @@ impl RepairOpportunityObserver {
     fn decode_frame_events(&self, bytes: &[u8]) -> DecodedRepairFrame {
         let empty_ctrl = DecodedRepairFrame {
             is_control_only: true,
+            wire_item_count: 0,
             carried: Vec::new(),
             requested: Vec::new(),
-            sync_cursor_is_zero: false,
             unparseable: false,
         };
         let unparseable = DecodedRepairFrame {
             is_control_only: false,
+            wire_item_count: 0,
             carried: Vec::new(),
             requested: Vec::new(),
-            sync_cursor_is_zero: false,
             unparseable: true,
         };
         if bytes.is_empty() {
@@ -939,7 +940,7 @@ impl RepairOpportunityObserver {
         }
         let mut carried = Vec::new();
         let mut requested = Vec::new();
-        let mut sync_cursor_is_zero = false;
+        let wire_item_count;
 
         match self.protocol {
             ProtocolKind::ManagedFlooding => {
@@ -949,6 +950,7 @@ impl RepairOpportunityObserver {
                 if body.len() < FLOOD_BODY_HDR_LEN {
                     return unparseable;
                 }
+                wire_item_count = 1;
                 let eid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                 let plen = body.len() - FLOOD_BODY_HDR_LEN;
                 if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
@@ -963,6 +965,7 @@ impl RepairOpportunityObserver {
                     Some(MsgType::SyncCursorReq | MsgType::Beacon) => return empty_ctrl,
                     Some(MsgType::DataBundle) if !body.is_empty() => match body[0] {
                         MC_SUBTYPE_DATA if body.len() >= MC_DATA_HDR_LEN => {
+                            wire_item_count = 1;
                             let eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
                             let plen = body.len() - MC_DATA_HDR_LEN;
                             if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
@@ -975,6 +978,7 @@ impl RepairOpportunityObserver {
                             if cnt == 0 {
                                 return empty_ctrl;
                             }
+                            wire_item_count = cnt;
                             let mut pos = 2usize;
                             let mut parsed = 0usize;
                             while parsed < cnt && pos + 5 <= body.len() {
@@ -1013,20 +1017,9 @@ impl RepairOpportunityObserver {
                     return unparseable;
                 };
                 match MsgType::from_u8(hdr.msg_type) {
-                    Some(MsgType::SyncCursorReq) => {
-                        if let Ok(req) = SyncCursorReq::decode_body(body) {
-                            sync_cursor_is_zero = req.last_seq == 0;
-                        }
-                        return DecodedRepairFrame {
-                            is_control_only: true,
-                            carried,
-                            requested,
-                            sync_cursor_is_zero,
-                            unparseable: false,
-                        };
-                    }
                     Some(
                         MsgType::Beacon
+                        | MsgType::SyncCursorReq
                         | MsgType::NegSyncFrame
                         | MsgType::DiscoveryAdvert
                         | MsgType::MailboxIndex
@@ -1038,6 +1031,7 @@ impl RepairOpportunityObserver {
                         | MsgType::KemHandshake,
                     ) => return empty_ctrl,
                     Some(MsgType::AppUplink) if body.len() >= APP_UPLINK_HDR_LEN => {
+                        wire_item_count = 1;
                         let eid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                         let plen = body.len() - APP_UPLINK_HDR_LEN;
                         if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
@@ -1047,22 +1041,22 @@ impl RepairOpportunityObserver {
                     Some(MsgType::DirectP2p) if !body.is_empty() => match body[0] {
                         DIRECT_P2P_SUBTYPE_LINK_ACK => return empty_ctrl,
                         SUBTYPE_BODY_REQ => {
-                            if body.len() >= 17 {
-                                let mut rid = [0u8; 16];
-                                rid.copy_from_slice(&body[1..17]);
-                                if let Some(&ev_idx) = self.record_id_to_ev_idx.get(&rid) {
+                            if let Ok(req) = BodyReq::decode(body) {
+                                if let Some(&ev_idx) = self.record_id_to_ev_idx.get(&req.record_id)
+                                {
                                     requested.push(ev_idx);
                                 }
                             }
                             return DecodedRepairFrame {
                                 is_control_only: true,
+                                wire_item_count: 0,
                                 carried,
                                 requested,
-                                sync_cursor_is_zero: false,
                                 unparseable: false,
                             };
                         }
                         DIRECT_P2P_SUBTYPE_DATA if body.len() >= DIRECT_P2P_DATA_HDR_LEN => {
+                            wire_item_count = 1;
                             let eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
                             let plen = body.len() - DIRECT_P2P_DATA_HDR_LEN;
                             if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
@@ -1073,6 +1067,7 @@ impl RepairOpportunityObserver {
                             let Ok((chunk, data)) = BodyChunk::decode_with_data(body) else {
                                 return unparseable;
                             };
+                            wire_item_count = 1;
                             if let Some(&ev_idx) = self.record_id_to_ev_idx.get(&chunk.record_id) {
                                 carried.push((ev_idx, data.len()));
                             }
@@ -1102,6 +1097,7 @@ impl RepairOpportunityObserver {
                         if cnt == 0 {
                             return empty_ctrl;
                         }
+                        wire_item_count = cnt;
                         let mut pos = 7usize;
                         let mut parsed = 0usize;
                         if pad == BUNDLE_PAD_RECORD_V1 as usize {
@@ -1117,12 +1113,14 @@ impl RepairOpportunityObserver {
                                 ]);
                                 let entry_kind = raw[pos + 4];
                                 pos += 5;
+                                let mut has_inline_body = false;
                                 match entry_kind {
                                     0 => {
                                         if pos + 9 > raw.len() {
                                             break;
                                         }
                                         pos += 9;
+                                        has_inline_body = true;
                                     }
                                     1..=4 => {
                                         let is_compact = entry_kind >= 3;
@@ -1147,12 +1145,17 @@ impl RepairOpportunityObserver {
                                                 break;
                                             }
                                             pos += blen;
+                                            has_inline_body = true;
                                         }
                                     }
                                     _ => break,
                                 }
-                                if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
-                                    carried.push((ev_idx, pos - item_start));
+                                // Only inline body entries (0, 1, 3) prove the body crossed RF.
+                                // Index-only entries (2, 4) still count toward `wire_item_count`.
+                                if has_inline_body {
+                                    if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
+                                        carried.push((ev_idx, pos - item_start));
+                                    }
                                 }
                                 parsed += 1;
                             }
@@ -1213,9 +1216,9 @@ impl RepairOpportunityObserver {
 
         DecodedRepairFrame {
             is_control_only: false,
+            wire_item_count,
             carried,
             requested,
-            sync_cursor_is_zero,
             unparseable: false,
         }
     }
@@ -1230,14 +1233,18 @@ impl RepairOpportunityObserver {
         let methodology_note = format!(
             "baseline_mode='{}'. Strictly passive observer; zero state exposed to SimProtocolAgent. \
              Compares pairs of single-record uncoded repair TXs from the same sender within {} ms \
-             on matching (phy, freq_hz); multi-item bundles are excluded (omitted_multi_item_frames). \
-             Ground-truth omniscient opportunities are separated from sender feedback-actionable \
-             opportunities; causal feedback derives strictly from physically received RF frames \
-             (carried records, DirectP2p SUBTYPE_BODY_REQ, SyncCursorReq last_seq==0). Non-zero \
-             SyncCursorReq cursors and FullAead/ScopedAead AnchorBeaconed headers fail closed \
-             (conservative under-estimate of actionable pairs, never fabricating knowledge). \
-             Remaining lifetime = min(expires, deadline) - common_tx_ms. Phase 0B XOR coding \
-             itself is NOT implemented (Plan §6).",
+             on matching (phy, freq_hz); multi-item bundles (wire_item_count > 1, incl. index-only \
+             or unknown/spammer entries) are excluded (omitted_multi_item_frames). Index-only \
+             DataBundle entries (entry_kind 2/4) do not prove body transfer. Ground-truth omniscient \
+             opportunities are separated from sender feedback-actionable opportunities; causal \
+             feedback derives strictly from physically received RF frames (carried inline records \
+             and valid BodyReq::decode 20 B frames). All SyncCursorReq frames (including \
+             last_seq==0) and FullAead/ScopedAead AnchorBeaconed headers fail closed (conservative \
+             under-estimate of actionable pairs, never fabricating knowledge). audible_awake probes \
+             b.frame_len (slightly shorter than a larger coded frame), and SUBTYPE_BODY_CHUNK uses \
+             data.len() while xor_meta_bytes assumes short IDs. Remaining lifetime = \
+             min(expires, deadline) - common_tx_ms. Phase 0B XOR coding itself is NOT implemented \
+             (Plan §6).",
             self.config.baseline_mode, self.config.common_tx_slack_ms
         );
 
