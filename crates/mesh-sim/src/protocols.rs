@@ -523,6 +523,9 @@ pub struct ProtocolRunResult {
     /// [`crate::causal_sleep::UserActionSchedule`] is supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catchup_report: Option<crate::causal_sleep::CatchUpReport>,
+    /// Optional passive two-record XOR repair opportunity report (`MA-45`), populated only when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_opportunities: Option<crate::repair_observer::RepairOpportunityReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -899,6 +902,91 @@ pub fn run_protocol_with_trace_and_audience(
         sample_ticks_ms,
     );
     (res, trace)
+}
+
+/// Run a single protocol with the strictly passive `MA-45` two-record XOR repair observer.
+pub fn run_protocol_with_repair_observer(
+    proto: ProtocolKind,
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    observer_cfg: crate::repair_observer::RepairObserverConfig,
+) -> ProtocolRunResult {
+    let agents = build_agents_for_protocol(proto, scenario, cfg);
+    let mut observer =
+        crate::repair_observer::RepairOpportunityObserver::new(proto, scenario, audience, observer_cfg);
+    SimEther::run_agents_with_repair_observer(
+        proto,
+        terrain,
+        scenario,
+        cfg,
+        agents,
+        audience,
+        &[],
+        &mut observer,
+    )
+}
+
+/// Run all three protocols head-to-head with the strictly passive `MA-45` repair observer.
+pub fn run_head_to_head_with_repair_observer(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    observer_cfg: &crate::repair_observer::RepairObserverConfig,
+) -> HeadToHeadResult {
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
+
+    let runs: Vec<ProtocolRunResult> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| {
+        let agents = build_agents_for_protocol(proto, scenario, cfg);
+        let mut observer = crate::repair_observer::RepairOpportunityObserver::new(
+            proto,
+            scenario,
+            audience,
+            observer_cfg.clone(),
+        );
+        SimEther::run_with_repair_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi.clone(),
+            base_snr.clone(),
+            mobile_indices.clone(),
+            Arc::clone(&mobile_patches),
+            agents,
+            vec![proto; scenario.nodes.len()],
+            audience,
+            &[],
+            &mut observer,
+        )
+    })
+    .collect();
+
+    HeadToHeadResult {
+        config: cfg.clone(),
+        duration_s: scenario.duration_ms / 1000,
+        runs,
+    }
 }
 
 /// Run all three protocols head-to-head while collecting full post-hoc Parquet trace tables

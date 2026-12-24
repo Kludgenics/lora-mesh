@@ -2418,3 +2418,390 @@ fn proof_catchup_target_freeze_obsolete_bytes_and_right_censoring() {
     kani::cover!(unfinished == 1 && p95.is_none());
     kani::cover!(unfinished == u64::MAX && p95.is_none());
 }
+
+/// Proof 21: Two-record XOR opportunity feasibility kernel matches an independent flat oracle,
+/// enforces `feedback_actionable => omniscient_feasible` even under arbitrary/stale feedback,
+/// commutes under `(A, rx_1) <-> (B, rx_2)` swap, and rejects `> 237 B` or overflowing frame sizes (`MA-45`).
+#[kani::proof]
+fn proof_two_record_opportunity_feasibility_and_feedback_soundness() {
+    use crate::repair_opportunity::{
+        classify_two_record_opportunity, OpportunityClassification, OpportunityRejection,
+        TwoRecordOpportunityInput,
+    };
+
+    let inp = TwoRecordOpportunityInput {
+        rec_a: kani::any(),
+        rec_b: kani::any(),
+        rx_1: kani::any(),
+        rx_2: kani::any(),
+        sender_has_a: kani::any(),
+        sender_has_b: kani::any(),
+        rx1_has_a: kani::any(),
+        rx1_has_b: kani::any(),
+        rx2_has_a: kani::any(),
+        rx2_has_b: kani::any(),
+        feedback_confirms_rx1_has_a: kani::any(),
+        feedback_rx1_has_b: kani::any(),
+        feedback_confirms_rx1_lacks_b: kani::any(),
+        feedback_confirms_rx2_has_b: kani::any(),
+        feedback_rx2_has_a: kani::any(),
+        feedback_confirms_rx2_lacks_a: kani::any(),
+        rx1_authorized_a: kani::any(),
+        rx1_authorized_b: kani::any(),
+        rx2_authorized_a: kani::any(),
+        rx2_authorized_b: kani::any(),
+        scope_compatible: kani::any(),
+        now_ms: kani::any(),
+        expires_a_ms: kani::any(),
+        expires_b_ms: kani::any(),
+        deadline_a_ms: kani::any(),
+        deadline_b_ms: kani::any(),
+        common_tx_window: kani::any(),
+        common_tx_ms: kani::any(),
+        payload_len_a: kani::any(),
+        payload_len_b: kani::any(),
+        outer_header_bytes: kani::any(),
+        xor_meta_bytes: kani::any(),
+        padding_bytes: kani::any(),
+        rec_a_already_claimed: kani::any(),
+        rec_b_already_claimed: kani::any(),
+    };
+
+    let res = classify_two_record_opportunity(inp);
+    let swapped = classify_two_record_opportunity(inp.swap_pair());
+    assert!(res == swapped);
+
+    // Independent widened-arithmetic feasibility oracle (pinned 237 B MTU literal).
+    let max_body = if inp.payload_len_a >= inp.payload_len_b {
+        inp.payload_len_a
+    } else {
+        inp.payload_len_b
+    };
+    let total_u128 = (inp.outer_header_bytes as u128)
+        + (inp.xor_meta_bytes as u128)
+        + (max_body as u128)
+        + (inp.padding_bytes as u128);
+    let frame_fits = total_u128 <= 237u128;
+
+    let min_exp = if inp.expires_a_ms <= inp.expires_b_ms {
+        inp.expires_a_ms
+    } else {
+        inp.expires_b_ms
+    };
+    let min_dl = if inp.deadline_a_ms <= inp.deadline_b_ms {
+        inp.deadline_a_ms
+    } else {
+        inp.deadline_b_ms
+    };
+
+    let omniscient_ok = inp.rec_a != inp.rec_b
+        && inp.rx_1 != inp.rx_2
+        && !inp.rec_a_already_claimed
+        && !inp.rec_b_already_claimed
+        && inp.sender_has_a
+        && inp.sender_has_b
+        && inp.rx1_has_a
+        && !inp.rx1_has_b
+        && inp.rx2_has_b
+        && !inp.rx2_has_a
+        && inp.rx1_authorized_a
+        && inp.rx1_authorized_b
+        && inp.rx2_authorized_a
+        && inp.rx2_authorized_b
+        && inp.scope_compatible
+        && inp.now_ms < min_exp
+        && inp.common_tx_window
+        && inp.common_tx_ms >= inp.now_ms
+        && inp.common_tx_ms < min_exp
+        && inp.common_tx_ms <= min_dl
+        && frame_fits;
+
+    let feedback_ok = inp.feedback_confirms_rx1_has_a
+        && !inp.feedback_rx1_has_b
+        && inp.feedback_confirms_rx1_lacks_b
+        && inp.feedback_confirms_rx2_has_b
+        && !inp.feedback_rx2_has_a
+        && inp.feedback_confirms_rx2_lacks_a;
+
+    // Soundness: feedback_actionable => omniscient_feasible unconditionally.
+    if res.is_feedback_actionable() {
+        assert!(res.is_omniscient_feasible());
+        assert!(omniscient_ok && feedback_ok);
+    }
+    assert!(res.is_omniscient_feasible() == omniscient_ok);
+    assert!(res.is_feedback_actionable() == (omniscient_ok && feedback_ok));
+
+    // Exact rejection variant check against priority order.
+    let expected = if inp.rec_a == inp.rec_b {
+        OpportunityClassification::Rejected(OpportunityRejection::IdenticalRecords)
+    } else if inp.rx_1 == inp.rx_2 {
+        OpportunityClassification::Rejected(OpportunityRejection::SameReceiver)
+    } else if inp.rec_a_already_claimed || inp.rec_b_already_claimed {
+        OpportunityClassification::Rejected(OpportunityRejection::AlreadyClaimed)
+    } else if !inp.sender_has_a || !inp.sender_has_b {
+        OpportunityClassification::Rejected(OpportunityRejection::SenderLacksRecord)
+    } else if !inp.rx1_has_a || inp.rx1_has_b || !inp.rx2_has_b || inp.rx2_has_a {
+        OpportunityClassification::Rejected(OpportunityRejection::NotComplementary)
+    } else if !inp.rx1_authorized_a
+        || !inp.rx1_authorized_b
+        || !inp.rx2_authorized_a
+        || !inp.rx2_authorized_b
+        || !inp.scope_compatible
+    {
+        OpportunityClassification::Rejected(OpportunityRejection::DisjointScopeOrUnauthorized)
+    } else if inp.now_ms >= min_exp {
+        OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+    } else if !inp.common_tx_window || inp.common_tx_ms < inp.now_ms {
+        OpportunityClassification::Rejected(OpportunityRejection::MissingCommonTxWindow)
+    } else if inp.common_tx_ms >= min_exp || inp.common_tx_ms > min_dl {
+        OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+    } else if !frame_fits {
+        OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
+    } else if feedback_ok {
+        OpportunityClassification::FeasibleFeedbackActionable
+    } else {
+        OpportunityClassification::FeasibleOmniscientOnly
+    };
+    assert!(res == expected);
+
+    // Non-vacuity reachability witnesses covering every variant & critical boundary.
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::IdenticalRecords));
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::SameReceiver));
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::AlreadyClaimed));
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::SenderLacksRecord));
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary));
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::DisjointScopeOrUnauthorized));
+    kani::cover!(
+        inp.now_ms == min_exp
+            && res == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+    );
+    kani::cover!(
+        inp.now_ms < min_exp
+            && inp.common_tx_window
+            && inp.common_tx_ms >= inp.now_ms
+            && inp.common_tx_ms > min_dl
+            && res == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+    );
+    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::MissingCommonTxWindow));
+    kani::cover!(
+        total_u128 == 238u128
+            && res == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
+    );
+    kani::cover!(
+        total_u128 > (usize::MAX as u128)
+            && res == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
+    );
+    kani::cover!(
+        total_u128 == 237u128 && res == OpportunityClassification::FeasibleFeedbackActionable
+    );
+    kani::cover!(
+        inp.common_tx_ms == min_dl && res == OpportunityClassification::FeasibleFeedbackActionable
+    );
+    kani::cover!(res == OpportunityClassification::FeasibleOmniscientOnly && !feedback_ok);
+    // Stale/contradictory feedback claiming complement when ground truth lacks complementarity.
+    kani::cover!(feedback_ok && res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary));
+}
+
+/// Proof 20: Integer microsecond XOR savings estimator matches widened arithmetic across LoRa CSS
+/// and FSK profiles, is monotonically non-increasing in coded length / feedback / retry overhead,
+/// enforces `<= 237 B` MTU bounds, and `DisjointMatchTracker<4>` prevents double-counting atomically (`MA-45`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_xor_savings_no_double_counting_and_monotonic_overhead() {
+    use crate::repair_opportunity::{
+        can_claim_disjoint_pair, estimate_two_record_xor_savings_us, DisjointMatchTracker,
+    };
+    use meshanthrope_core::toa::{phy_toa_us, PhyModulation};
+
+    // Part A: Independent integer oracle + monotonicity on concrete representative PHYs.
+    // Check full `estimate_two_record_xor_savings_us` oracle & monotonicity on `SHORT_FAST`
+    // (with symbolic lengths & overheads), and verify `EU_DEF_FAST` & `FSK_50K` monotonicity on
+    // representative fixed-length frames (keeping symbolic divider count minimal for CBMC).
+    let len_a: u8 = kani::any();
+    let len_b: u8 = kani::any();
+    let coded_lo: u8 = kani::any();
+    let coded_hi: u8 = kani::any();
+    let fb_lo: u32 = kani::any();
+    let fb_hi: u32 = kani::any();
+    let retry_lo: u32 = kani::any();
+    let retry_hi: u32 = kani::any();
+    kani::assume(coded_lo <= coded_hi && fb_lo <= fb_hi && retry_lo <= retry_hi);
+
+    // Check SHORT_FAST oracle + win/loss/tie/oversize.
+    let est_lo = estimate_two_record_xor_savings_us(
+        PhyModulation::SHORT_FAST,
+        usize::from(len_a),
+        usize::from(len_b),
+        usize::from(coded_lo),
+        u64::from(fb_lo),
+        u64::from(retry_lo),
+    );
+    let est_hi = estimate_two_record_xor_savings_us(
+        PhyModulation::SHORT_FAST,
+        usize::from(len_a),
+        usize::from(len_b),
+        usize::from(coded_hi),
+        u64::from(fb_hi),
+        u64::from(retry_hi),
+    );
+    let in_mtu_lo = len_a <= 237 && len_b <= 237 && coded_lo <= 237;
+    let in_mtu_hi = len_a <= 237 && len_b <= 237 && coded_hi <= 237;
+    assert!(est_lo.is_some() == in_mtu_lo);
+    assert!(est_hi.is_some() == in_mtu_hi);
+
+    let mut saw_win = false;
+    let mut saw_loss = false;
+    let mut saw_tie = false;
+    let mut saw_flip = false;
+    if let Some(el) = est_lo {
+        let ua = phy_toa_us(PhyModulation::SHORT_FAST, usize::from(len_a));
+        let ub = phy_toa_us(PhyModulation::SHORT_FAST, usize::from(len_b));
+        let uc = phy_toa_us(PhyModulation::SHORT_FAST, usize::from(coded_lo));
+        let exp_uncoded = ua + ub;
+        let exp_coded = uc + u64::from(fb_lo) + u64::from(retry_lo);
+        let exp_diff = (exp_uncoded as i128) - (exp_coded as i128);
+        assert!(el.uncoded_a_us == ua && el.uncoded_b_us == ub);
+        assert!(el.uncoded_total_us == exp_uncoded);
+        assert!(el.coded_total_us == exp_coded);
+        assert!((el.net_savings_us as i128) == exp_diff);
+        assert!(el.coded_wins == (exp_diff > 0));
+        if exp_diff > 0 {
+            saw_win = true;
+        } else if exp_diff < 0 {
+            saw_loss = true;
+        } else {
+            saw_tie = true;
+        }
+        if let Some(eh) = est_hi {
+            assert!(eh.coded_airtime_us >= el.coded_airtime_us);
+            assert!(eh.coded_total_us >= el.coded_total_us);
+            assert!(eh.net_savings_us <= el.net_savings_us);
+            if eh.coded_wins {
+                assert!(el.coded_wins);
+            }
+            if el.coded_wins && !eh.coded_wins {
+                saw_flip = true;
+            }
+        }
+    }
+
+    // Check EU_DEF_FAST and FSK_50K monotonicity on concrete lengths with symbolic overhead.
+    let eu_lo = estimate_two_record_xor_savings_us(
+        PhyModulation::EU_DEF_FAST,
+        120,
+        120,
+        149,
+        u64::from(fb_lo),
+        u64::from(retry_lo),
+    );
+    let eu_hi = estimate_two_record_xor_savings_us(
+        PhyModulation::EU_DEF_FAST,
+        120,
+        120,
+        170,
+        u64::from(fb_hi),
+        u64::from(retry_hi),
+    );
+    if let (Some(a), Some(b)) = (eu_lo, eu_hi) {
+        assert!(b.net_savings_us <= a.net_savings_us);
+        assert!(!b.coded_wins || a.coded_wins);
+        // Stronger symbolic basis-points bounds & saturation check (`10_000 = 100%`, `-1_000_000` floor).
+        let Some(bps) = a.net_savings_bps else {
+            panic!("EU_DEF_FAST uncoded_total_us must be non-zero");
+        };
+        assert!(bps >= -1_000_000 && bps <= 10_000);
+        let den = a.uncoded_total_us;
+        let coded = a.coded_total_us;
+        if coded == den {
+            assert!(bps == 0);
+        } else if coded > den {
+            assert!(bps <= 0);
+            if coded - den >= den * 100 {
+                assert!(bps == -1_000_000);
+            }
+        } else {
+            assert!(bps >= 0);
+        }
+    }
+
+    let fsk_lo = estimate_two_record_xor_savings_us(
+        PhyModulation::FSK_50K,
+        40,
+        40,
+        65,
+        u64::from(fb_lo),
+        u64::from(retry_lo),
+    );
+    let fsk_hi = estimate_two_record_xor_savings_us(
+        PhyModulation::FSK_50K,
+        40,
+        40,
+        85,
+        u64::from(fb_hi),
+        u64::from(retry_hi),
+    );
+    if let (Some(a), Some(b)) = (fsk_lo, fsk_hi) {
+        assert!(b.net_savings_us <= a.net_savings_us);
+        assert!(!b.coded_wins || a.coded_wins);
+    }
+
+    // Part B: Disjoint-record greedy matching owner (`CAP = 4`, max 2 disjoint pairs).
+    let mut tracker: DisjointMatchTracker<4> = DisjointMatchTracker::new();
+    let mut saw_ident_reject = false;
+    let mut saw_overlap_reject = false;
+    let mut saw_cap_reject = false;
+    let mut step = 0usize;
+    while step < 3 {
+        let ra: u64 = kani::any();
+        let rb: u64 = kani::any();
+        let before = tracker;
+        let can = before.len() + 2 <= 4 && can_claim_disjoint_pair(before.claimed_slice(), ra, rb);
+        let ok = tracker.try_claim_pair(ra, rb);
+        assert!(ok == can);
+        if ok {
+            assert!(tracker.len() == before.len() + 2);
+            assert!(tracker.pairs_claimed() == before.pairs_claimed() + 1);
+            assert!(tracker.is_claimed(ra) && tracker.is_claimed(rb));
+        } else {
+            let ts = tracker.claimed_slice();
+            let bs = before.claimed_slice();
+            assert!(ts.len() == bs.len());
+            assert!(tracker.pairs_claimed() == before.pairs_claimed());
+            let mut k = 0usize;
+            while k < bs.len() {
+                assert!(ts[k] == bs[k]);
+                k += 1;
+            }
+            if ra == rb {
+                saw_ident_reject = true;
+            } else if before.len() == 4 {
+                saw_cap_reject = true;
+            } else {
+                saw_overlap_reject = true;
+            }
+        }
+        assert!(tracker.len() == 2 * tracker.pairs_claimed());
+        assert!(tracker.pairs_claimed() <= 2);
+        step += 1;
+    }
+
+    // Universal pairwise uniqueness witness over all claimed slots.
+    let w1: usize = kani::any();
+    let w2: usize = kani::any();
+    if w1 < w2 && w2 < tracker.len() {
+        let s = tracker.claimed_slice();
+        assert!(s[w1] != s[w2]);
+    }
+
+    tracker.reset();
+    assert!(tracker.is_empty() && tracker.pairs_claimed() == 0);
+
+    kani::cover!(saw_win);
+    kani::cover!(saw_loss);
+    kani::cover!(saw_tie);
+    kani::cover!(saw_flip);
+    kani::cover!(len_a <= 237 && len_b <= 237 && coded_lo == 238 && est_lo.is_none());
+    kani::cover!(saw_ident_reject);
+    kani::cover!(saw_overlap_reject);
+    kani::cover!(saw_cap_reject);
+}

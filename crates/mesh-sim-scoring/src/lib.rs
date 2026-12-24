@@ -14,6 +14,7 @@ pub mod catchup;
 pub mod cohorts;
 pub mod loss_controls;
 pub mod metrics;
+pub mod repair_opportunity;
 pub mod replay;
 
 pub use catchup::{
@@ -46,6 +47,13 @@ pub use metrics::{
     ChatDeadlineWindow, CohortEnergyStats, RxByteAttribution, SquadTtc50Summary,
     CHAT_DEADLINES_MS, CHAT_DEADLINE_15S_MS, CHAT_DEADLINE_30S_MS, CHAT_DEADLINE_5S_MS,
     ENERGY_MODEL_LIMITATIONS_NOTE,
+};
+pub use repair_opportunity::{
+    can_claim_disjoint_pair, classify_two_record_opportunity, coded_frame_len_bytes,
+    estimate_two_record_xor_savings_us, DisjointMatchTracker, OpportunityClassification,
+    OpportunityRejection, TwoRecordOpportunityInput, XorOverheadParams, XorSavingsEstimate,
+    DEFAULT_CODED_OUTER_HEADER_BYTES, MAX_CODED_FRAME_BYTES, XOR_OVERHEAD_BASELINE,
+    XOR_OVERHEAD_HIGH, XOR_OVERHEAD_LOW, XOR_OVERHEAD_SENSITIVITY_SWEEP,
 };
 
 #[cfg(kani)]
