@@ -16,8 +16,8 @@
 
 use crate::agents::SimProtocolAgent;
 use crate::parquet_report::{
-    DeliveryRow, EventReportRow, MissingStateRow, NodeReportRow, RxOutcomeRow, SimTraceCollector,
-    TxFrameRow,
+    DeliveryRow, EventReportRow, MembershipRow, MissingStateRow, NodeReportRow, RxOutcomeRow,
+    SimTraceCollector, TxFrameRow,
 };
 use crate::protocols::{
     LiveTickSnapshot, ProtocolKind, ProtocolRunResult, ProtocolSummary, SimConfig, TickFrame,
@@ -26,10 +26,10 @@ use crate::protocols::{
 use crate::radio::{
     evaluate_reception_flat_mw, AirTransmission, NodeRadioState, PhyPreset, RegionConfig,
 };
-use crate::scoped_scoring::{AudienceMetadata, ScopedAudienceIndex};
+use crate::scoped_scoring::{AudienceMetadata, NodeEnergyInput, ScopedAudienceIndex};
 use crate::terrain::TerrainGrid;
 use crate::workload::{AppEvent, NodeRole, Scenario};
-use mesh_sim_scoring::bit_has;
+use mesh_sim_scoring::{bit_has, RxByteAttribution};
 use meshanthrope_core::agent::{
     NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTrafficClass,
 };
@@ -639,8 +639,11 @@ pub struct SimEther<'a> {
     active_leaf_scratch: Vec<usize>,
     out_buf: VecOutputSink,
     scoped_audience: Option<ScopedAudienceIndex>,
+    audience_meta: Option<&'a AudienceMetadata>,
     scoped_rx_times: Option<HashMap<(usize, usize), u64>>,
     scoped_sample_ticks_ms: &'a [u64],
+    record_id_to_ev_idx: HashMap<[u8; 16], usize>,
+    per_node_rx_attr: Vec<RxByteAttribution>,
 }
 
 impl<'a> SimEther<'a> {
@@ -753,8 +756,55 @@ impl<'a> SimEther<'a> {
     }
 
     /// Run a custom/scripted set of `SimProtocolAgent` instances while recording full post-hoc
-    /// trace tables (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`)
-    /// into `trace` for Apache Parquet export.
+    /// trace tables (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`,
+    /// `memberships`) into `trace` AND computing read-only scoped/extended metrics from `audience`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_trace_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        trace: &'a mut SimTraceCollector,
+        audience: &'a AudienceMetadata,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            Some(trace),
+            true,
+            Some(audience),
+            sample_ticks_ms,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances while recording full post-hoc
+    /// trace tables (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`,
+    /// `memberships`) into `trace` for Apache Parquet export.
     pub fn run_agents_with_trace(
         proto: ProtocolKind,
         terrain: &'a TerrainGrid,
@@ -950,6 +1000,42 @@ impl<'a> SimEther<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_trace_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        trace: &'a mut SimTraceCollector,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            Some(trace),
+            true,
+            audience,
+            sample_ticks_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_with_record_observer(
         proto: ProtocolKind,
         terrain: &'a TerrainGrid,
@@ -1084,6 +1170,20 @@ impl<'a> SimEther<'a> {
         let scoped_audience = audience.map(|meta| {
             ScopedAudienceIndex::build_with_active_leaves(scenario, meta, Some(&is_leaf_node))
         });
+        let need_attr = scoped_audience.is_some() || trace.is_some();
+        let mut record_id_to_ev_idx = HashMap::new();
+        if need_attr {
+            for (idx, ev) in scenario.events.iter().enumerate() {
+                if let Some(ri) = ev.record_index {
+                    record_id_to_ev_idx.insert(ri.record_id, idx);
+                }
+            }
+        }
+        let per_node_rx_attr = if need_attr {
+            vec![RxByteAttribution::default(); n]
+        } else {
+            Vec::new()
+        };
 
         let mut ether = Self {
             proto,
@@ -1145,10 +1245,11 @@ impl<'a> SimEther<'a> {
             active_leaf_scratch: Vec::with_capacity(n),
             out_buf: VecOutputSink(Vec::with_capacity(16)),
             scoped_audience,
-            scoped_rx_times: audience
-                .filter(|_| !sample_ticks_ms.is_empty())
-                .map(|_| HashMap::new()),
+            audience_meta: audience,
+            scoped_rx_times: audience.map(|_| HashMap::new()),
             scoped_sample_ticks_ms: sample_ticks_ms,
+            record_id_to_ev_idx,
+            per_node_rx_attr,
         };
 
         ether.bootstrap_and_run();
@@ -1340,6 +1441,15 @@ impl<'a> SimEther<'a> {
                                     snr_db,
                                     outcome: "NotJoined".to_string(),
                                     rx_mode: rx_mode_str.to_string(),
+                                    tx_end_ms: tx.end_ms,
+                                    frame_bytes: bytes.len() as u16,
+                                    attribution_kind: "not_received".to_string(),
+                                    relevant_bytes: 0,
+                                    irrelevant_bytes: 0,
+                                    mixed_overhead_bytes: 0,
+                                    control_bytes: 0,
+                                    unknown_bytes: 0,
+                                    bundle_item_count: 0,
                                 });
                             }
                             continue;
@@ -1383,6 +1493,15 @@ impl<'a> SimEther<'a> {
                                         "Asleep".to_string()
                                     },
                                     rx_mode: rx_mode_str.to_string(),
+                                    tx_end_ms: tx.end_ms,
+                                    frame_bytes: bytes.len() as u16,
+                                    attribution_kind: "not_received".to_string(),
+                                    relevant_bytes: 0,
+                                    irrelevant_bytes: 0,
+                                    mixed_overhead_bytes: 0,
+                                    control_bytes: 0,
+                                    unknown_bytes: 0,
+                                    bundle_item_count: 0,
                                 });
                             }
                             continue;
@@ -1402,11 +1521,13 @@ impl<'a> SimEther<'a> {
                         ) {
                             Ok(rx_snr) => {
                                 self.radios[rx].record_rx_interval(tx.start_ms, tx.end_ms);
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, true);
                                 deliveries.push((rx, rx_snr));
                                 rx_deliv_cnt += 1;
                                 "Received"
                             }
                             Err("co_sf_collision") | Err("inter_sf_collision") => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
                                 self.collisions += 1;
                                 any_collision = true;
                                 rx_coll_cnt += 1;
@@ -1415,7 +1536,8 @@ impl<'a> SimEther<'a> {
                                 }
                                 "Collision"
                             }
-                            Err("half_duplex_tx") => {
+                            Err("half_duplex_deaf") | Err("half_duplex_tx") => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
                                 rx_hd_cnt += 1;
                                 if let Some(t) = self.trace.as_deref_mut() {
                                     t.per_node_half_duplex_misses[rx] += 1;
@@ -1423,11 +1545,47 @@ impl<'a> SimEther<'a> {
                                 "HalfDuplexTx"
                             }
                             Err(_) => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
                                 rx_per_cnt += 1;
                                 "PerLoss"
                             }
                         };
+                        let decoded_attr = if outcome_str == "Received"
+                            && !self.per_node_rx_attr.is_empty()
+                        {
+                            let d = SimTraceCollector::attribute_received_frame(
+                                self.node_protocols[src],
+                                src,
+                                rx,
+                                &bytes,
+                                self.scenario,
+                                &self.ev_id_to_idx,
+                                &self.record_id_to_ev_idx,
+                                self.scoped_audience.as_ref(),
+                            );
+                            self.per_node_rx_attr[rx] =
+                                self.per_node_rx_attr[rx].merge(d.attribution);
+                            Some(d)
+                        } else {
+                            None
+                        };
                         if let Some(t) = self.trace.as_deref_mut() {
+                            if let Some(d) = decoded_attr {
+                                t.per_node_rx_attr[rx] =
+                                    t.per_node_rx_attr[rx].merge(d.attribution);
+                            }
+                            let (attr_kind, rb, ib, mb, cb, ub, item_cnt) = match decoded_attr {
+                                Some(d) => (
+                                    d.attribution.category_label(),
+                                    d.attribution.relevant_app_bytes,
+                                    d.attribution.irrelevant_app_bytes,
+                                    d.attribution.mixed_frame_overhead_bytes,
+                                    d.attribution.control_bytes,
+                                    d.attribution.unknown_bytes,
+                                    d.bundle_item_count,
+                                ),
+                                None => ("not_received", 0, 0, 0, 0, 0, 0),
+                            };
                             t.rx_outcomes.push(RxOutcomeRow {
                                 protocol: proto_name.clone(),
                                 tx_seq: trace_tx_seq,
@@ -1441,6 +1599,15 @@ impl<'a> SimEther<'a> {
                                 snr_db,
                                 outcome: outcome_str.to_string(),
                                 rx_mode: rx_mode_str.to_string(),
+                                tx_end_ms: tx.end_ms,
+                                frame_bytes: bytes.len() as u16,
+                                attribution_kind: attr_kind.to_string(),
+                                relevant_bytes: rb,
+                                irrelevant_bytes: ib,
+                                mixed_overhead_bytes: mb,
+                                control_bytes: cb,
+                                unknown_bytes: ub,
+                                bundle_item_count: item_cnt,
                             });
                         }
                     }
@@ -1824,6 +1991,28 @@ impl<'a> SimEther<'a> {
                     self.radios[node_idx].tx_busy_until_ms = end_ms;
                     self.radios[node_idx].total_tx_ms += toa_ms;
                     self.total_tx_count += 1;
+                    if !self.per_node_rx_attr.is_empty() {
+                        let tx_attr = SimTraceCollector::attribute_received_frame(
+                            self.node_protocols[node_idx],
+                            node_idx,
+                            node_idx,
+                            &bytes[..len],
+                            self.scenario,
+                            &self.ev_id_to_idx,
+                            &self.record_id_to_ev_idx,
+                            None,
+                        );
+                        if tx_attr.carries_relayed_item {
+                            self.per_node_rx_attr[node_idx].forwarding_relays =
+                                self.per_node_rx_attr[node_idx]
+                                    .forwarding_relays
+                                    .saturating_add(1);
+                            if let Some(t) = self.trace.as_deref_mut() {
+                                t.per_node_forwarding_relays[node_idx] =
+                                    t.per_node_forwarding_relays[node_idx].saturating_add(1);
+                            }
+                        }
+                    }
                     if let Some(observe) = &mut self.observe_tx {
                         observe(node_idx, &bytes[..len]);
                     }
@@ -2470,6 +2659,12 @@ impl<'a> SimEther<'a> {
                 let is_always_on =
                     self.is_infra_node[i] || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
                 let mah_day = r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on);
+                let cohort_str = self
+                    .audience_meta
+                    .and_then(|m| m.node_cohorts().get(i))
+                    .map(|c| format!("{c:?}"));
+                let rx_attr = t.per_node_rx_attr.get(i).copied().unwrap_or_default();
+                let relays = t.per_node_forwarding_relays.get(i).copied().unwrap_or(0);
                 t.nodes.push(NodeReportRow {
                     protocol: proto_name.clone(),
                     node_idx: i as u32,
@@ -2514,7 +2709,33 @@ impl<'a> SimEther<'a> {
                     record_store_stale_rejects: brain.record_store_stale_rejects,
                     record_store_evictions_cap: brain.record_store_evictions_cap,
                     record_store_evictions_arena: brain.record_store_evictions_arena,
+                    cohort: cohort_str,
+                    rx_attempt_ms: r.total_rx_attempt_ms,
+                    failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                    relevant_rx_bytes: rx_attr.relevant_app_bytes,
+                    irrelevant_rx_bytes: rx_attr.irrelevant_app_bytes,
+                    mixed_overhead_rx_bytes: rx_attr.mixed_frame_overhead_bytes,
+                    control_rx_bytes: rx_attr.control_bytes,
+                    unknown_rx_bytes: rx_attr.unknown_bytes,
+                    forwarding_relays: relays,
                 });
+            }
+
+            // 1b. memberships.parquet (when AudienceMetadata is attached)
+            if let Some(meta) = self.audience_meta {
+                for (i, nd) in self.scenario.nodes.iter().enumerate() {
+                    let cohort_str = format!("{:?}", meta.node_cohorts()[i]);
+                    for &scope_id in meta.node_scopes(i) {
+                        t.memberships.push(MembershipRow {
+                            protocol: proto_name.clone(),
+                            node_idx: i as u32,
+                            cohort: cohort_str.clone(),
+                            scope_id,
+                            join_time_ms: nd.join_time_ms,
+                            active_leaf: self.is_leaf_node[i],
+                        });
+                    }
+                }
             }
 
             // 2. events.parquet & missing_state.parquet
@@ -2549,6 +2770,28 @@ impl<'a> SimEther<'a> {
                 } else {
                     Some(rx_lats[((rx_lats.len() as f64 * 0.95) as usize).min(rx_lats.len() - 1)])
                 };
+                let (
+                    eligible_scoped_nodes,
+                    delivered_scoped_nodes,
+                    pre_join_eligible_nodes,
+                    pre_join_delivered_nodes,
+                    event_scope_id_resolved,
+                    is_chat_deadline_eligible,
+                ) = if let Some(aud) = self.scoped_audience.as_ref() {
+                    let (es, ds, pe, pd) =
+                        aud.extended_event_counts(ev_idx, &self.node_rx_bits, self.ev_words);
+                    let ea = &aud.events()[ev_idx];
+                    (
+                        Some(es),
+                        Some(ds),
+                        Some(pe),
+                        Some(pd),
+                        Some(ea.scope_id()),
+                        Some(ea.is_chat_deadline_eligible()),
+                    )
+                } else {
+                    (None, None, None, None, None, None)
+                };
 
                 t.events.push(EventReportRow {
                     protocol: proto_name.clone(),
@@ -2576,6 +2819,12 @@ impl<'a> SimEther<'a> {
                     delivery_ratio_pct: ratio_pct,
                     ttc50_ms,
                     ttc95_ms,
+                    eligible_scoped_nodes,
+                    delivered_scoped_nodes,
+                    pre_join_eligible_nodes,
+                    pre_join_delivered_nodes,
+                    event_scope_id_resolved,
+                    is_chat_deadline_eligible,
                 });
 
                 if !is_spam {
@@ -2628,7 +2877,10 @@ impl<'a> SimEther<'a> {
         }
 
         let scoped_score = self.scoped_audience.as_ref().map(|aud| {
-            if let Some(rx_times) = self.scoped_rx_times.as_ref() {
+            let mut report = if let (Some(rx_times), false) = (
+                self.scoped_rx_times.as_ref(),
+                self.scoped_sample_ticks_ms.is_empty(),
+            ) {
                 aud.score_at_ticks(
                     &self.node_rx_bits,
                     self.ev_words,
@@ -2638,7 +2890,34 @@ impl<'a> SimEther<'a> {
                 )
             } else {
                 aud.score_end_of_run(&self.node_rx_bits, self.ev_words)
+            };
+            if let Some(rx_times) = self.scoped_rx_times.as_ref() {
+                let per_node_energy: Vec<NodeEnergyInput> = self
+                    .radios
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let is_always_on = self.is_infra_node[i]
+                            || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
+                        NodeEnergyInput {
+                            mah_per_day: r
+                                .estimate_mah_per_day(self.scenario.duration_ms, is_always_on),
+                            rx_attempt_ms: r.total_rx_attempt_ms,
+                            failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                            rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
+                        }
+                    })
+                    .collect();
+                report.extended_metrics = Some(aud.score_extended(
+                    &self.node_rx_bits,
+                    self.ev_words,
+                    rx_times,
+                    &self.per_node_rx_attr,
+                    &per_node_energy,
+                    self.scenario.duration_ms,
+                ));
             }
+            report
         });
 
         ProtocolRunResult {

@@ -344,6 +344,7 @@ fn independent_set_oracle(
         scoped_fresh_total: fresh_total,
         scoped_fresh_pct: pct(fresh_hits, fresh_total),
         aoi_p95_ms,
+        extended_metrics: None,
     }
 }
 

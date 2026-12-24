@@ -7,12 +7,14 @@ use clap::{Parser, Subcommand};
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions};
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans, run_head_to_head,
-    run_head_to_head_with_audience, run_head_to_head_with_traces, run_protocol, ExecutionPlan,
-    ProtocolKind, RoleTuningProfileSet, SimConfig,
+    run_head_to_head_with_audience, run_head_to_head_with_traces,
+    run_head_to_head_with_traces_and_audience, run_protocol, ExecutionPlan, ProtocolKind,
+    RoleTuningProfileSet, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
+use mesh_sim::trace_replay::{load_scoped_replay_scenario, ReplayConfig};
 use mesh_sim::workload::{build_realistic_scenario, build_scenario, ScenarioOptions};
 use mesh_sim_scoring::{
     validate_benchmark_generator_flags, BenchmarkGeneratorFlags, GeneratorMode,
@@ -71,6 +73,9 @@ enum Commands {
         seed: u64,
         #[arg(long)]
         trace: Option<PathBuf>,
+        /// Scoped anonymized canonical replay trace (`schema_ver = 1|2` JSONL or Snappy Parquet, `MA-47`).
+        #[arg(long)]
+        trace_replay: Option<PathBuf>,
         #[arg(long)]
         fetch_dem: bool,
         #[arg(long)]
@@ -359,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             duration_s,
             seed,
             trace,
+            trace_replay,
             fetch_dem,
             inject_spammer,
             profile_json,
@@ -384,11 +390,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph_color_beacons,
             terrain,
         } => {
+            if trace.is_some() && trace_replay.is_some() {
+                return Err("--trace and --trace-replay cannot be combined".into());
+            }
             let generator_mode = validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
                 cohorts,
                 cohorts_uniform,
                 realistic,
-                has_trace: trace.is_some(),
+                has_trace: trace.is_some() || trace_replay.is_some(),
             })
             .map_err(|err| err.message())?;
             let terrain = match terrain.to_ascii_lowercase().as_str() {
@@ -473,29 +482,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => None,
             };
+            let replay_bundle = if let Some(replay_path) = trace_replay.as_deref() {
+                let (sc, aud, rep) = load_scoped_replay_scenario(
+                    replay_path,
+                    &terrain,
+                    &opts,
+                    &ReplayConfig::for_all_sim_adapters(),
+                )?;
+                println!(
+                    "Trace replay ({:?}): mapped_events={}, leaves={}/{}, span_ms={}, exclusions={:?}, note={}",
+                    rep.format,
+                    rep.mapped_events,
+                    rep.mapped_leaves,
+                    rep.available_leaves,
+                    rep.span_ms,
+                    rep.exclusions,
+                    rep.membership_note,
+                );
+                Some((sc, aud))
+            } else {
+                None
+            };
             let scenario = if let Some(bundle) = cohort_bundle.as_ref() {
                 bundle.scenario.clone()
+            } else if let Some((sc, _)) = replay_bundle.as_ref() {
+                sc.clone()
             } else if generator_mode == GeneratorMode::Realistic {
                 build_realistic_scenario(&terrain, &opts)
             } else {
                 build_scenario(&terrain, &opts, trace.as_deref())
             };
-            let (result, traces) = if parquet_dir.is_some() {
-                let (res, tr) = run_head_to_head_with_traces(&terrain, &scenario, &cfg);
-                (res, Some(tr))
-            } else if let Some(bundle) = cohort_bundle.as_ref() {
-                (
-                    run_head_to_head_with_audience(
-                        &terrain,
-                        &scenario,
-                        &cfg,
-                        &bundle.audience,
-                        &[],
-                    ),
+            let audience_opt = cohort_bundle
+                .as_ref()
+                .map(|b| &b.audience)
+                .or_else(|| replay_bundle.as_ref().map(|(_, a)| a));
+            let (result, traces) = match (parquet_dir.is_some(), audience_opt) {
+                (true, Some(aud)) => {
+                    let (res, tr) = run_head_to_head_with_traces_and_audience(
+                        &terrain, &scenario, &cfg, aud, &[],
+                    );
+                    (res, Some(tr))
+                }
+                (true, None) => {
+                    let (res, tr) = run_head_to_head_with_traces(&terrain, &scenario, &cfg);
+                    (res, Some(tr))
+                }
+                (false, Some(aud)) => (
+                    run_head_to_head_with_audience(&terrain, &scenario, &cfg, aud, &[]),
                     None,
-                )
-            } else {
-                (run_head_to_head(&terrain, &scenario, &cfg), None)
+                ),
+                (false, None) => (run_head_to_head(&terrain, &scenario, &cfg), None),
             };
 
             println!(
@@ -555,7 +591,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let out_sub = dir.join(sub);
                     let stats = trace.write_parquet_dir(&out_sub)?;
                     println!(
-                        "Wrote Parquet report to {} (nodes={}, events={}, tx_frames={}, rx_outcomes={}, deliveries={}, missing_state={})",
+                        "Wrote Parquet report to {} (nodes={}, events={}, tx_frames={}, rx_outcomes={}, deliveries={}, missing_state={}, memberships={})",
                         out_sub.display(),
                         stats.nodes_rows,
                         stats.events_rows,
@@ -563,6 +599,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stats.rx_outcomes_rows,
                         stats.deliveries_rows,
                         stats.missing_state_rows,
+                        stats.memberships_rows,
                     );
                 }
             }

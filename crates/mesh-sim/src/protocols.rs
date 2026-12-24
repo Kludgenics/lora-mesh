@@ -869,6 +869,103 @@ pub fn run_protocol_with_trace(
     (res, trace)
 }
 
+/// Run a single protocol while collecting full post-hoc Parquet trace tables and optional
+/// read-only scoped/extended metrics.
+pub fn run_protocol_with_trace_and_audience(
+    proto: ProtocolKind,
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: &AudienceMetadata,
+    sample_ticks_ms: &[u64],
+) -> (ProtocolRunResult, crate::parquet_report::SimTraceCollector) {
+    let agents = build_agents_for_protocol(proto, scenario, cfg);
+    let mut trace = crate::parquet_report::SimTraceCollector::new();
+    let res = SimEther::run_agents_with_trace_and_audience(
+        proto,
+        terrain,
+        scenario,
+        cfg,
+        agents,
+        &mut trace,
+        audience,
+        sample_ticks_ms,
+    );
+    (res, trace)
+}
+
+/// Run all three protocols head-to-head while collecting full post-hoc Parquet trace tables
+/// AND read-only scoped/extended metrics (sharing precomputed RF terrain matrices).
+pub fn run_head_to_head_with_traces_and_audience(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: &AudienceMetadata,
+    sample_ticks_ms: &[u64],
+) -> (
+    HeadToHeadResult,
+    Vec<(ProtocolKind, crate::parquet_report::SimTraceCollector)>,
+) {
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
+
+    let pairs: Vec<(ProtocolRunResult, crate::parquet_report::SimTraceCollector)> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| {
+        let agents = build_agents_for_protocol(proto, scenario, cfg);
+        let mut trace = crate::parquet_report::SimTraceCollector::new();
+        let res = SimEther::run_with_trace_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi.clone(),
+            base_snr.clone(),
+            mobile_indices.clone(),
+            Arc::clone(&mobile_patches),
+            agents,
+            vec![proto; scenario.nodes.len()],
+            &mut trace,
+            Some(audience),
+            sample_ticks_ms,
+        );
+        (res, trace)
+    })
+    .collect();
+
+    let mut runs = Vec::with_capacity(pairs.len());
+    let mut traces = Vec::with_capacity(pairs.len());
+    for (run, trace) in pairs {
+        let proto = run.summary.protocol;
+        runs.push(run);
+        traces.push((proto, trace));
+    }
+
+    (
+        HeadToHeadResult {
+            config: cfg.clone(),
+            duration_s: scenario.duration_ms / 1000,
+            runs,
+        },
+        traces,
+    )
+}
+
 /// Run all three protocols head-to-head while collecting full post-hoc Parquet trace tables
 /// for each protocol (sharing precomputed RF terrain matrices).
 pub fn run_head_to_head_with_traces(

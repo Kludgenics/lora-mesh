@@ -1410,3 +1410,370 @@ fn proof_generator_flag_conflicts_and_mtu_fit() {
             && fit_res == Ok(227)
     );
 }
+
+/// Proof 14: Chat deadline window censoring, overflow-freedom, and `f64` ratio bounds (`MA-43`).
+///
+/// Uses widened `u128` arithmetic as an independent oracle for `tx + deadline <= horizon`,
+/// verifies exact conservation `eligible_in_window + censored_pairs == in_horizon_pairs`,
+/// checks `tx + deadline == horizon` and `rx == tx + deadline` boundaries, and checks
+/// `is_chat_deadline_event` against the pinned wire literal `KIND_CHAT_MSG = 2`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_chat_deadline_censoring_and_bounds() {
+    use crate::metrics::{is_chat_deadline_event, ChatDeadlineCounts};
+
+    let deadline_ms: u64 = kani::any();
+    let horizon_ms: u64 = kani::any();
+    let mut counts = ChatDeadlineCounts::new(deadline_ms);
+
+    let mut expected_elig = 0u64;
+    let mut expected_deliv = 0u64;
+    let mut expected_censored = 0u64;
+    let mut expected_in_horizon = 0u64;
+    let mut saw_exact_window_edge = false;
+    let mut saw_censored = false;
+    let mut saw_exact_deadline_hit = false;
+    let mut saw_late_miss = false;
+    let mut saw_overflow = false;
+
+    let mut i = 0usize;
+    while i < 3 {
+        let tx_ms: u64 = kani::any();
+        let has_rx: bool = kani::any();
+        let rx_ms: u64 = kani::any();
+        let rx_opt = if has_rx { Some(rx_ms) } else { None };
+        counts.observe_pair(tx_ms, horizon_ms, rx_opt);
+
+        if tx_ms < horizon_ms {
+            expected_in_horizon += 1;
+            let end_u128 = u128::from(tx_ms) + u128::from(deadline_ms);
+            if end_u128 > u128::from(u64::MAX) {
+                saw_overflow = true;
+            }
+            if end_u128 <= u128::from(horizon_ms) {
+                if end_u128 == u128::from(horizon_ms) {
+                    saw_exact_window_edge = true;
+                }
+                expected_elig += 1;
+                if let Some(rx) = rx_opt {
+                    if rx >= tx_ms && rx < horizon_ms && u128::from(rx) <= end_u128 {
+                        expected_deliv += 1;
+                        if u128::from(rx) == end_u128 {
+                            saw_exact_deadline_hit = true;
+                        }
+                    } else if rx >= tx_ms && rx < horizon_ms && u128::from(rx) > end_u128 {
+                        saw_late_miss = true;
+                    }
+                }
+            } else {
+                expected_censored += 1;
+                saw_censored = true;
+            }
+        }
+        i += 1;
+    }
+
+    assert!(counts.eligible_in_window == expected_elig);
+    assert!(counts.delivered_within == expected_deliv);
+    assert!(counts.censored_pairs == expected_censored);
+    assert!(counts.eligible_in_window + counts.censored_pairs == expected_in_horizon);
+    assert!(counts.delivered_within <= counts.eligible_in_window);
+
+    let pct = counts.pct();
+    if expected_elig == 0 {
+        assert!(pct.is_none());
+    } else {
+        let Some(v) = pct else {
+            panic!("non-zero denominator must produce Some(pct)");
+        };
+        assert!(v.is_finite() && !v.is_nan() && v >= 0.0 && v <= 100.0);
+        if expected_deliv == 0 {
+            assert!(v == 0.0);
+        }
+        if expected_deliv == expected_elig {
+            assert!(v == 100.0);
+        }
+    }
+
+    // Event-level window accounting check.
+    let ev_tx: u64 = kani::any();
+    counts.observe_event(ev_tx, horizon_ms);
+    let ev_complete =
+        ev_tx < horizon_ms && (u128::from(ev_tx) + u128::from(deadline_ms) <= u128::from(horizon_ms));
+    assert!(ChatDeadlineCounts::is_window_complete(ev_tx, deadline_ms, horizon_ms) == ev_complete);
+    assert!(counts.eligible_events == u64::from(ev_complete));
+    assert!(counts.censored_events == u64::from(ev_tx < horizon_ms && !ev_complete));
+
+    // Chat classification uses wire KIND_CHAT_MSG (pinned literal 2) authoritatively.
+    let rk: Option<u8> = kani::any();
+    let cls = match kani::any::<u8>() & 3 {
+        0 => EventScoreClass::Excluded,
+        1 => EventScoreClass::ImmutableMessage,
+        2 => EventScoreClass::LatestWinsNonPosition,
+        _ => EventScoreClass::LatestWinsPosition,
+    };
+    let is_chat = is_chat_deadline_event(cls, rk, "POSITION_APP");
+    assert!(is_chat == (cls == EventScoreClass::ImmutableMessage && rk == Some(2)));
+
+    kani::cover!(expected_elig == 0 && pct.is_none());
+    kani::cover!(saw_exact_window_edge);
+    kani::cover!(saw_censored);
+    kani::cover!(saw_exact_deadline_hit);
+    kani::cover!(saw_late_miss);
+    kani::cover!(saw_overflow);
+    kani::cover!(is_chat);
+}
+
+/// Proof 15a: Full-width `u64` 5-bucket RX byte attribution conservation, fail-closed overflow
+/// handling, merge conservation, and `forwarding_relays` orthogonality (`MA-43`).
+#[kani::proof]
+fn proof_rx_byte_attribution_conservation_and_wasted_pct() {
+    use crate::metrics::{attribute_frame_bytes, RxByteAttribution};
+
+    let f1: u64 = kani::any();
+    let r1: u64 = kani::any();
+    let i1: u64 = kani::any();
+    let u1: u64 = kani::any();
+    let c1: bool = kani::any();
+
+    let a1 = attribute_frame_bytes(f1, r1, i1, u1, c1);
+    assert!(a1.is_conserved(f1));
+    assert!(a1.forwarding_relays == 0);
+
+    let sum_items_u128 = u128::from(r1) + u128::from(i1) + u128::from(u1);
+    if c1 {
+        assert!(a1.control_bytes == f1);
+        assert!(a1.total_rx_data_bytes() == 0);
+    } else if sum_items_u128 == 0 || sum_items_u128 > u128::from(f1) {
+        assert!(a1.unknown_bytes == f1);
+        assert!(a1.relevant_app_bytes == 0);
+        assert!(a1.irrelevant_app_bytes == 0);
+        assert!(a1.mixed_frame_overhead_bytes == 0);
+        assert!(a1.control_bytes == 0);
+    } else {
+        assert!(a1.relevant_app_bytes == r1);
+        assert!(a1.irrelevant_app_bytes == i1);
+        assert!(a1.unknown_bytes == u1);
+        assert!(u128::from(a1.mixed_frame_overhead_bytes) == u128::from(f1) - sum_items_u128);
+        assert!(a1.control_bytes == 0);
+    }
+
+    // Merging two conserved frames (`0..=255` covers full `237 B` LoRa MTU) preserves exact
+    // component-wise linearity, 5-bucket conservation, and forwarding orthogonality.
+    let f1m: u8 = kani::any();
+    let r1m: u8 = kani::any();
+    let i1m: u8 = kani::any();
+    let u1m: u8 = kani::any();
+    let c1m: bool = kani::any();
+    let f2: u8 = kani::any();
+    let r2: u8 = kani::any();
+    let i2: u8 = kani::any();
+    let u2: u8 = kani::any();
+    let c2: bool = kani::any();
+    let m1 = attribute_frame_bytes(
+        u64::from(f1m),
+        u64::from(r1m),
+        u64::from(i1m),
+        u64::from(u1m),
+        c1m,
+    );
+    let a2 = attribute_frame_bytes(
+        u64::from(f2),
+        u64::from(r2),
+        u64::from(i2),
+        u64::from(u2),
+        c2,
+    );
+    let merged = m1.merge(a2);
+    assert!(m1.is_conserved(u64::from(f1m)));
+    assert!(a2.is_conserved(u64::from(f2)));
+    assert!(merged.relevant_app_bytes == m1.relevant_app_bytes + a2.relevant_app_bytes);
+    assert!(merged.irrelevant_app_bytes == m1.irrelevant_app_bytes + a2.irrelevant_app_bytes);
+    assert!(
+        merged.mixed_frame_overhead_bytes
+            == m1.mixed_frame_overhead_bytes + a2.mixed_frame_overhead_bytes
+    );
+    assert!(merged.control_bytes == m1.control_bytes + a2.control_bytes);
+    assert!(merged.unknown_bytes == m1.unknown_bytes + a2.unknown_bytes);
+    assert!(merged.is_conserved(u64::from(f1m) + u64::from(f2)));
+
+    let mut with_relay = merged;
+    with_relay.forwarding_relays = kani::any();
+    assert!(with_relay.total_rx_data_bytes() == merged.total_rx_data_bytes());
+    assert!(with_relay.total_all_rx_bytes() == merged.total_all_rx_bytes());
+    assert!(with_relay.irrelevant_app_bytes == merged.irrelevant_app_bytes);
+    assert!(with_relay.relevant_app_bytes == merged.relevant_app_bytes);
+
+    // Concrete 237 B LoRa MTU mixed-frame conservation check.
+    let mtu_mix = attribute_frame_bytes(237, 100, 100, 0, false);
+    assert!(
+        mtu_mix.is_conserved(237)
+            && mtu_mix.relevant_app_bytes == 100
+            && mtu_mix.irrelevant_app_bytes == 100
+            && mtu_mix.mixed_frame_overhead_bytes == 37
+            && mtu_mix.control_bytes == 0
+            && mtu_mix.unknown_bytes == 0
+    );
+
+    let zero_attr = RxByteAttribution::default();
+    assert!(zero_attr.is_conserved(0));
+    assert!(zero_attr.total_rx_data_bytes() == 0);
+
+    kani::cover!(c1 && f1 > 0);
+    kani::cover!(!c1 && sum_items_u128 == 0 && f1 > 0);
+    kani::cover!(!c1 && sum_items_u128 > u128::from(f1));
+    kani::cover!(!c1 && r1 > 0 && i1 > 0 && a1.mixed_frame_overhead_bytes > 0);
+    kani::cover!(!c1 && u1 > 0 && a1.relevant_app_bytes == 0 && a1.irrelevant_app_bytes == 0);
+}
+
+/// Proof 15b: `wasted_rx_pct` IEEE-754 bounds (`None` iff `total_rx_data_bytes == 0`,
+/// finite `[0.0, 100.0]` otherwise, exact `0.0` / `100.0` endpoints, and relay orthogonality).
+#[kani::proof]
+fn proof_rx_byte_wasted_pct_bounds() {
+    use crate::metrics::attribute_frame_bytes;
+
+    let bf: u8 = kani::any();
+    let br: u8 = kani::any();
+    let bi: u8 = kani::any();
+    let bu: u8 = kani::any();
+    kani::assume(bf <= 4 && br <= 4 && bi <= 4 && bu <= 4);
+    let bc: bool = kani::any();
+    let ab = attribute_frame_bytes(u64::from(bf), u64::from(br), u64::from(bi), u64::from(bu), bc);
+    assert!(ab.is_conserved(u64::from(bf)));
+    let w = ab.wasted_rx_pct();
+    let d = ab.total_rx_data_bytes();
+    if d == 0 {
+        assert!(w.is_none());
+    } else {
+        let Some(v) = w else {
+            panic!("non-zero data bytes must yield Some(wasted_rx_pct)");
+        };
+        assert!(v.is_finite() && !v.is_nan() && v >= 0.0 && v <= 100.0);
+        if ab.irrelevant_app_bytes == 0 {
+            assert!(v == 0.0);
+        }
+        if ab.irrelevant_app_bytes == d {
+            assert!(v == 100.0);
+        }
+    }
+    let mut with_relay = ab;
+    with_relay.forwarding_relays = kani::any();
+    assert!(with_relay.wasted_rx_pct() == w);
+
+    kani::cover!(bf == 0 && w.is_none());
+    kani::cover!(bc && bf > 0 && w.is_none());
+    kani::cover!(!bc && bi > 0 && bi <= bf && br == 0 && bu == 0 && d == u64::from(bf));
+    kani::cover!(!bc && br > 0 && bi == 0 && bu == 0 && w == Some(0.0));
+}
+
+/// Proof 16: Squad `TTC50` half threshold (`ceil(eligible / 2)`), overflow-free midpoint,
+/// and right-censored median rank availability (`MA-43`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_squad_ttc50_half_threshold_and_right_censoring() {
+    use crate::metrics::{
+        ceil_half, median_u64_pair, squad_ttc50_rank, summarize_squad_ttc50, ttc50_reached_rank,
+    };
+
+    // Part A: `ceil_half` and `ttc50_reached_rank` across all u64 incl. u64::MAX.
+    let eligible: u64 = kani::any();
+    let delivered: u64 = kani::any();
+    let half = ceil_half(eligible);
+    if eligible == 0 {
+        assert!(half == 0);
+        assert!(ttc50_reached_rank(eligible, delivered).is_none());
+    } else {
+        let two_h = u128::from(half) * 2;
+        assert!(two_h >= u128::from(eligible) && two_h <= u128::from(eligible) + 1);
+        let rank = ttc50_reached_rank(eligible, delivered);
+        assert!(rank.is_some() == (delivered >= half));
+        if let Some(r0) = rank {
+            assert!(r0 == half - 1);
+            assert!(r0 < eligible);
+        }
+    }
+
+    // Part B: `squad_ttc50_rank` against exact independent censoring predicate (unresolved * 2 < total).
+    let total_u16: u16 = kani::any();
+    let resolved_u16: u16 = kani::any();
+    kani::assume(resolved_u16 <= total_u16);
+    let total = u64::from(total_u16);
+    let resolved = usize::from(resolved_u16);
+    let unresolved = total - u64::from(resolved_u16);
+    let med_rank = squad_ttc50_rank(total, resolved);
+    let expected_med_ok = total > 0 && u128::from(unresolved) * 2 < u128::from(total);
+    assert!(med_rank.is_some() == expected_med_ok);
+    if let Some(hi_idx) = med_rank {
+        assert!(hi_idx < resolved);
+        assert!((hi_idx as u64) == total / 2);
+        if (total & 1) == 0 {
+            assert!(hi_idx >= 1 && (hi_idx - 1) < resolved);
+        }
+    }
+
+    // Part C: Overflow-free midpoint at top of `u64`.
+    let a: u64 = kani::any();
+    let b: u64 = kani::any();
+    let mid = median_u64_pair(a, b);
+    let expected_mid = ((u128::from(a) + u128::from(b)) / 2) as u64;
+    assert!(mid == expected_mid);
+
+    // Part D: Bounded 4-message summary conservation, median bounds, and narrow f64 bounds.
+    let n_total: u64 = kani::any();
+    kani::assume(n_total <= 4);
+    let n_res: u8 = kani::any();
+    kani::assume(u64::from(n_res) <= n_total);
+    let mut vals = [0u64; 4];
+    let mut k = 0usize;
+    let mut vmin = u64::MAX;
+    let mut vmax = 0u64;
+    while k < (n_res as usize) {
+        let v: u16 = kani::any();
+        let v64 = u64::from(v);
+        vals[k] = v64;
+        if v64 < vmin {
+            vmin = v64;
+        }
+        if v64 > vmax {
+            vmax = v64;
+        }
+        k += 1;
+    }
+    let deliv_p: u8 = kani::any();
+    let elig_p: u8 = kani::any();
+    kani::assume(deliv_p <= 4 && elig_p <= 4);
+    let summary = match n_res {
+        0 => summarize_squad_ttc50(&mut vals[..0], n_total, u64::from(deliv_p), u64::from(elig_p)),
+        1 => summarize_squad_ttc50(&mut vals[..1], n_total, u64::from(deliv_p), u64::from(elig_p)),
+        2 => summarize_squad_ttc50(&mut vals[..2], n_total, u64::from(deliv_p), u64::from(elig_p)),
+        3 => summarize_squad_ttc50(&mut vals[..3], n_total, u64::from(deliv_p), u64::from(elig_p)),
+        _ => summarize_squad_ttc50(&mut vals[..4], n_total, u64::from(deliv_p), u64::from(elig_p)),
+    };
+    assert!(summary.resolved_messages + summary.censored_messages == n_total);
+    assert!(summary.median_ttc50_ms.is_some() == squad_ttc50_rank(n_total, n_res as usize).is_some());
+    if let Some(m) = summary.median_ttc50_ms {
+        assert!(m >= vmin && m <= vmax);
+    }
+    if n_total == 0 {
+        assert!(summary.never_half_fraction.is_none());
+    } else if let Some(frac) = summary.never_half_fraction {
+        assert!(frac.is_finite() && !frac.is_nan() && frac >= 0.0 && frac <= 1.0);
+    } else {
+        panic!("non-zero message count must yield never_half_fraction");
+    }
+    if elig_p == 0 {
+        assert!(summary.delivery_pct.is_none());
+    } else if let Some(pct) = summary.delivery_pct {
+        assert!(pct.is_finite() && !pct.is_nan() && pct >= 0.0 && pct <= 100.0);
+    } else {
+        panic!("non-zero eligible pairs must yield delivery_pct");
+    }
+
+    kani::cover!(eligible == 0);
+    kani::cover!(eligible == 3 && half == 2 && delivered == 2);
+    kani::cover!(eligible == u64::MAX);
+    kani::cover!(total == 4 && resolved == 2 && med_rank.is_none());
+    kani::cover!(total == 4 && resolved == 3 && med_rank == Some(2));
+    kani::cover!(total == 3 && resolved == 2 && med_rank == Some(1));
+    kani::cover!(total == 0 && med_rank.is_none());
+}

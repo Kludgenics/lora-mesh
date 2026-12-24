@@ -1,14 +1,16 @@
 //! Post-hoc Apache Parquet report writer for `SimEther` simulations.
 //!
-//! Captures 6 normalized, DuckDB/Polars-ready tables with zero protocol interference
+//! Captures 7 normalized, DuckDB/Polars-ready tables with zero protocol interference
 //! (strictly read-only observation; zero overhead when disabled):
-//! - `nodes.parquet`: per-node RF, power, `AgentStats`, and LRU `ScopedRecordStore` snapshot
-//! - `events.parquet`: per-event delivery ratio, TTC50/TTC95, and `RecordIndex` metadata
+//! - `nodes.parquet`: per-node RF, power, `AgentStats`, LRU `ScopedRecordStore` snapshot, cohort, RX attempts, 5-bucket RX attribution, and forwarding utility
+//! - `events.parquet`: per-event delivery ratio, TTC50/TTC95, `RecordIndex` metadata (preserving `record_scope_id`), and scoped eligibility counts
 //! - `tx_frames.parquet`: every `RadioTx` attempt (admitted or denied), decoded `MsgType`, and RX tally
-//! - `rx_outcomes.parquet`: every audible `(tx_seq, rx_idx)` physical outcome (`Received`, `Collision`, `PerLoss`, `PhyMismatch`, `HalfDuplexTx`, `Asleep`, `NotJoined`)
+//! - `rx_outcomes.parquet`: frame-ID deduplicated `(tx_seq, rx_idx)` physical outcome separated from per-frame 5-bucket byte attribution
 //! - `deliveries.parquet`: every `(node_idx, event_id)` delivered with latency & record metadata
 //! - `missing_state.parquet`: every eligible `(node_idx, event_id)` NOT delivered by end-of-sim
+//! - `memberships.parquet`: per-`(node_idx, scope_id)` cohort & scope membership rows (`MA-43`)
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
@@ -18,10 +20,40 @@ use arrow_array::{
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
-use meshanthrope_core::codec::MsgType;
+use mesh_sim_scoring::{attribute_frame_bytes, RecipientDisposition, RxByteAttribution};
+use meshanthrope_core::codec::{
+    decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType,
+    APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN,
+    DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
+};
+use meshanthrope_core::records::{BodyChunk, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use meshanthrope_crypto::RustCryptoProvider;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+
+use crate::protocols::ProtocolKind;
+use crate::scoped_scoring::ScopedAudienceIndex;
+use crate::workload::Scenario;
+
+const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
+const BUNDLE_PAD_COMPACT_V1: u8 = 0xFD;
+const FLOOD_BODY_HDR_LEN: usize = 6;
+const MC_SUBTYPE_DATA: u8 = 0x01;
+const MC_SUBTYPE_ROOM_POLL_REQ: u8 = 0x02;
+const MC_SUBTYPE_ROOM_POLL_RESP: u8 = 0x03;
+const MC_DATA_HDR_LEN: usize = 7;
+const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
+const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
+
+/// Outcome of attributing a single received wire frame (`tx_seq`, `rx_idx`) across
+/// the 5 conserved RX byte buckets, plus bundle item count and relay flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedFrameAttribution {
+    pub attribution: RxByteAttribution,
+    pub bundle_item_count: u16,
+    pub carries_relayed_item: bool,
+}
 
 /// One row in `nodes.parquet` — final per-node RF, power, and internal agent state.
 #[derive(Clone, Debug)]
@@ -69,6 +101,15 @@ pub struct NodeReportRow {
     pub record_store_stale_rejects: u32,
     pub record_store_evictions_cap: u32,
     pub record_store_evictions_arena: u32,
+    pub cohort: Option<String>,
+    pub rx_attempt_ms: u64,
+    pub failed_rx_attempt_ms: u64,
+    pub relevant_rx_bytes: u64,
+    pub irrelevant_rx_bytes: u64,
+    pub mixed_overhead_rx_bytes: u64,
+    pub control_rx_bytes: u64,
+    pub unknown_rx_bytes: u64,
+    pub forwarding_relays: u64,
 }
 
 /// One row in `events.parquet` — per-application-event outcome summary.
@@ -97,6 +138,12 @@ pub struct EventReportRow {
     pub delivery_ratio_pct: f64,
     pub ttc50_ms: Option<u64>,
     pub ttc95_ms: Option<u64>,
+    pub eligible_scoped_nodes: Option<u32>,
+    pub delivered_scoped_nodes: Option<u32>,
+    pub pre_join_eligible_nodes: Option<u32>,
+    pub pre_join_delivered_nodes: Option<u32>,
+    pub event_scope_id_resolved: Option<u32>,
+    pub is_chat_deadline_eligible: Option<bool>,
 }
 
 /// One row in `tx_frames.parquet` — every `NodeOutput::RadioTx` attempt (admitted or denied).
@@ -149,6 +196,26 @@ pub struct RxOutcomeRow {
     pub snr_db: f32,
     pub outcome: String,
     pub rx_mode: String,
+    pub tx_end_ms: u64,
+    pub frame_bytes: u16,
+    pub attribution_kind: String,
+    pub relevant_bytes: u64,
+    pub irrelevant_bytes: u64,
+    pub mixed_overhead_bytes: u64,
+    pub control_bytes: u64,
+    pub unknown_bytes: u64,
+    pub bundle_item_count: u16,
+}
+
+/// One row in `memberships.parquet` — per-`(node_idx, scope_id)` membership & cohort audit row.
+#[derive(Clone, Debug)]
+pub struct MembershipRow {
+    pub protocol: String,
+    pub node_idx: u32,
+    pub cohort: String,
+    pub scope_id: u32,
+    pub join_time_ms: u64,
+    pub active_leaf: bool,
 }
 
 /// One row in `deliveries.parquet` — every `(node_idx, event_id)` delivered.
@@ -194,6 +261,7 @@ pub struct ParquetReportSummary {
     pub rx_outcomes_rows: usize,
     pub deliveries_rows: usize,
     pub missing_state_rows: usize,
+    pub memberships_rows: usize,
 }
 
 /// Collects full post-hoc simulation trace tables for Parquet export.
@@ -205,6 +273,7 @@ pub struct SimTraceCollector {
     pub rx_outcomes: Vec<RxOutcomeRow>,
     pub deliveries: Vec<DeliveryRow>,
     pub missing_state: Vec<MissingStateRow>,
+    pub memberships: Vec<MembershipRow>,
     pub(crate) next_tx_seq: u64,
     pub(crate) per_node_tx_count: Vec<u32>,
     pub(crate) per_node_tx_denied: Vec<u32>,
@@ -212,6 +281,8 @@ pub struct SimTraceCollector {
     pub(crate) per_node_collisions: Vec<u32>,
     pub(crate) per_node_asleep_misses: Vec<u32>,
     pub(crate) per_node_half_duplex_misses: Vec<u32>,
+    pub(crate) per_node_rx_attr: Vec<RxByteAttribution>,
+    pub(crate) per_node_forwarding_relays: Vec<u64>,
 }
 
 impl SimTraceCollector {
@@ -226,6 +297,326 @@ impl SimTraceCollector {
         self.per_node_collisions = vec![0; n];
         self.per_node_asleep_misses = vec![0; n];
         self.per_node_half_duplex_misses = vec![0; n];
+        self.per_node_rx_attr = vec![RxByteAttribution::default(); n];
+        self.per_node_forwarding_relays = vec![0; n];
+    }
+
+    /// Attribute a single physical wire frame (`bytes`) for receiver `rx_idx` sent by `src_idx`.
+    ///
+    /// Guarantees strict 5-bucket conservation via [`mesh_sim_scoring::attribute_frame_bytes`]
+    /// and counts each frame once (regardless of how many records a bundle carries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attribute_received_frame(
+        src_protocol: ProtocolKind,
+        src_idx: usize,
+        rx_idx: usize,
+        bytes: &[u8],
+        scenario: &Scenario,
+        ev_id_to_idx: &HashMap<u32, usize>,
+        record_id_to_ev_idx: &HashMap<[u8; 16], usize>,
+        audience: Option<&ScopedAudienceIndex>,
+    ) -> DecodedFrameAttribution {
+        let frame_len = bytes.len() as u64;
+        if bytes.is_empty() {
+            return DecodedFrameAttribution {
+                attribution: attribute_frame_bytes(0, 0, 0, 0, false),
+                bundle_item_count: 0,
+                carries_relayed_item: false,
+            };
+        }
+
+        let mut rel = 0u64;
+        let mut irrel = 0u64;
+        let mut unk = 0u64;
+        let mut items = 0u16;
+        let mut relayed = false;
+
+        let mut add_ev = |ev_opt: Option<usize>, item_bytes: u64| {
+            items = items.saturating_add(1);
+            let Some(ev_idx) = ev_opt else {
+                unk = unk.saturating_add(item_bytes);
+                return;
+            };
+            if scenario.events[ev_idx].origin_idx != src_idx {
+                relayed = true;
+            }
+            let Some(aud) = audience else {
+                unk = unk.saturating_add(item_bytes);
+                return;
+            };
+            match aud.events()[ev_idx].recipients().get(rx_idx).copied() {
+                Some(RecipientDisposition::Eligible | RecipientDisposition::PreJoinBacklog) => {
+                    rel = rel.saturating_add(item_bytes);
+                }
+                _ => {
+                    irrel = irrel.saturating_add(item_bytes);
+                }
+            }
+        };
+
+        let is_control_out = |carries_relayed_item: bool| DecodedFrameAttribution {
+            attribution: attribute_frame_bytes(frame_len, 0, 0, 0, true),
+            bundle_item_count: 0,
+            carries_relayed_item,
+        };
+        let is_unknown_out = |carries_relayed_item: bool| DecodedFrameAttribution {
+            attribution: attribute_frame_bytes(frame_len, 0, 0, 0, false),
+            bundle_item_count: 0,
+            carries_relayed_item,
+        };
+
+        match src_protocol {
+            ProtocolKind::ManagedFlooding => {
+                let Ok((_hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+                    return is_unknown_out(false);
+                };
+                if body.len() < FLOOD_BODY_HDR_LEN {
+                    return is_unknown_out(false);
+                }
+                let eid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let plen = (body.len() - FLOOD_BODY_HDR_LEN) as u64;
+                add_ev(ev_id_to_idx.get(&eid).copied(), plen);
+            }
+            ProtocolKind::MeshCore => {
+                let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+                    return is_unknown_out(false);
+                };
+                match MsgType::from_u8(hdr.msg_type) {
+                    Some(MsgType::SyncCursorReq | MsgType::Beacon) => {
+                        return is_control_out(false);
+                    }
+                    Some(MsgType::DataBundle) if !body.is_empty() => match body[0] {
+                        MC_SUBTYPE_DATA if body.len() >= MC_DATA_HDR_LEN => {
+                            let eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                            let plen = (body.len() - MC_DATA_HDR_LEN) as u64;
+                            add_ev(ev_id_to_idx.get(&eid).copied(), plen);
+                        }
+                        MC_SUBTYPE_ROOM_POLL_REQ => return is_control_out(false),
+                        MC_SUBTYPE_ROOM_POLL_RESP if body.len() >= 2 => {
+                            let cnt = body[1] as usize;
+                            if cnt == 0 {
+                                return is_control_out(false);
+                            }
+                            let mut pos = 2usize;
+                            let mut parsed = 0usize;
+                            while parsed < cnt && pos + 5 <= body.len() {
+                                let item_start = pos;
+                                let eid = u32::from_le_bytes([
+                                    body[pos],
+                                    body[pos + 1],
+                                    body[pos + 2],
+                                    body[pos + 3],
+                                ]);
+                                let plen = body[pos + 4] as usize;
+                                if pos + 5 + plen > body.len() {
+                                    return is_unknown_out(relayed);
+                                }
+                                pos += 5 + plen;
+                                add_ev(
+                                    ev_id_to_idx.get(&eid).copied(),
+                                    (pos - item_start) as u64,
+                                );
+                                parsed += 1;
+                            }
+                            if parsed == 0 {
+                                return is_unknown_out(relayed);
+                            }
+                        }
+                        _ => return is_unknown_out(false),
+                    },
+                    _ => return is_unknown_out(false),
+                }
+            }
+            ProtocolKind::AnchorBeaconed => {
+                if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
+                    && (bytes[0] & 0xF0) == 0x10
+                {
+                    return is_control_out(false);
+                }
+                let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+                    return is_unknown_out(false);
+                };
+                match MsgType::from_u8(hdr.msg_type) {
+                    Some(
+                        MsgType::Beacon
+                        | MsgType::SyncCursorReq
+                        | MsgType::NegSyncFrame
+                        | MsgType::DiscoveryAdvert
+                        | MsgType::MailboxIndex
+                        | MsgType::JoinReq
+                        | MsgType::JoinAck
+                        | MsgType::ConfigEpoch
+                        | MsgType::PhyLease
+                        | MsgType::OwnerControl
+                        | MsgType::KemHandshake,
+                    ) => return is_control_out(false),
+                    Some(MsgType::AppUplink) if body.len() >= APP_UPLINK_HDR_LEN => {
+                        let eid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                        let plen = (body.len() - APP_UPLINK_HDR_LEN) as u64;
+                        add_ev(ev_id_to_idx.get(&eid).copied(), plen);
+                    }
+                    Some(MsgType::DirectP2p) if !body.is_empty() => match body[0] {
+                        DIRECT_P2P_SUBTYPE_LINK_ACK | SUBTYPE_BODY_REQ => {
+                            return is_control_out(false);
+                        }
+                        DIRECT_P2P_SUBTYPE_DATA if body.len() >= DIRECT_P2P_DATA_HDR_LEN => {
+                            let eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+                            let plen = (body.len() - DIRECT_P2P_DATA_HDR_LEN) as u64;
+                            add_ev(ev_id_to_idx.get(&eid).copied(), plen);
+                        }
+                        SUBTYPE_BODY_CHUNK => {
+                            let Ok((chunk, data)) = BodyChunk::decode_with_data(body) else {
+                                return is_unknown_out(false);
+                            };
+                            add_ev(
+                                record_id_to_ev_idx.get(&chunk.record_id).copied(),
+                                data.len() as u64,
+                            );
+                        }
+                        _ => return is_unknown_out(false),
+                    },
+                    Some(MsgType::DataBundle) => {
+                        let Ok(bh) = DataBundleHeader::decode(body) else {
+                            return is_unknown_out(false);
+                        };
+                        let raw: &[u8] = if (bh.flags & FLAG_CHUNKED) == 0 {
+                            &body[DATA_BUNDLE_HDR_LEN..]
+                        } else {
+                            let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
+                                return is_unknown_out(false);
+                            };
+                            if ch.total_chunks != 1 {
+                                // Multi-chunk bundles split item boundaries across frames; fail closed to unknown.
+                                return is_unknown_out(false);
+                            }
+                            &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..]
+                        };
+                        if raw.len() < 7 {
+                            return is_unknown_out(false);
+                        }
+                        let cnt = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+                        let pad = raw[6] as usize;
+                        if cnt == 0 {
+                            return is_control_out(false);
+                        }
+                        let mut pos = 7usize;
+                        let mut parsed = 0usize;
+                        if pad == BUNDLE_PAD_RECORD_V1 as usize {
+                            let mut prev_scope_id: Option<u32> = None;
+                            let mut prev_ts_delta_ms: Option<u32> = None;
+                            while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
+                                let item_start = pos;
+                                let eid = u32::from_le_bytes([
+                                    raw[pos],
+                                    raw[pos + 1],
+                                    raw[pos + 2],
+                                    raw[pos + 3],
+                                ]);
+                                let entry_kind = raw[pos + 4];
+                                pos += 5;
+                                match entry_kind {
+                                    0 => {
+                                        if pos + 9 > raw.len() {
+                                            break;
+                                        }
+                                        pos += 9;
+                                    }
+                                    1..=4 => {
+                                        let is_compact = entry_kind >= 3;
+                                        let Ok((idx, used)) = (if is_compact {
+                                            RecordIndex::decode_compact(
+                                                &raw[pos..],
+                                                prev_scope_id,
+                                                prev_ts_delta_ms,
+                                                &RustCryptoProvider,
+                                            )
+                                        } else {
+                                            RecordIndex::decode(&raw[pos..])
+                                        }) else {
+                                            break;
+                                        };
+                                        pos += used;
+                                        prev_scope_id = Some(idx.scope_id);
+                                        prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                                        if entry_kind == 1 || entry_kind == 3 {
+                                            let blen = idx.body_len as usize;
+                                            if pos + blen > raw.len() {
+                                                break;
+                                            }
+                                            pos += blen;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                                add_ev(
+                                    ev_id_to_idx.get(&eid).copied(),
+                                    (pos - item_start) as u64,
+                                );
+                                parsed += 1;
+                            }
+                        } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
+                            let mut prev_eid = 0u32;
+                            while parsed < cnt && parsed < 24 && pos < raw.len() {
+                                let item_start = pos;
+                                let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
+                                    break;
+                                };
+                                let p1 = pos + u1;
+                                let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
+                                    break;
+                                };
+                                let p2 = p1 + u2;
+                                if p2 >= raw.len() {
+                                    break;
+                                }
+                                let is_backref = (raw[p2] & 0x80) != 0;
+                                let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
+                                if next_pos > raw.len() {
+                                    break;
+                                }
+                                let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
+                                let eid = prev_eid.wrapping_add(delta as u32);
+                                prev_eid = eid;
+                                pos = next_pos;
+                                add_ev(
+                                    ev_id_to_idx.get(&eid).copied(),
+                                    (pos - item_start) as u64,
+                                );
+                                parsed += 1;
+                            }
+                        } else {
+                            let stride = 4usize.saturating_add(pad);
+                            while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
+                                let eid = u32::from_le_bytes([
+                                    raw[pos],
+                                    raw[pos + 1],
+                                    raw[pos + 2],
+                                    raw[pos + 3],
+                                ]);
+                                pos += stride;
+                                add_ev(ev_id_to_idx.get(&eid).copied(), stride as u64);
+                                parsed += 1;
+                            }
+                        }
+                        if parsed == 0 {
+                            return is_unknown_out(relayed);
+                        }
+                    }
+                    _ => return is_unknown_out(false),
+                }
+            }
+            ProtocolKind::ExperimentalMeshtastic => return is_unknown_out(false),
+        }
+
+        DecodedFrameAttribution {
+            attribution: if audience.is_none() {
+                attribute_frame_bytes(frame_len, 0, 0, 0, false)
+            } else {
+                attribute_frame_bytes(frame_len, rel, irrel, unk, false)
+            },
+            bundle_item_count: if audience.is_none() { 0 } else { items },
+            carries_relayed_item: relayed,
+        }
     }
 
     /// Decode `msg_type`, `proto_ver`, and optional cursor/bundle forensic metadata from raw
@@ -331,7 +722,7 @@ impl SimTraceCollector {
         (msg, Some(proto_ver))
     }
 
-    /// Write all 6 Parquet tables into `dir` (created if absent) using Snappy compression.
+    /// Write all 7 Parquet tables into `dir` (created if absent) using Snappy compression.
     pub fn write_parquet_dir(
         &self,
         dir: &Path,
@@ -343,6 +734,7 @@ impl SimTraceCollector {
         write_rx_outcomes_parquet(&dir.join("rx_outcomes.parquet"), &self.rx_outcomes)?;
         write_deliveries_parquet(&dir.join("deliveries.parquet"), &self.deliveries)?;
         write_missing_state_parquet(&dir.join("missing_state.parquet"), &self.missing_state)?;
+        write_memberships_parquet(&dir.join("memberships.parquet"), &self.memberships)?;
 
         Ok(ParquetReportSummary {
             nodes_rows: self.nodes.len(),
@@ -351,6 +743,7 @@ impl SimTraceCollector {
             rx_outcomes_rows: self.rx_outcomes.len(),
             deliveries_rows: self.deliveries.len(),
             missing_state_rows: self.missing_state.len(),
+            memberships_rows: self.memberships.len(),
         })
     }
 }
@@ -419,6 +812,15 @@ fn write_nodes_parquet(
         Field::new("record_store_stale_rejects", DataType::UInt32, false),
         Field::new("record_store_evictions_cap", DataType::UInt32, false),
         Field::new("record_store_evictions_arena", DataType::UInt32, false),
+        Field::new("cohort", DataType::Utf8, true),
+        Field::new("rx_attempt_ms", DataType::UInt64, false),
+        Field::new("failed_rx_attempt_ms", DataType::UInt64, false),
+        Field::new("relevant_rx_bytes", DataType::UInt64, false),
+        Field::new("irrelevant_rx_bytes", DataType::UInt64, false),
+        Field::new("mixed_overhead_rx_bytes", DataType::UInt64, false),
+        Field::new("control_rx_bytes", DataType::UInt64, false),
+        Field::new("unknown_rx_bytes", DataType::UInt64, false),
+        Field::new("forwarding_relays", DataType::UInt64, false),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
@@ -542,6 +944,33 @@ fn write_nodes_parquet(
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.record_store_evictions_arena),
         )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.cohort.as_deref()),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.rx_attempt_ms),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.failed_rx_attempt_ms),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.relevant_rx_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.irrelevant_rx_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.mixed_overhead_rx_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.control_rx_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.unknown_rx_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.forwarding_relays),
+        )),
     ];
     write_batch(path, schema, cols)
 }
@@ -574,6 +1003,12 @@ fn write_events_parquet(
         Field::new("delivery_ratio_pct", DataType::Float64, false),
         Field::new("ttc50_ms", DataType::UInt64, true),
         Field::new("ttc95_ms", DataType::UInt64, true),
+        Field::new("eligible_scoped_nodes", DataType::UInt32, true),
+        Field::new("delivered_scoped_nodes", DataType::UInt32, true),
+        Field::new("pre_join_eligible_nodes", DataType::UInt32, true),
+        Field::new("pre_join_delivered_nodes", DataType::UInt32, true),
+        Field::new("event_scope_id_resolved", DataType::UInt32, true),
+        Field::new("is_chat_deadline_eligible", DataType::Boolean, true),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
@@ -633,6 +1068,24 @@ fn write_events_parquet(
         )),
         Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.ttc50_ms))),
         Arc::new(UInt64Array::from_iter(rows.iter().map(|r| r.ttc95_ms))),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.eligible_scoped_nodes),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.delivered_scoped_nodes),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.pre_join_eligible_nodes),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.pre_join_delivered_nodes),
+        )),
+        Arc::new(UInt32Array::from_iter(
+            rows.iter().map(|r| r.event_scope_id_resolved),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| r.is_chat_deadline_eligible),
+        )),
     ];
     write_batch(path, schema, cols)
 }
@@ -775,6 +1228,15 @@ fn write_rx_outcomes_parquet(
         Field::new("snr_db", DataType::Float32, false),
         Field::new("outcome", DataType::Utf8, false),
         Field::new("rx_mode", DataType::Utf8, false),
+        Field::new("tx_end_ms", DataType::UInt64, false),
+        Field::new("frame_bytes", DataType::UInt16, false),
+        Field::new("attribution_kind", DataType::Utf8, false),
+        Field::new("relevant_bytes", DataType::UInt64, false),
+        Field::new("irrelevant_bytes", DataType::UInt64, false),
+        Field::new("mixed_overhead_bytes", DataType::UInt64, false),
+        Field::new("control_bytes", DataType::UInt64, false),
+        Field::new("unknown_bytes", DataType::UInt64, false),
+        Field::new("bundle_item_count", DataType::UInt16, false),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
@@ -808,6 +1270,33 @@ fn write_rx_outcomes_parquet(
         )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.rx_mode.as_str()),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.tx_end_ms),
+        )),
+        Arc::new(UInt16Array::from_iter_values(
+            rows.iter().map(|r| r.frame_bytes),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.attribution_kind.as_str()),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.relevant_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.irrelevant_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.mixed_overhead_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.control_bytes),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.unknown_bytes),
+        )),
+        Arc::new(UInt16Array::from_iter_values(
+            rows.iter().map(|r| r.bundle_item_count),
         )),
     ];
     write_batch(path, schema, cols)
@@ -924,6 +1413,41 @@ fn write_missing_state_parquet(
         )),
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.node_collisions_experienced),
+        )),
+    ];
+    write_batch(path, schema, cols)
+}
+
+fn write_memberships_parquet(
+    path: &Path,
+    rows: &[MembershipRow],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("protocol", DataType::Utf8, false),
+        Field::new("node_idx", DataType::UInt32, false),
+        Field::new("cohort", DataType::Utf8, false),
+        Field::new("scope_id", DataType::UInt32, false),
+        Field::new("join_time_ms", DataType::UInt64, false),
+        Field::new("active_leaf", DataType::Boolean, false),
+    ]));
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.protocol.as_str()),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|r| r.node_idx),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.cohort.as_str()),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|r| r.scope_id),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.join_time_ms),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.active_leaf)),
         )),
     ];
     write_batch(path, schema, cols)

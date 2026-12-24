@@ -56,14 +56,15 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     let (rx_rows, rx_cols) = count_parquet_rows(&out_dir.join("rx_outcomes.parquet"));
     let (deliv_rows, deliv_cols) = count_parquet_rows(&out_dir.join("deliveries.parquet"));
     let (miss_rows, miss_cols) = count_parquet_rows(&out_dir.join("missing_state.parquet"));
+    let (memb_rows, memb_cols) = count_parquet_rows(&out_dir.join("memberships.parquet"));
 
     assert_eq!(nodes_rows, scenario.nodes.len());
     assert_eq!(nodes_rows, summary.nodes_rows);
-    assert_eq!(nodes_cols, 43);
+    assert_eq!(nodes_cols, 52);
 
     assert_eq!(events_rows, scenario.events.len());
     assert_eq!(events_rows, summary.events_rows);
-    assert_eq!(events_cols, 23);
+    assert_eq!(events_cols, 29);
 
     assert!(tx_rows > 0 && tx_rows == summary.tx_frames_rows);
     assert_eq!(tx_cols, 30);
@@ -74,13 +75,17 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     );
 
     assert!(rx_rows > 0 && rx_rows == summary.rx_outcomes_rows);
-    assert_eq!(rx_cols, 12);
+    assert_eq!(rx_cols, 21);
 
     assert!(deliv_rows > 0 && deliv_rows == summary.deliveries_rows);
     assert_eq!(deliv_cols, 10);
 
     assert_eq!(miss_rows, summary.missing_state_rows);
     assert_eq!(miss_cols, 14);
+
+    assert_eq!(memb_rows, summary.memberships_rows);
+    assert_eq!(memb_rows, 0);
+    assert_eq!(memb_cols, 6);
 
     // At least one anchor/leaf must have populated its ScopedRecordStore LRU cache.
     assert!(
