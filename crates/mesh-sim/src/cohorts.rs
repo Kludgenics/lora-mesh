@@ -35,14 +35,13 @@ use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::scoped_scoring::{AudienceMetadata, UserCohort, SCOPE_PUBLIC};
+pub use crate::scoped_scoring::SCOPE_SQUAD_BASE;
 use crate::terrain::TerrainGrid;
 use crate::workload::{
     austin_roadways, austin_xy_to_latlon, AppEvent, AppPriority, NodeRole, Roadway, Scenario,
     SimBoardTarget, SimNode, Waypoint,
 };
 
-/// First tactical squad broadcast scope (`101..=104`).
-pub const SCOPE_SQUAD_BASE: u32 = 101;
 /// Quiet battery-saver sensor broadcast scope.
 pub const SCOPE_SENSOR: u32 = 200;
 

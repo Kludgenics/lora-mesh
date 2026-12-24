@@ -1570,10 +1570,6 @@ impl<'a> SimEther<'a> {
                             None
                         };
                         if let Some(t) = self.trace.as_deref_mut() {
-                            if let Some(d) = decoded_attr {
-                                t.per_node_rx_attr[rx] =
-                                    t.per_node_rx_attr[rx].merge(d.attribution);
-                            }
                             let (attr_kind, rb, ib, mb, cb, ub, item_cnt) = match decoded_attr {
                                 Some(d) => (
                                     d.attribution.category_label(),
@@ -2007,10 +2003,6 @@ impl<'a> SimEther<'a> {
                                 self.per_node_rx_attr[node_idx]
                                     .forwarding_relays
                                     .saturating_add(1);
-                            if let Some(t) = self.trace.as_deref_mut() {
-                                t.per_node_forwarding_relays[node_idx] =
-                                    t.per_node_forwarding_relays[node_idx].saturating_add(1);
-                            }
                         }
                     }
                     if let Some(observe) = &mut self.observe_tx {
@@ -2663,8 +2655,12 @@ impl<'a> SimEther<'a> {
                     .audience_meta
                     .and_then(|m| m.node_cohorts().get(i))
                     .map(|c| format!("{c:?}"));
-                let rx_attr = t.per_node_rx_attr.get(i).copied().unwrap_or_default();
-                let relays = t.per_node_forwarding_relays.get(i).copied().unwrap_or(0);
+                let rx_attr = self
+                    .per_node_rx_attr
+                    .get(i)
+                    .copied()
+                    .unwrap_or_default();
+                let relays = rx_attr.forwarding_relays;
                 t.nodes.push(NodeReportRow {
                     protocol: proto_name.clone(),
                     node_idx: i as u32,

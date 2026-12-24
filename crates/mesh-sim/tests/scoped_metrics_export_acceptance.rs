@@ -11,14 +11,17 @@ use std::process::Command;
 
 use arrow_array::{Array, BooleanArray, StringArray, UInt16Array, UInt32Array, UInt64Array};
 use mesh_sim::agents::SimProtocolAgent;
-use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SCOPE_SQUAD_BASE};
+use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions};
 use mesh_sim::parquet_report::SimTraceCollector;
 use mesh_sim::protocols::{
     run_head_to_head, run_head_to_head_with_audience, run_head_to_head_with_traces_and_audience,
     ProtocolKind, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
-use mesh_sim::scoped_scoring::{AudienceMetadata, ScopedAudienceIndex, UserCohort, SCOPE_PUBLIC};
+use mesh_sim::scoped_scoring::{
+    AudienceMetadata, NodeEnergyInput, ScopedAudienceIndex, UserCohort, SCOPE_PUBLIC,
+    SCOPE_SQUAD_BASE,
+};
 use mesh_sim::sim_ether::SimEther;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::workload::{AppEvent, AppPriority, NodeRole, Scenario, SimBoardTarget, SimNode};
@@ -528,18 +531,21 @@ fn parquet_independent_recompute_all_ma43_metrics() {
                         }
                     }
                 }
-                if is_imm && dest.is_none() && scope_id != SCOPE_PUBLIC {
+                if is_imm && dest.is_none() {
                     for &sq in &all_squads {
-                        let label = format!("TacticalSquad({sq})");
+                        let Some(sq_off) = sq.checked_sub(1) else {
+                            continue;
+                        };
+                        if scope_id != SCOPE_SQUAD_BASE + u32::from(sq_off) {
+                            continue;
+                        }
                         let mut sq_elig = 0u64;
                         let mut lats = Vec::new();
                         for &u in &elig_nodes {
-                            if node_cohort[&u] == label {
-                                sq_elig += 1;
-                                if let Some(&rx) = deliveries.get(&(u, eid)) {
-                                    if rx >= tx_ms && rx < horizon_ms {
-                                        lats.push(rx - tx_ms);
-                                    }
+                            sq_elig += 1;
+                            if let Some(&rx) = deliveries.get(&(u, eid)) {
+                                if rx >= tx_ms && rx < horizon_ms {
+                                    lats.push(rx - tx_ms);
                                 }
                             }
                         }
@@ -856,6 +862,149 @@ fn mixed_databundle_control_and_unknown_rx_attribution() {
     );
     assert_eq!(d_no_aud.attribution.unknown_bytes, flen as u64);
     assert!(d_no_aud.attribution.is_conserved(flen as u64));
+
+    // 5. Truncated 2nd item in AnchorBeaconed DataBundle (cnt=2, item 2 cut short) fails closed to unknown_bytes.
+    let trunc_end = body.len() - 4;
+    let mut trunc_frame = [0u8; MAX_INNER_MTU];
+    let trunc_len = encode_frame(HeaderProfile::Baseline, &hdr, &body[..trunc_end], &mut trunc_frame)
+        .unwrap();
+    let d_trunc_ab = SimTraceCollector::attribute_received_frame(
+        ProtocolKind::AnchorBeaconed,
+        0,
+        1,
+        &trunc_frame[..trunc_len],
+        &scenario,
+        &ev_map,
+        &rid_map,
+        Some(&idx),
+    );
+    assert_eq!(d_trunc_ab.attribution.unknown_bytes, trunc_len as u64);
+    assert_eq!(d_trunc_ab.attribution.mixed_frame_overhead_bytes, 0);
+    assert_eq!(d_trunc_ab.bundle_item_count, 0);
+    assert_eq!(d_trunc_ab.attribution.category_label(), "unknown");
+    assert!(d_trunc_ab.attribution.is_conserved(trunc_len as u64));
+
+    // 6. Truncated 2nd item in MeshCore MC_SUBTYPE_ROOM_POLL_RESP (cnt=2, item 2 cut short) fails closed.
+    let mut mc_poll = vec![0x03u8, 2u8]; // MC_SUBTYPE_ROOM_POLL_RESP, cnt = 2
+    mc_poll.extend_from_slice(&10u32.to_le_bytes());
+    mc_poll.push(4);
+    mc_poll.extend_from_slice(&[1, 2, 3, 4]);
+    mc_poll.extend_from_slice(&11u32.to_le_bytes());
+    mc_poll.push(8);
+    mc_poll.extend_from_slice(&[5, 6]); // truncated (2 of 8 bytes)
+    let mut mc_poll_frame = [0u8; MAX_INNER_MTU];
+    let mc_poll_len = encode_frame(HeaderProfile::Baseline, &hdr, &mc_poll, &mut mc_poll_frame)
+        .unwrap();
+    let d_trunc_mc = SimTraceCollector::attribute_received_frame(
+        ProtocolKind::MeshCore,
+        0,
+        1,
+        &mc_poll_frame[..mc_poll_len],
+        &scenario,
+        &ev_map,
+        &rid_map,
+        Some(&idx),
+    );
+    assert_eq!(d_trunc_mc.attribution.unknown_bytes, mc_poll_len as u64);
+    assert_eq!(d_trunc_mc.attribution.mixed_frame_overhead_bytes, 0);
+    assert_eq!(d_trunc_mc.bundle_item_count, 0);
+    assert_eq!(d_trunc_mc.attribution.category_label(), "unknown");
+    assert!(d_trunc_mc.attribution.is_conserved(mc_poll_len as u64));
+}
+
+#[test]
+fn overlapping_squad_ttc50_and_useful_bytes_respect_scope_and_horizon() {
+    let nodes = vec![
+        make_node(0, NodeRole::HandheldOutdoor, 0, 0.0, 0.0),
+        make_node(1, NodeRole::HandheldOutdoor, 0, 100.0, 0.0),
+        make_node(2, NodeRole::HandheldOutdoor, 0, 200.0, 0.0),
+    ];
+    let ev = make_chat_event(
+        77,
+        1_000,
+        0,
+        SCOPE_SQUAD_BASE + 1, // scope 102 -> TacticalSquad(2)
+        KIND_CHAT_MSG,
+        "TEXT_MESSAGE_APP",
+        30,
+    );
+    let scenario = Scenario {
+        duration_ms: 10_000,
+        nodes,
+        events: vec![ev],
+        roadways: Vec::new(),
+    };
+    let aud = AudienceMetadata::new(
+        &scenario,
+        vec![
+            UserCohort::TacticalSquad(2),
+            UserCohort::TacticalSquad(2),
+            UserCohort::TacticalSquad(1), // overlapping subscriber to both 101 and 102
+        ],
+        vec![
+            vec![SCOPE_SQUAD_BASE + 1],
+            vec![SCOPE_SQUAD_BASE + 1],
+            vec![SCOPE_SQUAD_BASE, SCOPE_SQUAD_BASE + 1],
+        ],
+        vec![],
+    );
+    let idx = ScopedAudienceIndex::build(&scenario, &aud);
+    // Both node 1 (t=2_000) and overlapping node 2 (t=6_000) receive ev 0.
+    let bits = [0u64, 1u64, 1u64];
+    let mut rx_times = HashMap::new();
+    rx_times.insert((1usize, 0usize), 2_000u64);
+    rx_times.insert((2usize, 0usize), 6_000u64);
+    let energy = vec![NodeEnergyInput::default(); 3];
+
+    // Full horizon (10_000 ms): squad 2 owns the message with 2 eligible (incl. overlapping node 2);
+    // squad 1 must NOT count scope-102 message.
+    let ext_full = idx.score_extended(&bits, 1, &rx_times, &[], &energy, 10_000);
+    let sq1 = ext_full
+        .squad_ttc50
+        .squads
+        .iter()
+        .find(|s| s.squad_id == 1)
+        .unwrap();
+    let sq2 = ext_full
+        .squad_ttc50
+        .squads
+        .iter()
+        .find(|s| s.squad_id == 2)
+        .unwrap();
+    assert_eq!(sq1.total_messages, 0);
+    assert_eq!(sq1.eligible_pairs, 0);
+    assert!(sq1.median_ttc50_ms.is_none());
+    assert_eq!(sq2.total_messages, 1);
+    assert_eq!(sq2.eligible_pairs, 2);
+    assert_eq!(sq2.delivery_pairs, 2);
+    assert_eq!(sq2.median_ttc50_ms, Some(1_000)); // ceil_half(2) = 1 -> fastest latency 2_000 - 1_000 = 1_000 ms
+    let c1_full = ext_full
+        .cohort_energy
+        .iter()
+        .find(|c| c.cohort == UserCohort::TacticalSquad(1))
+        .unwrap();
+    let c2_full = ext_full
+        .cohort_energy
+        .iter()
+        .find(|c| c.cohort == UserCohort::TacticalSquad(2))
+        .unwrap();
+    assert_eq!(c1_full.useful_unique_app_bytes, 30);
+    assert_eq!(c2_full.useful_unique_app_bytes, 30);
+
+    // Truncated horizon (5_000 ms): node 2's receipt at 6_000 ms MUST be excluded from useful_unique_app_bytes!
+    let ext_cut = idx.score_extended(&bits, 1, &rx_times, &[], &energy, 5_000);
+    let c1_cut = ext_cut
+        .cohort_energy
+        .iter()
+        .find(|c| c.cohort == UserCohort::TacticalSquad(1))
+        .unwrap();
+    let c2_cut = ext_cut
+        .cohort_energy
+        .iter()
+        .find(|c| c.cohort == UserCohort::TacticalSquad(2))
+        .unwrap();
+    assert_eq!(c1_cut.useful_unique_app_bytes, 0);
+    assert_eq!(c2_cut.useful_unique_app_bytes, 30);
 }
 
 #[test]

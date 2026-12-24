@@ -23,6 +23,8 @@ use crate::workload::{AppEvent, NodeRole, Scenario};
 
 /// Default public broadcast scope when an event carries no explicit `scope_id`.
 pub const SCOPE_PUBLIC: u32 = 1;
+/// First tactical squad broadcast scope (`101..=104`, mapped from `UserCohort::TacticalSquad(1..=4)`).
+pub const SCOPE_SQUAD_BASE: u32 = 101;
 
 /// Logical cohort label for reporting (independent of radio forwarding role).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -665,6 +667,10 @@ impl ScopedAudienceIndex {
         let mut squad_summaries: Vec<SquadTtc50Summary> = Vec::with_capacity(squad_ids.len());
         let mut squad_reports: Vec<SquadTtc50Report> = Vec::with_capacity(squad_ids.len());
         for sq_id in squad_ids {
+            let Some(sq_off) = sq_id.checked_sub(1) else {
+                continue;
+            };
+            let squad_scope_id = SCOPE_SQUAD_BASE + u32::from(sq_off);
             let mut total_msgs = 0u64;
             let mut resolved_ttc50 = Vec::new();
             let mut deliv_pairs = 0u64;
@@ -674,7 +680,7 @@ impl ScopedAudienceIndex {
             for ea in &self.events {
                 if ea.score_class != EventScoreClass::ImmutableMessage
                     || ea.is_directed
-                    || ea.scope_id == SCOPE_PUBLIC
+                    || ea.scope_id != squad_scope_id
                     || ea.tx_time_ms >= effective_horizon
                 {
                     continue;
@@ -682,9 +688,7 @@ impl ScopedAudienceIndex {
                 let mut sq_elig = 0u64;
                 lats.clear();
                 for (u, &disp) in ea.recipients.iter().enumerate() {
-                    if disp != RecipientDisposition::Eligible
-                        || self.node_cohorts[u] != UserCohort::TacticalSquad(sq_id)
-                    {
+                    if disp != RecipientDisposition::Eligible {
                         continue;
                     }
                     sq_elig += 1;
@@ -731,7 +735,7 @@ impl ScopedAudienceIndex {
             total_rx_attr = total_rx_attr.merge(*attr);
         }
 
-        // 4. Per-cohort useful unique app bytes (eligible unique receipts only).
+        // 4. Per-cohort useful unique app bytes (eligible causal receipts within effective_horizon only).
         let mut useful_bytes_per_node = vec![0u64; self.num_nodes];
         for ea in &self.events {
             if ea.score_class == EventScoreClass::Excluded || ea.tx_time_ms >= effective_horizon {
@@ -740,6 +744,9 @@ impl ScopedAudienceIndex {
             for (u, &disp) in ea.recipients.iter().enumerate() {
                 if disp == RecipientDisposition::Eligible
                     && bit_has(node_rx_bits, ev_words, u, ea.ev_idx)
+                    && rx_times
+                        .get(&(u, ea.ev_idx))
+                        .is_some_and(|&t| receipt_visible(ea.tx_time_ms, t, t, effective_horizon))
                 {
                     useful_bytes_per_node[u] =
                         useful_bytes_per_node[u].saturating_add(ea.payload_bytes);

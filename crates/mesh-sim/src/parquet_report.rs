@@ -281,8 +281,6 @@ pub struct SimTraceCollector {
     pub(crate) per_node_collisions: Vec<u32>,
     pub(crate) per_node_asleep_misses: Vec<u32>,
     pub(crate) per_node_half_duplex_misses: Vec<u32>,
-    pub(crate) per_node_rx_attr: Vec<RxByteAttribution>,
-    pub(crate) per_node_forwarding_relays: Vec<u64>,
 }
 
 impl SimTraceCollector {
@@ -297,14 +295,14 @@ impl SimTraceCollector {
         self.per_node_collisions = vec![0; n];
         self.per_node_asleep_misses = vec![0; n];
         self.per_node_half_duplex_misses = vec![0; n];
-        self.per_node_rx_attr = vec![RxByteAttribution::default(); n];
-        self.per_node_forwarding_relays = vec![0; n];
     }
 
     /// Attribute a single physical wire frame (`bytes`) for receiver `rx_idx` sent by `src_idx`.
     ///
     /// Guarantees strict 5-bucket conservation via [`mesh_sim_scoring::attribute_frame_bytes`]
     /// and counts each frame once (regardless of how many records a bundle carries).
+    /// Note: `AnchorBeaconed` frames currently decode using `HeaderProfile::Baseline` only;
+    /// `FullAead` / `ScopedAead` frames fail closed into `unknown_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub fn attribute_received_frame(
         src_protocol: ProtocolKind,
@@ -418,7 +416,7 @@ impl SimTraceCollector {
                                 );
                                 parsed += 1;
                             }
-                            if parsed == 0 {
+                            if parsed != cnt {
                                 return is_unknown_out(relayed);
                             }
                         }
@@ -598,7 +596,7 @@ impl SimTraceCollector {
                                 parsed += 1;
                             }
                         }
-                        if parsed == 0 {
+                        if parsed != cnt {
                             return is_unknown_out(relayed);
                         }
                     }
