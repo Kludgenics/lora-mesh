@@ -4,15 +4,19 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 use clap::{Parser, Subcommand};
+use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions};
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans, run_head_to_head,
-    run_head_to_head_with_traces, run_protocol, ExecutionPlan, ProtocolKind, RoleTuningProfileSet,
-    SimConfig,
+    run_head_to_head_with_audience, run_head_to_head_with_traces, run_protocol, ExecutionPlan,
+    ProtocolKind, RoleTuningProfileSet, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::workload::{build_realistic_scenario, build_scenario, ScenarioOptions};
+use mesh_sim_scoring::{
+    validate_benchmark_generator_flags, BenchmarkGeneratorFlags, GeneratorMode,
+};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -81,6 +85,12 @@ enum Commands {
         /// Use realistic application-layer scenario (`NodeInfo`, `Board`, `Position`, `KeyAnnounce`, on-demand `Telemetry`, 0 unsolicited `TELEMETRY_APP`).
         #[arg(long, default_value_t = false)]
         realistic: bool,
+        /// Use deterministic multi-cohort workload (8 anchors, 104 civic, 56 tactical, 32 quiet sensors).
+        #[arg(long, default_value_t = false)]
+        cohorts: bool,
+        /// Uniform public broadcast control sharing the exact same cohort population, mobility, and inventory baseline.
+        #[arg(long, default_value_t = false)]
+        cohorts_uniform: bool,
         #[arg(long, default_value_t = false)]
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
@@ -355,6 +365,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_json,
             parquet_dir,
             realistic,
+            cohorts,
+            cohorts_uniform,
             fsk_local,
             no_fsk_local,
             cad_wake,
@@ -372,6 +384,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph_color_beacons,
             terrain,
         } => {
+            let generator_mode = validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
+                cohorts,
+                cohorts_uniform,
+                realistic,
+                has_trace: trace.is_some(),
+            })
+            .map_err(|err| err.message())?;
             let terrain = match terrain.to_ascii_lowercase().as_str() {
                 "hill" | "procedural" | "procedural_hill_country" => {
                     TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48)
@@ -422,7 +441,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 beacon_interval_s,
                 profiles,
             };
-            let scenario = if realistic && trace.is_none() {
+            let cohort_bundle = match generator_mode {
+                GeneratorMode::Cohorts | GeneratorMode::CohortsUniform => {
+                    let bundle = build_cohort_scenario(
+                        &terrain,
+                        &CohortScenarioOptions {
+                            num_nodes: opts.num_nodes,
+                            num_anchors: opts.num_repeaters,
+                            duration_s: opts.duration_s,
+                            seed: opts.seed,
+                            inject_new_client: opts.inject_new_client,
+                            inject_spammer: opts.inject_spammer,
+                            uniform_control: generator_mode == GeneratorMode::CohortsUniform,
+                            ..CohortScenarioOptions::default()
+                        },
+                    )?;
+                    println!(
+                        "Cohort workload: anchors={}, civic={} (new_client={}, spammer={}), tactical={:?}, quiet_sensors={}, exo_digest={}, workload_digest={}",
+                        bundle.meta.counts.anchors,
+                        bundle.meta.counts.civic_ordinary
+                            + bundle.meta.counts.civic_new_client
+                            + bundle.meta.counts.spammer,
+                        bundle.meta.counts.civic_new_client,
+                        bundle.meta.counts.spammer,
+                        bundle.meta.counts.tactical_squads,
+                        bundle.meta.counts.quiet_sensors,
+                        bundle.meta.exogenous_digest,
+                        bundle.meta.workload_digest,
+                    );
+                    Some(bundle)
+                }
+                _ => None,
+            };
+            let scenario = if let Some(bundle) = cohort_bundle.as_ref() {
+                bundle.scenario.clone()
+            } else if generator_mode == GeneratorMode::Realistic {
                 build_realistic_scenario(&terrain, &opts)
             } else {
                 build_scenario(&terrain, &opts, trace.as_deref())
@@ -430,6 +483,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (result, traces) = if parquet_dir.is_some() {
                 let (res, tr) = run_head_to_head_with_traces(&terrain, &scenario, &cfg);
                 (res, Some(tr))
+            } else if let Some(bundle) = cohort_bundle.as_ref() {
+                (
+                    run_head_to_head_with_audience(
+                        &terrain,
+                        &scenario,
+                        &cfg,
+                        &bundle.audience,
+                        &[],
+                    ),
+                    None,
+                )
             } else {
                 (run_head_to_head(&terrain, &scenario, &cfg), None)
             };
