@@ -20,7 +20,9 @@ use meshanthrope_core::codec::{
     HeaderProfile, MsgType, APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN,
     CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
 };
-use meshanthrope_core::records::{BodyChunk, BodyReq, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use meshanthrope_core::records::{
+    BodyChunk, BodyReq, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ,
+};
 use meshanthrope_core::toa::PhyModulation;
 use meshanthrope_crypto::RustCryptoProvider;
 use serde::{Deserialize, Serialize};
@@ -481,8 +483,10 @@ impl RepairOpportunityObserver {
         let mut node_scopes = Vec::with_capacity(n);
         for (i, nd) in scenario.nodes.iter().enumerate() {
             node_join_ms.push(nd.join_time_ms);
-            node_is_eligible_leaf
-                .push(!matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer));
+            node_is_eligible_leaf.push(!matches!(
+                nd.role,
+                NodeRole::RepeaterHilltop | NodeRole::Spammer
+            ));
             if let Some(meta) = audience {
                 node_scopes.push(meta.node_scopes(i).to_vec());
             } else {
@@ -622,7 +626,9 @@ impl RepairOpportunityObserver {
         }
         if let Some((bundle_id, body)) = self.extract_anchor_multichunk_bundle(bytes) {
             let slots = self.rx_reasm.entry((rx_idx, src_idx)).or_default();
-            if let Ok(Some(raw)) = ingest_chunk_into_slots(slots, &mut self.reasm_seq, bundle_id, body) {
+            if let Ok(Some(raw)) =
+                ingest_chunk_into_slots(slots, &mut self.reasm_seq, bundle_id, body)
+            {
                 let decoded = self.parse_reassembled_databundle_events(&raw);
                 if !decoded.unparseable {
                     for (ev_idx, _) in decoded.carried {
@@ -750,12 +756,7 @@ impl RepairOpportunityObserver {
             .is_ok()
     }
 
-    fn evaluate_candidate_pair(
-        &mut self,
-        src_idx: usize,
-        a: &RecentRepairTx,
-        b: &RecentRepairTx,
-    ) {
+    fn evaluate_candidate_pair(&mut self, src_idx: usize, a: &RecentRepairTx, b: &RecentRepairTx) {
         self.candidate_pair_evaluations = self.candidate_pair_evaluations.saturating_add(1);
         let baseline_meta = XOR_OVERHEAD_BASELINE;
         let common_tx_ms = a.tx_ms.max(b.tx_ms);
@@ -843,13 +844,13 @@ impl RepairOpportunityObserver {
         let fb_has = &self.feedback_has[src_idx];
         let fb_lacks = &self.feedback_lacks[src_idx];
         only_a.sort_by_key(|&u| {
-            let score =
-                u8::from(fb_has.contains(&(u, a.ev_idx))) + u8::from(fb_lacks.contains(&(u, b.ev_idx)));
+            let score = u8::from(fb_has.contains(&(u, a.ev_idx)))
+                + u8::from(fb_lacks.contains(&(u, b.ev_idx)));
             std::cmp::Reverse(score)
         });
         only_b.sort_by_key(|&u| {
-            let score =
-                u8::from(fb_has.contains(&(u, b.ev_idx))) + u8::from(fb_lacks.contains(&(u, a.ev_idx)));
+            let score = u8::from(fb_has.contains(&(u, b.ev_idx)))
+                + u8::from(fb_lacks.contains(&(u, a.ev_idx)));
             std::cmp::Reverse(score)
         });
 
@@ -1032,8 +1033,10 @@ impl RepairOpportunityObserver {
         if self.protocol != ProtocolKind::AnchorBeaconed || bytes.is_empty() {
             return None;
         }
-        if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-            && (bytes[0] & 0xF0) == 0x10
+        if matches!(
+            bytes.len(),
+            BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+        ) && (bytes[0] & 0xF0) == 0x10
         {
             return None;
         }
@@ -1277,8 +1280,10 @@ impl RepairOpportunityObserver {
                 }
             }
             ProtocolKind::AnchorBeaconed => {
-                if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-                    && (bytes[0] & 0xF0) == 0x10
+                if matches!(
+                    bytes.len(),
+                    BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+                ) && (bytes[0] & 0xF0) == 0x10
                 {
                     return empty_ctrl;
                 }
@@ -1424,7 +1429,11 @@ impl RepairOpportunityObserver {
             feedback_lifetime_ms: OpportunityLifetimeStats::from_samples(
                 self.feedback_lifetimes.clone(),
             ),
-            omniscient_sensitivity: self.omniscient_sens.iter().map(SensitivityAccum::finish).collect(),
+            omniscient_sensitivity: self
+                .omniscient_sens
+                .iter()
+                .map(SensitivityAccum::finish)
+                .collect(),
             feedback_actionable_sensitivity: self
                 .feedback_sens
                 .iter()

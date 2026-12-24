@@ -6,7 +6,7 @@
 //! integer microsecond ToA savings math (zero floats), overhead monotonicity, and
 //! disjoint-record no-double-counting tracker directly.
 
-use meshanthrope_core::codec::{MAX_INNER_MTU, HDR_BASELINE_LEN, HDR_BCAST_SAVINGS};
+use meshanthrope_core::codec::{HDR_BASELINE_LEN, HDR_BCAST_SAVINGS, MAX_INNER_MTU};
 use meshanthrope_core::toa::{phy_toa_us, PhyModulation};
 
 /// Hard LoRa wire payload ceiling enforced for hypothetical coded repair frames (`237 B`).
@@ -57,11 +57,8 @@ pub const XOR_OVERHEAD_HIGH: XorOverheadParams = XorOverheadParams {
 };
 
 /// Standard 3-point sensitivity sweep ordered monotonically from lowest to highest overhead.
-pub const XOR_OVERHEAD_SENSITIVITY_SWEEP: [XorOverheadParams; 3] = [
-    XOR_OVERHEAD_LOW,
-    XOR_OVERHEAD_BASELINE,
-    XOR_OVERHEAD_HIGH,
-];
+pub const XOR_OVERHEAD_SENSITIVITY_SWEEP: [XorOverheadParams; 3] =
+    [XOR_OVERHEAD_LOW, XOR_OVERHEAD_BASELINE, XOR_OVERHEAD_HIGH];
 
 /// Rejection reasons for a candidate two-record XOR repair pair.
 #[repr(u8)]

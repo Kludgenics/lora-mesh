@@ -424,8 +424,10 @@ pub(crate) struct TxMultiChunkTracker {
 impl TxMultiChunkTracker {
     pub(crate) fn record_tx(&mut self, air_tx_id: u64, src_idx: usize, bytes: &[u8]) -> bool {
         if bytes.is_empty()
-            || (matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-                && (bytes[0] & 0xF0) == 0x10)
+            || (matches!(
+                bytes.len(),
+                BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+            ) && (bytes[0] & 0xF0) == 0x10)
         {
             return false;
         }
@@ -471,7 +473,8 @@ impl TxMultiChunkTracker {
             }
         };
         self.bundles[bundle_rec_id].chunks[cidx] = Some(chunk_payload.to_vec());
-        self.air_tx_map.insert(air_tx_id, (bundle_rec_id, ch.chunk_idx));
+        self.air_tx_map
+            .insert(air_tx_id, (bundle_rec_id, ch.chunk_idx));
         self.pending_tx.push(PendingChunkTx {
             bundle_rec_id,
             src_idx,
@@ -556,11 +559,13 @@ impl TxMultiChunkTracker {
             let (c_start, c_end) = (offsets[ci], offsets[ci + 1]);
             let carries_relayed = spans.iter().any(|&(s, e, ev_opt)| {
                 c_end.min(e) > c_start.max(s)
-                    && ev_opt.is_some_and(|ev_idx| scenario.events[ev_idx].origin_idx != ptx.src_idx)
+                    && ev_opt
+                        .is_some_and(|ev_idx| scenario.events[ev_idx].origin_idx != ptx.src_idx)
             });
             if carries_relayed && ptx.src_idx < per_node_rx_attr.len() {
-                per_node_rx_attr[ptx.src_idx].forwarding_relays =
-                    per_node_rx_attr[ptx.src_idx].forwarding_relays.saturating_add(1);
+                per_node_rx_attr[ptx.src_idx].forwarding_relays = per_node_rx_attr[ptx.src_idx]
+                    .forwarding_relays
+                    .saturating_add(1);
             }
         }
 
@@ -777,10 +782,7 @@ impl SimTraceCollector {
                                     return is_unknown_out(relayed);
                                 }
                                 pos += 5 + plen;
-                                add_ev(
-                                    ev_id_to_idx.get(&eid).copied(),
-                                    (pos - item_start) as u64,
-                                );
+                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
                                 parsed += 1;
                             }
                             if parsed != cnt {
@@ -793,8 +795,10 @@ impl SimTraceCollector {
                 }
             }
             ProtocolKind::AnchorBeaconed => {
-                if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-                    && (bytes[0] & 0xF0) == 0x10
+                if matches!(
+                    bytes.len(),
+                    BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+                ) && (bytes[0] & 0xF0) == 0x10
                 {
                     return is_control_out(false);
                 }
@@ -888,7 +892,13 @@ impl SimTraceCollector {
     pub fn decode_wire_frame_meta(
         is_anchor_protocol: bool,
         bytes: &[u8],
-    ) -> (&'static str, Option<u8>, Option<u32>, Option<u32>, Option<u8>) {
+    ) -> (
+        &'static str,
+        Option<u8>,
+        Option<u32>,
+        Option<u32>,
+        Option<u8>,
+    ) {
         let (msg, proto_ver) = Self::decode_wire_msg_type(is_anchor_protocol, bytes);
         if !is_anchor_protocol || msg == "Beacon" || msg == "Opaque" || msg == "Unknown" {
             return (msg, proto_ver, None, None, None);
@@ -1447,9 +1457,7 @@ fn write_tx_frames_parquet(
         Arc::new(UInt32Array::from_iter(
             rows.iter().map(|r| r.cursor_end_seq),
         )),
-        Arc::new(UInt8Array::from_iter(
-            rows.iter().map(|r| r.bundle_flags),
-        )),
+        Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.bundle_flags))),
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.audible_neighbors),
         )),

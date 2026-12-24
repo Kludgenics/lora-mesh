@@ -28,6 +28,8 @@ pub const DIRECT_P2P_DATA_HDR_LEN: usize = 9;
 pub const FLAG_CHUNKED: u8 = 0x01;
 /// Chunk carries a GF(256) Random Linear Network Coding (RLNC) linear combination.
 pub const FLAG_CHUNK_RLNC: u8 = 0x04;
+/// Maximum item count encoded in `DataBundleHeader` byte 8 bits `0..=5` (bit 7 = `FLAG_CHUNKED`, bit 6 = `FLAG_CHUNK_RLNC`).
+pub const DATA_BUNDLE_MAX_ITEM_COUNT: u8 = 0x3F;
 
 /// Pack 28-bit `ts_delta_ms` (low 28 bits) and 4-bit `prio_flags` (high 4 bits) into one `u32`.
 pub const fn pack_ts_prio(ts_delta_ms: u32, prio_flags: u8) -> u32 {
@@ -357,7 +359,7 @@ pub fn decode_frame(
 }
 
 /// `DATA_BUNDLE` (`MsgType = 0x03`) 9 B metadata header.
-/// Packs `FLAG_CHUNKED` in bit 7 of byte 8 and `count` in bits 0..6.
+/// Packs `FLAG_CHUNKED` in bit 7 (`0x80`), `FLAG_CHUNK_RLNC` in bit 6 (`0x40`), and `count` (`0..=63`) in bits `0..=5` (`0x3F`) of byte 8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataBundleHeader {
     pub cell_id: u32,
@@ -375,7 +377,12 @@ impl DataBundleHeader {
         } else {
             0
         };
-        out[8] = chunked_bit | (self.count & 0x7F);
+        let rlnc_bit = if (self.flags & FLAG_CHUNK_RLNC) != 0 {
+            0x40
+        } else {
+            0
+        };
+        out[8] = chunked_bit | rlnc_bit | (self.count & DATA_BUNDLE_MAX_ITEM_COUNT);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
@@ -383,15 +390,18 @@ impl DataBundleHeader {
             return Err(CodecError::TruncatedInput);
         }
         let packed = buf[8];
+        let mut flags = 0u8;
+        if (packed & 0x80) != 0 {
+            flags |= FLAG_CHUNKED;
+        }
+        if (packed & 0x40) != 0 {
+            flags |= FLAG_CHUNK_RLNC;
+        }
         Ok(Self {
             cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             base_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            count: packed & 0x7F,
-            flags: if (packed & 0x80) != 0 {
-                FLAG_CHUNKED
-            } else {
-                0
-            },
+            count: packed & DATA_BUNDLE_MAX_ITEM_COUNT,
+            flags,
         })
     }
 }
@@ -405,6 +415,25 @@ pub struct ChunkHeader {
 }
 
 impl ChunkHeader {
+    /// True iff `(chunk_idx, total_chunks)` is a legal systematic, XOR FEC, or GF(256) RLNC wire chunk for `bundle_flags`.
+    pub const fn is_valid_wire_chunk(&self, bundle_flags: u8) -> bool {
+        if self.total_chunks == 0 {
+            return false;
+        }
+        if self.chunk_idx < self.total_chunks {
+            return true;
+        }
+        if self.total_chunks < 2 {
+            return false;
+        }
+        if (bundle_flags & FLAG_CHUNK_RLNC) != 0 {
+            (self.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
+                && self.chunk_idx < self.total_chunks.saturating_add(2)
+        } else {
+            self.chunk_idx == self.total_chunks
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8; CHUNK_HDR_LEN]) {
         out[0..2].copy_from_slice(&self.bundle_id.to_le_bytes());
         out[2] = self.chunk_idx;
@@ -679,6 +708,7 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
                 || orig_total_len == 0
                 || orig_total_len > MAX_BUF
                 || orig_total_len > (ch.total_chunks as usize).saturating_mul(stride)
+                || (self.chunk_stride != 0 && self.chunk_stride != stride)
             {
                 return Ok(None);
             }
@@ -699,6 +729,26 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
                 let cm = coeffs[m];
                 if cm == 0 {
                     return Ok(None);
+                }
+                // Unstash last chunk if it arrived alone earlier so `self.buf[off]` reads real bytes.
+                if self.last_chunk_stashed {
+                    if self.last_chunk_len > stride {
+                        return Ok(None);
+                    }
+                    let last_off = ((self.total_chunks as usize) - 1).saturating_mul(stride);
+                    let last_end = match last_off.checked_add(self.last_chunk_len) {
+                        Some(v) if v <= MAX_BUF => v,
+                        _ => return Ok(None),
+                    };
+                    let stash_start = MAX_BUF.saturating_sub(self.last_chunk_len);
+                    if last_off != stash_start {
+                        self.buf.copy_within(stash_start..MAX_BUF, last_off);
+                    }
+                    self.chunk_stride = stride;
+                    self.last_chunk_stashed = false;
+                    if last_end > self.total_len {
+                        self.total_len = last_end;
+                    }
                 }
                 let inv_cm = crate::rlnc::gf256_inv(cm);
                 let m_start = m.saturating_mul(stride);

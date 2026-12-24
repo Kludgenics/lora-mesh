@@ -58,7 +58,11 @@ pub const fn iblt_key_hash(key: u32) -> u32 {
     h ^= h >> 13;
     h = h.wrapping_mul(0xC2B2_AE35);
     h ^= h >> 16;
-    if h == 0 { 1 } else { h }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 /// Compute `k = 3` distinct cell indices in `0..IBLT_CELLS` for `key` (O(1), loop-free).
@@ -147,9 +151,9 @@ impl Iblt20 {
         Some(IBLT_WIRE_LEN)
     }
 
-    /// Decode from at least `IBLT_WIRE_LEN` (`180`) bytes.
+    /// Decode from exactly `IBLT_WIRE_LEN` (`180`) bytes.
     pub fn decode(src: &[u8]) -> Option<Self> {
-        if src.len() < IBLT_WIRE_LEN {
+        if src.len() != IBLT_WIRE_LEN {
             return None;
         }
         let mut out = Self::EMPTY;
@@ -332,6 +336,9 @@ mod tests {
                 assert_eq!(got_b, eb);
             }
         }
-        assert!(complete_count >= 990, "expected >=99% peel success for d<=8, got {complete_count}/1000");
+        assert!(
+            complete_count >= 990,
+            "expected >=99% peel success for d<=8, got {complete_count}/1000"
+        );
     }
 }

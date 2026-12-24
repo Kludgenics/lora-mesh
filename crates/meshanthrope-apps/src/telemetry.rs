@@ -236,7 +236,7 @@ impl PublicVitals {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < PUBLIC_VITALS_WIRE_LEN {
+        if buf.len() != PUBLIC_VITALS_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         let power_state = power_state_from_u8(buf[6]).ok_or(AppError::InvalidEnumTag)?;
@@ -286,7 +286,7 @@ impl OwnerDiagnostics {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < OWNER_DIAG_WIRE_LEN {
+        if buf.len() != OWNER_DIAG_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         Ok(Self {

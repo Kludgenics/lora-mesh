@@ -27,9 +27,9 @@ pub use sync::{
 };
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
+pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 #[cfg(kani)]
 pub(crate) use tx::resolve_tx_subband_or_ch;
-pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -42,8 +42,9 @@ use crate::crypto::{
 };
 use crate::discovery::{
     drift_guard_ms, required_pow_bits, solve_join_pow, verify_join_pow, JoinAck,
-    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, SignedDiscoveryAdvert,
-    JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN, SIGNED_DISCOVERY_ADVERT_LEN,
+    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, ScheduledMicroPull,
+    SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN,
+    SIGNED_DISCOVERY_ADVERT_LEN,
 };
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue, Priority, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{
@@ -116,6 +117,73 @@ const MAX_SCOPE_KEYS: usize = 4;
 const MAX_PEER_PUBKEYS: usize = 4;
 const MAX_PENDING_BODY_FETCHES: usize = 8;
 const MAX_LOCAL_GROUPS: usize = 2;
+/// Maximum one-sided guard band (ms) for slotted hilltop beacon wakes.
+/// Bounds uncalibrated RC fallback (`70,000 ppm`) so leaves never hold multi-second continuous RX
+/// while giving `CalibratedRc` (`5,000 ppm`, `702 ms` at `70 s`) full lock headroom.
+pub const MAX_SLOTTED_BEACON_GUARD_MS: u64 = 2_500;
+
+/// Pure adaptive/local link PHY selection owner.
+/// Gates `PhyModulation::FSK_50K` strictly on `enable_fsk_local` across all regions and modes.
+#[inline]
+pub(crate) const fn select_adaptive_link_phy(
+    region: SimRegime,
+    base_phy: PhyModulation,
+    enable_adaptive_phy: bool,
+    enable_fsk_local: bool,
+    snr_db_x4: i16,
+) -> PhyModulation {
+    if !enable_adaptive_phy {
+        return if enable_fsk_local && snr_db_x4 >= 48 {
+            PhyModulation::FSK_50K
+        } else {
+            base_phy
+        };
+    }
+    match region {
+        SimRegime::Us915 => {
+            if enable_fsk_local && snr_db_x4 >= 48 {
+                PhyModulation::FSK_50K
+            } else if snr_db_x4 >= 4 {
+                PhyModulation::SHORT_TURBO
+            } else if snr_db_x4 >= -22 {
+                PhyModulation::SHORT_FAST
+            } else {
+                PhyModulation::SF8_250
+            }
+        }
+        SimRegime::Eu868 => {
+            if enable_fsk_local && snr_db_x4 >= 48 {
+                PhyModulation::FSK_50K
+            } else {
+                base_phy
+            }
+        }
+        SimRegime::Unknown => base_phy,
+    }
+}
+
+/// Fold a new broadcast `CursorReply` request `(base_seq, end_seq, burst_cap)` into an active
+/// mid-chunk broadcast `CursorReply` without clearing or disturbing `chunk` (`idx > 0`).
+pub(crate) fn fold_broadcast_cursor_progress(
+    cur_base_seq: &mut u32,
+    target_end_seq: &mut u32,
+    remaining_cap: &mut u16,
+    base_seq: u32,
+    end_seq: u32,
+    burst_cap: usize,
+) {
+    if base_seq < *cur_base_seq {
+        *cur_base_seq = base_seq;
+    }
+    if end_seq > *target_end_seq {
+        *target_end_seq = end_seq;
+    }
+    let cap_u16 = burst_cap.min(u16::MAX as usize) as u16;
+    if cap_u16 > *remaining_cap {
+        *remaining_cap = cap_u16;
+    }
+}
+
 /// Maximum active-chat continuous `RxListen` hold window (`180_000` ms = 3 min).
 pub const MAX_ACTIVE_CHAT_HOLD_MS: u64 = 180_000;
 /// Single source of truth for `> INLINE_BODY_MAX_LEN` `BODY_REQ` / `BODY_CHUNK` timing.
@@ -1429,6 +1497,7 @@ pub struct AnchorBeaconedAgent<
     next_bundle_id: u16,
     next_beacon_at_ms: u64,
     scheduled_beacon_wake_ms: u64,
+    scheduled_micro_pull: Option<ScheduledMicroPull>,
     last_bcn_wake_ms: u64,
     disc_attempts: u8,
     inter_anchor_rr: usize,
@@ -1565,6 +1634,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
             scheduled_beacon_wake_ms: 0,
+            scheduled_micro_pull: None,
             last_bcn_wake_ms: 0,
             disc_attempts: 0,
             inter_anchor_rr: 0,
@@ -1673,6 +1743,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
             scheduled_beacon_wake_ms: 0,
+            scheduled_micro_pull: None,
             last_bcn_wake_ms: 0,
             disc_attempts: 0,
             inter_anchor_rr: 0,
@@ -1766,6 +1837,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.best_anchor_cell_id = None;
         self.best_micro_cell_id = None;
         self.scheduled_beacon_wake_ms = 0;
+        self.scheduled_micro_pull = None;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
         self.micro_upstream_cell_id = None;
@@ -1779,6 +1851,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_bundle_id = 1;
         self.next_beacon_at_ms = 0;
         self.scheduled_beacon_wake_ms = 0;
+        self.scheduled_micro_pull = None;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
         self.inter_anchor_rr = 0;
@@ -1902,11 +1975,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         );
         self.rtc_valid = false;
         self.rendezvous.force_discovery_reset();
+        self.scheduled_micro_pull = None;
         self.rendezvous.phase = rec.next_phase;
         self.ulp_cache = RtcBeaconCache::EMPTY;
         self.best_anchor_cell_id = None;
         self.best_micro_cell_id = None;
         self.scheduled_beacon_wake_ms = 0;
+        self.scheduled_micro_pull = None;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
         let prev_power = self.power_state();
@@ -2568,7 +2643,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.is_always_on() || elapsed_s == 0 {
             return false;
         }
-        let ppm = self.effective_xtal_ppm(now_ms);
+        let ppm = self.effective_sleep_clock_ppm(now_ms);
         let guard_ms = drift_guard_ms(ppm, self.cfg.beacon_interval_s.max(1) as u32);
         self.rendezvous.max_guard_ms = guard_ms.max(crate::discovery::DEFAULT_MAX_GUARD_MS);
         self.rendezvous.advance_crystal_drift(elapsed_s, ppm);
@@ -2608,15 +2683,39 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn effective_xtal_ppm(&self, now_ms: u64) -> u32 {
-        let phase_ms = (now_ms % 86_400_000) as u32;
-        let half = 43_200_000u32;
-        let temp_delta = if phase_ms <= half {
-            (phase_ms.saturating_mul(10)) / half
-        } else {
-            ((86_400_000u32 - phase_ms).saturating_mul(10)) / half
+    fn effective_sleep_clock_ppm(&self, now_ms: u64) -> u32 {
+        match self.effective_clock_source() {
+            ClockSource::Xtal32k { ppm } => {
+                let phase_ms = (now_ms % 86_400_000) as u32;
+                let half = 43_200_000u32;
+                let temp_delta = if phase_ms <= half {
+                    (phase_ms.saturating_mul(10)) / half
+                } else {
+                    ((86_400_000u32 - phase_ms).saturating_mul(10)) / half
+                };
+                let base = if matches!(self.cfg.clock_source, ClockSource::Xtal32k { .. }) {
+                    self.cfg.xtal_ppm.clamp(20, 50)
+                } else {
+                    ppm.clamp(20, 100)
+                };
+                base.saturating_add(temp_delta)
+            }
+            ClockSource::CalibratedRc { .. } | ClockSource::UncalibratedRc => {
+                self.effective_clock_source().effective_ppm()
+            }
+        }
+    }
+
+    fn has_mid_chunk_burst(&self, now_ms: u64) -> bool {
+        let Some(burst) = self.radio.pending_burst else {
+            return false;
         };
-        self.cfg.xtal_ppm.clamp(20, 50).saturating_add(temp_delta)
+        let live = match burst.phy_token {
+            PhyLeaseToken::Peer(lease) => lease.is_live(now_ms),
+            PhyLeaseToken::ScheduledBackbone { .. } => self.is_backbone_window_active(now_ms),
+            _ => true,
+        };
+        live && burst.chunk.is_some_and(|c| c.idx > 0)
     }
 
     fn advance_time(&mut self, now_ms: u64) {
@@ -2906,6 +3005,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .disc_dwell_ms
             .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
+        self.scheduled_micro_pull = None;
         // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker than
         // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC). Alternate odd attempts onto
         // `working_freq_hz` so distant rooftops/indoor leaves never strand at 0% PDR.
@@ -3128,34 +3228,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn select_link_phy(&self, SnrQuarterDb(snr_db_x4): SnrQuarterDb) -> PhyModulation {
-        if !self.cfg.enable_adaptive_phy {
-            return if self.cfg.enable_fsk_local && snr_db_x4 >= 48 {
-                PhyModulation::FSK_50K
-            } else {
-                self.cfg.base_phy
-            };
-        }
-        match self.cfg.region {
-            SimRegime::Us915 => {
-                if snr_db_x4 >= 48 {
-                    PhyModulation::FSK_50K
-                } else if snr_db_x4 >= 4 {
-                    PhyModulation::SHORT_TURBO
-                } else if snr_db_x4 >= -22 {
-                    PhyModulation::SHORT_FAST
-                } else {
-                    PhyModulation::SF8_250
-                }
-            }
-            SimRegime::Eu868 => {
-                if snr_db_x4 >= 48 {
-                    PhyModulation::FSK_50K
-                } else {
-                    self.cfg.base_phy
-                }
-            }
-            SimRegime::Unknown => self.cfg.base_phy,
-        }
+        select_adaptive_link_phy(
+            self.cfg.region,
+            self.cfg.base_phy,
+            self.cfg.enable_adaptive_phy,
+            self.cfg.enable_fsk_local,
+            snr_db_x4,
+        )
     }
 
     fn anchor_score_x4(SnrQuarterDb(snr_db_x4): SnrQuarterDb, ewma_permille: u16) -> i32 {

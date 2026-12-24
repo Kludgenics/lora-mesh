@@ -428,6 +428,9 @@ pub fn decode_neg_mode1_with_skip(
         acc_ts = acc_ts
             .checked_add(delta)
             .ok_or(CodecError::NonMonotonicRange)?;
+        if acc_ts > MAX_EPOCH_TS_DELTA_MS {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
         if pos + 5 > buf.len() {
             return Err(CodecError::TruncatedInput);
         }
@@ -439,15 +442,17 @@ pub fn decode_neg_mode1_with_skip(
         pos += 4;
         let mode = buf[pos];
         pos += 1;
-        seen_entry = true;
 
         if mode == NegMode::Skip as u8 {
-            if count == 0 {
-                skip_lo_ts = acc_ts;
-                skip_lo_prefix = id_prefix;
+            if seen_entry || (acc_ts == 0 && id_prefix == [0; 4]) {
+                return Err(CodecError::InvalidNegMode);
             }
+            seen_entry = true;
+            skip_lo_ts = acc_ts;
+            skip_lo_prefix = id_prefix;
             continue;
         }
+        seen_entry = true;
         if mode != NegMode::Fingerprint as u8 {
             return Err(CodecError::InvalidNegMode);
         }
@@ -477,6 +482,9 @@ pub fn encode_neg_mode2(
     ids: &[[u8; 16]],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
+    if upper_bound_u48_ms > 0xFFFF_FFFF_FFFF {
+        return Err(CodecError::PayloadExceedsMtu);
+    }
     if ids.len() > max_mode2_ids(profile) {
         return Err(CodecError::PayloadExceedsMtu);
     }
@@ -550,7 +558,7 @@ pub fn decode_neg_mode2(buf: &[u8], out_ids: &mut [[u8; 16]]) -> Result<(u64, us
     }
     let count = buf[8] as usize;
     let expected_len = negentropy_mode2_wire_bytes(count);
-    if buf.len() < expected_len {
+    if buf.len() != expected_len {
         return Err(CodecError::TruncatedInput);
     }
     if count > out_ids.len() {

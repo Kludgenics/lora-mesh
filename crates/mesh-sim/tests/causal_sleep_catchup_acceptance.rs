@@ -178,7 +178,9 @@ fn build_absence_fixture() -> (TerrainGrid, Scenario, AudienceMetadata, UserActi
 
     // Pre-absence baseline PLI (v1) so absent leaf starts with state before going offline.
     let mk_pli = |event_id: u32, tx_time_ms: u64, origin_idx: usize, ver: u16| -> AppEvent {
-        let body = [0x50, ver as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+        let body = [
+            0x50, ver as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
         let mut rid = [0u8; 16];
         rid[0..4].copy_from_slice(&event_id.to_le_bytes());
         AppEvent {
@@ -315,7 +317,9 @@ fn remote_rf_burst_and_cad_cannot_wake_power_down_or_deep_sleep() {
         agent.bootstrap(0, &mut sink);
         assert_eq!(agent.sleep_state(), target.to_state());
         assert_eq!(agent.active_gen(), 0);
-        assert!(sink.outputs.contains(&NodeOutput::SetRadioMode(RadioMode::Sleep)));
+        assert!(sink
+            .outputs
+            .contains(&NodeOutput::SetRadioMode(RadioMode::Sleep)));
 
         sink.outputs.clear();
         agent.step(
@@ -694,8 +698,14 @@ fn two_hour_absence_head_to_head_all_three_protocols_10800s() {
 
     for (sched_run, ctrl_run) in scheduled.runs.iter().zip(&control.runs) {
         let proto = sched_run.summary.protocol;
-        assert_eq!(sched_run.summary.legal_tx_violations, 0, "{proto:?} legal violations");
-        assert_eq!(ctrl_run.summary.legal_tx_violations, 0, "{proto:?} ctrl legal violations");
+        assert_eq!(
+            sched_run.summary.legal_tx_violations, 0,
+            "{proto:?} legal violations"
+        );
+        assert_eq!(
+            ctrl_run.summary.legal_tx_violations, 0,
+            "{proto:?} ctrl legal violations"
+        );
         // Legacy control without schedule must omit catchup_report.
         assert!(ctrl_run.catchup_report.is_none());
         let ctrl_json = serde_json::to_string(ctrl_run).expect("serialize control");
@@ -724,9 +734,14 @@ fn two_hour_absence_head_to_head_all_three_protocols_10800s() {
         if report.unfinished_msg_sessions > 0 {
             assert!(report.unread_msg_catchup_p95_ms.is_none(), "{proto:?}");
         }
-        let delta = report.battery_mah_delta.expect("battery_mah_delta computed");
+        let delta = report
+            .battery_mah_delta
+            .expect("battery_mah_delta computed");
         assert!(delta.is_finite(), "{proto:?} finite battery delta");
-        if matches!(proto, ProtocolKind::ManagedFlooding | ProtocolKind::MeshCore) {
+        if matches!(
+            proto,
+            ProtocolKind::ManagedFlooding | ProtocolKind::MeshCore
+        ) {
             assert!(
                 delta < 0.0,
                 "{proto:?} sleeping 2h of 3h must reduce leaf mAh/day vs always-awake (got {delta})"
@@ -736,7 +751,10 @@ fn two_hour_absence_head_to_head_all_three_protocols_10800s() {
         for w in &report.concurrent_chat_deadline_pdr {
             assert!(w.delivered_within <= w.eligible_in_window);
         }
-        let scoped = sched_run.scoped_score.as_ref().expect("scoped_score present");
+        let scoped = sched_run
+            .scoped_score
+            .as_ref()
+            .expect("scoped_score present");
         assert!(
             scoped.pre_join_backlog_eligible > 0,
             "{proto:?} late joiner pre-join backlog tracked separately"
@@ -838,7 +856,10 @@ fn multi_mode_sim_ether_regression_zero_legal_violations() {
     cfg_eu_cad.enable_cad_wake = true;
 
     for (label, cfg) in [
-        ("us915_baseline", SimConfig::for_region(RegionConfig::Us915, PhyPreset::ShortFast)),
+        (
+            "us915_baseline",
+            SimConfig::for_region(RegionConfig::Us915, PhyPreset::ShortFast),
+        ),
         ("us915_adaptive_phy", cfg_adaptive),
         ("us915_fsk_local", cfg_fsk),
         ("us915_no_cell_tdma", cfg_no_tdma),

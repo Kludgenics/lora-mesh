@@ -116,7 +116,7 @@ impl PositionDelta {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < POSITION_DELTA_WIRE_LEN {
+        if buf.len() != POSITION_DELTA_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         Ok(Self {

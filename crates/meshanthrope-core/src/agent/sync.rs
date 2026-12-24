@@ -52,9 +52,9 @@ pub(crate) fn decode_varint_u32(buf: &[u8], mut pos: usize) -> Option<(u32, usiz
 /// Maximum `DataBundle` payload bytes that fit in a single unchunked `Baseline` LoRa frame
 /// (`237 B MTU - 19 B max Baseline header - 9 B DataBundleHeader = 209 B`), saving `4 B`
 /// `ChunkHeader` and eliminating 2-frame reassembly loss.
-pub const SINGLE_FRAME_BUNDLE_PAYLOAD_MAX: usize =
-    TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline)
-        - crate::codec::DATA_BUNDLE_HDR_LEN;
+pub const SINGLE_FRAME_BUNDLE_PAYLOAD_MAX: usize = TransportAdapter::NativeLora
+    .max_payload(HeaderProfile::Baseline)
+    - crate::codec::DATA_BUNDLE_HDR_LEN;
 
 /// Compute the authoritative `batch_end_seq` for a `CursorReply` chunk after `pack_burst_items`.
 ///
@@ -318,9 +318,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let kind_tag = record_id
                 .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
                 .unwrap_or(0);
-            let _ = self.state_plane.upsert(
-                origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty,
-            );
+            let _ = self
+                .state_plane
+                .upsert(origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty);
             return self.mmr.head_seq;
         }
 
@@ -858,14 +858,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let advance = packed.max(1).min(total - pos_usize);
                 let is_final: u32 = if pos_usize + advance >= total { 1 } else { 0 };
                 payload[0..4].copy_from_slice(&is_final.to_le_bytes());
-                let chunk = self.build_prepared_chunk(
-                    0,
-                    packed as u8,
-                    payload,
-                    plen,
-                    is_final == 1,
-                    false,
-                );
+                let chunk =
+                    self.build_prepared_chunk(0, packed as u8, payload, plen, is_final == 1, false);
                 if let Some(active) = &mut self.radio.pending_burst {
                     match active.progress {
                         BurstProgress::NegentropyPush { pos: ref mut p, .. }
@@ -1342,14 +1336,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let until_ms = now_ms.saturating_add(win_ms);
         let bphy = self.backbone_phy();
         self.backbone_window_until_ms = until_ms;
-        self.open_rx_listen(
-            now_ms,
-            self.cfg.working_freq_hz,
-            bphy,
-            until_ms,
-            false,
-            out,
-        );
+        self.open_rx_listen(now_ms, self.cfg.working_freq_hz, bphy, until_ms, false, out);
         let _ = out.push(NodeOutput::SetTimer {
             at_ms: until_ms,
             timer_id: TimerId::Custom {
@@ -1380,10 +1367,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         ) {
             self.radio.pending_burst = None;
         }
-        let resume_until = self
-            .cfg
-            .sim_duration_ms
-            .max(now_ms.saturating_add(300_000));
+        let resume_until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(300_000));
         self.open_rx_listen(
             now_ms,
             self.cfg.working_freq_hz,
@@ -1431,6 +1415,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             eids[i] = slots[i].event_id;
             i += 1;
         }
+        if self.has_mid_chunk_burst(self.now_ms) {
+            return None;
+        }
         self.begin_burst(
             u32::MAX,
             phy_token,
@@ -1443,6 +1430,116 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             },
         );
         self.radio.pending_burst.map(|b| b.id)
+    }
+
+    pub(super) fn send_single_item_bundle_now_or_coalesce(
+        &mut self,
+        now_ms: u64,
+        seq: u32,
+        dst_uid: u32,
+        phy_token: PhyLeaseToken,
+        out: &mut dyn OutputSink,
+    ) {
+        if self.radio.pending_burst.is_none() {
+            let _ = self.start_bundle_burst(
+                now_ms,
+                seq.saturating_sub(1),
+                seq,
+                1,
+                dst_uid,
+                phy_token,
+                false,
+                out,
+            );
+            return;
+        }
+        let base_seq = seq.saturating_sub(1);
+        if !self.radio.tx_active() {
+            if let Ok(CollectedCursorReply {
+                eids,
+                seqs,
+                collected,
+                effective_base,
+                batch_end_seq,
+                is_sparse_fallback,
+            }) = self.collect_cursor_reply_eids(base_seq, 1)
+            {
+                let (mut payload, plen, packed) =
+                    self.pack_burst_items(batch_end_seq, &eids[..collected]);
+                let actual_end_seq =
+                    compute_packed_batch_end_seq(&seqs, collected, packed, batch_end_seq);
+                payload[0..4].copy_from_slice(&actual_end_seq.to_le_bytes());
+                let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+                let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
+                let max_single = max_body - overhead;
+                if plen <= max_single {
+                    let mut body = [0u8; MAX_INNER_MTU];
+                    let bh = DataBundleHeader {
+                        cell_id: self.cell_id.0,
+                        base_seq: effective_base,
+                        count: packed as u8,
+                        flags: 0,
+                    };
+                    let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
+                    bh.encode(&mut bh_bytes);
+                    body[0..crate::codec::DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
+                    let body_len = crate::codec::DATA_BUNDLE_HDR_LEN + plen;
+                    body[crate::codec::DATA_BUNDLE_HDR_LEN..body_len]
+                        .copy_from_slice(&payload[..plen]);
+                    let mut flags_suite = 0x01u8;
+                    if is_sparse_fallback {
+                        flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
+                    }
+                    if actual_end_seq >= self.mmr.head_seq {
+                        flags_suite |= FLAG_BUNDLE_AT_HEAD;
+                    }
+                    let hdr = FrameHeader {
+                        msg_type: MsgType::DataBundle as u8,
+                        proto_ver: 1,
+                        src_node: self.cfg.node_uid,
+                        dst_node: dst_uid,
+                        epoch: self.active_epoch,
+                        flags_suite,
+                        scope_id: None,
+                    };
+                    let mut frame = [0u8; MAX_INNER_MTU];
+                    if let Ok(flen) =
+                        encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
+                    {
+                        let dst_opt = if dst_uid == u32::MAX {
+                            None
+                        } else {
+                            Some(dst_uid)
+                        };
+                        if self
+                            .try_transmit_frame(
+                                now_ms,
+                                phy_token,
+                                false,
+                                false,
+                                TxTrafficClass::P1,
+                                dst_opt,
+                                &frame[..flen],
+                                out,
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(phy_token, PhyLeaseToken::Base) {
+            let was_empty = self.radio.pending_coalesce.is_empty();
+            self.radio.pending_coalesce.record(base_seq);
+            if was_empty {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(120),
+                    timer_id: TimerId::FlushCoalescedSync,
+                });
+            }
+        }
     }
 
     pub(super) fn on_post_beacon_broadcast(
@@ -1461,6 +1558,43 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.bcast_hist[0] = new_head;
             if self.enqueue_state_sync_burst(false).is_some() {
                 let _ = self.pump_burst_frame(now_ms, out);
+            }
+            return;
+        }
+        if self.has_mid_chunk_burst(now_ms) {
+            if let Some(active) = &mut self.radio.pending_burst {
+                if active.dst_uid == u32::MAX && matches!(active.phy_token, PhyLeaseToken::Base) {
+                    if let BurstProgress::CursorReply {
+                        cur_base_seq,
+                        target_end_seq,
+                        remaining_cap,
+                    } = &mut active.progress
+                    {
+                        fold_broadcast_cursor_progress(
+                            cur_base_seq,
+                            target_end_seq,
+                            remaining_cap,
+                            base_seq,
+                            end_seq,
+                            self.cfg.bundle_burst_cap,
+                        );
+                        crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
+                        self.radio.last_bcast_base = self.radio.last_bcast_base.min(base_seq);
+                        self.radio.last_bcast_end = self.radio.last_bcast_end.max(end_seq);
+                        let new_head = self.bcast_hist[0].max(end_seq);
+                        self.bcast_hist.rotate_right(1);
+                        self.bcast_hist[0] = new_head;
+                        return;
+                    }
+                }
+            }
+            let was_empty = self.radio.pending_coalesce.is_empty();
+            self.radio.pending_coalesce.record(base_seq);
+            if was_empty {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(120),
+                    timer_id: TimerId::FlushCoalescedSync,
+                });
             }
             return;
         }
@@ -1505,6 +1639,36 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 let _ = self.pump_burst_frame(now_ms, out);
             }
+            return;
+        }
+        if self.has_mid_chunk_burst(now_ms) {
+            if let Some(active) = &mut self.radio.pending_burst {
+                if active.dst_uid == u32::MAX && matches!(active.phy_token, PhyLeaseToken::Base) {
+                    if let BurstProgress::CursorReply {
+                        cur_base_seq,
+                        target_end_seq,
+                        remaining_cap,
+                    } = &mut active.progress
+                    {
+                        fold_broadcast_cursor_progress(
+                            cur_base_seq,
+                            target_end_seq,
+                            remaining_cap,
+                            base_seq,
+                            head,
+                            self.cfg.bundle_burst_cap,
+                        );
+                        self.radio.last_bcast_base = self.radio.last_bcast_base.min(base_seq);
+                        self.radio.last_bcast_end = self.radio.last_bcast_end.max(head);
+                        return;
+                    }
+                }
+            }
+            self.radio.pending_coalesce = win;
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(120),
+                timer_id: TimerId::FlushCoalescedSync,
+            });
             return;
         }
         // Broadcast (`u32::MAX`) so every leaf coalesced into this window clears

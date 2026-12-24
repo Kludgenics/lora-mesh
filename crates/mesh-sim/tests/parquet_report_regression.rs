@@ -112,12 +112,9 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
 
     // DataBundle / SyncCursorReq rows must populate forensic cursor/bundle metadata.
     assert!(
-        trace
-            .tx_frames
-            .iter()
-            .any(|f| f.msg_type == "DataBundle"
-                && f.cursor_base_seq.is_some()
-                && f.bundle_flags.is_some()),
+        trace.tx_frames.iter().any(|f| f.msg_type == "DataBundle"
+            && f.cursor_base_seq.is_some()
+            && f.bundle_flags.is_some()),
         "tx_frames.parquet DataBundle rows must populate cursor_base_seq and bundle_flags"
     );
 

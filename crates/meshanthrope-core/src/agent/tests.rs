@@ -2721,7 +2721,7 @@ fn active_chat_window_holds_rx_listen_and_returns_to_deep_sleep_on_expiry_and_re
         kind: 2, // Chat
         scope_id: 1,
         key: 0,
-        version: 1,
+        version: 0,
         recipient_tag: 0,
         flags: 0,
         body_len: 5,
@@ -3175,4 +3175,505 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
             ..
         }
     )));
+}
+
+#[test]
+fn beacon_rx_right_after_beacon_tick_relocks_without_drift_double_count() {
+    let mut cfg = AnchorAgentConfig::default_us915(0x5011, 8, NodeRoleKind::BatteryLeaf);
+    cfg.beacon_interval_s = 30;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    let send_bcn = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
+                    seq: u16,
+                    at_ms: u64,
+                    buf: &mut AgentOutputBuf<16>| {
+        let bcn = BeaconFrame {
+            ver_flags: 0x10,
+            cell_id: 0xA000,
+            beacon_seq: seq,
+            epoch: 1,
+            util_pct: 5,
+            active_cnt: seq,
+            cell_state_fp: 0x1234_5678,
+            mac_trunc: 0xA5A5_5A5A,
+            ext_mailbox_bloom: None,
+        };
+        let mut raw = [0u8; BEACON_EXT_LEN];
+        let n = bcn.encode(&mut raw);
+        agent.step(
+            NodeInput::RadioRx {
+                now_ms: at_ms,
+                freq_hz: cfg.working_freq_hz,
+                phy: cfg.base_phy,
+                rssi_dbm: -70,
+                snr_db_x4: 40,
+                bytes: &raw[..n],
+            },
+            buf,
+        );
+    };
+
+    // Initial lock at 1_000 ms, then a BeaconTick at 31_000 ms followed 40 ms later by the
+    // valid hilltop BeaconFrame at 31_040 ms. Must NOT double-count drift or enter discovery.
+    send_bcn(&mut leaf, 1, 1_000, &mut out);
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 31_000,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    out.clear();
+    send_bcn(&mut leaf, 2, 31_040, &mut out);
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    assert_eq!(leaf.stats.drift_sync_losses, 0);
+    assert_eq!(leaf.rendezvous.drift_accum_ms, 0);
+    assert_eq!(leaf.rendezvous.missed_beacons, 0);
+}
+
+#[test]
+fn leaf_with_hilltop_and_micro_anchor_recovers_from_discovery_join_ack_without_coma() {
+    let mut cfg = AnchorAgentConfig::default_us915(0x5022, 9, NodeRoleKind::BatteryLeaf);
+    cfg.beacon_interval_s = 30;
+    cfg.upstream_sync_interval_s = 20;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // 1. Lock onto hilltop anchor 0xA000 and record a MicroAnchor 0xB000.
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 0xA000,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 2,
+        cell_state_fp: 0x1111_2222,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: None,
+    };
+    let mut b_raw = [0u8; BEACON_EXT_LEN];
+    let b_len = bcn.encode(&mut b_raw);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: cfg.working_freq_hz,
+            phy: cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &b_raw[..b_len],
+        },
+        &mut out,
+    );
+    leaf.best_micro_cell_id = Some(0xB000);
+    let _ = leaf.upsert_tracked_anchor(0xB000, 0xB000, true);
+
+    // 2. Three missed beacons force FailoverToDiscovery (clearing scheduled_beacon_wake_ms).
+    for miss_t in [31_500u64, 61_500, 91_500] {
+        out.clear();
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: miss_t,
+                timer_id: TimerId::BeaconTick,
+            },
+            &mut out,
+        );
+    }
+    assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+    assert_eq!(leaf.scheduled_beacon_wake_ms, 0);
+    // Complete the FailoverToDiscovery JoinReq TX so radio is free for MicroAnchorPull below.
+    complete_tx(&mut leaf, 91_600, &mut out);
+
+    // 3. A MicroAnchor JoinAck arrives while the hilltop remains silent.
+    let ack = JoinAck {
+        repeater_id: 0xB000,
+        working_freq_hz: cfg.working_freq_hz,
+        working_phy: phy_to_code(cfg.base_phy) as u16,
+        tdma_phase_ms: 15_000,
+        active_epoch: 1,
+        lease_ttl_s: 3_600,
+    };
+    let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ack.encode_with_head_seq(2, &mut ack_body);
+    let hdr = FrameHeader {
+        msg_type: MsgType::JoinAck as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xB000,
+        dst_node: cfg.node_uid,
+        epoch: 1,
+        flags_suite: 0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+        scope_id: None,
+    };
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &hdr, &ack_body, &mut frame).unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 92_000,
+            freq_hz: cfg.discovery_freq_hz,
+            phy: cfg.base_phy,
+            rssi_dbm: -65,
+            snr_db_x4: 48,
+            bytes: &frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    let ma_at = out
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    TimerId::MicroAnchorPull {
+                        peer_cell: CellId(0xB000),
+                        periodic: true,
+                        ..
+                    },
+            } => Some(at_ms),
+            _ => None,
+        })
+        .expect("MicroAnchor JoinAck must schedule periodic MicroAnchorPull even when best_micro_cell_id was already set");
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::BeaconTick,
+                ..
+            }
+        )),
+        "MicroAnchor JoinAck must also reschedule BeaconTick for tracked hilltop"
+    );
+
+    // 4. Fire the periodic MicroAnchorPull while hilltop is unscheduled/stale -> must emit SyncCursorReq.
+    leaf.scheduled_beacon_wake_ms = 0;
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: ma_at,
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB000),
+                attempt: 0,
+                periodic: true,
+            },
+        },
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })),
+        "MicroAnchorPull must actually transmit SyncCursorReq when hilltop beacon sync is inactive"
+    );
+}
+
+#[test]
+fn simultaneous_micro_anchor_join_acks_preserve_periodic_pull_liveness() {
+    let mut cfg = AnchorAgentConfig::default_us915(0x5033, 10, NodeRoleKind::BatteryLeaf);
+    cfg.beacon_interval_s = 70;
+    cfg.upstream_sync_interval_s = 16;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    let send_ma_ack = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
+                       cell: u32,
+                       snr_x4: i16,
+                       at_ms: u64,
+                       buf: &mut AgentOutputBuf<16>| {
+        let ack = JoinAck {
+            repeater_id: cell,
+            working_freq_hz: cfg.working_freq_hz,
+            working_phy: phy_to_code(cfg.base_phy) as u16,
+            tdma_phase_ms: 15_000,
+            active_epoch: 1,
+            lease_ttl_s: 3_600,
+        };
+        let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+        ack.encode_with_head_seq(0, &mut ack_body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: cell,
+            dst_node: cfg.node_uid,
+            epoch: 1,
+            flags_suite: 0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let flen = encode_frame(HeaderProfile::Baseline, &hdr, &ack_body, &mut frame).unwrap();
+        agent.step(
+            NodeInput::RadioRx {
+                now_ms: at_ms,
+                freq_hz: cfg.discovery_freq_hz,
+                phy: cfg.base_phy,
+                rssi_dbm: -65,
+                snr_db_x4: snr_x4,
+                bytes: &frame[..flen],
+            },
+            buf,
+        );
+    };
+
+    // Three simultaneous MicroAnchor JoinAcks arrive (even with increasing SNR).
+    send_ma_ack(&mut leaf, 0xB001, 20, 10_826, &mut out);
+    let first_pull_at = out
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    TimerId::MicroAnchorPull {
+                        peer_cell: CellId(0xB001),
+                        periodic: true,
+                        ..
+                    },
+            } => Some(at_ms),
+            _ => None,
+        })
+        .expect("first MicroAnchor JoinAck must schedule periodic MicroAnchorPull");
+    assert_eq!(leaf.best_micro_cell_id, Some(0xB001));
+
+    out.clear();
+    send_ma_ack(&mut leaf, 0xB002, 48, 10_826, &mut out);
+    out.clear();
+    send_ma_ack(&mut leaf, 0xB003, 60, 10_826, &mut out);
+    assert_eq!(
+        leaf.best_micro_cell_id,
+        Some(0xB001),
+        "fresh best_micro_cell_id must not churn on simultaneous JoinAcks"
+    );
+
+    // Firing a stale MicroAnchorPull timer for 0xB002 must NOT clear 0xB001's schedule.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: first_pull_at.saturating_sub(1_000),
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB002),
+                attempt: 0,
+                periodic: true,
+            },
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.scheduled_micro_pull.map(|s| s.cell_id), Some(0xB001));
+
+    // Active periodic MicroAnchorPull for 0xB001 fires, re-arms itself, and transmits.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: first_pull_at,
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB001),
+                attempt: 0,
+                periodic: true,
+            },
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(
+        o,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB001),
+                periodic: true,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+}
+
+#[test]
+fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
+    for use_rlnc in [false, true] {
+        let mut cfg_a = AnchorAgentConfig::default_us915(0xA000, 0, NodeRoleKind::HilltopAnchor);
+        let mut cfg_l = AnchorAgentConfig::default_us915(0x1001, 1, NodeRoleKind::BatteryLeaf);
+        cfg_a.enable_rlnc_broadcast = use_rlnc;
+        cfg_a.enable_xor_fec = !use_rlnc;
+        cfg_l.enable_rlnc_broadcast = use_rlnc;
+        cfg_l.enable_xor_fec = !use_rlnc;
+
+        let mut anchor =
+            AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_a, DeterministicTestHash);
+        let mut leaf =
+            AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_l, DeterministicTestHash);
+        let mut out_a = AgentOutputBuf::<16>::new();
+        let mut out_l = AgentOutputBuf::<16>::new();
+
+        // Ingest two large inline P1 records (120 B body each -> ~300 B bundle > 209 B)
+        // so the anchor emits a 2-chunk DataBundle plus parity chunk 2.
+        let p1 = [0xA1u8; 120];
+        let p2 = [0xB2u8; 120];
+        let idx1 = RecordIndex {
+            record_id: [0u8; 16],
+            origin_uid: 0xA000,
+            ts_delta_ms: 100,
+            kind: 2,
+            scope_id: 1,
+            key: 1,
+            version: 1,
+            recipient_tag: 0,
+            flags: crate::records::RECORD_FLAG_HAS_KEY,
+            body_len: p1.len() as u16,
+        };
+        let idx2 = RecordIndex {
+            key: 2,
+            ts_delta_ms: 200,
+            ..idx1
+        };
+        anchor.step(
+            NodeInput::RecordTx {
+                now_ms: 100,
+                event_id: 701,
+                index: idx1,
+                body: &p1,
+                priority: Priority::P1Standard,
+                dst: None,
+            },
+            &mut out_a,
+        );
+        complete_tx(&mut anchor, 160, &mut out_a);
+        out_a.clear();
+        anchor.step(
+            NodeInput::RecordTx {
+                now_ms: 200,
+                event_id: 702,
+                index: idx2,
+                body: &p2,
+                priority: Priority::P1Standard,
+                dst: None,
+            },
+            &mut out_a,
+        );
+        complete_tx(&mut anchor, 260, &mut out_a);
+        out_a.clear();
+
+        // Emit beacon -> capture frames emitted by PostBeaconBroadcast.
+        anchor.step(
+            NodeInput::Timer {
+                now_ms: 1_000,
+                timer_id: TimerId::BeaconTick,
+            },
+            &mut out_a,
+        );
+        complete_tx(&mut anchor, 1_050, &mut out_a);
+        let post_at = out_a
+            .iter()
+            .find_map(|e| match *e {
+                NodeOutput::SetTimer {
+                    at_ms,
+                    timer_id: timer @ TimerId::PostBeaconBroadcast { .. },
+                } => Some((at_ms, timer)),
+                _ => None,
+            })
+            .expect("beacon must schedule PostBeaconBroadcast");
+        out_a.clear();
+        anchor.step(
+            NodeInput::Timer {
+                now_ms: post_at.0,
+                timer_id: post_at.1,
+            },
+            &mut out_a,
+        );
+
+        let mut chunks: [Option<([u8; MAX_INNER_MTU], usize, u32)>; 4] = [None; 4];
+        let mut chunk_count = 0usize;
+        let mut t = post_at.0;
+        for _ in 0..8 {
+            if let Some((bytes, len, freq_hz)) = out_a.iter().find_map(|o| match *o {
+                NodeOutput::RadioTx {
+                    bytes,
+                    len,
+                    freq_hz,
+                    ..
+                } => Some((bytes, len, freq_hz)),
+                _ => None,
+            }) {
+                if let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, &bytes[..len]) {
+                    if MsgType::from_u8(hdr.msg_type) == Some(MsgType::DataBundle) {
+                        let bh = DataBundleHeader::decode(body).unwrap();
+                        if (bh.flags & crate::codec::FLAG_CHUNKED) != 0 && chunk_count < 4 {
+                            let ch = crate::codec::ChunkHeader::decode(
+                                &body[crate::codec::DATA_BUNDLE_HDR_LEN..],
+                            )
+                            .unwrap();
+                            assert_eq!(ch.total_chunks, 2);
+                            assert_eq!(ch.chunk_idx as usize, chunk_count);
+                            if use_rlnc && ch.chunk_idx == ch.total_chunks {
+                                assert_ne!(bh.flags & crate::codec::FLAG_CHUNK_RLNC, 0);
+                            }
+                            chunks[chunk_count] = Some((bytes, len, freq_hz));
+                            chunk_count += 1;
+                        }
+                    }
+                }
+            }
+            if anchor.active_tx_id().is_none() {
+                break;
+            }
+            t += 150;
+            out_a.clear();
+            complete_tx(&mut anchor, t, &mut out_a);
+        }
+        assert_eq!(
+            chunk_count, 3,
+            "expected chunk 0, chunk 1, and parity chunk 2 (rlnc={use_rlnc})"
+        );
+
+        // Orphan parity chunk arriving before any systematic chunk must not allocate/evict a slot.
+        let (p_bytes, p_len, p_freq) = chunks[2].unwrap();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 1_900,
+                freq_hz: p_freq,
+                phy: cfg_l.base_phy,
+                rssi_dbm: -70,
+                snr_db_x4: 32,
+                bytes: &p_bytes[..p_len],
+            },
+            &mut out_l,
+        );
+        assert!(
+            !leaf.reassemblers.iter().any(|r| r.occupied),
+            "orphan parity chunk must not allocate a reassembler slot"
+        );
+
+        // Drop chunk 0 over RF; deliver only chunk 1 (stashed) and parity chunk 2.
+        let (c1_bytes, c1_len, c1_freq) = chunks[1].unwrap();
+        out_l.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 2_000,
+                freq_hz: c1_freq,
+                phy: cfg_l.base_phy,
+                rssi_dbm: -70,
+                snr_db_x4: 32,
+                bytes: &c1_bytes[..c1_len],
+            },
+            &mut out_l,
+        );
+        assert!(!leaf.is_event_delivered(701));
+        out_l.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 2_100,
+                freq_hz: p_freq,
+                phy: cfg_l.base_phy,
+                rssi_dbm: -70,
+                snr_db_x4: 32,
+                bytes: &p_bytes[..p_len],
+            },
+            &mut out_l,
+        );
+        assert!(
+            leaf.is_event_delivered(701) && leaf.is_event_delivered(702),
+            "leaf must recover dropped chunk 0 via parity chunk 2 (rlnc={use_rlnc})"
+        );
+    }
 }

@@ -196,30 +196,145 @@ fn build_board_aad(enc_flag: u8, scope_id: u32, nonce12: &[u8; 12]) -> [u8; BOAR
     aad
 }
 
+const ZERO_BOARD_TAIL: [u8; MAX_BULLETIN_BODY_LEN] = [0u8; MAX_BULLETIN_BODY_LEN];
+
+#[inline]
+fn has_nonzero_tail(buf: &[u8], start: usize) -> bool {
+    let tail = &buf[start..];
+    tail != &ZERO_BOARD_TAIL[..tail.len()]
+}
+
+/// Canonical 28-byte inner header shared by `ChatMessage` and `BulletinPost`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BoardInnerHeader {
+    pub kind: u8,
+    pub flags: u8,
+    pub scope_id: u32,
+    pub origin_uid: u32,
+    pub key_or_seq: u32,
+    pub version: u16,
+    pub ts_ms: u64,
+    pub body_len: u16,
+}
+
+impl BoardInnerHeader {
+    pub(crate) fn encode(&self, out: &mut [u8]) -> Result<usize, AppError> {
+        if out.len() < BOARD_INNER_HEADER_LEN {
+            return Err(AppError::BufferTooSmall);
+        }
+        match self.kind {
+            KIND_CHAT_MSG => {
+                if self.flags != 0 || self.version != 1 {
+                    return Err(AppError::InvalidRequest);
+                }
+                if (self.body_len as usize) > MAX_CHAT_BODY_LEN {
+                    return Err(AppError::FieldTooLong);
+                }
+            }
+            KIND_BULLETIN_POST => {
+                if (self.flags & !INNER_FLAG_TOMBSTONE) != 0 || self.version == 0 {
+                    return Err(AppError::InvalidRequest);
+                }
+                let is_tomb = (self.flags & INNER_FLAG_TOMBSTONE) != 0;
+                if is_tomb && self.body_len != 0 {
+                    return Err(AppError::InvalidRequest);
+                }
+                if (self.body_len as usize) > MAX_BULLETIN_BODY_LEN {
+                    return Err(AppError::FieldTooLong);
+                }
+            }
+            _ => return Err(AppError::InvalidEnumTag),
+        }
+        out[0] = BOARD_SCHEMA_VER;
+        out[1] = self.kind;
+        out[2] = self.flags;
+        out[3] = 0;
+        out[4..8].copy_from_slice(&self.scope_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.origin_uid.to_le_bytes());
+        out[12..16].copy_from_slice(&self.key_or_seq.to_le_bytes());
+        out[16..18].copy_from_slice(&self.version.to_le_bytes());
+        out[18..26].copy_from_slice(&self.ts_ms.to_le_bytes());
+        out[26..28].copy_from_slice(&self.body_len.to_le_bytes());
+        Ok(BOARD_INNER_HEADER_LEN)
+    }
+
+    pub(crate) fn decode(buf: &[u8]) -> Result<Self, AppError> {
+        if buf.len() < BOARD_INNER_HEADER_LEN {
+            return Err(AppError::TruncatedInput);
+        }
+        if buf[0] != BOARD_SCHEMA_VER {
+            return Err(AppError::InvalidMagicOrVersion);
+        }
+        let kind = buf[1];
+        let flags = buf[2];
+        if (flags & !INNER_FLAG_TOMBSTONE) != 0 || buf[3] != 0 {
+            return Err(AppError::InvalidMagicOrVersion);
+        }
+        let scope_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let origin_uid = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let key_or_seq = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let version = u16::from_le_bytes([buf[16], buf[17]]);
+        let ts_ms = u64::from_le_bytes([
+            buf[18], buf[19], buf[20], buf[21], buf[22], buf[23], buf[24], buf[25],
+        ]);
+        let body_len = u16::from_le_bytes([buf[26], buf[27]]);
+        match kind {
+            KIND_CHAT_MSG => {
+                if flags != 0 || version != 1 {
+                    return Err(AppError::InvalidRequest);
+                }
+                if (body_len as usize) > MAX_CHAT_BODY_LEN {
+                    return Err(AppError::FieldTooLong);
+                }
+            }
+            KIND_BULLETIN_POST => {
+                if version == 0 {
+                    return Err(AppError::InvalidRequest);
+                }
+                let is_tomb = (flags & INNER_FLAG_TOMBSTONE) != 0;
+                if is_tomb && body_len != 0 {
+                    return Err(AppError::InvalidRequest);
+                }
+                if (body_len as usize) > MAX_BULLETIN_BODY_LEN {
+                    return Err(AppError::FieldTooLong);
+                }
+            }
+            _ => return Err(AppError::InvalidEnumTag),
+        }
+        Ok(Self {
+            kind,
+            flags,
+            scope_id,
+            origin_uid,
+            key_or_seq,
+            version,
+            ts_ms,
+            body_len,
+        })
+    }
+}
+
 fn encode_inner(record: &BoardRecord, out: &mut [u8]) -> Result<usize, AppError> {
-    let (kind, flags, scope_id, origin_uid, key_or_seq, version, ts_ms, body): (
-        u8,
-        u8,
-        u32,
-        u32,
-        u32,
-        u16,
-        u64,
-        &[u8],
-    ) = match record {
+    let (hdr, body): (BoardInnerHeader, &[u8]) = match record {
         BoardRecord::Chat(m) => {
             let len = m.body_len as usize;
             if len > MAX_CHAT_BODY_LEN {
                 return Err(AppError::FieldTooLong);
             }
+            if has_nonzero_tail(&m.body, len) {
+                return Err(AppError::InvalidRequest);
+            }
             (
-                KIND_CHAT_MSG,
-                0,
-                m.scope_id,
-                m.origin_uid,
-                m.msg_seq,
-                1,
-                m.ts_ms,
+                BoardInnerHeader {
+                    kind: KIND_CHAT_MSG,
+                    flags: 0,
+                    scope_id: m.scope_id,
+                    origin_uid: m.origin_uid,
+                    key_or_seq: m.msg_seq,
+                    version: 1,
+                    ts_ms: m.ts_ms,
+                    body_len: m.body_len,
+                },
                 &m.body[..len],
             )
         }
@@ -227,18 +342,27 @@ fn encode_inner(record: &BoardRecord, out: &mut [u8]) -> Result<usize, AppError>
             if b.version == 0 {
                 return Err(AppError::InvalidRequest);
             }
+            if b.tombstone && b.body_len != 0 {
+                return Err(AppError::InvalidRequest);
+            }
             let len = if b.tombstone { 0 } else { b.body_len as usize };
             if len > MAX_BULLETIN_BODY_LEN {
                 return Err(AppError::FieldTooLong);
             }
+            if has_nonzero_tail(&b.body, len) {
+                return Err(AppError::InvalidRequest);
+            }
             (
-                KIND_BULLETIN_POST,
-                if b.tombstone { INNER_FLAG_TOMBSTONE } else { 0 },
-                b.scope_id,
-                b.origin_uid,
-                b.post_key,
-                b.version,
-                b.ts_ms,
+                BoardInnerHeader {
+                    kind: KIND_BULLETIN_POST,
+                    flags: if b.tombstone { INNER_FLAG_TOMBSTONE } else { 0 },
+                    scope_id: b.scope_id,
+                    origin_uid: b.origin_uid,
+                    key_or_seq: b.post_key,
+                    version: b.version,
+                    ts_ms: b.ts_ms,
+                    body_len: len as u16,
+                },
                 &b.body[..len],
             )
         }
@@ -248,65 +372,44 @@ fn encode_inner(record: &BoardRecord, out: &mut [u8]) -> Result<usize, AppError>
     if out.len() < needed {
         return Err(AppError::BufferTooSmall);
     }
-    out[0] = BOARD_SCHEMA_VER;
-    out[1] = kind;
-    out[2] = flags;
-    out[3] = 0;
-    out[4..8].copy_from_slice(&scope_id.to_le_bytes());
-    out[8..12].copy_from_slice(&origin_uid.to_le_bytes());
-    out[12..16].copy_from_slice(&key_or_seq.to_le_bytes());
-    out[16..18].copy_from_slice(&version.to_le_bytes());
-    out[18..26].copy_from_slice(&ts_ms.to_le_bytes());
-    out[26..28].copy_from_slice(&(body.len() as u16).to_le_bytes());
-    out[28..needed].copy_from_slice(body);
+    hdr.encode(out)?;
+    out[BOARD_INNER_HEADER_LEN..needed].copy_from_slice(body);
     Ok(needed)
 }
 
 fn decode_inner(buf: &[u8]) -> Result<BoardRecord, AppError> {
-    if buf.len() < BOARD_INNER_HEADER_LEN {
-        return Err(AppError::TruncatedInput);
-    }
-    if buf[0] != BOARD_SCHEMA_VER {
-        return Err(AppError::InvalidMagicOrVersion);
-    }
-    let kind = buf[1];
-    let flags = buf[2];
-    if (flags & !INNER_FLAG_TOMBSTONE) != 0 {
-        return Err(AppError::InvalidMagicOrVersion);
-    }
-    let scope_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let origin_uid = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    let key_or_seq = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-    let version = u16::from_le_bytes([buf[16], buf[17]]);
-    let ts_ms = u64::from_le_bytes([
-        buf[18], buf[19], buf[20], buf[21], buf[22], buf[23], buf[24], buf[25],
-    ]);
-    let body_len = u16::from_le_bytes([buf[26], buf[27]]) as usize;
+    let hdr = BoardInnerHeader::decode(buf)?;
+    let body_len = hdr.body_len as usize;
     if buf.len() != BOARD_INNER_HEADER_LEN + body_len {
         return Err(AppError::TruncatedInput);
     }
-    let body_slice = &buf[28..];
-    match kind {
-        KIND_CHAT_MSG => {
-            if flags != 0 {
-                return Err(AppError::InvalidRequest);
-            }
-            Ok(BoardRecord::Chat(ChatMessage::new(
-                scope_id, origin_uid, key_or_seq, ts_ms, body_slice,
-            )?))
-        }
+    let body_slice = &buf[BOARD_INNER_HEADER_LEN..];
+    match hdr.kind {
+        KIND_CHAT_MSG => Ok(BoardRecord::Chat(ChatMessage::new(
+            hdr.scope_id,
+            hdr.origin_uid,
+            hdr.key_or_seq,
+            hdr.ts_ms,
+            body_slice,
+        )?)),
         KIND_BULLETIN_POST => {
-            let is_tombstone = (flags & INNER_FLAG_TOMBSTONE) != 0;
+            let is_tombstone = (hdr.flags & INNER_FLAG_TOMBSTONE) != 0;
             if is_tombstone {
-                if body_len != 0 {
-                    return Err(AppError::InvalidRequest);
-                }
                 Ok(BoardRecord::Bulletin(BulletinPost::tombstone(
-                    scope_id, key_or_seq, origin_uid, version, ts_ms,
+                    hdr.scope_id,
+                    hdr.key_or_seq,
+                    hdr.origin_uid,
+                    hdr.version,
+                    hdr.ts_ms,
                 )?))
             } else {
                 Ok(BoardRecord::Bulletin(BulletinPost::new(
-                    scope_id, key_or_seq, origin_uid, version, ts_ms, body_slice,
+                    hdr.scope_id,
+                    hdr.key_or_seq,
+                    hdr.origin_uid,
+                    hdr.version,
+                    hdr.ts_ms,
+                    body_slice,
                 )?))
             }
         }
@@ -505,7 +608,7 @@ impl BoardChunkReassembler {
         if frame.len() > MAX_LORA_PAYLOAD_BYTES {
             return Err(AppError::PayloadExceedsMtu);
         }
-        if frame[0] != BOARD_CHUNK_MAGIC {
+        if frame[0] != BOARD_CHUNK_MAGIC || frame[3] != 0 {
             return Err(AppError::InvalidMagicOrVersion);
         }
         let chunk_idx = frame[1] as usize;

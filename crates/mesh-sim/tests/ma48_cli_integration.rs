@@ -48,7 +48,11 @@ fn repair_observer_on_vs_off_preserves_legacy_summaries_and_manifest_fields() {
         ])
         .output()
         .expect("run repair OFF");
-    assert!(off.status.success(), "OFF stderr: {}", String::from_utf8_lossy(&off.stderr));
+    assert!(
+        off.status.success(),
+        "OFF stderr: {}",
+        String::from_utf8_lossy(&off.stderr)
+    );
 
     let on = Command::new(bin)
         .args([
@@ -75,7 +79,11 @@ fn repair_observer_on_vs_off_preserves_legacy_summaries_and_manifest_fields() {
         ])
         .output()
         .expect("run repair ON");
-    assert!(on.status.success(), "ON stderr: {}", String::from_utf8_lossy(&on.stderr));
+    assert!(
+        on.status.success(),
+        "ON stderr: {}",
+        String::from_utf8_lossy(&on.stderr)
+    );
 
     let off_res: HeadToHeadResult =
         serde_json::from_str(&std::fs::read_to_string(&off_json).unwrap()).unwrap();
@@ -85,13 +93,19 @@ fn repair_observer_on_vs_off_preserves_legacy_summaries_and_manifest_fields() {
         serde_json::from_str(&std::fs::read_to_string(&on_ctrl).unwrap()).unwrap();
 
     assert_eq!(off_res.seed, Some(42));
-    assert_eq!(off_res.terrain_source, Some(TerrainSource::ProceduralHillCountry));
+    assert_eq!(
+        off_res.terrain_source,
+        Some(TerrainSource::ProceduralHillCountry)
+    );
     assert_eq!(off_res.git_commit.as_deref(), Some("testrev1"));
     assert_eq!(off_res.baseline_mode, None);
     let off_digests = off_res.scenario_digests.as_ref().expect("digests present");
 
     assert_eq!(on_res.seed, Some(42));
-    assert_eq!(on_res.terrain_source, Some(TerrainSource::ProceduralHillCountry));
+    assert_eq!(
+        on_res.terrain_source,
+        Some(TerrainSource::ProceduralHillCountry)
+    );
     assert_eq!(on_res.git_commit.as_deref(), Some("testrev1"));
     assert_eq!(on_res.baseline_mode.as_deref(), Some("filtered_uncoded"));
     assert_eq!(on_res.scenario_digests.as_ref(), Some(off_digests));
@@ -99,9 +113,18 @@ fn repair_observer_on_vs_off_preserves_legacy_summaries_and_manifest_fields() {
     assert_eq!(ctrl_res.git_commit.as_deref(), Some("testrev1"));
     assert_eq!(ctrl_res.baseline_mode.as_deref(), Some("filtered_uncoded"));
     assert_eq!(ctrl_res.scenario_digests.as_ref(), Some(off_digests));
-    assert_eq!(ctrl_res.scenario_digests.as_ref().unwrap().exogenous, ctrl_res.cohort_meta.exogenous_digest);
-    assert_eq!(ctrl_res.scenario_digests.as_ref().unwrap().inventory, ctrl_res.cohort_meta.inventory_digest);
-    assert_eq!(ctrl_res.scenario_digests.as_ref().unwrap().workload, ctrl_res.cohort_meta.workload_digest);
+    assert_eq!(
+        ctrl_res.scenario_digests.as_ref().unwrap().exogenous,
+        ctrl_res.cohort_meta.exogenous_digest
+    );
+    assert_eq!(
+        ctrl_res.scenario_digests.as_ref().unwrap().inventory,
+        ctrl_res.cohort_meta.inventory_digest
+    );
+    assert_eq!(
+        ctrl_res.scenario_digests.as_ref().unwrap().workload,
+        ctrl_res.cohort_meta.workload_digest
+    );
 
     assert_eq!(off_res.runs.len(), 3);
     assert_eq!(on_res.runs.len(), 3);
@@ -128,7 +151,10 @@ fn repair_observer_on_vs_off_preserves_legacy_summaries_and_manifest_fields() {
         assert_eq!(a.legal_tx_violations, 0);
         assert_eq!(b.legal_tx_violations, 0);
         assert_eq!(a.phy_mismatch_drops, b.phy_mismatch_drops);
-        assert_eq!(a.delivery_ratio_pct.to_bits(), b.delivery_ratio_pct.to_bits());
+        assert_eq!(
+            a.delivery_ratio_pct.to_bits(),
+            b.delivery_ratio_pct.to_bits()
+        );
         assert_eq!(a.msg_pdr_pct.to_bits(), b.msg_pdr_pct.to_bits());
         assert_eq!(a.leaf_mah_per_day.to_bits(), b.leaf_mah_per_day.to_bits());
     }
@@ -161,7 +187,11 @@ fn public_only_and_validation_guards_work() {
         ])
         .output()
         .expect("run public-only uniform");
-    assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 
     let res: HeadToHeadResult =
         serde_json::from_str(&std::fs::read_to_string(&pub_json).unwrap()).unwrap();
@@ -177,10 +207,25 @@ fn public_only_and_validation_guards_work() {
     // Invalid flag combinations must fail closed.
     for bad_args in [
         &["benchmark", "--realistic", "--public-only"][..],
-        &["benchmark", "--cohorts", "--repair-observer", "--baseline-mode", "bogus"][..],
-        &["benchmark", "--cohorts", "--causal-absence-2h", "--duration-s", "300"][..],
+        &[
+            "benchmark",
+            "--cohorts",
+            "--repair-observer",
+            "--baseline-mode",
+            "bogus",
+        ][..],
+        &[
+            "benchmark",
+            "--cohorts",
+            "--causal-absence-2h",
+            "--duration-s",
+            "300",
+        ][..],
     ] {
-        let out = Command::new(bin).args(bad_args).output().expect("run bad cli");
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("run bad cli");
         assert!(
             !out.status.success(),
             "expected failure for {bad_args:?}, got success"

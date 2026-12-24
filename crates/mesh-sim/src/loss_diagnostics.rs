@@ -257,10 +257,7 @@ pub fn compute_pair_loss_report(
             prev_rx = Some(rx_idx);
             all_states.push(status);
             if let Some(c) = cohorts {
-                if matches!(
-                    c.get(rx_idx as usize),
-                    Some(UserCohort::TacticalSquad(_))
-                ) {
+                if matches!(c.get(rx_idx as usize), Some(UserCohort::TacticalSquad(_))) {
                     tactical_states.push(status);
                 }
             }
@@ -276,7 +273,8 @@ pub fn compute_pair_loss_report(
             if frame_all.comparable_pairs > 0 {
                 frames_with_comparable_pairs = frames_with_comparable_pairs.saturating_add(1);
                 if frame_all.complementary_total() == 0 {
-                    frames_with_zero_complementary = frames_with_zero_complementary.saturating_add(1);
+                    frames_with_zero_complementary =
+                        frames_with_zero_complementary.saturating_add(1);
                 }
             }
             if cohorts.is_some() {

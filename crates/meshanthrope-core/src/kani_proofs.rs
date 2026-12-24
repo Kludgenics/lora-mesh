@@ -21,8 +21,8 @@ use crate::codec::{
     decode_frame, encode_frame, pack_ts_prio, unpack_ts_prio, AppUplinkHeader, BeaconFrame,
     ChunkHeader, CodecError, DataBundleChunker, DataBundleHeader, DataBundleReassembler,
     FrameHeader, HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, APP_UPLINK_HDR_LEN,
-    BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, FLAG_CHUNKED,
-    HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
+    BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, DATA_BUNDLE_MAX_ITEM_COUNT,
+    FLAG_CHUNKED, FLAG_CHUNK_RLNC, HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
 };
 use crate::crypto::{
     authorize_crypto_envelope, build_scoped_aad, open_frame_header, seal_frame_header,
@@ -3435,7 +3435,9 @@ fn proof_single_frame_bundle_mtu_and_compact_inline_fit() {
     use crate::records::{INLINE_BODY_MAX_LEN, RECORD_INDEX_COMPACT_MAX_LEN};
 
     // 1. Single-frame bundle payload + DataBundleHeader + Baseline FrameHeader == 237 B MTU.
-    assert!(SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + DATA_BUNDLE_HDR_LEN + HDR_BASELINE_LEN <= MAX_INNER_MTU);
+    assert!(
+        SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + DATA_BUNDLE_HDR_LEN + HDR_BASELINE_LEN <= MAX_INNER_MTU
+    );
 
     // 2. Any compact inline record (<= 160 B body + <= 27 B compact index + 5 B item tag/eid + 7 B bundle hdr)
     //    fits inside 1 unchunked frame without splitting across 2 frames.
@@ -3865,4 +3867,403 @@ fn proof_gf256_rlnc_field_inverse_and_erasure_recovery() {
     assert!(rlnc_solve_block(2, 2, &mut coeffs, &mut data));
     assert_eq!(&data[0][..2], &p0);
     assert_eq!(&data[1][..2], &p1);
+}
+
+/// Proof #57: `MicroAnchor` failover liveness, simultaneous-`JoinAck` stability, and stale-timer
+/// isolation (`< 1 s`).
+#[kani::proof]
+fn proof_leaf_micro_anchor_failover_and_peer_switch_never_stalls() {
+    use crate::discovery::{
+        is_hilltop_sync_healthy, leaf_has_active_sync_path, should_replace_micro_anchor,
+        RendezvousPhase, ScheduledMicroPull,
+    };
+
+    let now_ms: u64 = kani::any();
+    let has_wake: bool = kani::any();
+    let last_heard_ms: u64 = kani::any();
+    let interval_ms: u64 = kani::any();
+    let ewma: u16 = kani::any();
+    let cooldown_until_ms: u64 = kani::any();
+    let ma1: u32 = kani::any();
+    let ma2: u32 = kani::any();
+    let ma1_heard_ms: u64 = kani::any();
+
+    kani::assume((30_000..=600_000).contains(&interval_ms));
+    kani::assume(ewma <= 1_000);
+    kani::assume(ma1 != 0 && ma2 != 0 && ma1 != ma2);
+
+    let healthy = is_hilltop_sync_healthy(
+        has_wake,
+        last_heard_ms,
+        now_ms,
+        interval_ms,
+        ewma,
+        cooldown_until_ms,
+    );
+    let age_ms = now_ms.saturating_sub(last_heard_ms);
+    let max_age_ms = interval_ms.saturating_mul(2);
+    assert!(
+        healthy == (has_wake && ewma >= 350 && cooldown_until_ms <= now_ms && age_ms <= max_age_ms)
+    );
+
+    // Simultaneous/fresh JoinAck from ma2 must NOT replace active ma1 within 60_000 ms.
+    let replace = should_replace_micro_anchor(Some((ma1, ma1_heard_ms)), ma2, now_ms);
+    assert!(replace == (now_ms.saturating_sub(ma1_heard_ms) > 60_000));
+    assert!(should_replace_micro_anchor(None, ma1, now_ms));
+    assert!(should_replace_micro_anchor(
+        Some((ma1, ma1_heard_ms)),
+        ma1,
+        now_ms
+    ));
+
+    // Stale MicroAnchorPull timer carrying `ma2` must leave `ma1`'s `ScheduledMicroPull` intact.
+    kani::assume(now_ms <= u64::MAX - 60_000);
+    let sched = Some(ScheduledMicroPull {
+        cell_id: ma1,
+        at_ms: now_ms.saturating_add(20_000),
+    });
+    let best_micro_cell_id = Some(ma1);
+    let timer_peer = if kani::any::<bool>() { ma2 } else { ma1 };
+    let after = if best_micro_cell_id != Some(timer_peer) {
+        sched
+    } else {
+        None
+    };
+    if timer_peer == ma2 {
+        assert!(after == sched);
+        assert!(leaf_has_active_sync_path(
+            RendezvousPhase::LocalWorkingSlot,
+            0,
+            after.map_or(0, |s| s.at_ms),
+            now_ms,
+        ));
+    } else {
+        assert!(after.is_none());
+    }
+
+    kani::cover!(healthy);
+    kani::cover!(!healthy && has_wake && age_ms > max_age_ms);
+    kani::cover!(!replace && timer_peer == ma2);
+    kani::cover!(replace && timer_peer == ma1);
+    kani::cover!(should_replace_micro_anchor(None, ma1, now_ms) && !has_wake);
+}
+
+/// Proof #58: `FSK_50K` feature gating and mid-chunk broadcast `CursorReply` fold monotonicity (`< 1 s`).
+#[kani::proof]
+fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
+    use crate::agent::{fold_broadcast_cursor_progress, select_adaptive_link_phy};
+    use crate::regulatory::SimRegime;
+    use crate::toa::PhyModulation;
+
+    let region = match kani::any::<u8>() % 3 {
+        0 => SimRegime::Us915,
+        1 => SimRegime::Eu868,
+        _ => SimRegime::Unknown,
+    };
+    let adaptive: bool = kani::any();
+    let fsk_enabled: bool = kani::any();
+    let snr_x4: i16 = kani::any();
+    let base = match region {
+        SimRegime::Eu868 => PhyModulation::EU_DEF_FAST,
+        _ => PhyModulation::SHORT_FAST,
+    };
+    let picked = select_adaptive_link_phy(region, base, adaptive, fsk_enabled, snr_x4);
+    if !fsk_enabled {
+        assert!(!matches!(picked, PhyModulation::Fsk { .. }));
+    }
+    if region == SimRegime::Eu868 && !fsk_enabled {
+        assert!(picked == base);
+    }
+
+    // Mid-chunk broadcast CursorReply folding preserves widest range and largest cap.
+    let mut cur_base: u32 = kani::any();
+    let mut cur_end: u32 = kani::any();
+    let mut cur_cap: u16 = kani::any();
+    let old_base = cur_base;
+    let old_end = cur_end;
+    let old_cap = cur_cap;
+    let new_base: u32 = kani::any();
+    let new_end: u32 = kani::any();
+    let new_cap: usize = kani::any();
+    kani::assume(new_cap <= 1_000);
+    fold_broadcast_cursor_progress(
+        &mut cur_base,
+        &mut cur_end,
+        &mut cur_cap,
+        new_base,
+        new_end,
+        new_cap,
+    );
+    assert!(cur_base <= old_base && cur_base <= new_base);
+    assert!(cur_end >= old_end && cur_end >= new_end);
+    assert!(cur_cap >= old_cap && cur_cap >= (new_cap as u16));
+
+    kani::cover!(!fsk_enabled && snr_x4 >= 48 && region == SimRegime::Eu868);
+    kani::cover!(fsk_enabled && snr_x4 >= 48 && region == SimRegime::Eu868);
+    kani::cover!(region == SimRegime::Us915 && adaptive && !fsk_enabled && snr_x4 >= 48);
+    kani::cover!(new_base < old_base && new_end > old_end);
+    kani::cover!(new_cap as u16 > old_cap);
+}
+
+/// Proof #59: Bijective packet codec round-trips and exact-length trailing-byte rejection (`< 2 s`).
+#[kani::proof]
+fn proof_packet_codecs_bijective_roundtrip_and_canonical_bounds() {
+    use crate::codec::{
+        ChunkHeader, CodecError, DataBundleHeader, DiscoveryAdvert, HeaderProfile, SyncCursorReq,
+        CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, FLAG_CHUNKED,
+    };
+    use crate::discovery::{
+        JoinAck, JoinReq, JOIN_ACK_LEN, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_LEN,
+        JOIN_REQ_WITH_ROLE_LEN,
+    };
+    use crate::reconcile::{decode_neg_mode2, encode_neg_mode2};
+    use crate::records::{BodyReq, RecordError, BODY_REQ_LEN, SUBTYPE_BODY_REQ};
+
+    // JoinReq + with_role exact roundtrip + trailing-byte rejection.
+    let jr = JoinReq {
+        repeater_id: kani::any(),
+        src_pubkey: [0x21; 32],
+        cert_digest: [0x32; 8],
+        epoch_challenge: kani::any(),
+        pow_nonce: kani::any(),
+        cap_bitmap: kani::any(),
+    };
+    let mut jrb = [0u8; JOIN_REQ_LEN + 1];
+    let mut jr_exact = [0u8; JOIN_REQ_LEN];
+    jr.encode(&mut jr_exact);
+    assert!(JoinReq::decode(&jr_exact) == Ok(jr));
+    let mut i = 0;
+    while i < JOIN_REQ_LEN {
+        jrb[i] = jr_exact[i];
+        i += 1;
+    }
+    assert!(JoinReq::decode(&jrb) == Err(CodecError::TruncatedInput));
+
+    let role: u8 = kani::any();
+    let mut jrr = [0u8; JOIN_REQ_WITH_ROLE_LEN + 1];
+    let mut jrr_exact = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+    jr.encode_with_role(role, &mut jrr_exact);
+    assert!(JoinReq::decode_with_role(&jrr_exact) == Ok((jr, role)));
+    let mut j = 0;
+    while j < JOIN_REQ_WITH_ROLE_LEN {
+        jrr[j] = jrr_exact[j];
+        j += 1;
+    }
+    assert!(JoinReq::decode_with_role(&jrr) == Err(CodecError::TruncatedInput));
+
+    // JoinAck + with_head_seq exact roundtrip + trailing-byte rejection.
+    let ja = JoinAck {
+        repeater_id: kani::any(),
+        working_freq_hz: kani::any(),
+        working_phy: kani::any(),
+        tdma_phase_ms: kani::any(),
+        active_epoch: kani::any(),
+        lease_ttl_s: kani::any(),
+    };
+    let mut ja_exact = [0u8; JOIN_ACK_LEN];
+    ja.encode(&mut ja_exact);
+    assert!(JoinAck::decode(&ja_exact) == Ok(ja));
+    let mut ja_extra = [0u8; JOIN_ACK_LEN + 1];
+    let mut k = 0;
+    while k < JOIN_ACK_LEN {
+        ja_extra[k] = ja_exact[k];
+        k += 1;
+    }
+    assert!(JoinAck::decode(&ja_extra) == Err(CodecError::TruncatedInput));
+
+    let head_seq: u32 = kani::any();
+    let mut jah_exact = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ja.encode_with_head_seq(head_seq, &mut jah_exact);
+    assert!(JoinAck::decode_with_head_seq(&jah_exact) == Ok((ja, head_seq)));
+
+    // SyncCursorReq, DiscoveryAdvert, DataBundleHeader, ChunkHeader.
+    let sr = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mut srb = [0u8; SyncCursorReq::BODY_LEN];
+    sr.encode_body(&mut srb);
+    assert!(SyncCursorReq::decode_body(&srb) == Ok(sr));
+
+    let adv = DiscoveryAdvert {
+        cell_id: kani::any(),
+        working_freq_khz: kani::any(),
+        phy_profile_id: kani::any(),
+        pow_difficulty: kani::any(),
+        slot_offset_ms: kani::any(),
+        beacon_interval_s: kani::any(),
+        active_epoch: kani::any(),
+        pending_epoch: kani::any(),
+    };
+    let mut ab = [0u8; DiscoveryAdvert::BODY_LEN];
+    adv.encode_body(&mut ab);
+    assert!(DiscoveryAdvert::decode_body(&ab) == Ok(adv));
+
+    let cnt: u8 = kani::any();
+    let chunked: bool = kani::any();
+    let rlnc: bool = kani::any();
+    kani::assume(cnt <= DATA_BUNDLE_MAX_ITEM_COUNT);
+    let flags = (if chunked { FLAG_CHUNKED } else { 0 }) | (if rlnc { FLAG_CHUNK_RLNC } else { 0 });
+    let bh = DataBundleHeader {
+        cell_id: kani::any(),
+        base_seq: kani::any(),
+        count: cnt,
+        flags,
+    };
+    let mut bb = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut bb);
+    assert!(DataBundleHeader::decode(&bb) == Ok(bh));
+    let mut bb_re = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut bb_re);
+    assert!(bb_re == bb);
+
+    let ch = ChunkHeader {
+        bundle_id: kani::any(),
+        chunk_idx: kani::any(),
+        total_chunks: kani::any(),
+    };
+    let mut cb = [0u8; CHUNK_HDR_LEN];
+    ch.encode(&mut cb);
+    assert!(ChunkHeader::decode(&cb) == Ok(ch));
+
+    // BodyReq exact roundtrip + trailing-byte rejection.
+    let breq = BodyReq {
+        record_id: [0x5A; 16],
+        start_chunk: kani::any(),
+        max_chunk_bytes: kani::any(),
+    };
+    let mut br_exact = [0u8; BODY_REQ_LEN];
+    assert!(breq.encode(&mut br_exact) == Ok(BODY_REQ_LEN));
+    assert!(br_exact[0] == SUBTYPE_BODY_REQ);
+    assert!(BodyReq::decode(&br_exact) == Ok(breq));
+    let mut br_extra = [0u8; BODY_REQ_LEN + 1];
+    let mut m = 0;
+    while m < BODY_REQ_LEN {
+        br_extra[m] = br_exact[m];
+        m += 1;
+    }
+    assert!(BodyReq::decode(&br_extra) == Err(RecordError::TruncatedInput));
+
+    // NegMode2 enforces 48-bit upper_bound_u48_ms and exact wire length.
+    let ub: u64 = kani::any();
+    let ids = [[0x77u8; 16]];
+    let mut mb = [0u8; 26];
+    let enc = encode_neg_mode2(HeaderProfile::Baseline, ub, &ids, &mut mb);
+    if ub > 0xFFFF_FFFF_FFFF {
+        assert!(enc == Err(CodecError::PayloadExceedsMtu));
+    } else {
+        assert!(enc == Ok(25));
+        let mut out_ids = [[0u8; 16]; 1];
+        assert!(decode_neg_mode2(&mb[..25], &mut out_ids) == Ok((ub, 1)));
+        assert!(out_ids[0] == ids[0]);
+        assert!(decode_neg_mode2(&mb, &mut out_ids) == Err(CodecError::TruncatedInput));
+    }
+
+    kani::cover!(chunked && rlnc && cnt == DATA_BUNDLE_MAX_ITEM_COUNT);
+    kani::cover!(!chunked && !rlnc && cnt == 0);
+    kani::cover!(ub == 0xFFFF_FFFF_FFFF);
+    kani::cover!(ub == 0x0001_0000_0000_0000);
+    kani::cover!(head_seq > 0);
+}
+
+/// Proof #60: `DataBundleHeader` preserves `FLAG_CHUNK_RLNC` across encode/decode,
+/// `ChunkHeader::is_valid_wire_chunk` gates systematic and coded parity chunks, and
+/// GF(256) RLNC recovery reconstructs any dropped chunk including when chunk 1 (`< stride`)
+/// was stashed out of order (`< 1 s`).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_rlnc_bundle_wire_header_and_stashed_drop_recovery() {
+    use crate::rlnc::{rlnc_encode_packet, RLNC_MAX_K, RLNC_MAX_PAYLOAD};
+
+    let orig: [u8; 4] = kani::any();
+    let drop_idx: usize = kani::any();
+    kani::assume(drop_idx < 2);
+
+    let bh_rlnc = DataBundleHeader {
+        cell_id: 7,
+        base_seq: 1,
+        count: 2,
+        flags: FLAG_CHUNKED | FLAG_CHUNK_RLNC,
+    };
+    let mut bh_b = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh_rlnc.encode(&mut bh_b);
+    let Ok(bh_dec) = DataBundleHeader::decode(&bh_b) else {
+        panic!("rlnc header decode");
+    };
+    assert!(bh_dec == bh_rlnc);
+    assert!(ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 2,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(bh_dec.flags));
+    assert!(!ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 4,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(bh_dec.flags));
+    assert!(!ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 3,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(FLAG_CHUNKED));
+
+    let mut reasm = DataBundleReassembler::<16, 4>::new();
+    let mut ch_b = [0u8; CHUNK_HDR_LEN];
+    if drop_idx == 1 {
+        let mut body0 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 3];
+        body0[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 0,
+            total_chunks: 2,
+        }
+        .encode(&mut ch_b);
+        body0[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+        body0[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[0..3]);
+        assert!(reasm.ingest_body(&body0) == Ok(None));
+    } else {
+        // Chunk 1 has len 1 (< stride 3), exercising `last_chunk_stashed` unstash in RLNC recovery.
+        let mut body1 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 1];
+        body1[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 1,
+            total_chunks: 2,
+        }
+        .encode(&mut ch_b);
+        body1[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+        body1[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[3..4]);
+        assert!(reasm.ingest_body(&body1) == Ok(None));
+    }
+
+    let mut coeffs = [0u8; RLNC_MAX_K];
+    let mut coded = [0u8; RLNC_MAX_PAYLOAD];
+    let Some(clen) = rlnc_encode_packet(9, 0, &[&orig[0..3], &orig[3..4]], &mut coeffs, &mut coded)
+    else {
+        panic!("rlnc encode");
+    };
+    assert!(clen == 3);
+    let mut r_body = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6 + 3];
+    r_body[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+    ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 2,
+        total_chunks: 2,
+    }
+    .encode(&mut ch_b);
+    r_body[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 2]
+        .copy_from_slice(&4u16.to_le_bytes());
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 2..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6]
+        .copy_from_slice(&coeffs);
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6..].copy_from_slice(&coded[..3]);
+
+    assert!(reasm.ingest_body(&r_body) == Ok(Some(4)));
+    assert!(reasm.reassembled_bytes() == &orig);
+    kani::cover!(drop_idx == 0);
+    kani::cover!(drop_idx == 1);
 }

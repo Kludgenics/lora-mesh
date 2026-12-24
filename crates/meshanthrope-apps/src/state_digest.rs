@@ -69,7 +69,10 @@ impl StateBucketDigest16 {
     /// Commutatively XOR an entry fingerprint into its content-defined bucket (`origin_uid & 0x0F`).
     #[inline]
     pub fn insert_entry(&mut self, origin_uid: u32, kind: u8, version: u16, content_fp: u64) {
-        self.xor_bucket_hash(origin_uid, state_entry_fp(origin_uid, kind, version, content_fp));
+        self.xor_bucket_hash(
+            origin_uid,
+            state_entry_fp(origin_uid, kind, version, content_fp),
+        );
     }
 
     /// Build a deterministic `128 B` digest directly from live `NodeListView` and `LocationTable`.
@@ -125,9 +128,9 @@ impl StateBucketDigest16 {
         Ok(STATE_DIGEST_WIRE_LEN)
     }
 
-    /// Decode from `128 B`.
+    /// Decode from exactly `128 B`.
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < STATE_DIGEST_WIRE_LEN {
+        if buf.len() != STATE_DIGEST_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         let mut buckets = [0u64; STATE_DIGEST_BUCKETS];

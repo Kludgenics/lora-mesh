@@ -215,6 +215,7 @@ jobs:
           cargo kani -p mesh-forwarding-api -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
           cargo kani -p meshtastic-forwarding -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
           cargo kani -p mesh-sim-scoring -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
+          cargo kani -p meshanthrope-apps -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
 
   security:
     runs-on:

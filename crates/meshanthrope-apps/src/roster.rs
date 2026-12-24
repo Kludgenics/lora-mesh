@@ -71,9 +71,9 @@ impl RosterStub {
         Ok(ROSTER_STUB_WIRE_LEN)
     }
 
-    /// Decode from `10 B`, validating board/role enums and non-zero version.
+    /// Decode from exactly `10 B`, validating board/role enums and non-zero version.
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < ROSTER_STUB_WIRE_LEN {
+        if buf.len() != ROSTER_STUB_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         let version = u16::from_le_bytes([buf[0], buf[1]]);
@@ -188,6 +188,15 @@ impl NodeInfoCard {
         let name_len = self.long_name_len as usize;
         if name_len > MAX_LONG_NAME_LEN {
             return Err(AppError::FieldTooLong);
+        }
+        let mut tail = name_len;
+        let mut dirty = false;
+        while tail < MAX_LONG_NAME_LEN {
+            dirty |= self.long_name[tail] != 0;
+            tail += 1;
+        }
+        if dirty {
+            return Err(AppError::InvalidRequest);
         }
         let needed = self.encoded_len();
         if needed > MAX_LORA_PAYLOAD_BYTES {

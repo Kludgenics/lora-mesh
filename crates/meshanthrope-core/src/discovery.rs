@@ -124,7 +124,7 @@ impl JoinReq {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
-        if buf.len() < JOIN_REQ_LEN {
+        if buf.len() != JOIN_REQ_LEN {
             return Err(CodecError::TruncatedInput);
         }
         let mut src_pubkey = [0u8; 32];
@@ -151,7 +151,7 @@ impl JoinReq {
     }
 
     pub fn decode_with_role(buf: &[u8]) -> Result<(Self, u8), CodecError> {
-        if buf.len() < JOIN_REQ_WITH_ROLE_LEN {
+        if buf.len() != JOIN_REQ_WITH_ROLE_LEN {
             return Err(CodecError::TruncatedInput);
         }
         let req = Self::decode(&buf[..JOIN_REQ_LEN])?;
@@ -181,7 +181,7 @@ impl JoinAck {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
-        if buf.len() < JOIN_ACK_LEN {
+        if buf.len() != JOIN_ACK_LEN {
             return Err(CodecError::TruncatedInput);
         }
         Ok(Self {
@@ -202,7 +202,7 @@ impl JoinAck {
     }
 
     pub fn decode_with_head_seq(buf: &[u8]) -> Result<(Self, u32), CodecError> {
-        if buf.len() < JOIN_ACK_WITH_HEAD_SEQ_LEN {
+        if buf.len() != JOIN_ACK_WITH_HEAD_SEQ_LEN {
             return Err(CodecError::TruncatedInput);
         }
         let ack = Self::decode(&buf[..JOIN_ACK_LEN])?;
@@ -525,6 +525,64 @@ impl RendezvousState {
             proactive_cursor_sync: missed_since_sync,
         }
     }
+}
+
+/// Active periodic `MicroAnchorPull` schedule bound to a specific `cell_id` so a stale
+/// timer for an evicted/replaced `MicroAnchor` can never clear the active peer's schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledMicroPull {
+    pub cell_id: u32,
+    pub at_ms: u64,
+}
+
+/// Returns `true` iff a candidate `MicroAnchor` advert/`JoinAck` should replace the current
+/// `best_micro_cell_id`. Simultaneous `JoinAck`s from multiple 1-hop `MicroAnchor`s during
+/// initial join never churn a fresh selection; replacement only occurs when none is set,
+/// the same cell refreshes, or the current cell has been silent for `> 60_000 ms`.
+#[inline]
+pub const fn should_replace_micro_anchor(
+    cur: Option<(u32, u64)>,
+    cand_cell_id: u32,
+    now_ms: u64,
+) -> bool {
+    match cur {
+        None => true,
+        Some((cur_cid, cur_last_heard_ms)) => {
+            cur_cid == cand_cell_id || now_ms.saturating_sub(cur_last_heard_ms) > 60_000
+        }
+    }
+}
+
+/// Returns `true` iff a leaf has an active (or terminal horizon) hilltop beacon wake, heard
+/// that hilltop within `2 * beacon_interval_ms`, and has healthy bidirectional uplink EWMA.
+#[inline]
+pub const fn is_hilltop_sync_healthy(
+    has_active_or_terminal_wake: bool,
+    last_heard_ms: u64,
+    now_ms: u64,
+    beacon_interval_ms: u64,
+    uplink_ewma_permille: u16,
+    alligator_cooldown_until_ms: u64,
+) -> bool {
+    has_active_or_terminal_wake
+        && uplink_ewma_permille >= 350
+        && alligator_cooldown_until_ms <= now_ms
+        && now_ms.saturating_sub(last_heard_ms) <= beacon_interval_ms.saturating_mul(2)
+}
+
+/// Returns `true` iff a `BatteryLeaf` has at least one active discovery or sync wake path
+/// (`DiscoveryScan` while not in `LocalWorkingSlot`, scheduled hilltop `BeaconTick`, or
+/// scheduled `MicroAnchorPull`).
+#[inline]
+pub const fn leaf_has_active_sync_path(
+    phase: RendezvousPhase,
+    scheduled_beacon_wake_ms: u64,
+    scheduled_micro_pull_ms: u64,
+    now_ms: u64,
+) -> bool {
+    !matches!(phase, RendezvousPhase::LocalWorkingSlot)
+        || scheduled_beacon_wake_ms > now_ms
+        || scheduled_micro_pull_ms > now_ms
 }
 
 /// Authoritative decision returned by [`RendezvousState::evaluate_leaf_beacon_wake`].

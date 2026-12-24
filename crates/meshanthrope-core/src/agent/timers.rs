@@ -164,25 +164,40 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return;
                 }
                 if periodic {
+                    self.scheduled_micro_pull = None;
                     let ma_ms =
                         (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(25_000);
-                    if self.cfg.sim_duration_ms == 0
-                        || now_ms.saturating_add(ma_ms) < self.cfg.sim_duration_ms
-                    {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(ma_ms),
+                    let at_ms = now_ms.saturating_add(ma_ms);
+                    if (self.cfg.sim_duration_ms == 0 || at_ms < self.cfg.sim_duration_ms)
+                        && out.push(NodeOutput::SetTimer {
+                            at_ms,
                             timer_id: TimerId::MicroAnchorPull {
                                 peer_cell,
                                 attempt: 0,
                                 periodic: true,
                             },
+                        })
+                    {
+                        self.scheduled_micro_pull = Some(ScheduledMicroPull {
+                            cell_id: peer_cell.0,
+                            at_ms,
                         });
                     }
                 }
+                let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+                let has_active_or_terminal_wake = self.scheduled_beacon_wake_ms > now_ms
+                    || (self.cfg.sim_duration_ms > 0
+                        && now_ms.saturating_add(bcn_interval_ms) >= self.cfg.sim_duration_ms);
                 let has_healthy_hilltop = self.best_anchor_cell_id.is_some_and(|cid| {
                     self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
-                        self.tracked_anchors[idx].uplink_ewma_permille >= 350
-                            && self.tracked_anchors[idx].alligator_cooldown_until_ms <= now_ms
+                        crate::discovery::is_hilltop_sync_healthy(
+                            has_active_or_terminal_wake,
+                            self.tracked_anchors[idx].last_heard_ms,
+                            now_ms,
+                            bcn_interval_ms,
+                            self.tracked_anchors[idx].uplink_ewma_permille,
+                            self.tracked_anchors[idx].alligator_cooldown_until_ms,
+                        )
                     })
                 });
                 if has_healthy_hilltop {
@@ -467,7 +482,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let prev_bcn_wake_ms = self.last_bcn_wake_ms;
             self.last_bcn_wake_ms = now_ms;
             self.scheduled_beacon_wake_ms = 0;
-            let ppm = self.effective_xtal_ppm(now_ms);
+            let ppm = self.effective_sleep_clock_ppm(now_ms);
             let decision = self.rendezvous.evaluate_leaf_beacon_wake(
                 now_ms,
                 self.last_sync_ms,
@@ -487,7 +502,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     proactive_cursor_sync,
                 } => (extra_window_ms, proactive_cursor_sync),
             };
-            let guard = self.rendezvous.max_guard_ms as u64;
+            let guard = (self.rendezvous.max_guard_ms as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
             let bcn_toa = phy_toa_ms_ceil(self.cfg.base_phy, BEACON_EXT_LEN) as u64;
             let win = bcn_toa
                 .saturating_add(guard * 2)

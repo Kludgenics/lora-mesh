@@ -1199,8 +1199,7 @@ impl<'a> SimEther<'a> {
             cfg,
             &mobile_indices,
         ));
-        let (wrapped, sleep_counters) =
-            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        let (wrapped, sleep_counters) = wrap_agents_with_schedule(agents, scenario, cfg, schedule);
         Self::run_with_record_observer_and_audience_and_schedule(
             proto,
             terrain,
@@ -1848,13 +1847,12 @@ impl<'a> SimEther<'a> {
                                 "PerLoss"
                             }
                         };
-                        let pending_chunk = if outcome_str == "Received"
-                            && !self.per_node_rx_attr.is_empty()
-                        {
-                            self.tx_chunk_tracker.lookup_air_tx(tx.tx_id)
-                        } else {
-                            None
-                        };
+                        let pending_chunk =
+                            if outcome_str == "Received" && !self.per_node_rx_attr.is_empty() {
+                                self.tx_chunk_tracker.lookup_air_tx(tx.tx_id)
+                            } else {
+                                None
+                            };
                         let decoded_attr = if outcome_str == "Received"
                             && !self.per_node_rx_attr.is_empty()
                             && pending_chunk.is_none()
@@ -2416,10 +2414,10 @@ impl<'a> SimEther<'a> {
                                 None,
                             );
                             if tx_attr.carries_relayed_item {
-                                self.per_node_rx_attr[node_idx].forwarding_relays =
-                                    self.per_node_rx_attr[node_idx]
-                                        .forwarding_relays
-                                        .saturating_add(1);
+                                self.per_node_rx_attr[node_idx].forwarding_relays = self
+                                    .per_node_rx_attr[node_idx]
+                                    .forwarding_relays
+                                    .saturating_add(1);
                             }
                         }
                     }
@@ -3011,11 +3009,10 @@ impl<'a> SimEther<'a> {
         } else {
             delivery_ratio_pct
         };
-        let total_airtime_s = (self.airtime_p0_ms
-            + self.airtime_p1_ms
-            + self.airtime_p2_ms
-            + self.airtime_ctrl_ms) as f64
-            / 1000.0;
+        let total_airtime_s =
+            (self.airtime_p0_ms + self.airtime_p1_ms + self.airtime_p2_ms + self.airtime_ctrl_ms)
+                as f64
+                / 1000.0;
         let goodput_per_toa_s = if total_airtime_s > 0.0 {
             (msg_deliveries + state_fresh_hits) as f64 / total_airtime_s
         } else {
@@ -3114,11 +3111,7 @@ impl<'a> SimEther<'a> {
                     .audience_meta
                     .and_then(|m| m.node_cohorts().get(i))
                     .map(|c| format!("{c:?}"));
-                let rx_attr = self
-                    .per_node_rx_attr
-                    .get(i)
-                    .copied()
-                    .unwrap_or_default();
+                let rx_attr = self.per_node_rx_attr.get(i).copied().unwrap_or_default();
                 let relays = rx_attr.forwarding_relays;
                 t.nodes.push(NodeReportRow {
                     protocol: proto_name.clone(),
@@ -3351,14 +3344,12 @@ impl<'a> SimEther<'a> {
                     .radios
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| {
-                        NodeEnergyInput {
-                            mah_per_day: per_node_mah_day[i],
-                            rx_attempt_ms: r.total_rx_attempt_ms,
-                            failed_rx_attempt_ms: r.failed_rx_attempt_ms,
-                            rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
-                            is_infra_node: self.is_infra_node[i],
-                        }
+                    .map(|(i, r)| NodeEnergyInput {
+                        mah_per_day: per_node_mah_day[i],
+                        rx_attempt_ms: r.total_rx_attempt_ms,
+                        failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                        rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
+                        is_infra_node: self.is_infra_node[i],
                     })
                     .collect();
                 report.extended_metrics = Some(aud.score_extended(
@@ -3374,7 +3365,10 @@ impl<'a> SimEther<'a> {
         });
 
         let catchup_report = self.action_schedule.map(|schedule| {
-            let rx_times = self.scoped_rx_times.as_ref().expect("allocated for schedule");
+            let rx_times = self
+                .scoped_rx_times
+                .as_ref()
+                .expect("allocated for schedule");
             compute_catchup_report(
                 self.scenario,
                 self.audience_meta,

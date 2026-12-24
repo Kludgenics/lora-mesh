@@ -29,6 +29,9 @@ pub mod roster;
 pub mod state_digest;
 pub mod telemetry;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Record kind IDs registered by `meshanthrope-apps` (`docs/22` §3).
 pub const KIND_NODE_INFO: u8 = 1;
 pub const KIND_CHAT_MSG: u8 = 2;

@@ -333,26 +333,15 @@ fn disjoint_tracker_and_savings_sensitivity_wins_and_loses() {
     assert!(!lose_high.coded_wins && lose_high.net_savings_us < 0);
 
     // Case 3: MTU rejection at 238 B.
-    assert!(estimate_two_record_xor_savings_us(
-        PhyModulation::SHORT_FAST,
-        100,
-        100,
-        238,
-        0,
-        0
-    )
-    .is_none());
+    assert!(
+        estimate_two_record_xor_savings_us(PhyModulation::SHORT_FAST, 100, 100, 238, 0, 0)
+            .is_none()
+    );
 
     // Case 4: Exact basis-points tie (0 bps) and negative saturation (-1_000_000 bps).
-    let base_zero = estimate_two_record_xor_savings_us(
-        PhyModulation::SHORT_FAST,
-        100,
-        100,
-        100,
-        0,
-        0,
-    )
-    .expect("fits MTU");
+    let base_zero =
+        estimate_two_record_xor_savings_us(PhyModulation::SHORT_FAST, 100, 100, 100, 0, 0)
+            .expect("fits MTU");
     let tie = estimate_two_record_xor_savings_us(
         PhyModulation::SHORT_FAST,
         100,
@@ -393,7 +382,7 @@ fn observer_scenarios_cover_all_rejections_lifetime_and_double_counting() {
             make_event(3, 3_000, 0, None, AppPriority::P1, 80), // ev 2: scope 1 (overlap test)
             make_event(4, 4_000, 0, None, AppPriority::P1, 80), // ev 3: scope 2 (disjoint scope)
             make_event(5, 5_000, 0, None, AppPriority::P1, 200), // ev 4: oversized at baseline (15+12+2+200=229? wait use 210!)
-            make_event(6, 6_000, 0, None, AppPriority::P0, 80), // ev 5: short P0 deadline test
+            make_event(6, 6_000, 0, None, AppPriority::P0, 80),  // ev 5: short P0 deadline test
             make_event(7, 7_000, 0, None, AppPriority::P1, 196), // ev 6: fits baseline (225 B), oversized at high (241 B)!
             make_event(8, 8_000, 0, None, AppPriority::P1, 196), // ev 7: paired with ev 6
         ],
@@ -518,7 +507,7 @@ fn observer_scenarios_cover_all_rejections_lifetime_and_double_counting() {
         RepairObserverConfig::default(),
     );
     let f_big_a = encode_flood_frame(s_uid, 5, 209); // body=209 -> coded_len at baseline = 238 B!
-    // Wait: Baseline header is 15 B + 6 B flood hdr + 209 B = 230 B <= 237 B legal wire frame!
+                                                     // Wait: Baseline header is 15 B + 6 B flood hdr + 209 B = 230 B <= 237 B legal wire frame!
     assert!(f_big_a.len() <= MAX_INNER_MTU);
     let f_big_b = encode_flood_frame(s_uid, 6, 209);
     obs_over.observe_app_origin(0, 4);
@@ -545,7 +534,10 @@ fn observer_scenarios_cover_all_rejections_lifetime_and_double_counting() {
     assert!(rep.feedback_actionable_candidates <= rep.omniscient_feasible_candidates);
 
     // Opportunity lifetime statistics populated and ordered.
-    assert_eq!(rep.omniscient_lifetime_ms.samples, rep.disjoint_omniscient_pairs);
+    assert_eq!(
+        rep.omniscient_lifetime_ms.samples,
+        rep.disjoint_omniscient_pairs
+    );
     let lo = rep.omniscient_lifetime_ms.min_ms.unwrap();
     let p50 = rep.omniscient_lifetime_ms.p50_ms.unwrap();
     let p95 = rep.omniscient_lifetime_ms.p95_ms.unwrap();
@@ -659,8 +651,8 @@ fn encode_anchor_frame(msg_type: MsgType, src_uid: u32, dst_uid: u32, body: &[u8
         scope_id: None,
     };
     let mut out = [0u8; MAX_INNER_MTU];
-    let len = encode_frame(HeaderProfile::Baseline, &hdr, body, &mut out)
-        .expect("encode anchor frame");
+    let len =
+        encode_frame(HeaderProfile::Baseline, &hdr, body, &mut out).expect("encode anchor frame");
     out[..len].to_vec()
 }
 
@@ -766,7 +758,9 @@ fn anchor_feedback_and_databundle_entry_kind_regressions() {
         max_chunk_bytes: 120,
     };
     let mut valid_req_buf = [0u8; BODY_REQ_LEN];
-    let n = valid_req.encode(&mut valid_req_buf).expect("encode BodyReq");
+    let n = valid_req
+        .encode(&mut valid_req_buf)
+        .expect("encode BodyReq");
     let f_req = encode_anchor_frame(MsgType::DirectP2p, uid1, uid0, &valid_req_buf[..n]);
     obs.observe_rx_frame(1, 0, &f_req);
     assert_eq!(obs.build_report().feedback_lacks_entries, 1);
@@ -794,10 +788,7 @@ fn anchor_feedback_and_databundle_entry_kind_regressions() {
     assert_eq!(obs.build_report().feedback_has_entries, 1);
 
     // 6. 2-item mixed bundle (1 inline known + 1 index-only) => omitted_multi_item_frames == 1.
-    let f_mixed = encode_record_bundle(
-        uid0,
-        &[(10, 1, ri_a, &[0x11; 8]), (20, 2, ri_b, &[])],
-    );
+    let f_mixed = encode_record_bundle(uid0, &[(10, 1, ri_a, &[0x11; 8]), (20, 2, ri_b, &[])]);
     obs.observe_tx_frame(0, 11_000, phy, freq, &f_mixed, vec![1, 2]);
 
     // 7. 2-item bundle (1 inline known + 1 inline unknown event ID) => omitted_multi_item_frames == 2.

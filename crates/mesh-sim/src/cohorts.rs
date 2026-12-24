@@ -38,8 +38,8 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use crate::scoped_scoring::{AudienceMetadata, UserCohort, SCOPE_PUBLIC};
 pub use crate::scoped_scoring::SCOPE_SQUAD_BASE;
+use crate::scoped_scoring::{AudienceMetadata, UserCohort, SCOPE_PUBLIC};
 use crate::terrain::TerrainGrid;
 use crate::workload::{
     austin_roadways, austin_xy_to_latlon, AppEvent, AppPriority, NodeRole, Roadway, Scenario,
@@ -1002,7 +1002,10 @@ fn compute_workload_digest(
     buf.push(u8::from(opts.include_p2_map_slices));
     buf.extend_from_slice(&(events.len() as u64).to_le_bytes());
 
-    for ((ev, &sc_opt), sched) in events.iter().zip(event_scopes.iter()).zip(event_schedule.iter())
+    for ((ev, &sc_opt), sched) in events
+        .iter()
+        .zip(event_scopes.iter())
+        .zip(event_schedule.iter())
     {
         buf.extend_from_slice(&ev.event_id.to_le_bytes());
         buf.extend_from_slice(&ev.tx_time_ms.to_le_bytes());
@@ -1091,7 +1094,12 @@ fn push_checked_thread_event(
     Ok(())
 }
 
-fn local_relief_and_uphill(terrain: &TerrainGrid, x_m: f64, y_m: f64, sample_r_m: f64) -> (f64, f64) {
+fn local_relief_and_uphill(
+    terrain: &TerrainGrid,
+    x_m: f64,
+    y_m: f64,
+    sample_r_m: f64,
+) -> (f64, f64) {
     let e0 = terrain.elevation_at(x_m, y_m);
     let mut min_e = e0;
     let mut max_e = e0;
@@ -1173,15 +1181,27 @@ fn select_spatial_centers(
                 let j = rng_place.random_range(0..=i);
                 grid.swap(i, j);
             }
-            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.26, min_dim * 0.15, 0.0])
+            pick_separated_centers(
+                &grid,
+                COHORT_TACTICAL_SQUADS,
+                &[min_dim * 0.26, min_dim * 0.15, 0.0],
+            )
         }
         SpatialPreset::CommonObstruction => {
             grid.sort_by(|a, b| a.2.total_cmp(&b.2));
-            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.16, min_dim * 0.08, 0.0])
+            pick_separated_centers(
+                &grid,
+                COHORT_TACTICAL_SQUADS,
+                &[min_dim * 0.16, min_dim * 0.08, 0.0],
+            )
         }
         SpatialPreset::DifferingExposure => {
             grid.sort_by(|a, b| b.3.total_cmp(&a.3));
-            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.22, min_dim * 0.12, 0.0])
+            pick_separated_centers(
+                &grid,
+                COHORT_TACTICAL_SQUADS,
+                &[min_dim * 0.22, min_dim * 0.12, 0.0],
+            )
         }
         SpatialPreset::Default => unreachable!(),
     };
@@ -1605,8 +1625,8 @@ pub fn build_cohort_scenario(
                         uphill_angle + std::f64::consts::PI
                     };
                     let jitter = rng_place.random_range(-0.45..0.45);
-                    let dist =
-                        rng_place.random_range((cluster_radius_m * 0.40)..(cluster_radius_m * 0.82));
+                    let dist = rng_place
+                        .random_range((cluster_radius_m * 0.40)..(cluster_radius_m * 0.82));
                     let angle = flank + jitter;
                     (
                         (cx + dist * angle.cos())
@@ -1652,8 +1672,9 @@ pub fn build_cohort_scenario(
                         (base_x, base_y, wr)
                     }
                 };
-                let wps =
-                    build_pedestrian_waypoints(walk_cx, walk_cy, walk_r, walk_speed, phase, terrain);
+                let wps = build_pedestrian_waypoints(
+                    walk_cx, walk_cy, walk_r, walk_speed, phase, terrain,
+                );
                 (
                     wps[0].x_m,
                     wps[0].y_m,
@@ -2069,11 +2090,16 @@ pub fn build_cohort_scenario(
                 }
                 let p_count = desired_p.min(pool.len()).max(1);
                 pool.truncate(p_count);
-                let planned_turns =
-                    rng_traffic.random_range(BURST_TURNS_MIN..=BURST_TURNS_MAX);
+                let planned_turns = rng_traffic.random_range(BURST_TURNS_MIN..=BURST_TURNS_MAX);
                 let thread_id = next_thread_id;
                 next_thread_id += 1;
-                thread_defs.push((thread_id, lane_scope, is_tactical, pool.clone(), planned_turns));
+                thread_defs.push((
+                    thread_id,
+                    lane_scope,
+                    is_tactical,
+                    pool.clone(),
+                    planned_turns,
+                ));
 
                 for turn_idx in 0..planned_turns {
                     let origin_idx = pool[(turn_idx as usize) % p_count];
@@ -2122,8 +2148,14 @@ pub fn build_cohort_scenario(
                     } else {
                         (AppPriority::P1, "BOARD_POST", "CHAT:")
                     };
-                    let body =
-                        encode_geochat_body(target_scope, origin_uid, msg_seq, t_ms, text_len, tag)?;
+                    let body = encode_geochat_body(
+                        target_scope,
+                        origin_uid,
+                        msg_seq,
+                        t_ms,
+                        text_len,
+                        tag,
+                    )?;
                     let recipient_tag = dest_idx.map(|d| nodes[d].node_uid ^ 0xA5A5_5A5A);
                     let mut r_idx = build_record_index(
                         RecordIndexSpec {
@@ -2176,7 +2208,10 @@ pub fn build_cohort_scenario(
             } else {
                 ((opts.duration_s as usize) / 300).clamp(2, 24)
             };
-            let alert_count = scale_count(base_alerts.min(sensor_ids.len()), opts.traffic_intensity_pct);
+            let alert_count = scale_count(
+                base_alerts.min(sensor_ids.len()),
+                opts.traffic_intensity_pct,
+            );
             for _ in 0..alert_count {
                 let origin_idx = sensor_ids[rng_traffic.random_range(0..sensor_ids.len())];
                 let origin_uid = nodes[origin_idx].node_uid;
@@ -2446,9 +2481,8 @@ pub fn build_cohort_scenario(
                     .min(duration_ms.saturating_sub(1))
             });
             let prev_end_opt = lane_prev_end.get(&lane_scope).copied();
-            let quiet_gap_from_prev_ms = prev_end_opt.and_then(|pe_ms| {
-                check_burst_quiet_gap_ms(pe_ms, start_cand, duration_ms).ok()
-            });
+            let quiet_gap_from_prev_ms = prev_end_opt
+                .and_then(|pe_ms| check_burst_quiet_gap_ms(pe_ms, start_cand, duration_ms).ok());
 
             let slots = thread_slots.remove(&thread_id).unwrap_or_default();
             let mut emitted_turns = 0u8;

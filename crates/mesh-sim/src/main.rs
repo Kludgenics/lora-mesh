@@ -4,17 +4,15 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 use clap::{Parser, Subcommand};
-use mesh_sim::causal_sleep::{
-    UserAction, UserActionKind, UserActionSchedule, TWO_HOUR_ABSENCE_MS,
-};
+use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO_HOUR_ABSENCE_MS};
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
 use mesh_sim::loss_diagnostics::{
     compute_pair_loss_report, PairedControlsReport, ProtocolControlResult,
 };
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans,
-    run_head_to_head_with_campaign_options, run_protocol, ExecutionPlan,
-    HeadToHeadCampaignOptions, ProtocolKind, RoleTuningProfileSet, ScenarioDigests, SimConfig,
+    run_head_to_head_with_campaign_options, run_protocol, ExecutionPlan, HeadToHeadCampaignOptions,
+    ProtocolKind, RoleTuningProfileSet, ScenarioDigests, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::repair_observer::{
@@ -24,7 +22,9 @@ use mesh_sim::scoped_scoring::{AudienceMetadata, UserCohort};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::trace_replay::{load_scoped_replay_scenario, ReplayConfig};
-use mesh_sim::workload::{build_realistic_scenario, build_scenario, NodeRole, Scenario, ScenarioOptions};
+use mesh_sim::workload::{
+    build_realistic_scenario, build_scenario, NodeRole, Scenario, ScenarioOptions,
+};
 use mesh_sim_scoring::{
     validate_benchmark_generator_flags, BenchmarkGeneratorFlags, GeneratorMode,
 };
@@ -1028,7 +1028,11 @@ mod tests {
             },
         )
         .expect("short cohort bundle");
-        assert!(build_two_hour_absence_schedule(&short_bundle.scenario, Some(&short_bundle.audience)).is_err());
+        assert!(build_two_hour_absence_schedule(
+            &short_bundle.scenario,
+            Some(&short_bundle.audience)
+        )
+        .is_err());
 
         let long_bundle = build_cohort_scenario(
             &terrain,

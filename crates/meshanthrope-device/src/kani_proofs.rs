@@ -16,7 +16,9 @@ use crate::config::{
     PinReservationSet, SleepPinPlan, CONFIG_HEADER_LEN, CONFIG_MAGIC, CONFIG_VERSION,
     MAX_SLEEP_PIN_HOLDS, PIN_UNUSED, TAG_POWER_RAILS, TAG_WIRELESS_CAPS,
 };
-use crate::dormant::{DormantPeripheral, IdleLeakFlags, PeripheralDormancy, RailGateError, RailPowerGate};
+use crate::dormant::{
+    DormantPeripheral, IdleLeakFlags, PeripheralDormancy, RailGateError, RailPowerGate,
+};
 use crate::lease::{ExclusiveOwner, PortableExclusiveOwner};
 use crate::radio_bridge::RadioBridge;
 use crate::sleep_controller::{
@@ -172,7 +174,10 @@ fn proof_pin_reservation_set_uniqueness_bounds_and_sentinel() {
         assert!(rc.is_ok());
         assert!(set.count() == count_before + 1 && set.contains(c));
     }
-    kani::cover!(rb == Err(ConfigError::DuplicatePin(b)), "duplicate rejected");
+    kani::cover!(
+        rb == Err(ConfigError::DuplicatePin(b)),
+        "duplicate rejected"
+    );
     kani::cover!(
         rc == Err(ConfigError::ReservationTableFull),
         "table full rejected"
@@ -243,7 +248,10 @@ fn proof_tlv_framing_and_reader_writer_bounds() {
             == (defaults, Some(ConfigError::BadMagic))
     );
     kani::cover!(wr.is_ok(), "tlv write succeeds");
-    kani::cover!(wr == Err(TlvError::BufferTooSmall), "tlv short buffer rejected");
+    kani::cover!(
+        wr == Err(TlvError::BufferTooSmall),
+        "tlv short buffer rejected"
+    );
 }
 
 /// Proof #4b: `decode_tlv_payload` accepts valid `TAG_WIRELESS_CAPS` records, enforces
@@ -398,7 +406,10 @@ fn proof_wake_scheduler_budget_headroom_and_overrun_suspension() {
     assert!(plan_after.skipped_suspended == 1);
     assert!(plan_after.reserved_us <= usable);
     kani::cover!(plan.skipped_budget > 0, "hook skipped by budget");
-    kani::cover!(plan_after.skipped_suspended == 1, "overrunning hook suspended");
+    kani::cover!(
+        plan_after.skipped_suspended == 1,
+        "overrunning hook suspended"
+    );
 }
 
 /// Proof #7: Relocated `SleepController` enforces WiFi, BLE, Thread SED, capability fail-closed
@@ -508,12 +519,20 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
         .acquire_rail(PowerRail::Ble, RailDemand::LowPower, now_ms + 6_100, 1_000)
         .is_ok());
     let still_active = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
-    assert!(still_active.ble == BlePowerMode::Active && still_active.mcu_state == PowerState::Active);
+    assert!(
+        still_active.ble == BlePowerMode::Active && still_active.mcu_state == PowerState::Active
+    );
     ctrl.reset();
     let after_reset = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
     assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.ble == BlePowerMode::Off);
-    kani::cover!(ctrl.supports_rail(PowerRail::Wifi) && wifi_active, "wifi active");
-    kani::cover!(thread_low && ctrl.supports_rail(PowerRail::Thread), "thread sed");
+    kani::cover!(
+        ctrl.supports_rail(PowerRail::Wifi) && wifi_active,
+        "wifi active"
+    );
+    kani::cover!(
+        thread_low && ctrl.supports_rail(PowerRail::Thread),
+        "thread sed"
+    );
     kani::cover!(flash_write, "flash active blocks dpd");
 }
 
@@ -523,10 +542,22 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
 #[kani::unwind(8)]
 fn proof_boot_log_streak_rollover_and_claim_window_token_fencing() {
     // NOR 1->0 bit check on legal and illegal transitions.
-    assert!(WordProgram::can_program(BOOT_ENTRY_ERASED, BOOT_ENTRY_STARTED));
-    assert!(WordProgram::can_program(BOOT_ENTRY_STARTED, BOOT_ENTRY_HEALTHY));
-    assert!(!WordProgram::can_program(BOOT_ENTRY_HEALTHY, BOOT_ENTRY_STARTED));
-    assert!(!WordProgram::can_program(BOOT_ENTRY_STARTED, BOOT_ENTRY_ERASED));
+    assert!(WordProgram::can_program(
+        BOOT_ENTRY_ERASED,
+        BOOT_ENTRY_STARTED
+    ));
+    assert!(WordProgram::can_program(
+        BOOT_ENTRY_STARTED,
+        BOOT_ENTRY_HEALTHY
+    ));
+    assert!(!WordProgram::can_program(
+        BOOT_ENTRY_HEALTHY,
+        BOOT_ENTRY_STARTED
+    ));
+    assert!(!WordProgram::can_program(
+        BOOT_ENTRY_STARTED,
+        BOOT_ENTRY_ERASED
+    ));
 
     let mut words = [BOOT_ENTRY_ERASED; 6];
     let mut expected_streak: u16 = 0;
@@ -786,7 +817,13 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     let boot_healthy: bool = kani::any();
     let committed_this_boot: bool = kani::any();
     let battery_safe: bool = kani::any();
-    let plan = plan_slot_commit(slot_a, slot_b, boot_healthy, committed_this_boot, battery_safe);
+    let plan = plan_slot_commit(
+        slot_a,
+        slot_b,
+        boot_healthy,
+        committed_this_boot,
+        battery_safe,
+    );
     if !boot_healthy {
         assert!(plan == Err(StorageError::UnconfirmedBoot));
     } else if committed_this_boot {
@@ -826,7 +863,10 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
         }
     }
 
-    kani::cover!(a_valid && b_valid && seq_a == seq_b, "equal seq fails closed");
+    kani::cover!(
+        a_valid && b_valid && seq_a == seq_b,
+        "equal seq fails closed"
+    );
     kani::cover!(
         streak >= BOOT_LOOP_THRESHOLD
             && streak < BOOT_LOOP_DEFAULTS_THRESHOLD

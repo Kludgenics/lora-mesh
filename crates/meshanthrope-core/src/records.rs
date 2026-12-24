@@ -178,6 +178,11 @@ impl RecordIndex {
         if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
             return Err(RecordError::BodyTooLarge);
         }
+        if (!self.has_key() && (self.key != 0 || self.version != 0))
+            || (!self.has_recipient() && self.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
+        }
         let need = self.wire_len();
         if out.len() < need {
             return Err(RecordError::BufferTooSmall);
@@ -278,6 +283,11 @@ impl RecordIndex {
     ) -> Result<Option<usize>, RecordError> {
         if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
             return Err(RecordError::BodyTooLarge);
+        }
+        if (!self.has_key() && (self.key != 0 || self.version != 0))
+            || (!self.has_recipient() && self.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
         }
         let derived = Self::compute_record_id(
             self.origin_uid,
@@ -548,7 +558,7 @@ impl BodyReq {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, RecordError> {
-        if buf.len() < BODY_REQ_LEN || buf[0] != SUBTYPE_BODY_REQ {
+        if buf.len() != BODY_REQ_LEN || buf[0] != SUBTYPE_BODY_REQ {
             return Err(RecordError::TruncatedInput);
         }
         let mut record_id = [0u8; 16];

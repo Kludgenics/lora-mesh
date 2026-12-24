@@ -401,16 +401,8 @@ pub struct SlotSummary {
 /// Active config selection returned by [`PersistentConfigStore::load_active`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigLoadChoice {
-    Primary {
-        sector: usize,
-        seq: u32,
-        len: usize,
-    },
-    Rollback {
-        sector: usize,
-        seq: u32,
-        len: usize,
-    },
+    Primary { sector: usize, seq: u32, len: usize },
+    Rollback { sector: usize, seq: u32, len: usize },
     CompiledDefaults,
 }
 
@@ -646,7 +638,10 @@ impl PersistentConfigStore {
         if len > scratch.len() {
             return None;
         }
-        if flash.read(sector, SLOT_HEADER_LEN, &mut scratch[..len]).is_err() {
+        if flash
+            .read(sector, SLOT_HEADER_LEN, &mut scratch[..len])
+            .is_err()
+        {
             return None;
         }
         if crc16_ccitt_false(&scratch[..len]) != hdr.crc16 {
@@ -824,14 +819,26 @@ mod tests {
         assert!(!store.committed_this_boot());
 
         let (s1, seq1) = store
-            .commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, b"cfg-v1", &mut buf)
+            .commit_config(
+                &mut flash,
+                BatteryChemistry::LiIon,
+                3_900,
+                b"cfg-v1",
+                &mut buf,
+            )
             .unwrap();
         assert_eq!((s1, seq1), (0, 1));
         assert!(store.committed_this_boot());
 
         // A second commit in the same boot is rejected so the rollback slot cannot be clobbered.
         assert_eq!(
-            store.commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, b"cfg-v2", &mut buf),
+            store.commit_config(
+                &mut flash,
+                BatteryChemistry::LiIon,
+                3_900,
+                b"cfg-v2",
+                &mut buf
+            ),
             Err(StorageError::AlreadyCommittedThisBoot)
         );
 
@@ -841,7 +848,13 @@ mod tests {
         store.record_boot_start(&mut flash).unwrap();
         store.mark_boot_healthy(&mut flash).unwrap();
         let (s2, seq2) = store
-            .commit_config(&mut flash, BatteryChemistry::LiIon, 3_900, b"cfg-v2", &mut buf)
+            .commit_config(
+                &mut flash,
+                BatteryChemistry::LiIon,
+                3_900,
+                b"cfg-v2",
+                &mut buf,
+            )
             .unwrap();
         assert_eq!((s2, seq2), (1, 2));
 

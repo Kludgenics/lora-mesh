@@ -436,7 +436,8 @@ impl BoardHardwareDefaults {
         }
         let payload_cap = out.len() - CONFIG_HEADER_LEN - CONFIG_CRC_LEN;
         let payload_len = {
-            let mut writer = TlvWriter::new(&mut out[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_cap]);
+            let mut writer =
+                TlvWriter::new(&mut out[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_cap]);
 
             let name_bytes = self.board_id.name_hash.to_le_bytes();
             let rev_bytes = self.board_id.hw_rev.to_le_bytes();
@@ -782,8 +783,16 @@ impl SleepPinPlan {
             PinHoldLevel::High
         };
         plan.push(cfg.power.vext_pin, PinFunction::VextPeripheral, vext_off);
-        plan.push(cfg.power.adc_ctrl_pin, PinFunction::AdcCtrl, PinHoldLevel::Low);
-        plan.push(cfg.power.flash_cs_pin, PinFunction::FlashCs, PinHoldLevel::High);
+        plan.push(
+            cfg.power.adc_ctrl_pin,
+            PinFunction::AdcCtrl,
+            PinHoldLevel::Low,
+        );
+        plan.push(
+            cfg.power.flash_cs_pin,
+            PinFunction::FlashCs,
+            PinHoldLevel::High,
+        );
         plan.push(
             cfg.wireless.gnss_pwr_pin,
             PinFunction::GnssPower,
@@ -876,7 +885,14 @@ mod tests {
         let defaults = BoardHardwareDefaults::for_board(board);
 
         // Trailing unauthenticated byte -> LengthMismatch.
-        let (mut raw, len) = frame_mhc1(&[TAG_WIRELESS_CAPS, 4, CAP_BLE, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED]);
+        let (mut raw, len) = frame_mhc1(&[
+            TAG_WIRELESS_CAPS,
+            4,
+            CAP_BLE,
+            PIN_UNUSED,
+            PIN_UNUSED,
+            PIN_UNUSED,
+        ]);
         raw[len] = 0xAA;
         assert_eq!(
             resolve_board_peripherals(board, &raw[..len + 1]),
@@ -943,8 +959,14 @@ mod tests {
         );
 
         // Unknown reserved caps_bits rejected.
-        let (bad_caps, bc) =
-            frame_mhc1(&[TAG_WIRELESS_CAPS, 4, 1 << 7, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED]);
+        let (bad_caps, bc) = frame_mhc1(&[
+            TAG_WIRELESS_CAPS,
+            4,
+            1 << 7,
+            PIN_UNUSED,
+            PIN_UNUSED,
+            PIN_UNUSED,
+        ]);
         assert_eq!(
             resolve_board_peripherals(board, &bad_caps[..bc]),
             (defaults, Some(ConfigError::InvalidField))
