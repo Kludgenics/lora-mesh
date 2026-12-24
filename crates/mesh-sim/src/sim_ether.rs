@@ -1403,16 +1403,23 @@ impl<'a> SimEther<'a> {
         let total_ticks = self.tick_snapshots.len();
         self.record_live_snapshots_up_to(total_ticks.saturating_sub(1));
 
-        let cad_interval = self
-            .cfg
-            .profiles
-            .leaf_handheld_battery
-            .wor_cad_interval_ms
-            .clamp(1_000, 10_000);
-        let cad_wakes = self.scenario.duration_ms / cad_interval;
+        let cad_wakes = if self.cfg.enable_cad_wake {
+            let cad_interval = self
+                .cfg
+                .profiles
+                .leaf_handheld_battery
+                .wor_cad_interval_ms
+                .clamp(1_000, 10_000);
+            self.scenario.duration_ms / cad_interval
+        } else {
+            0
+        };
         for (i, r) in self.radios.iter_mut().enumerate() {
             r.integrate_power_to(self.scenario.duration_ms, self.is_infra_node[i]);
-            if self.node_protocols[i] == ProtocolKind::AnchorBeaconed && !self.is_infra_node[i] {
+            if self.cfg.enable_cad_wake
+                && self.node_protocols[i] == ProtocolKind::AnchorBeaconed
+                && !self.is_infra_node[i]
+            {
                 r.total_cad_wakes = r.total_cad_wakes.max(cad_wakes);
             }
         }
