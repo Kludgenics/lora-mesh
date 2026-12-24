@@ -865,3 +865,216 @@ fn proof_inductive_position_sample_and_delivery_counts_step() {
             && !got_now
     );
 }
+
+/// Proof 11: Deterministic injective identity mapping (`MA-47`).
+///
+/// Proves that across symbolic raw node IDs and bounded capacities (`0..=4`):
+/// - Two distinct raw IDs (including pairs colliding modulo `available_leaves`) NEVER map
+///   to the same leaf slot,
+/// - Broadcast sentinel `0xFFFF_FFFF` never maps to a leaf slot and always resolves to
+///   `DestinationMapOutcome::Broadcast`,
+/// - Re-mapping an existing raw ID returns the identical slot without consuming capacity,
+/// - Capacity overflow fails closed without overwriting any existing binding,
+/// - Payload validation rejects `0` and `> max_payload_bytes` without clamping, and
+/// - `mapped + exclusions.total() == total` conservation holds across all exclusion reasons.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_injective_identity_mapper_collision_freedom_and_conservation() {
+    use crate::replay::{
+        lookup_destination_injective, map_raw_node_injective, validate_replay_payload_len,
+        DestinationMapOutcome, ReplayExclusionCounts, ReplayExclusionReason, ReplayMapError,
+        BROADCAST_NODE_ID,
+    };
+
+    const CAP: usize = 4;
+    let available_leaves: usize = kani::any();
+    kani::assume(available_leaves <= CAP);
+
+    let mut bindings = [None; CAP];
+    let mut bound_len = 0usize;
+
+    // Broadcast sentinel must never be mapped as an origin leaf and must not mutate state.
+    let bc_res = map_raw_node_injective(
+        BROADCAST_NODE_ID,
+        &mut bindings,
+        &mut bound_len,
+        available_leaves,
+    );
+    assert!(bc_res == Err(ReplayMapError::ReservedBroadcastId));
+    assert!(bound_len == 0 && bindings == [None; CAP]);
+    assert!(
+        lookup_destination_injective(BROADCAST_NODE_ID, &bindings, bound_len)
+            == DestinationMapOutcome::Broadcast
+    );
+
+    // Distinct raw IDs (including explicit modulo collisions) never collide.
+    let raw_a: u32 = kani::any();
+    let raw_b: u32 = kani::any();
+    let raw_c: u32 = kani::any();
+    let raw_dest: u32 = kani::any();
+
+    if available_leaves == 0 {
+        let zero_res = map_raw_node_injective(raw_a, &mut bindings, &mut bound_len, 0);
+        if raw_a == BROADCAST_NODE_ID {
+            assert!(zero_res == Err(ReplayMapError::ReservedBroadcastId));
+        } else {
+            assert!(zero_res == Err(ReplayMapError::InvalidLeafCapacity));
+        }
+        assert!(bound_len == 0 && bindings == [None; CAP]);
+    } else if raw_a != BROADCAST_NODE_ID {
+        let Ok(slot_a) =
+            map_raw_node_injective(raw_a, &mut bindings, &mut bound_len, available_leaves)
+        else {
+            panic!("first valid raw_a must bind");
+        };
+        assert!(slot_a == 0 && bound_len == 1 && bindings[0] == Some(raw_a));
+
+        // Re-mapping raw_a is idempotent.
+        let Ok(slot_a_again) =
+            map_raw_node_injective(raw_a, &mut bindings, &mut bound_len, available_leaves)
+        else {
+            panic!("re-mapping raw_a must succeed");
+        };
+        assert!(slot_a_again == slot_a && bound_len == 1);
+
+        if raw_b != BROADCAST_NODE_ID && raw_b != raw_a {
+            let before_b = bindings;
+            let len_before_b = bound_len;
+            let res_b =
+                map_raw_node_injective(raw_b, &mut bindings, &mut bound_len, available_leaves);
+            if available_leaves == 1 {
+                assert!(res_b == Err(ReplayMapError::CapacityOverflow));
+                assert!(bindings == before_b && bound_len == len_before_b);
+            } else {
+                let Ok(slot_b) = res_b else {
+                    panic!("second distinct raw_b must bind when capacity >= 2");
+                };
+                assert!(slot_b != slot_a);
+                assert!((slot_b as usize) < available_leaves);
+                assert!(bound_len == 2 && bindings[0] == Some(raw_a) && bindings[1] == Some(raw_b));
+
+                kani::cover!(available_leaves == 2 && ((raw_a ^ raw_b) & 1) == 0);
+                kani::cover!(available_leaves == 3 && raw_b == raw_a.wrapping_add(3));
+
+                // Overflow check when available_leaves == 2 and raw_c is a third distinct node.
+                if raw_c != BROADCAST_NODE_ID && raw_c != raw_a && raw_c != raw_b {
+                    let before_c = bindings;
+                    let len_before_c = bound_len;
+                    let res_c = map_raw_node_injective(
+                        raw_c,
+                        &mut bindings,
+                        &mut bound_len,
+                        available_leaves,
+                    );
+                    if available_leaves == 2 {
+                        assert!(res_c == Err(ReplayMapError::CapacityOverflow));
+                        assert!(bindings == before_c && bound_len == len_before_c);
+                        kani::cover!(res_c == Err(ReplayMapError::CapacityOverflow));
+                    } else {
+                        let Ok(slot_c) = res_c else {
+                            panic!("third distinct raw_c must bind when capacity >= 3");
+                        };
+                        assert!(slot_c != slot_a && slot_c != slot_b);
+                    }
+                }
+            }
+        }
+
+        // Destination lookup matches independent scan and never aliases unknown IDs.
+        let dest_out = lookup_destination_injective(raw_dest, &bindings, bound_len);
+        if raw_dest == BROADCAST_NODE_ID {
+            assert!(dest_out == DestinationMapOutcome::Broadcast);
+        } else {
+            let mut found = None;
+            let mut i = 0usize;
+            while i < bound_len {
+                if bindings[i] == Some(raw_dest) {
+                    found = Some(i as u16);
+                }
+                i += 1;
+            }
+            match found {
+                Some(idx) => {
+                    assert!(dest_out == DestinationMapOutcome::Directed(idx));
+                }
+                None => {
+                    assert!(dest_out == DestinationMapOutcome::UnknownRecipient);
+                }
+            }
+        }
+        kani::cover!(dest_out == DestinationMapOutcome::UnknownRecipient);
+        kani::cover!(dest_out == DestinationMapOutcome::Directed(0));
+    }
+
+    // Conservation check across a 4-record symbolic replay sequence covering all 7 exclusion reasons.
+    let max_bytes: usize = 237;
+    let mut rec_bindings = [None; 2];
+    let mut rec_bound = 0usize;
+    let mut exclusions = ReplayExclusionCounts::default();
+    let mut mapped = 0u64;
+    let mut total = 0u64;
+
+    let origins: [u32; 4] = kani::any();
+    let dests: [u32; 4] = kani::any();
+    let lens: [u16; 4] = kani::any();
+    let flags: [u8; 4] = kani::any(); // bit0=malformed, bit1=control, bit2=missing_ch
+
+    let mut idx = 0usize;
+    while idx < 4 {
+        total += 1;
+        let f = flags[idx];
+        if (f & 1) != 0 {
+            exclusions.record(ReplayExclusionReason::Malformed);
+        } else if (f & 2) != 0 {
+            exclusions.record(ReplayExclusionReason::ControlPlane);
+        } else if (f & 4) != 0 {
+            exclusions.record(ReplayExclusionReason::MissingChannel);
+        } else {
+            match validate_replay_payload_len(lens[idx] as usize, max_bytes) {
+                Err(reason) => exclusions.record(reason),
+                Ok(validated_len) => {
+                    assert!(validated_len == lens[idx] as usize && validated_len <= max_bytes);
+                    match map_raw_node_injective(origins[idx], &mut rec_bindings, &mut rec_bound, 2)
+                    {
+                        Err(ReplayMapError::CapacityOverflow) => {
+                            exclusions.record(ReplayExclusionReason::CapacityOverflow);
+                        }
+                        Err(
+                            ReplayMapError::ReservedBroadcastId
+                            | ReplayMapError::InvalidLeafCapacity,
+                        ) => {
+                            exclusions.record(ReplayExclusionReason::UnmappedOrigin);
+                        }
+                        Ok(origin_slot) => {
+                            assert!((origin_slot as usize) < 2);
+                            match lookup_destination_injective(dests[idx], &rec_bindings, rec_bound)
+                            {
+                                DestinationMapOutcome::Broadcast => mapped += 1,
+                                DestinationMapOutcome::Directed(dst_slot) => {
+                                    assert!((dst_slot as usize) < 2);
+                                    mapped += 1;
+                                }
+                                DestinationMapOutcome::UnknownRecipient => {
+                                    exclusions.record(ReplayExclusionReason::UnknownRecipient);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    assert!(exclusions.is_conserved(total, mapped));
+    assert!(mapped + exclusions.total() == total);
+    kani::cover!(exclusions.oversized > 0);
+    kani::cover!(exclusions.unknown_recipient > 0);
+    kani::cover!(exclusions.capacity_overflow > 0);
+    kani::cover!(exclusions.missing_channel > 0);
+    kani::cover!(exclusions.malformed > 0);
+    kani::cover!(exclusions.control_plane > 0);
+    kani::cover!(exclusions.unmapped_origin > 0);
+    kani::cover!(mapped >= 2);
+    kani::cover!(available_leaves == 0);
+}

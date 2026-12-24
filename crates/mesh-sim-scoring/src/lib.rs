@@ -10,6 +10,8 @@
 use meshanthrope_apps::KIND_POSITION;
 use meshanthrope_core::records::RECORD_FLAG_LATEST_WINS;
 
+pub mod replay;
+
 #[cfg(kani)]
 mod proofs;
 
