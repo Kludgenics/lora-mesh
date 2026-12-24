@@ -15,6 +15,10 @@
 //!       `docs/15-upstream-firmware-sil-integration.md`
 
 use crate::agents::SimProtocolAgent;
+use crate::causal_sleep::{
+    compute_catchup_report, wrap_agents_with_schedule, AtomicCausalSleepCounters,
+    UserActionSchedule,
+};
 use crate::parquet_report::{
     DeliveryRow, EventReportRow, MembershipRow, MissingStateRow, NodeReportRow, RxOutcomeRow,
     SimTraceCollector, TxFrameRow,
@@ -644,6 +648,10 @@ pub struct SimEther<'a> {
     scoped_sample_ticks_ms: &'a [u64],
     record_id_to_ev_idx: HashMap<[u8; 16], usize>,
     per_node_rx_attr: Vec<RxByteAttribution>,
+    action_schedule: Option<&'a UserActionSchedule>,
+    sleep_counters: Vec<Option<Arc<AtomicCausalSleepCounters>>>,
+    scheduled_rx_on_ms: Vec<u64>,
+    scheduled_rx_on_span: Vec<Option<(u64, u64)>>,
 }
 
 impl<'a> SimEther<'a> {
@@ -1072,8 +1080,140 @@ impl<'a> SimEther<'a> {
         )
     }
 
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with a protocol-neutral
+    /// [`UserActionSchedule`] (wrapping targeted nodes in [`crate::causal_sleep::CausalSleepAgent`])
+    /// and optional read-only [`AudienceMetadata`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: &'a UserActionSchedule,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        let (wrapped, sleep_counters) =
+            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            wrapped,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(schedule),
+            sleep_counters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: &'a UserActionSchedule,
+    ) -> ProtocolRunResult {
+        let (wrapped, sleep_counters) =
+            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            wrapped,
+            node_protocols,
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(schedule),
+            sleep_counters,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_with_record_observer_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+        trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            observe_tx,
+            observe_record_deliver,
+            trace,
+            collect_ticks,
+            audience,
+            sample_ticks_ms,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_record_observer_and_audience_and_schedule(
         proto: ProtocolKind,
         terrain: &'a TerrainGrid,
         scenario: &'a Scenario,
@@ -1090,6 +1230,8 @@ impl<'a> SimEther<'a> {
         collect_ticks: bool,
         audience: Option<&'a AudienceMetadata>,
         sample_ticks_ms: &'a [u64],
+        action_schedule: Option<&'a UserActionSchedule>,
+        sleep_counters: Vec<Option<Arc<AtomicCausalSleepCounters>>>,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
@@ -1246,10 +1388,23 @@ impl<'a> SimEther<'a> {
             out_buf: VecOutputSink(Vec::with_capacity(16)),
             scoped_audience,
             audience_meta: audience,
-            scoped_rx_times: audience.map(|_| HashMap::new()),
+            scoped_rx_times: (audience.is_some() || action_schedule.is_some())
+                .then_some(HashMap::new()),
             scoped_sample_ticks_ms: sample_ticks_ms,
             record_id_to_ev_idx,
             per_node_rx_attr,
+            action_schedule,
+            sleep_counters: sleep_counters.clone(),
+            scheduled_rx_on_ms: if action_schedule.is_some() {
+                vec![0u64; n]
+            } else {
+                Vec::new()
+            },
+            scheduled_rx_on_span: if action_schedule.is_some() {
+                vec![None; n]
+            } else {
+                Vec::new()
+            },
         };
 
         ether.bootstrap_and_run();
@@ -1712,6 +1867,65 @@ impl<'a> SimEther<'a> {
                 r.total_cad_wakes = r.total_cad_wakes.max(cad_wakes);
             }
         }
+        if !self.scheduled_rx_on_span.is_empty() {
+            for i in 0..self.scheduled_rx_on_span.len() {
+                self.flush_scheduled_rx_on(i, self.scenario.duration_ms);
+            }
+        }
+    }
+
+    fn flush_scheduled_rx_on(&mut self, node_idx: usize, now_ms: u64) {
+        if let Some((since_ms, until_ms)) = self
+            .scheduled_rx_on_span
+            .get_mut(node_idx)
+            .and_then(Option::take)
+        {
+            let end_ms = now_ms.min(until_ms);
+            if end_ms > since_ms {
+                self.scheduled_rx_on_ms[node_idx] =
+                    self.scheduled_rx_on_ms[node_idx].saturating_add(end_ms - since_ms);
+            }
+        }
+    }
+
+    fn node_mah_per_day(&self, i: usize) -> f64 {
+        let r = &self.radios[i];
+        let is_always_on =
+            self.is_infra_node[i] || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
+        let is_scheduled_always_on_leaf = !self.is_infra_node[i]
+            && self.node_protocols[i] != ProtocolKind::AnchorBeaconed
+            && self.sleep_counters.get(i).is_some_and(Option::is_some);
+        if is_scheduled_always_on_leaf {
+            let p = r.board.profile();
+            let dur_s = (self.scenario.duration_ms.max(1) as f64) / 1000.0;
+            let scale_to_day = 86_400.0 / dur_s;
+            let tx_ma = (p.active_tx_22dbm_tenths_ma as f64) / 10.0;
+            let rx_ma = (p.active_rx_tenths_ma as f64) / 10.0;
+            let cont_rx_ma = if p.active_rx_tenths_ma < 100 {
+                rx_ma + 1.5
+            } else {
+                rx_ma
+            };
+            let deep_ma = (p.deep_sleep_tenths_ua as f64) / 10_000.0;
+            let rx_on_ms = self
+                .scheduled_rx_on_ms
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .min(self.scenario.duration_ms);
+            let tx_ms = r.total_tx_ms.min(self.scenario.duration_ms);
+            let active_rx_ms = rx_on_ms.saturating_sub(tx_ms);
+            let sleep_ms = self
+                .scenario
+                .duration_ms
+                .saturating_sub(tx_ms.saturating_add(active_rx_ms));
+            let tx_h = (tx_ms as f64 / 3_600_000.0) * scale_to_day;
+            let rx_h = (active_rx_ms as f64 / 3_600_000.0) * scale_to_day;
+            let sleep_h = (sleep_ms as f64 / 3_600_000.0) * scale_to_day;
+            tx_h * tx_ma + rx_h * cont_rx_ma + sleep_h * deep_ma
+        } else {
+            r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on)
+        }
     }
 
     fn record_app_delivery(
@@ -1789,6 +2003,30 @@ impl<'a> SimEther<'a> {
                 NodeOutput::SetRadioMode(mode) => {
                     let is_infra = self.is_infra_node[node_idx];
                     self.radios[node_idx].integrate_power_to(now_ms, is_infra);
+                    if !self.scheduled_rx_on_span.is_empty() {
+                        match mode {
+                            RadioMode::RxListen { until_ms, .. } => {
+                                if let Some((since_ms, prev_until)) =
+                                    self.scheduled_rx_on_span[node_idx]
+                                {
+                                    if now_ms > prev_until {
+                                        self.flush_scheduled_rx_on(node_idx, now_ms);
+                                        self.scheduled_rx_on_span[node_idx] =
+                                            Some((now_ms, until_ms.max(now_ms)));
+                                    } else {
+                                        self.scheduled_rx_on_span[node_idx] =
+                                            Some((since_ms, until_ms.max(prev_until)));
+                                    }
+                                } else {
+                                    self.scheduled_rx_on_span[node_idx] =
+                                        Some((now_ms, until_ms.max(now_ms)));
+                                }
+                            }
+                            RadioMode::Sleep | RadioMode::Cad => {
+                                self.flush_scheduled_rx_on(node_idx, now_ms);
+                            }
+                        }
+                    }
                     self.node_timing[node_idx].set_mode(now_ms, mode);
                     match mode {
                         RadioMode::RxListen { until_ms, .. } => {
@@ -2411,6 +2649,7 @@ impl<'a> SimEther<'a> {
             avg_got * 100.0
         };
 
+        let per_node_mah_day: Vec<f64> = (0..n).map(|i| self.node_mah_per_day(i)).collect();
         let mut leaf_mah_sum = 0.0;
         let mut leaf_mah_cnt = 0usize;
         let mut rep_mah_sum = 0.0;
@@ -2424,13 +2663,10 @@ impl<'a> SimEther<'a> {
             spam_rejected += st.spam_rejected;
             let nd = &self.scenario.nodes[i];
             if self.is_infra_node[i] {
-                rep_mah_sum += r.estimate_mah_per_day(self.scenario.duration_ms, true);
+                rep_mah_sum += per_node_mah_day[i];
                 rep_mah_cnt += 1;
             } else if nd.role != NodeRole::Spammer {
-                leaf_mah_sum += r.estimate_mah_per_day(
-                    self.scenario.duration_ms,
-                    self.node_protocols[i] != ProtocolKind::AnchorBeaconed,
-                );
+                leaf_mah_sum += per_node_mah_day[i];
                 leaf_mah_cnt += 1;
             }
         }
@@ -2648,9 +2884,7 @@ impl<'a> SimEther<'a> {
                 let r = &self.radios[i];
                 let st = self.agents[i].telemetry_stats();
                 let brain = self.agents[i].inspect_brain();
-                let is_always_on =
-                    self.is_infra_node[i] || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
-                let mah_day = r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on);
+                let mah_day = per_node_mah_day[i];
                 let cohort_str = self
                     .audience_meta
                     .and_then(|m| m.node_cohorts().get(i))
@@ -2893,11 +3127,8 @@ impl<'a> SimEther<'a> {
                     .iter()
                     .enumerate()
                     .map(|(i, r)| {
-                        let is_always_on = self.is_infra_node[i]
-                            || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
                         NodeEnergyInput {
-                            mah_per_day: r
-                                .estimate_mah_per_day(self.scenario.duration_ms, is_always_on),
+                            mah_per_day: per_node_mah_day[i],
                             rx_attempt_ms: r.total_rx_attempt_ms,
                             failed_rx_attempt_ms: r.failed_rx_attempt_ms,
                             rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
@@ -2914,6 +3145,22 @@ impl<'a> SimEther<'a> {
                 ));
             }
             report
+        });
+
+        let catchup_report = self.action_schedule.map(|schedule| {
+            let rx_times = self.scoped_rx_times.as_ref().expect("allocated for schedule");
+            compute_catchup_report(
+                self.scenario,
+                self.audience_meta,
+                self.scoped_audience.as_ref(),
+                &self.is_leaf_node,
+                schedule,
+                &self.node_rx_bits,
+                self.ev_words,
+                rx_times,
+                &self.sleep_counters,
+                None,
+            )
         });
 
         ProtocolRunResult {
@@ -2959,6 +3206,7 @@ impl<'a> SimEther<'a> {
             node_reconstructed_pct,
             scoped_score,
             pair_loss: None,
+            catchup_report,
         }
     }
 }

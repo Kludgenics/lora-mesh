@@ -10,10 +10,18 @@
 use meshanthrope_apps::KIND_POSITION;
 use meshanthrope_core::records::RECORD_FLAG_LATEST_WINS;
 
+pub mod catchup;
 pub mod cohorts;
 pub mod loss_controls;
 pub mod metrics;
 pub mod replay;
+
+pub use catchup::{
+    catchup_p95_ms, is_strictly_superseded, is_unread_unexpired_msg_target,
+    summarize_catchup_sessions, CatchUpProgress, CatchUpSession, CatchUpSummary, CausalSleepGate,
+    CausalSleepState, MsgCatchUpSlot, SleepGateDecision, SleepTarget, StateCatchUpEvent,
+    StateCatchUpSlot, WakeTrigger, ABSENCE_SCENARIO_DURATION_MS, TWO_HOUR_ABSENCE_MS,
+};
 
 pub use cohorts::{
     allocate_cohort_counts, validate_benchmark_generator_flags, validate_encoded_record_fit,

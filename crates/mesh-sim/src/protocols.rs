@@ -519,6 +519,10 @@ pub struct ProtocolRunResult {
     /// Optional passive awake-pair loss diagnostics (`MA-44`), populated only when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_loss: Option<crate::loss_diagnostics::PairLossReport>,
+    /// Optional causal sleep & catch-up report (`MA-46`), populated only when a
+    /// [`crate::causal_sleep::UserActionSchedule`] is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_report: Option<crate::causal_sleep::CatchUpReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1016,6 +1020,108 @@ pub fn run_head_to_head_with_audience(
     sample_ticks_ms: &[u64],
 ) -> HeadToHeadResult {
     run_comparison(terrain, scenario, cfg, Some(audience), sample_ticks_ms)
+}
+
+/// Run a single protocol with a protocol-neutral [`crate::causal_sleep::UserActionSchedule`].
+pub fn run_protocol_with_schedule(
+    proto: ProtocolKind,
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    sample_ticks_ms: &[u64],
+    schedule: &crate::causal_sleep::UserActionSchedule,
+) -> ProtocolRunResult {
+    let agents = build_agents_for_protocol(proto, scenario, cfg);
+    SimEther::run_agents_with_schedule(
+        proto,
+        terrain,
+        scenario,
+        cfg,
+        agents,
+        audience,
+        sample_ticks_ms,
+        schedule,
+    )
+}
+
+/// Run all three protocols head-to-head with the exact same immutable
+/// [`crate::causal_sleep::UserActionSchedule`], leaving legacy runs unchanged.
+pub fn run_head_to_head_with_schedule(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    sample_ticks_ms: &[u64],
+    schedule: &crate::causal_sleep::UserActionSchedule,
+) -> HeadToHeadResult {
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
+
+    let runs: Vec<ProtocolRunResult> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| {
+        let agents = build_agents_for_protocol(proto, scenario, cfg);
+        SimEther::run_with_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi.clone(),
+            base_snr.clone(),
+            mobile_indices.clone(),
+            Arc::clone(&mobile_patches),
+            agents,
+            vec![proto; scenario.nodes.len()],
+            audience,
+            sample_ticks_ms,
+            schedule,
+        )
+    })
+    .collect();
+
+    HeadToHeadResult {
+        config: cfg.clone(),
+        duration_s: scenario.duration_ms / 1000,
+        runs,
+    }
+}
+
+/// Run all three protocols with `schedule` alongside their paired always-awake controls
+/// and populate `catchup_report.battery_mah_delta = scheduled.leaf_mah_per_day - control.leaf_mah_per_day`.
+pub fn run_head_to_head_with_schedule_vs_control(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    audience: Option<&AudienceMetadata>,
+    sample_ticks_ms: &[u64],
+    schedule: &crate::causal_sleep::UserActionSchedule,
+) -> (HeadToHeadResult, HeadToHeadResult) {
+    let mut scheduled =
+        run_head_to_head_with_schedule(terrain, scenario, cfg, audience, sample_ticks_ms, schedule);
+    let control = run_comparison(terrain, scenario, cfg, audience, sample_ticks_ms);
+    for (sched_run, ctrl_run) in scheduled.runs.iter_mut().zip(&control.runs) {
+        if let Some(report) = sched_run.catchup_report.as_mut() {
+            report.battery_mah_delta =
+                Some(sched_run.summary.leaf_mah_per_day - ctrl_run.summary.leaf_mah_per_day);
+        }
+    }
+    (scheduled, control)
 }
 
 /// Run all three protocols head-to-head over the exact same scenario and terrain.

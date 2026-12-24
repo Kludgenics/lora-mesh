@@ -4,6 +4,7 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 pub mod agents;
+pub mod causal_sleep;
 pub mod cohorts;
 pub mod loss_diagnostics;
 pub mod parquet_report;

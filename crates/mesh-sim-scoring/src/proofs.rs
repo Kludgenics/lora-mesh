@@ -2029,3 +2029,392 @@ fn proof_burst_gap_bounds_and_horizon_truncation() {
     kani::cover!(saw_overflow && truncated >= 1);
     kani::cover!(planned_turns == 6 && emitted == 6 && truncated == 0);
 }
+
+/// Proof 19: Causal sleep gate hard causality invariant, stale generation fencing,
+/// commit-after-acceptance rollback with retry, `AppOpenActive` non-downgrade, and atomic `Reset`
+/// (`MA-46`).
+#[kani::proof]
+fn proof_causal_sleep_gate_blocks_remote_wakes_and_handles_reset() {
+    use crate::catchup::{
+        CausalSleepGate, CausalSleepState, SleepGateDecision, SleepTarget, WakeTrigger,
+    };
+
+    let sleep_target = if kani::any() {
+        SleepTarget::PowerDown
+    } else {
+        SleepTarget::DeepSleep
+    };
+    let init_mode: u8 = kani::any();
+    kani::assume(init_mode < 4);
+    let init_gen: u32 = kani::any();
+    let mut gate = if init_mode == 0 {
+        CausalSleepGate::new(sleep_target)
+    } else if init_mode == 1 {
+        CausalSleepGate::new_initially_awake(sleep_target, init_gen)
+    } else if init_mode == 2 {
+        let mut g = CausalSleepGate::new(sleep_target);
+        let first_gen: u32 = kani::any();
+        kani::assume(first_gen >= 1);
+        let _ = g.apply(WakeTrigger::ScheduledWake { gen: first_gen }, true);
+        if kani::any() {
+            let _ = g.apply(WakeTrigger::WindowExpired { gen: first_gen }, true);
+        }
+        g
+    } else {
+        let mut g = CausalSleepGate::new(sleep_target);
+        let first_gen: u32 = kani::any();
+        kani::assume(first_gen >= 1);
+        let _ = g.apply(WakeTrigger::LocalAppOpen { gen: first_gen }, true);
+        g
+    };
+    // Optional prior rejected transition to exercise pending_retry clearing on retry/reset.
+    let prior_reject: bool = kani::any();
+    if prior_reject {
+        if let Some(ng) = gate.next_gen() {
+            let d = gate.apply(WakeTrigger::LocalAppOpen { gen: ng }, false);
+            assert!(d == SleepGateDecision::OutputRejectedRollback);
+            assert!(gate.pending_retry() == Some((CausalSleepState::AppOpenActive, ng)));
+        }
+    }
+    assert!(gate.is_invariant_valid());
+
+    let before = gate;
+    let trig_tag: u8 = kani::any();
+    kani::assume(trig_tag < 6);
+    let trig_gen: u32 = kani::any();
+    let trigger = match trig_tag {
+        0 => WakeTrigger::RemoteRfBurst,
+        1 => WakeTrigger::RemoteCadActivity,
+        2 => WakeTrigger::ScheduledWake { gen: trig_gen },
+        3 => WakeTrigger::LocalAppOpen { gen: trig_gen },
+        4 => WakeTrigger::WindowExpired { gen: trig_gen },
+        _ => WakeTrigger::Reset,
+    };
+    let sink_accepted: bool = kani::any();
+    let dec = gate.apply(trigger, sink_accepted);
+    assert!(gate.is_invariant_valid());
+
+    // Independent oracle per trigger.
+    match trigger {
+        WakeTrigger::Reset => {
+            assert!(
+                dec == SleepGateDecision::Accepted {
+                    next_state: CausalSleepState::PowerDown,
+                    active_gen: 0,
+                }
+            );
+            assert!(gate.state() == CausalSleepState::PowerDown);
+            assert!(gate.active_gen() == 0);
+            assert!(gate.high_water_gen() == 0);
+            assert!(gate.pending_retry().is_none());
+        }
+        WakeTrigger::RemoteRfBurst | WakeTrigger::RemoteCadActivity => {
+            assert!(gate == before);
+            if before.state() == CausalSleepState::PowerDown
+                || before.state() == CausalSleepState::DeepSleep
+            {
+                assert!(dec == SleepGateDecision::IgnoredRemoteWhileSleeping);
+                assert!(gate.is_sleeping());
+            } else {
+                assert!(dec == SleepGateDecision::ObservedWhileAwake);
+            }
+        }
+        WakeTrigger::ScheduledWake { gen } => {
+            if gen == 0 || gen <= before.high_water_gen() {
+                assert!(dec == SleepGateDecision::FencedStaleGeneration);
+                assert!(gate == before);
+            } else if before.state() == CausalSleepState::AppOpenActive {
+                assert!(dec == SleepGateDecision::AlreadyAwakeNoDowngrade);
+                assert!(gate == before);
+            } else if !sink_accepted {
+                assert!(dec == SleepGateDecision::OutputRejectedRollback);
+                assert!(gate.state() == before.state());
+                assert!(gate.active_gen() == before.active_gen());
+                assert!(gate.high_water_gen() == before.high_water_gen());
+                assert!(gate.pending_retry() == Some((CausalSleepState::ScheduledAwake, gen)));
+                // Retry with sink accepted must commit cleanly.
+                let mut retried = gate;
+                let retry_dec = retried.apply(trigger, true);
+                assert!(
+                    retry_dec
+                        == SleepGateDecision::Accepted {
+                            next_state: CausalSleepState::ScheduledAwake,
+                            active_gen: gen,
+                        }
+                );
+                assert!(retried.pending_retry().is_none());
+                assert!(retried.is_invariant_valid());
+            } else {
+                assert!(
+                    dec == SleepGateDecision::Accepted {
+                        next_state: CausalSleepState::ScheduledAwake,
+                        active_gen: gen,
+                    }
+                );
+                assert!(gate.state() == CausalSleepState::ScheduledAwake);
+                assert!(gate.active_gen() == gen && gate.high_water_gen() == gen);
+                assert!(gate.pending_retry().is_none());
+            }
+        }
+        WakeTrigger::LocalAppOpen { gen } => {
+            if gen == 0 || gen <= before.high_water_gen() {
+                assert!(dec == SleepGateDecision::FencedStaleGeneration);
+                assert!(gate == before);
+            } else if !sink_accepted {
+                assert!(dec == SleepGateDecision::OutputRejectedRollback);
+                assert!(gate.state() == before.state());
+                assert!(gate.active_gen() == before.active_gen());
+                assert!(gate.high_water_gen() == before.high_water_gen());
+                assert!(gate.pending_retry() == Some((CausalSleepState::AppOpenActive, gen)));
+                let mut retried = gate;
+                let retry_dec = retried.apply(trigger, true);
+                assert!(
+                    retry_dec
+                        == SleepGateDecision::Accepted {
+                            next_state: CausalSleepState::AppOpenActive,
+                            active_gen: gen,
+                        }
+                );
+                assert!(retried.pending_retry().is_none());
+                assert!(retried.is_invariant_valid());
+            } else {
+                assert!(
+                    dec == SleepGateDecision::Accepted {
+                        next_state: CausalSleepState::AppOpenActive,
+                        active_gen: gen,
+                    }
+                );
+                assert!(gate.state() == CausalSleepState::AppOpenActive);
+                assert!(gate.active_gen() == gen && gate.high_water_gen() == gen);
+                assert!(gate.pending_retry().is_none());
+            }
+        }
+        WakeTrigger::WindowExpired { gen } => {
+            if before.is_sleeping() || gen == 0 || gen != before.active_gen() {
+                assert!(dec == SleepGateDecision::FencedStaleGeneration);
+                assert!(gate == before);
+            } else if !sink_accepted {
+                assert!(dec == SleepGateDecision::OutputRejectedRollback);
+                assert!(gate.state() == before.state());
+                assert!(gate.active_gen() == before.active_gen());
+                assert!(gate.high_water_gen() == before.high_water_gen());
+                assert!(gate.pending_retry() == Some((sleep_target.to_state(), gen)));
+                let mut retried = gate;
+                let retry_dec = retried.apply(trigger, true);
+                assert!(
+                    retry_dec
+                        == SleepGateDecision::Accepted {
+                            next_state: sleep_target.to_state(),
+                            active_gen: 0,
+                        }
+                );
+                assert!(retried.pending_retry().is_none());
+                assert!(retried.is_invariant_valid());
+            } else {
+                assert!(
+                    dec == SleepGateDecision::Accepted {
+                        next_state: sleep_target.to_state(),
+                        active_gen: 0,
+                    }
+                );
+                assert!(gate.state() == sleep_target.to_state());
+                assert!(gate.active_gen() == 0);
+                assert!(gate.high_water_gen() == before.high_water_gen());
+                assert!(gate.pending_retry().is_none());
+            }
+        }
+    }
+
+    kani::cover!(
+        before.state() == CausalSleepState::PowerDown
+            && matches!(trigger, WakeTrigger::RemoteRfBurst)
+            && dec == SleepGateDecision::IgnoredRemoteWhileSleeping
+    );
+    kani::cover!(
+        before.state() == CausalSleepState::DeepSleep
+            && matches!(trigger, WakeTrigger::RemoteCadActivity)
+            && dec == SleepGateDecision::IgnoredRemoteWhileSleeping
+    );
+    kani::cover!(before.is_awake() && dec == SleepGateDecision::ObservedWhileAwake);
+    kani::cover!(
+        matches!(trigger, WakeTrigger::WindowExpired { .. })
+            && dec == SleepGateDecision::FencedStaleGeneration
+    );
+    kani::cover!(
+        matches!(trigger, WakeTrigger::ScheduledWake { .. })
+            && dec == SleepGateDecision::FencedStaleGeneration
+    );
+    kani::cover!(
+        matches!(trigger, WakeTrigger::LocalAppOpen { .. })
+            && dec == SleepGateDecision::OutputRejectedRollback
+    );
+    kani::cover!(dec == SleepGateDecision::AlreadyAwakeNoDowngrade);
+    kani::cover!(
+        matches!(trigger, WakeTrigger::Reset)
+            && before.pending_retry().is_some()
+            && !sink_accepted
+    );
+    kani::cover!(
+        matches!(trigger, WakeTrigger::WindowExpired { .. })
+            && matches!(dec, SleepGateDecision::Accepted { active_gen: 0, .. })
+    );
+}
+
+/// Proof 20: Catch-up target freeze, obsolete superseded bytes, separate state vs. unread
+/// message completion, and right-censored `catchup_p95_ms` (`MA-46`).
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_catchup_target_freeze_obsolete_bytes_and_right_censoring() {
+    use crate::catchup::{
+        catchup_p95_ms, is_unread_unexpired_msg_target, CatchUpProgress, StateCatchUpEvent,
+        StateCatchUpSlot,
+    };
+
+    // Part A: Unread unexpired immutable message freeze predicate vs. independent oracle.
+    let tx_ms: u64 = kani::any();
+    let exp_opt: Option<u64> = kani::any();
+    let rx_before: bool = kani::any();
+    let open_ms: u64 = kani::any();
+    let horizon_ms: u64 = kani::any();
+    let elig = is_unread_unexpired_msg_target(tx_ms, exp_opt, rx_before, open_ms, horizon_ms);
+    let unexpired = match exp_opt {
+        Some(e) => e > open_ms,
+        None => true,
+    };
+    let expected_elig = tx_ms <= open_ms && tx_ms < horizon_ms && !rx_before && unexpired;
+    assert!(elig == expected_elig);
+
+    // Part B: StateCatchUpSlot target freeze, superseded obsolete bytes, & duplicate idempotence.
+    let v_old: u16 = kani::any();
+    let v_tgt: u16 = kani::any();
+    let v_new: u16 = kani::any();
+    kani::assume(v_old < v_tgt && v_tgt < v_new);
+    let obs_bytes: u64 = kani::any();
+    let target = VersionStamp {
+        record_version: Some(v_tgt),
+        tx_time_ms: 100,
+        ev_order: 2,
+    };
+    let stale_upd = VersionStamp {
+        record_version: Some(v_old),
+        tx_time_ms: 50,
+        ev_order: 1,
+    };
+    let newer_upd = VersionStamp {
+        record_version: Some(v_new),
+        tx_time_ms: 150,
+        ev_order: 3,
+    };
+
+    let mut slot = StateCatchUpSlot::new_frozen(7, target, None);
+    assert!(slot.needs_catchup && !slot.resolved);
+    // Receiving stale version strictly below target is obsolete and never resolves target.
+    let e1 = slot.observe(stale_upd, obs_bytes);
+    assert!(e1 == StateCatchUpEvent::SupersededObsolete { bytes: obs_bytes });
+    assert!(!slot.resolved);
+    // Choose whether target or newer arrives first.
+    let newer_first: bool = kani::any();
+    if newer_first {
+        assert!(slot.observe(newer_upd, obs_bytes) == StateCatchUpEvent::ResolvedTarget);
+        assert!(slot.resolved);
+        // Once `v_new` is held, even the original `target` is strictly superseded!
+        assert!(
+            slot.observe(target, obs_bytes)
+                == StateCatchUpEvent::SupersededObsolete { bytes: obs_bytes }
+        );
+    } else {
+        assert!(slot.observe(target, obs_bytes) == StateCatchUpEvent::ResolvedTarget);
+        assert!(slot.resolved);
+        // Exact duplicate does not re-resolve or add obsolete bytes.
+        assert!(slot.observe(target, obs_bytes) == StateCatchUpEvent::DuplicateOrAlreadyResolved);
+    }
+
+    // Pre-open satisfied slot starts resolved.
+    let pre_done = StateCatchUpSlot::new_frozen(8, target, Some(target));
+    assert!(!pre_done.needs_catchup && pre_done.resolved);
+
+    // Part C: Separate state vs. unread message completion & out-of-window rejection.
+    let p_open: u64 = kani::any();
+    let p_horizon: u64 = kani::any();
+    kani::assume(p_open < p_horizon);
+    let mut prog = CatchUpProgress::new(p_open, p_horizon);
+    // Out-of-order call before freeze must fail closed.
+    assert!(!prog.record_state_resolved(p_open));
+    assert!(!prog.record_msg_resolved(p_open));
+    assert!(!prog.add_obsolete_bytes(p_open, obs_bytes));
+    assert!(prog.finalize_freeze(1, 1));
+    // Re-freeze cannot mutate frozen target counts.
+    assert!(!prog.finalize_freeze(5, 5));
+    assert!(prog.state_target_count() == 1 && prog.msg_target_count() == 1);
+    assert!(prog.is_invariant_valid());
+
+    let rx_t: u64 = kani::any();
+    let resolve_state: bool = kani::any();
+    let resolve_msg: bool = kani::any();
+    let in_win = rx_t >= p_open && rx_t < p_horizon;
+    if resolve_state {
+        let ok = prog.record_state_resolved(rx_t);
+        assert!(ok == in_win);
+        if in_win {
+            assert!(prog.state_catchup_ms() == Some(rx_t - p_open));
+            if !resolve_msg {
+                assert!(prog.unread_msg_catchup_ms().is_none());
+            }
+        } else {
+            assert!(prog.state_catchup_ms().is_none());
+        }
+    }
+    if resolve_msg {
+        let ok = prog.record_msg_resolved(rx_t);
+        assert!(ok == in_win);
+        if in_win {
+            assert!(prog.unread_msg_catchup_ms() == Some(rx_t - p_open));
+            if !resolve_state {
+                assert!(prog.state_catchup_ms().is_none());
+            }
+        } else {
+            assert!(prog.unread_msg_catchup_ms().is_none());
+        }
+    }
+    assert!(prog.add_obsolete_bytes(rx_t, obs_bytes) == in_win);
+    assert!(prog.obsolete_bytes() == if in_win { obs_bytes } else { 0 });
+    assert!(prog.is_invariant_valid());
+
+    // Part D: Right-censored catchup_p95_ms reuses aoi_p95_rank_index and never drops unfinished.
+    let s0: u64 = kani::any();
+    let s1: u64 = kani::any();
+    let s2: u64 = kani::any();
+    let s3: u64 = kani::any();
+    kani::assume(s0 <= s1 && s1 <= s2 && s2 <= s3);
+    let completed = [s0, s1, s2, s3];
+    let unfinished: u64 = kani::any();
+    let p95 = catchup_p95_ms(&completed, unfinished);
+    // For len = 4, total = 4 + unfinished.
+    // p95 is defined iff total * 95 <= 400 => total <= 4 => unfinished == 0!
+    // (When unfinished >= 1, >= 20% of sessions are unfinished, so p95 MUST be None.)
+    if unfinished == 0 {
+        assert!(p95 == Some(s3));
+    } else {
+        assert!(p95.is_none());
+    }
+    // Check 19-completed + 1-unfinished boundary (5% unfinished => defined at index 18)
+    // vs. 18-completed + 2-unfinished (10% unfinished => censored None).
+    let arr19 = [42u64; 19];
+    assert!(catchup_p95_ms(&arr19, 1) == Some(42));
+    assert!(catchup_p95_ms(&arr19[..18], 2).is_none());
+    assert!(catchup_p95_ms(&[], 0).is_none());
+    assert!(catchup_p95_ms(&arr19, u64::MAX).is_none());
+
+    kani::cover!(elig && exp_opt.is_some());
+    kani::cover!(!elig && exp_opt == Some(open_ms) && tx_ms <= open_ms && tx_ms < horizon_ms && !rx_before);
+    kani::cover!(!elig && tx_ms > open_ms && tx_ms < horizon_ms);
+    kani::cover!(!elig && rx_before && tx_ms <= open_ms && tx_ms < horizon_ms);
+    kani::cover!(newer_first && obs_bytes > 0);
+    kani::cover!(!newer_first && obs_bytes > 0);
+    kani::cover!(resolve_state && !resolve_msg && in_win);
+    kani::cover!(!resolve_state && resolve_msg && in_win);
+    kani::cover!(!in_win && rx_t == p_horizon);
+    kani::cover!(unfinished == 0 && p95 == Some(s3));
+    kani::cover!(unfinished == 1 && p95.is_none());
+    kani::cover!(unfinished == u64::MAX && p95.is_none());
+}
