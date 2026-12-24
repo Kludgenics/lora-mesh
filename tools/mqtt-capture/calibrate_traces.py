@@ -429,7 +429,16 @@ def to_canonical_records(
             "min_observed_hops": int(g["min_hops"]),
         }
         records.append(rec)
-    records.sort(key=lambda r: (r["tx_time_ms"], r["origin_node"], r["portnum"], r["app_payload_bytes"]))
+    records.sort(
+        key=lambda r: (
+            r["tx_time_ms"],
+            r["origin_node"],
+            r["dest_node"],
+            r["portnum"],
+            r["app_payload_bytes"],
+            r["channel_id"],
+        )
+    )
     return records
 
 

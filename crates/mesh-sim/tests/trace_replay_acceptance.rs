@@ -261,18 +261,46 @@ fn exclusions_cover_missing_channels_unknown_recipients_oversized_control_and_br
     assert_eq!(report.replay_histogram.total_records, 3);
     assert_eq!(report.replay_histogram.broadcast_count, 3);
 
-    // Strict adapter limit (209 B) rejects the 220 B record instead of clamping it.
-    let (_sc2, _aud2, report_209) = load_scoped_replay_scenario(
+    // Strict adapter limit (208 B) rejects the 220 B record instead of clamping it.
+    let (_sc2, _aud2, report_208) = load_scoped_replay_scenario(
         &path,
         &tiny_terrain(),
         &small_opts(20, 4),
         &ReplayConfig::for_all_sim_adapters(),
     )
     .unwrap();
-    assert_eq!(ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES, 209);
-    assert_eq!(report_209.mapped_events, 2);
-    assert_eq!(report_209.exclusions.oversized, 2);
-    assert!(report_209.exclusions.is_conserved(9, 2));
+    assert_eq!(ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES, 208);
+    assert_eq!(report_208.mapped_events, 2);
+    assert_eq!(report_208.exclusions.oversized, 2);
+    assert!(report_208.exclusions.is_conserved(9, 2));
+
+    // Boundary check at 208 B (accepted) vs 209 B (rejected as oversized) under adapter limit.
+    let bnd_path = dir.join("boundary_208.jsonl");
+    let bnd_records = [
+        serde_json::json!({"tx_time_ms": 1_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 208}),
+        serde_json::json!({"tx_time_ms": 2_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 209}),
+    ];
+    fs::write(
+        &bnd_path,
+        bnd_records
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let (sc_bnd, _aud_bnd, rep_bnd) = load_scoped_replay_scenario(
+        &bnd_path,
+        &tiny_terrain(),
+        &small_opts(20, 4),
+        &ReplayConfig::for_all_sim_adapters(),
+    )
+    .unwrap();
+    assert_eq!(rep_bnd.mapped_events, 1);
+    assert_eq!(rep_bnd.exclusions.oversized, 1);
+    assert_eq!(sc_bnd.events[0].payload_bytes, 208);
+    assert_eq!(sc_bnd.events[0].payload.len(), 208);
+    assert!(rep_bnd.exclusions.is_conserved(2, 1));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -327,6 +355,42 @@ fn jsonl_and_snappy_parquet_roundtrip_match_identically() {
         assert_eq!(ej.payload_bytes, ep.payload_bytes);
         assert_eq!(ej.payload, ep.payload);
     }
+    assert!(
+        rep_j.scopes[0].attribution == ReplayAudienceAttribution::InferredChannelLabel
+            || rep_j.scopes[0].attribution == ReplayAudienceAttribution::ExplicitScope
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conflicting_scope_attribution_widens_conservatively() {
+    let dir = temp_path("conflicting_scope");
+    let path = dir.join("conflict.jsonl");
+    let rows = [
+        serde_json::json!({"tx_time_ms": 1_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "scope_id": 77, "audience_attribution": "explicit_scope", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 20}),
+        serde_json::json!({"tx_time_ms": 2_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "scope_id": 77, "audience_attribution": "unknown", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 20}),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let (_sc, _aud, rep) = load_scoped_replay_scenario(
+        &path,
+        &tiny_terrain(),
+        &small_opts(20, 4),
+        &ReplayConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.scopes.len(), 1);
+    assert_eq!(
+        rep.scopes[0].attribution,
+        ReplayAudienceAttribution::Unknown
+    );
+    assert_eq!(rep.scopes[0].event_count, 2);
     let _ = fs::remove_dir_all(&dir);
 }
 

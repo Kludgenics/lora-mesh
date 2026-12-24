@@ -39,9 +39,15 @@ use crate::workload::{
 /// never collide with synthetic cohort scopes (`1`, `101..=104`, `200`).
 pub const REPLAY_CHANNEL_SCOPE_BASE: u32 = 10_000;
 
-/// Strictest payload cap accepted simultaneously by `ManagedFloodingAgent` (210 B) and
-/// `MeshCoreAgent` (209 B) after their frame and body headers.
-pub const ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES: usize = 209;
+/// Strictest immediate wire-frame payload cap accepted simultaneously across all simulator
+/// adapters: `AnchorBeaconedAgent` non-record `AppUplink` (`216 - APP_UPLINK_HDR_LEN = 208 B`,
+/// `meshanthrope-core::agent::tx:962`, `codec.rs:26`), tighter than `MeshCoreAgent` (`209 B`)
+/// and `ManagedFloodingAgent` (`210 B`).
+///
+/// NOTE: `AnchorBeaconedAgent`'s non-record `AppTx` (`record_index: None`) retry buffers
+/// (`store_pending_uplink` / `store_deferred_item`, `tx.rs:1124,1231`) further truncate to
+/// `64 B` on retry until callers emit `NodeInput::RecordTx`.
+pub const ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES: usize = 208;
 
 /// Supported canonical replay input formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +77,9 @@ impl Default for ReplayConfig {
 }
 
 impl ReplayConfig {
-    /// Return a replay config enforcing the strictest current simulator adapter limit (`209 B`).
+    /// Return a replay config enforcing the strictest current immediate-frame adapter limit
+    /// (`208 B`, `AnchorBeaconedAgent` non-record `AppUplink`). Note that non-record `AppTx`
+    /// (`record_index: None`) retry buffers in `AnchorBeaconedAgent` truncate at `64 B`.
     pub fn for_all_sim_adapters() -> Self {
         Self {
             max_payload_bytes: ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES,
@@ -1092,6 +1100,9 @@ pub fn load_scoped_replay_scenario(
             let node_idx = leaf_node_indices[slot];
             scenario.nodes[node_idx].node_uid = *raw_id;
             scenario.nodes[node_idx].join_time_ms = 0;
+            if scenario.nodes[node_idx].role == NodeRole::NewClient {
+                scenario.nodes[node_idx].role = NodeRole::HandheldOutdoor;
+            }
             node_cohorts[node_idx] = UserCohort::CivicPublic;
         }
     }
@@ -1127,7 +1138,13 @@ pub fn load_scoped_replay_scenario(
         }
         scope_info_map
             .entry(item.scope_id)
-            .and_modify(|info| info.event_count = info.event_count.saturating_add(1))
+            .and_modify(|info| {
+                info.event_count = info.event_count.saturating_add(1);
+                // Conservative join: ExplicitScope < InferredChannelLabel < Unknown.
+                if item.attribution > info.attribution {
+                    info.attribution = item.attribution;
+                }
+            })
             .or_insert_with(|| ReplayScopeInfo {
                 scope_id: item.scope_id,
                 label: item.scope_label,
@@ -1171,7 +1188,7 @@ pub fn load_scoped_replay_scenario(
         event_attributions,
         scopes: scope_info_map.into_values().collect(),
         raw_to_leaf,
-        membership_note: "Channel labels (InferredChannelLabel) never establish private squad membership; AudienceMetadata subscribes only observed origins for ExplicitScope/InferredChannelLabel, and Unknown attribution grants zero inferred subscriptions.".to_string(),
+        membership_note: "Channel labels (InferredChannelLabel) never establish private squad membership; AudienceMetadata subscribes only observed origins for ExplicitScope/InferredChannelLabel, and Unknown attribution grants zero inferred subscriptions. Non-record AppTx (record_index: None) payloads > 64 B may truncate in AnchorBeaconedAgent retry buffers (tx.rs:1124,1231) until RecordTx is used.".to_string(),
     };
 
     Ok((scenario, audience, report))
