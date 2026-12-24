@@ -159,6 +159,27 @@ impl AudienceMetadata {
             .get(node_idx)
             .is_some_and(|s| s.binary_search(&scope_id).is_ok())
     }
+
+    /// Return a copy with every non-Anchor/non-Spammer node subscribed strictly to
+    /// `SCOPE_PUBLIC` (`1`), preserving cohort labels and event scope overrides (`Plan §3`, `MA-48`).
+    pub fn to_public_only(&self) -> Self {
+        let node_scopes = self
+            .node_cohorts
+            .iter()
+            .map(|cohort| {
+                if matches!(cohort, UserCohort::Anchor | UserCohort::Spammer) {
+                    Vec::new()
+                } else {
+                    vec![SCOPE_PUBLIC]
+                }
+            })
+            .collect();
+        Self {
+            node_cohorts: self.node_cohorts.clone(),
+            node_scopes,
+            event_scopes: self.event_scopes.clone(),
+        }
+    }
 }
 
 /// Latest-wins position freshness identity key: `(origin_idx, scope_id, kind, logical_key)`.

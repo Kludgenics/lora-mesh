@@ -1239,8 +1239,47 @@ impl<'a> SimEther<'a> {
         sample_ticks_ms: &'a [u64],
         schedule: &'a UserActionSchedule,
     ) -> ProtocolRunResult {
-        let (wrapped, sleep_counters) =
-            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        Self::run_with_observers_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            audience,
+            sample_ticks_ms,
+            Some(schedule),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_observers_and_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        trace: Option<&'a mut SimTraceCollector>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: Option<&'a UserActionSchedule>,
+        repair_observer: Option<&'a mut RepairOpportunityObserver>,
+    ) -> ProtocolRunResult {
+        let (final_agents, sleep_counters) = match schedule {
+            Some(sched) => wrap_agents_with_schedule(agents, scenario, cfg, sched),
+            None => (agents, Vec::new()),
+        };
         Self::run_with_record_observer_and_audience_and_schedule(
             proto,
             terrain,
@@ -1250,17 +1289,17 @@ impl<'a> SimEther<'a> {
             base_snr,
             mobile_indices,
             mobile_patches,
-            wrapped,
+            final_agents,
             node_protocols,
             None,
             None,
-            None,
+            trace,
             true,
             audience,
             sample_ticks_ms,
-            Some(schedule),
+            schedule,
             sleep_counters,
-            None,
+            repair_observer,
         )
     }
 

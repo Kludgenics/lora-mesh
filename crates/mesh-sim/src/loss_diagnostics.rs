@@ -10,10 +10,12 @@ use std::collections::HashMap;
 use mesh_sim_scoring::{classify_pair_loss, PairLossCounts};
 use serde::{Deserialize, Serialize};
 
+use crate::causal_sleep::CatchUpReport;
 use crate::cohorts::CohortScenarioMeta;
 use crate::parquet_report::SimTraceCollector;
-use crate::protocols::{ProtocolKind, ProtocolSummary};
+use crate::protocols::{ProtocolKind, ProtocolSummary, ScenarioDigests};
 use crate::radio::{PhyPreset, RegionConfig};
+use crate::repair_observer::RepairOpportunityReport;
 use crate::scoped_scoring::{AudienceMetadata, ScopedScoreReport, UserCohort};
 use crate::terrain::TerrainSource;
 
@@ -100,6 +102,10 @@ pub struct ProtocolControlResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_score: Option<ScopedScoreReport>,
     pub pair_loss: PairLossReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_report: Option<CatchUpReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_opportunities: Option<RepairOpportunityReport>,
 }
 
 /// Compact paired-control JSON report emitted by `mesh-sim benchmark --controls-out-json`.
@@ -110,6 +116,18 @@ pub struct PairedControlsReport {
     pub region: RegionConfig,
     pub phy: PhyPreset,
     pub terrain_source: TerrainSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_digests: Option<ScenarioDigests>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_absence_2h: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_summaries: Option<Vec<ProtocolSummary>>,
     pub cohort_meta: CohortScenarioMeta,
     pub protocol_results: Vec<ProtocolControlResult>,
 }

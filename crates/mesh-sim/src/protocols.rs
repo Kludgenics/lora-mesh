@@ -528,11 +528,63 @@ pub struct ProtocolRunResult {
     pub repair_opportunities: Option<crate::repair_observer::RepairOpportunityReport>,
 }
 
+/// Self-describing SHA-256 scenario digests attached to campaign manifests (`MA-48`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioDigests {
+    pub exogenous: String,
+    pub inventory: String,
+    pub workload: String,
+}
+
+/// Optional observers and causal sleep controls passed to [`run_head_to_head_with_campaign_options`].
+pub struct HeadToHeadCampaignOptions<'a> {
+    pub audience: Option<&'a AudienceMetadata>,
+    pub sample_ticks_ms: &'a [u64],
+    pub collect_traces: bool,
+    pub repair_observer_cfg: Option<&'a crate::repair_observer::RepairObserverConfig>,
+    pub schedule: Option<&'a crate::causal_sleep::UserActionSchedule>,
+    pub compare_awake_control: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeadToHeadResult {
     pub config: SimConfig,
     pub duration_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain_source: Option<crate::terrain::TerrainSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_digests: Option<ScenarioDigests>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_absence_2h: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_summaries: Option<Vec<ProtocolSummary>>,
     pub runs: Vec<ProtocolRunResult>,
+}
+
+impl HeadToHeadResult {
+    pub(crate) fn new(config: SimConfig, duration_s: u64, runs: Vec<ProtocolRunResult>) -> Self {
+        Self {
+            config,
+            duration_s,
+            seed: None,
+            terrain_source: None,
+            git_commit: None,
+            scenario_digests: None,
+            public_only: None,
+            baseline_mode: None,
+            causal_absence_2h: None,
+            control_summaries: None,
+            runs,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -982,11 +1034,7 @@ pub fn run_head_to_head_with_repair_observer(
     })
     .collect();
 
-    HeadToHeadResult {
-        config: cfg.clone(),
-        duration_s: scenario.duration_ms / 1000,
-        runs,
-    }
+    HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs)
 }
 
 /// Run all three protocols head-to-head while collecting full post-hoc Parquet trace tables
@@ -1052,11 +1100,7 @@ pub fn run_head_to_head_with_traces_and_audience(
     }
 
     (
-        HeadToHeadResult {
-            config: cfg.clone(),
-            duration_s: scenario.duration_ms / 1000,
-            runs,
-        },
+        HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs),
         traces,
     )
 }
@@ -1089,11 +1133,7 @@ pub fn run_head_to_head_with_traces(
     }
 
     (
-        HeadToHeadResult {
-            config: cfg.clone(),
-            duration_s: scenario.duration_ms / 1000,
-            runs,
-        },
+        HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs),
         traces,
     )
 }
@@ -1183,11 +1223,7 @@ pub fn run_head_to_head_with_schedule(
     })
     .collect();
 
-    HeadToHeadResult {
-        config: cfg.clone(),
-        duration_s: scenario.duration_ms / 1000,
-        runs,
-    }
+    HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs)
 }
 
 /// Run all three protocols with `schedule` alongside their paired always-awake controls
@@ -1267,11 +1303,126 @@ fn run_comparison(
     })
     .collect();
 
-    HeadToHeadResult {
-        config: cfg.clone(),
-        duration_s: scenario.duration_ms / 1000,
-        runs,
+    HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs)
+}
+
+/// Run all three protocols in a single parallel pass per protocol with any combination of
+/// trace collection, read-only audience scoring, passive `MA-45` repair observer, and `MA-46`
+/// causal sleep schedule (plus optional paired always-awake control for `battery_mah_delta`).
+pub fn run_head_to_head_with_campaign_options(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    cfg: &SimConfig,
+    opts: &HeadToHeadCampaignOptions<'_>,
+) -> (
+    HeadToHeadResult,
+    Option<Vec<(ProtocolKind, crate::parquet_report::SimTraceCollector)>>,
+) {
+    let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+    let mobile_indices: Vec<usize> = scenario
+        .nodes
+        .iter()
+        .filter(|nd| !nd.waypoints.is_empty())
+        .map(|nd| nd.id)
+        .collect();
+    let mobile_patches = Arc::new(precompute_mobile_buckets(
+        terrain,
+        scenario,
+        cfg,
+        &mobile_indices,
+    ));
+
+    let pairs: Vec<(
+        ProtocolRunResult,
+        Option<crate::parquet_report::SimTraceCollector>,
+    )> = [
+        ProtocolKind::ManagedFlooding,
+        ProtocolKind::MeshCore,
+        ProtocolKind::AnchorBeaconed,
+    ]
+    .into_par_iter()
+    .map(|proto| {
+        let agents = build_agents_for_protocol(proto, scenario, cfg);
+        let mut trace = opts
+            .collect_traces
+            .then(crate::parquet_report::SimTraceCollector::new);
+        let mut repair_observer = opts.repair_observer_cfg.map(|rcfg| {
+            crate::repair_observer::RepairOpportunityObserver::new(
+                proto,
+                scenario,
+                opts.audience,
+                rcfg.clone(),
+            )
+        });
+        let res = SimEther::run_with_observers_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi.clone(),
+            base_snr.clone(),
+            mobile_indices.clone(),
+            Arc::clone(&mobile_patches),
+            agents,
+            vec![proto; scenario.nodes.len()],
+            trace.as_mut(),
+            opts.audience,
+            opts.sample_ticks_ms,
+            opts.schedule,
+            repair_observer.as_mut(),
+        );
+        (res, trace)
+    })
+    .collect();
+
+    let mut runs = Vec::with_capacity(pairs.len());
+    let mut traces = opts.collect_traces.then(|| Vec::with_capacity(pairs.len()));
+    for (run, trace) in pairs {
+        let proto = run.summary.protocol;
+        runs.push(run);
+        if let (Some(ts), Some(t)) = (traces.as_mut(), trace) {
+            ts.push((proto, t));
+        }
     }
+
+    let mut h2h = HeadToHeadResult::new(cfg.clone(), scenario.duration_ms / 1000, runs);
+    if opts.compare_awake_control && opts.schedule.is_some() {
+        let control_runs: Vec<ProtocolRunResult> = [
+            ProtocolKind::ManagedFlooding,
+            ProtocolKind::MeshCore,
+            ProtocolKind::AnchorBeaconed,
+        ]
+        .into_par_iter()
+        .map(|proto| {
+            let agents = build_agents_for_protocol(proto, scenario, cfg);
+            SimEther::run_with_audience(
+                proto,
+                terrain,
+                scenario,
+                cfg,
+                base_rssi.clone(),
+                base_snr.clone(),
+                mobile_indices.clone(),
+                Arc::clone(&mobile_patches),
+                agents,
+                vec![proto; scenario.nodes.len()],
+                opts.audience,
+                opts.sample_ticks_ms,
+            )
+        })
+        .collect();
+        let mut ctrl_summaries = Vec::with_capacity(control_runs.len());
+        for (sched_run, ctrl_run) in h2h.runs.iter_mut().zip(&control_runs) {
+            if let Some(report) = sched_run.catchup_report.as_mut() {
+                report.battery_mah_delta =
+                    Some(sched_run.summary.leaf_mah_per_day - ctrl_run.summary.leaf_mah_per_day);
+            }
+            ctrl_summaries.push(ctrl_run.summary.clone());
+        }
+        h2h.control_summaries = Some(ctrl_summaries);
+    }
+
+    (h2h, traces)
 }
 
 /// Precomputed RF pathloss & mobility matrices shared across an entire batch of
