@@ -7,6 +7,7 @@ description = "Terrain-aware discrete-event LoRa RF simulator and interactive we
 
 [dependencies]
 meshanthrope-core = { path = "../meshanthrope-core" }
+meshanthrope-device = { path = "../meshanthrope-device" }
 meshanthrope-apps = { path = "../meshanthrope-apps" }
 meshanthrope-crypto = { path = "../meshanthrope-crypto" }
 meshtastic-forwarding = { path = "../meshtastic-forwarding" }

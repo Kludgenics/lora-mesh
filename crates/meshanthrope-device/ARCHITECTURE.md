@@ -1,10 +1,10 @@
 # `meshanthrope-device` Architecture & Ownership Registry
 
-Board-agnostic `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]` device runtime invariants crate in Meshanthrope's `Proto -> Device -> Family -> Board` hierarchy (see [docs/23-firmware-architecture-power-and-hw-crypto.md](../../docs/23-firmware-architecture-power-and-hw-crypto.md)). Depends only on [`meshanthrope-core`](../meshanthrope-core/ARCHITECTURE.md) and [`meshanthrope-crypto`](../meshanthrope-crypto/ARCHITECTURE.md) with `default-features = false`, omitting direct `aes` (`0.8`) and `sha2` (`0.10`) software cipher crates from the device graph (`ed25519-dalek v3` retains `sha2 v0.11` internally for Ed25519 SHA-512).
+Board-agnostic `#![no_std]`, zero-heap, `#![forbid(unsafe_code)]` device runtime invariants crate in Meshanthrope's `Proto -> Device -> Family -> Board` hierarchy (see [docs/23-firmware-architecture-power-and-hw-crypto.md](../../docs/23-firmware-architecture-power-and-hw-crypto.md)). Depends only on [`miser`](https://github.com/mgranberry/miser/blob/main/ARCHITECTURE.md) (shared zero-dep `#![no_std]` power-hygiene kernel also consumed by `~/Play/rodie`), [`meshanthrope-core`](../meshanthrope-core/ARCHITECTURE.md), and [`meshanthrope-crypto`](../meshanthrope-crypto/ARCHITECTURE.md) with `default-features = false`, omitting direct `aes` (`0.8`) and `sha2` (`0.10`) software cipher crates from the device graph (`ed25519-dalek v3` retains `sha2 v0.11` internally for Ed25519 SHA-512).
 
 Follows the [repository architecture rule](../../AGENTS.md#6-anti-apotheosis-covenant--self-maintaining-architecturemd-registry) and [Rodie "One Thing · One Place · One Way" rule](../../AGENTS.md#8-rodie-one-thing--one-place--one-way-engineering-wire--proof-hygiene).
 
-**Single source of truth** — Board electrical tables originate in [`meshanthrope-core::boards`](../meshanthrope-core/src/boards.rs) and `SleepLockTable` / `PowerState` originate in [`meshanthrope-core::power`](../meshanthrope-core/src/power.rs). Board peripheral capabilities originate solely in [`src/config.rs`](src/config.rs) (`BoardHardwareDefaults::for_board`); `RailCapabilities::for_board` delegates directly to it. Generic CRC-16/CCITT-FALSE and checked TLV cursors live in [`src/tlv.rs`](src/tlv.rs). `"MHB1"` boot-log streak transitions originate solely in [`src/storage.rs`](src/storage.rs) (`step_boot_streak`, `select_active_slot`, `plan_slot_commit`). `RadioBridge<CAP>` is the sole `OutputSink` owner in this crate.
+**Single source of truth** — Generic zero-dependency power-hygiene primitives (`ExclusiveOwner`, `DormantPeripheral`, `RailPowerGate`, `SleepLock`, `BatterySamplerPolicy`, `ClaimWindow`, `WakeScheduler`, `RtcRetentionSlot`, `SleepClockState`, `TlvReader`/`TlvWriter`, `crc16_ccitt_false_update`, `PinReservationSet`, and `PersistentConfigStore`/`BootLog`) originate in [`miser`](https://github.com/mgranberry/miser/blob/main/ARCHITECTURE.md) and are re-exported here with thin `meshanthrope-core` bridge extensions (`SleepLockPowerExt`, `BoardClocksTargetExt`, `CpuClockBoardExt`, `SleepClockCoreExt`, `RtcMarginRetention`). Board electrical tables originate in [`meshanthrope-core::boards`](../meshanthrope-core/src/boards.rs) and `SleepLockTable` / `PowerState` originate in [`meshanthrope-core::power`](../meshanthrope-core/src/power.rs). Board peripheral capabilities originate solely in [`src/config.rs`](src/config.rs) (`BoardHardwareDefaults::for_board`); `RailCapabilities::for_board` delegates directly to it. `RadioBridge<CAP>` is the sole `OutputSink` owner in this crate.
 
 ## Ownership & Responsibility Registry
 
@@ -16,47 +16,49 @@ Follows the [repository architecture rule](../../AGENTS.md#6-anti-apotheosis-cov
 | Shared CRC-16/CCITT-FALSE & atomic checked TLV cursors | [`src/tlv.rs`](src/tlv.rs) (`TlvError`, `crc16_ccitt_false`, `TlvReader`, `TlvWriter`) | Stateless CRC helper & caller-borrowed slice cursor `(buf, pos)` | `TlvReader::next_tlv`, `TlvWriter::write_tlv` (preflight checked via `checked_add` before mutating) | Shared by [`src/config.rs`](src/config.rs) and [`src/storage.rs`](src/storage.rs); failed reads/writes leave cursor and buffer untouched |
 | Config-driven `"MHC1"` TLV peripheral declarations & GPIO uniqueness | [`src/config.rs`](src/config.rs) (`PIN_UNUSED`, `ALL_KNOWN_CAPS`, `PinReservationSet`, `validate_mhc1_header`, `validate_mhc1_frame`, `BoardHardwareDefaults`, `BoardHardwareDefaults::decode_tlv_payload`, `ResolvedBoardPeripherals`, `resolve_board_peripherals`, `SleepPinPlan`) | Stateless codecs & value structs validated via O(1) `(lo: u128, hi: u128)` `PinReservationSet<32>` | Caller-owned encode/decode buffers | Rejects `(board_target, mcu_kind)` mismatch, zero divider num/den, unknown `caps_bits`, and duplicate pins; SSOT for `RailCapabilities::for_board` & `SleepPinPlan` |
 | Idle-OCV battery sampling & flash-write chemistry safety | [`src/battery.rs`](src/battery.rs) (`BatteryChemistry`, `is_battery_safe_for_flash_write`, `BatterySamplerPolicy`) | Private clamped policy fields, holdoff timestamp, median-of-3 ring, integer EMA | `note_tx_end`, `record_sample`, `reset` | Gates NOR flash writes in [`src/storage.rs`](src/storage.rs) and rejects TX-droop ADC spikes |
-| Budgeted wake-hook scheduling & overrun suspension | [`src/wake_hooks.rs`](src/wake_hooks.rs) (`WakePhase`, `HookSpec`, `HookOutcome`, `HookStats`, `WakeQueue`, `WakePlan`, `WakeScheduler`) | `entries: [HookEntry; N]`, `sleep_headroom_us` | `register`, `complete`, `unsuspend`, `reset` | Guarantees sleep-entry headroom and suspends hooks exceeding `max_overruns` |
+| Budgeted forced-awake wake-hook packer & overrun suspension | [`src/wake_hooks.rs`](src/wake_hooks.rs) (`WakePhase`, `HookSpec`, `HookOutcome`, `HookStats`, `WakeQueue`, `HookList`, `WakePlan`, `WakeScheduler`) | `entries: [HookEntry; N]`, `per_wake_budget_us`, `radio_headroom_margin_us` | `register`, `plan_wake`, `plan_opportunistic`, `record_completion`, `record_completion_with_status`, `reset` | Packs `Overlap` and `PostWake` jobs into forced-awake radio slots with priority+aging (`< 255`), radio-slot headroom safety margin, and overrun suspension |
+| Two-level cooperative RAII sleep lock (`Light` vs `Deep`) | [`src/sleep_lock.rs`](src/sleep_lock.rs) (`SleepLevel`, `SleepLock`, `SleepGuard`) | `Cell<Counts>` (`no_light`, `no_deep`) | `acquire_no_deep_sleep`, `acquire_no_light_sleep`, `SleepGuard::drop` | `#[must_use]` non-`Clone` `SleepGuard`; allows `WarmSleep` (MCU Light Sleep) during autonomous `SX1262` continuous RX while forbidding `DeepSleep` |
+| Torn-write-safe RTC retention slot framing (`OD-195`) | [`src/retention.rs`](src/retention.rs) (`RTC_RETENTION_MAGIC`, `RtcBlockTag`, `RetentionError`, `encode_header`, `checksum_slot`, `RtcRetentionSlot`) | Stateless 4-phase commit (`invalidate -> payload -> checksum -> commit`) & validator | Caller-owned RTC word slices | Rejects torn resets (`words[0] == 0`), tag/version mismatches, and bit-flips |
+| Sleep-clock discovery, RC-cal gating & active CPU clock tiers (`OD-195`) | [`src/clocks.rs`](src/clocks.rs) (`CpuClockProfile`, `LowFreqClockDiscovery`, `BoardClocks`, `XtalProbeOutcome`, `SleepClockPlan`, `SleepClockState`, `plan_sleep_clocks`, `RC_CAL_HOOK_ID`) | Tagged `Xtal32k` vs `InternalRc { last_cal_period_q19, cal_runs }` | `sync_rc_cal_hook`, `record_rc_cal`, `save_to_storage`, `load_from_storage`, `restore_retention` | Registers `Overlap` RC-cal hook in `WakeScheduler` strictly on `InternalRc` boards; drives `80 MHz` vs `240 MHz` active CPU current selection |
 | Adaptive polling, OpenThread SED & Wi-Fi hysteresis cadences | [`src/cadence.rs`](src/cadence.rs) (`AdaptivePollCadence`, `ThreadSedCadence`, `WifiPowerPolicy`) | Current poll backoff; private `WifiPowerPolicy` thresholds, `Option<u64>` activity/transition timestamps | `on_activity`, `on_idle`, `evaluate`, `reset` | Never wakes Wi-Fi from `Off` or escalates from `ModemSleep` without `active_traffic`; clamps `modem_to_off_ms >= idle_to_modem_sleep_ms` |
 | Whole-board `SleepController` (relocated from `meshanthrope-core::power`) | [`src/sleep_controller.rs`](src/sleep_controller.rs) (`WifiPowerMode`, `BlePowerMode`, `ThreadPowerMode`, `FlashPowerMode`, `RailDemand`, `PowerRail`, `RailCapabilities`, `SleepControllerError`, `BoardPowerPlan`, `SleepController`) | `leases: [RailLease; 8]` + `caps: RailCapabilities` | `acquire_rail`, `release_rail`, `reap_expired`, `evaluate`, `reset` | Non-downgrading `acquire_rail`; coalesces shared `SleepLockKind` by max TTL & OR `active_override` in `project_sleep_locks` for exact `SleepLockTable<8>` parity |
 | Rollback-safe `"MHCF"` A/B config store & `"MHB1"` boot-loop log | [`src/storage.rs`](src/storage.rs) (`SECTOR_SIZE`, `STORE_SECTORS`, `SLOT_HEADER_LEN`, `BOOT_LOG_ENTRIES`, `BOOT_LOOP_THRESHOLD`, `BOOT_LOOP_DEFAULTS_THRESHOLD`, `WordProgram`, `NorFlashRegion`, `InMemoryNorFlash`, `SlotHeader`, `step_boot_streak`, `compute_boot_streak_words`, `BootLog`, `FailedSectors`, `SlotSummary`, `SlotSelection`, `select_active_slot`, `plan_slot_commit`, `PersistentConfigStore`, `ConfigLoadChoice`) | `BootLog` `(sector, next_slot, streak)`, `failed_sectors: FailedSectors`, `committed_this_boot: bool` + NOR sectors `0..=2` | `BootLog::{record_boot_start, mark_boot_healthy}`, `PersistentConfigStore::{load_active, mark_boot_healthy, commit_config}` | Shared `step_boot_streak` (torn words unhealthy); rejects `seq == 0` in `SlotHeader::decode` and fails closed on equal non-zero `seq` (`CompiledDefaults` + `FailedSectors::BOTH` / `InvalidHeader`); erases `FailedSectors` before clearing streak; payload-before-header; `SequenceExhausted` at `u32::MAX` |
 | Move-only `NonZeroU32` generation-token claim window | [`src/claim_window.rs`](src/claim_window.rs) (`ClaimToken`, `ClaimWindow`) | `generation: u32`, `active: Option<NonZeroU32>` | `begin`, `complete`, `cancel`, `reset` | Fences stale async crypto/TRNG completions; `#[must_use]` non-`Clone`/`!Copy` `NonZeroU32` `ClaimToken` (4-byte `Option<ClaimToken>`) prevents replay or forgery |
 | Silicon hardware-crypto facade trait (`OD-193`) | [`src/crypto.rs`](src/crypto.rs) (`BoardCrypto`) | Stateless trait contract | None | Family crypto providers bind TRNG/SHA-256/AES-128/optional AES-256 and execute zero-SW-dep boot KATs (`run_boot_kats` tested w/ zero extra deps) |
 | Sole `OutputSink` bridge, 1-slot staged TX & `TxDone` correlation | [`src/radio_bridge.rs`](src/radio_bridge.rs) (`TxFrame`, `DriverCommand`, `DriverCommandBuf`, `RadioBridge`) | `DriverCommandBuf<CAP>` compact commands + single `staged_tx: Option<TxFrame>`, `in_flight_tx: Option<TxId>`, `tx_load_seq: u16`, `pending_retry: bool` | `submit_tx`, `submit_control`, `retry_pending`, `complete_tx`, `reset` | Avoids replicating 237 B payloads across queue slots; allows control while TX is in flight; preserves retry without clobber; rejects stale `TxDone` |
-| Bounded CBMC formal proof suite | [`src/kani_proofs.rs`](src/kani_proofs.rs) | `cfg(kani)` proof harnesses (12 harnesses) | None | Verified via `cargo kani -Z unstable-options -p meshanthrope-device --output-format terse --harness-timeout 30s` and `formal/verify_formal_sync.py` |
+| Bounded CBMC formal proof suite | [`src/kani_proofs.rs`](src/kani_proofs.rs) | `cfg(kani)` proof harnesses (15 harnesses) | None | Verified via `cargo kani -Z unstable-options -p meshanthrope-device --output-format terse --harness-timeout 30s` and `formal/verify_formal_sync.py` |
 
 ## Architecture Diagram
 
 ```mermaid
 flowchart TB
-    Core["meshanthrope-core (boards, power::SleepLockTable, agent::OutputSink)"]
+    Miser["miser (zero-dep #![no_std] power-hygiene kernel)"]
+    Core["meshanthrope-core (boards, power::SleepLockTable, rtc_margin, agent::OutputSink)"]
     Crypto["meshanthrope-crypto (default-features = false: Sha256/Aes128/Aes256 traits + zero-SW KATs)"]
 
     subgraph DeviceCrate["crates/meshanthrope-device"]
-        Lease["lease.rs (ExclusiveOwner / PortableExclusiveOwner)"]
-        Dormant["dormant.rs (DormantPeripheral / RailPowerGate / IdleLeakFlags)"]
-        Tlv["tlv.rs (crc16_ccitt_false / TlvReader / TlvWriter)"]
-        Cfg["config.rs (MHC1 TLV / PinReservationSet / SleepPinPlan)"]
-        Bat["battery.rs (BatteryChemistry / BatterySamplerPolicy)"]
-        Wake["wake_hooks.rs (WakeScheduler)"]
+        Lease["lease.rs + dormant.rs + claim_window.rs + sleep_lock.rs"]
+        Tlv["tlv.rs + storage.rs + battery.rs"]
+        Cfg["config.rs (MHC1 TLV / PinReservationSet / SleepPinPlan::from_resolved_for_mode)"]
+        Wake["wake_hooks.rs + clocks.rs + retention.rs (RtcMarginRetention)"]
         Cad["cadence.rs (AdaptivePoll / ThreadSed / WifiPowerPolicy)"]
-        Sleep["sleep_controller.rs (SleepController + PowerRail::Thread)"]
-        Store["storage.rs (MHCF A/B + FailedSectors + MHB1 BootLog)"]
-        Claim["claim_window.rs (ClaimToken / ClaimWindow)"]
+        Sleep["sleep_controller.rs (SleepController + apply_radio_holds)"]
         DevCrypto["crypto.rs (BoardCrypto)"]
         Bridge["radio_bridge.rs (sole OutputSink: RadioBridge<CAP> + staged TxFrame)"]
     end
 
-    Family["future: devices/meshanthrope-{nrf,esp32} + board crates"]
+    Family["mesh-sim::SimDevice + future devices/meshanthrope-{nrf,esp32} + board crates"]
 
+    Lease --> Miser
+    Tlv --> Miser
+    Wake --> Miser
+    Wake --> Core
+    Cfg --> Miser
     Cfg --> Core
     Cfg --> Tlv
-    Cfg --> Bat
     Sleep --> Core
     Sleep --> Cfg
     Cad --> Sleep
-    Store --> Tlv
-    Store --> Bat
     DevCrypto --> Crypto
     Bridge --> Core
     Family --> DeviceCrate

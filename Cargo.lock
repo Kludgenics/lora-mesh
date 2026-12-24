@@ -1082,6 +1082,7 @@ dependencies = [
  "meshanthrope-apps",
  "meshanthrope-core",
  "meshanthrope-crypto",
+ "meshanthrope-device",
  "meshtastic-forwarding",
  "parquet",
  "png",
@@ -1150,6 +1151,7 @@ version = "0.1.0"
 dependencies = [
  "meshanthrope-core",
  "meshanthrope-crypto",
+ "miser",
 ]
 
 [[package]]
@@ -1179,6 +1181,11 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "miser"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
 
 [[package]]
 name = "ml-kem"

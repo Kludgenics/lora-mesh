@@ -60,7 +60,17 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
 
     assert_eq!(nodes_rows, scenario.nodes.len());
     assert_eq!(nodes_rows, summary.nodes_rows);
-    assert_eq!(nodes_cols, 52);
+    assert_eq!(nodes_cols, 58);
+    assert!(
+        trace.nodes.iter().any(|n| n.uses_ext_xtal32k)
+            && trace
+                .nodes
+                .iter()
+                .any(|n| !n.uses_ext_xtal32k && n.rc_cal_runs > 0)
+            && trace.nodes.iter().any(|n| n.packed_wake_jobs > 0)
+            && trace.nodes.iter().any(|n| n.mcu_high_mhz_us > 0),
+        "nodes.parquet must export SimDevice XTAL/RC, wake-packing, and HighMhz telemetry"
+    );
 
     assert_eq!(events_rows, scenario.events.len());
     assert_eq!(events_rows, summary.events_rows);
@@ -112,12 +122,9 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
 
     // DataBundle / SyncCursorReq rows must populate forensic cursor/bundle metadata.
     assert!(
-        trace
-            .tx_frames
-            .iter()
-            .any(|f| f.msg_type == "DataBundle"
-                && f.cursor_base_seq.is_some()
-                && f.bundle_flags.is_some()),
+        trace.tx_frames.iter().any(|f| f.msg_type == "DataBundle"
+            && f.cursor_base_seq.is_some()
+            && f.bundle_flags.is_some()),
         "tx_frames.parquet DataBundle rows must populate cursor_base_seq and bundle_flags"
     );
 

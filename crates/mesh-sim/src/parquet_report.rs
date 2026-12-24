@@ -110,6 +110,12 @@ pub struct NodeReportRow {
     pub control_rx_bytes: u64,
     pub unknown_rx_bytes: u64,
     pub forwarding_relays: u64,
+    pub uses_ext_xtal32k: bool,
+    pub packed_wake_jobs: u32,
+    pub standalone_wakes: u32,
+    pub rc_cal_runs: u32,
+    pub wake_hook_active_us: u64,
+    pub mcu_high_mhz_us: u64,
 }
 
 /// One row in `events.parquet` — per-application-event outcome summary.
@@ -410,10 +416,7 @@ impl SimTraceCollector {
                                     return is_unknown_out(relayed);
                                 }
                                 pos += 5 + plen;
-                                add_ev(
-                                    ev_id_to_idx.get(&eid).copied(),
-                                    (pos - item_start) as u64,
-                                );
+                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
                                 parsed += 1;
                             }
                             if parsed != cnt {
@@ -426,8 +429,10 @@ impl SimTraceCollector {
                 }
             }
             ProtocolKind::AnchorBeaconed => {
-                if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-                    && (bytes[0] & 0xF0) == 0x10
+                if matches!(
+                    bytes.len(),
+                    BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+                ) && (bytes[0] & 0xF0) == 0x10
                 {
                     return is_control_out(false);
                 }
@@ -546,10 +551,7 @@ impl SimTraceCollector {
                                     }
                                     _ => break,
                                 }
-                                add_ev(
-                                    ev_id_to_idx.get(&eid).copied(),
-                                    (pos - item_start) as u64,
-                                );
+                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
                                 parsed += 1;
                             }
                         } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
@@ -576,10 +578,7 @@ impl SimTraceCollector {
                                 let eid = prev_eid.wrapping_add(delta as u32);
                                 prev_eid = eid;
                                 pos = next_pos;
-                                add_ev(
-                                    ev_id_to_idx.get(&eid).copied(),
-                                    (pos - item_start) as u64,
-                                );
+                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
                                 parsed += 1;
                             }
                         } else {
@@ -622,7 +621,13 @@ impl SimTraceCollector {
     pub fn decode_wire_frame_meta(
         is_anchor_protocol: bool,
         bytes: &[u8],
-    ) -> (&'static str, Option<u8>, Option<u32>, Option<u32>, Option<u8>) {
+    ) -> (
+        &'static str,
+        Option<u8>,
+        Option<u32>,
+        Option<u32>,
+        Option<u8>,
+    ) {
         let (msg, proto_ver) = Self::decode_wire_msg_type(is_anchor_protocol, bytes);
         if !is_anchor_protocol || msg == "Beacon" || msg == "Opaque" || msg == "Unknown" {
             return (msg, proto_ver, None, None, None);
@@ -819,6 +824,12 @@ fn write_nodes_parquet(
         Field::new("control_rx_bytes", DataType::UInt64, false),
         Field::new("unknown_rx_bytes", DataType::UInt64, false),
         Field::new("forwarding_relays", DataType::UInt64, false),
+        Field::new("uses_ext_xtal32k", DataType::Boolean, false),
+        Field::new("packed_wake_jobs", DataType::UInt32, false),
+        Field::new("standalone_wakes", DataType::UInt32, false),
+        Field::new("rc_cal_runs", DataType::UInt32, false),
+        Field::new("wake_hook_active_us", DataType::UInt64, false),
+        Field::new("mcu_high_mhz_us", DataType::UInt64, false),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
@@ -968,6 +979,24 @@ fn write_nodes_parquet(
         )),
         Arc::new(UInt64Array::from_iter_values(
             rows.iter().map(|r| r.forwarding_relays),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.uses_ext_xtal32k)),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|r| r.packed_wake_jobs),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|r| r.standalone_wakes),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            rows.iter().map(|r| r.rc_cal_runs),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.wake_hook_active_us),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.mcu_high_mhz_us),
         )),
     ];
     write_batch(path, schema, cols)
@@ -1181,9 +1210,7 @@ fn write_tx_frames_parquet(
         Arc::new(UInt32Array::from_iter(
             rows.iter().map(|r| r.cursor_end_seq),
         )),
-        Arc::new(UInt8Array::from_iter(
-            rows.iter().map(|r| r.bundle_flags),
-        )),
+        Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.bundle_flags))),
         Arc::new(UInt32Array::from_iter_values(
             rows.iter().map(|r| r.audible_neighbors),
         )),

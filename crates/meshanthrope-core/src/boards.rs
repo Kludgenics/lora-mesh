@@ -117,10 +117,20 @@ pub struct BoardProfile {
     pub deep_sleep_tenths_ua: u32,
     /// Warm sleep quiescent draw in tenths of microamps.
     pub warm_sleep_tenths_ua: u32,
-    /// Active RX draw in tenths of milliamps (46 = 4.6 mA).
+    /// MCU Light Sleep draw (SRAM retained + DIO1 RTC-GPIO wake) in tenths of microamps.
+    pub mcu_light_sleep_tenths_ua: u32,
+    /// Autonomous LoRa transceiver RX draw in tenths of milliamps (46 = 4.6 mA for SX1262).
+    pub radio_rx_tenths_ma: u16,
+    /// Active MCU draw at default/low LoRa-wake clock (e.g. 64 MHz nRF / 80 MHz ESP32-S3) in tenths of mA.
+    pub mcu_active_low_mhz_tenths_ma: u16,
+    /// Active MCU draw at boost clock (e.g. 64 MHz nRF / 240 MHz ESP32-S3) in tenths of mA.
+    pub mcu_active_high_mhz_tenths_ma: u16,
+    /// Legacy combined active RX draw in tenths of milliamps (46 = 4.6 mA).
     pub active_rx_tenths_ma: u16,
     /// Active +22 dBm TX draw in tenths of milliamps (1180 = 118.0 mA).
     pub active_tx_22dbm_tenths_ma: u16,
+    /// True if board populates an external 32.768 kHz crystal (false => internal RC + periodic calibration).
+    pub has_ext_xtal32k: bool,
     pub has_ulp_coprocessor: bool,
     pub has_display: bool,
 }
@@ -365,8 +375,13 @@ pub static XIAO_NRF52840_SX1262: BoardProfile = BoardProfile {
     gpio_holds: &XIAO_NRF52840_HOLDS,
     deep_sleep_tenths_ua: 15, // 1.5 uA
     warm_sleep_tenths_ua: 57, // 5.66 uA rounded
-    active_rx_tenths_ma: 46,  // 4.6 mA
+    mcu_light_sleep_tenths_ua: 57,
+    radio_rx_tenths_ma: 46,
+    mcu_active_low_mhz_tenths_ma: 15,
+    mcu_active_high_mhz_tenths_ma: 15,
+    active_rx_tenths_ma: 46, // 4.6 mA
     active_tx_22dbm_tenths_ma: 1180,
+    has_ext_xtal32k: true,
     has_ulp_coprocessor: false,
     has_display: false,
 };
@@ -382,10 +397,15 @@ pub static XIAO_ESP32_S3_WIO_SX1262: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &XIAO_ESP32_S3_HOLDS,
-    deep_sleep_tenths_ua: 150, // ~15 uA custom / 45 uA mod
-    warm_sleep_tenths_ua: 800, // light sleep w/ RTC & radio retention
+    deep_sleep_tenths_ua: 150,          // ~15 uA custom / 45 uA mod
+    warm_sleep_tenths_ua: 800,          // light sleep w/ RTC & radio retention
+    mcu_light_sleep_tenths_ua: 6000,    // 0.6 mA ESP32-S3 Light Sleep w/ SRAM + DIO1 wake
+    radio_rx_tenths_ma: 46,             // 4.6 mA autonomous SX1262 RX
+    mcu_active_low_mhz_tenths_ma: 160,  // 16.0 mA @ 80 MHz
+    mcu_active_high_mhz_tenths_ma: 304, // 30.4 mA @ 240 MHz
     active_rx_tenths_ma: 350,
     active_tx_22dbm_tenths_ma: 1500,
+    has_ext_xtal32k: false,
     has_ulp_coprocessor: true,
     has_display: false,
 };
@@ -403,8 +423,13 @@ pub static HELTEC_V3: BoardProfile = BoardProfile {
     gpio_holds: &HELTEC_V3_HOLDS,
     deep_sleep_tenths_ua: 180,
     warm_sleep_tenths_ua: 900,
+    mcu_light_sleep_tenths_ua: 6500, // 0.65 mA ESP32-S3 Light Sleep w/ SRAM + DIO1 wake
+    radio_rx_tenths_ma: 46,
+    mcu_active_low_mhz_tenths_ma: 165,
+    mcu_active_high_mhz_tenths_ma: 314,
     active_rx_tenths_ma: 360,
     active_tx_22dbm_tenths_ma: 1520,
+    has_ext_xtal32k: false,
     has_ulp_coprocessor: true,
     has_display: true,
 };
@@ -422,8 +447,13 @@ pub static RAK4631_WISBLOCK: BoardProfile = BoardProfile {
     gpio_holds: &RAK4631_HOLDS,
     deep_sleep_tenths_ua: 20,
     warm_sleep_tenths_ua: 57,
+    mcu_light_sleep_tenths_ua: 57,
+    radio_rx_tenths_ma: 48,
+    mcu_active_low_mhz_tenths_ma: 15,
+    mcu_active_high_mhz_tenths_ma: 15,
     active_rx_tenths_ma: 48,
     active_tx_22dbm_tenths_ma: 1180,
+    has_ext_xtal32k: true,
     has_ulp_coprocessor: false,
     has_display: false,
 };
@@ -441,8 +471,13 @@ pub static LILYGO_T_BEAM: BoardProfile = BoardProfile {
     gpio_holds: &LILYGO_TBEAM_HOLDS,
     deep_sleep_tenths_ua: 350,
     warm_sleep_tenths_ua: 1200,
+    mcu_light_sleep_tenths_ua: 7000, // 0.70 mA ESP32-S3 Light Sleep w/ PMU
+    radio_rx_tenths_ma: 46,
+    mcu_active_low_mhz_tenths_ma: 170,
+    mcu_active_high_mhz_tenths_ma: 334,
     active_rx_tenths_ma: 380,
     active_tx_22dbm_tenths_ma: 1550,
+    has_ext_xtal32k: true,
     has_ulp_coprocessor: true,
     has_display: true,
 };
@@ -460,8 +495,13 @@ pub static LILYGO_T_ECHO: BoardProfile = BoardProfile {
     gpio_holds: &LILYGO_TECHO_HOLDS,
     deep_sleep_tenths_ua: 30,
     warm_sleep_tenths_ua: 80,
+    mcu_light_sleep_tenths_ua: 80,
+    radio_rx_tenths_ma: 52,
+    mcu_active_low_mhz_tenths_ma: 15,
+    mcu_active_high_mhz_tenths_ma: 15,
     active_rx_tenths_ma: 52,
     active_tx_22dbm_tenths_ma: 1200,
+    has_ext_xtal32k: true,
     has_ulp_coprocessor: false,
     has_display: true,
 };

@@ -9,8 +9,8 @@ use meshanthrope_core::boards::{BoardTarget, McuKind, PinFunction, PinHoldLevel,
 use crate::battery::BatteryChemistry;
 use crate::tlv::{crc16_ccitt_false, TlvError, TlvReader, TlvWriter};
 
-/// Sentinel value marking an unconnected / unconfigured GPIO pin.
-pub const PIN_UNUSED: u8 = 0xFF;
+use miser::pins::PinError;
+pub use miser::pins::PIN_UNUSED;
 /// `"MHC1"` magic header bytes for Meshanthrope hardware configuration blobs.
 pub const CONFIG_MAGIC: [u8; 4] = *b"MHC1";
 /// Current `"MHC1"` TLV schema version.
@@ -65,13 +65,10 @@ impl From<TlvError> for ConfigError {
     }
 }
 
-/// Bounded set enforcing GPIO pin uniqueness while ignoring [`PIN_UNUSED`] in O(1) scalar time.
+/// Bounded set enforcing GPIO pin uniqueness while ignoring [`PIN_UNUSED`] in O(1) scalar time
+/// (delegating directly to [`miser::pins::PinReservationSet`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PinReservationSet<const N: usize> {
-    lo: u128,
-    hi: u128,
-    len: usize,
-}
+pub struct PinReservationSet<const N: usize>(miser::pins::PinReservationSet<N>);
 
 impl<const N: usize> Default for PinReservationSet<N> {
     fn default() -> Self {
@@ -81,52 +78,27 @@ impl<const N: usize> Default for PinReservationSet<N> {
 
 impl<const N: usize> PinReservationSet<N> {
     pub const fn new() -> Self {
-        Self {
-            lo: 0,
-            hi: 0,
-            len: 0,
-        }
+        Self(miser::pins::PinReservationSet::new())
     }
 
     pub const fn count(&self) -> usize {
-        self.len
+        self.0.count()
     }
 
     pub const fn contains(&self, pin: u8) -> bool {
-        if pin == PIN_UNUSED {
-            return false;
-        }
-        if pin < 128 {
-            ((self.lo >> pin) & 1) != 0
-        } else {
-            ((self.hi >> (pin - 128)) & 1) != 0
-        }
+        self.0.contains(pin)
     }
 
     /// Reserves `pin`. [`PIN_UNUSED`] is always accepted without consuming a slot.
     pub fn reserve(&mut self, pin: u8) -> Result<(), ConfigError> {
-        if pin == PIN_UNUSED {
-            return Ok(());
-        }
-        if self.contains(pin) {
-            return Err(ConfigError::DuplicatePin(pin));
-        }
-        if self.len >= N {
-            return Err(ConfigError::ReservationTableFull);
-        }
-        if pin < 128 {
-            self.lo |= 1u128 << pin;
-        } else {
-            self.hi |= 1u128 << (pin - 128);
-        }
-        self.len += 1;
-        Ok(())
+        self.0.reserve(pin).map_err(|e| match e {
+            PinError::DuplicatePin(p) => ConfigError::DuplicatePin(p),
+            PinError::ReservationTableFull => ConfigError::ReservationTableFull,
+        })
     }
 
     pub fn clear(&mut self) {
-        self.lo = 0;
-        self.hi = 0;
-        self.len = 0;
+        self.0.clear();
     }
 }
 
@@ -436,7 +408,8 @@ impl BoardHardwareDefaults {
         }
         let payload_cap = out.len() - CONFIG_HEADER_LEN - CONFIG_CRC_LEN;
         let payload_len = {
-            let mut writer = TlvWriter::new(&mut out[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_cap]);
+            let mut writer =
+                TlvWriter::new(&mut out[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_cap]);
 
             let name_bytes = self.board_id.name_hash.to_le_bytes();
             let rev_bytes = self.board_id.hw_rev.to_le_bytes();
@@ -732,6 +705,17 @@ pub struct SleepPinHold {
     pub level: PinHoldLevel,
 }
 
+impl SleepPinHold {
+    /// Returns `true` for radio-rail shutdown holds (`RfSwitchRxEn=Low`, `TcxoEnable=Low`, `RadioReset=HiZ`)
+    /// that must **not** be asserted while `SX1262` runs autonomous continuous RX in MCU Light Sleep.
+    pub const fn is_radio_shutdown_hold(&self) -> bool {
+        matches!(
+            self.function,
+            PinFunction::RfSwitchRxEn | PinFunction::TcxoEnable | PinFunction::RadioReset
+        )
+    }
+}
+
 /// ESD-safe sleep pin plan derived from [`ResolvedBoardPeripherals`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepPinPlan {
@@ -764,17 +748,29 @@ impl SleepPinPlan {
     }
 
     pub fn from_resolved(cfg: &ResolvedBoardPeripherals) -> Self {
+        Self::from_resolved_for_mode(cfg, false)
+    }
+
+    /// Emits sleep pin holds for either full radio sleep (`radio_rx_autonomous == false`) or
+    /// autonomous `SX1262` continuous RX during MCU Light Sleep (`radio_rx_autonomous == true`,
+    /// preserving `RfSwitchRxEn` and `TcxoEnable` so the radio stays powered and clocked).
+    pub fn from_resolved_for_mode(
+        cfg: &ResolvedBoardPeripherals,
+        radio_rx_autonomous: bool,
+    ) -> Self {
         let mut plan = Self::empty();
-        plan.push(cfg.lora.rx_en, PinFunction::RfSwitchRxEn, PinHoldLevel::Low);
+        if !radio_rx_autonomous {
+            plan.push(cfg.lora.rx_en, PinFunction::RfSwitchRxEn, PinHoldLevel::Low);
+            plan.push(cfg.lora.tcxo_en, PinFunction::TcxoEnable, PinHoldLevel::Low);
+            plan.push(cfg.lora.reset, PinFunction::RadioReset, PinHoldLevel::HiZ);
+        }
         plan.push(cfg.lora.tx_en, PinFunction::RfSwitchTxEn, PinHoldLevel::Low);
-        plan.push(cfg.lora.tcxo_en, PinFunction::TcxoEnable, PinHoldLevel::Low);
         plan.push(cfg.lora.nss, PinFunction::RadioNss, PinHoldLevel::High);
         plan.push(
             cfg.lora.dio1,
             PinFunction::Dio1Wake,
             PinHoldLevel::InputPullDown,
         );
-        plan.push(cfg.lora.reset, PinFunction::RadioReset, PinHoldLevel::HiZ);
 
         let vext_off = if cfg.power.vext_active_high {
             PinHoldLevel::Low
@@ -782,8 +778,16 @@ impl SleepPinPlan {
             PinHoldLevel::High
         };
         plan.push(cfg.power.vext_pin, PinFunction::VextPeripheral, vext_off);
-        plan.push(cfg.power.adc_ctrl_pin, PinFunction::AdcCtrl, PinHoldLevel::Low);
-        plan.push(cfg.power.flash_cs_pin, PinFunction::FlashCs, PinHoldLevel::High);
+        plan.push(
+            cfg.power.adc_ctrl_pin,
+            PinFunction::AdcCtrl,
+            PinHoldLevel::Low,
+        );
+        plan.push(
+            cfg.power.flash_cs_pin,
+            PinFunction::FlashCs,
+            PinHoldLevel::High,
+        );
         plan.push(
             cfg.wireless.gnss_pwr_pin,
             PinFunction::GnssPower,
@@ -876,7 +880,14 @@ mod tests {
         let defaults = BoardHardwareDefaults::for_board(board);
 
         // Trailing unauthenticated byte -> LengthMismatch.
-        let (mut raw, len) = frame_mhc1(&[TAG_WIRELESS_CAPS, 4, CAP_BLE, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED]);
+        let (mut raw, len) = frame_mhc1(&[
+            TAG_WIRELESS_CAPS,
+            4,
+            CAP_BLE,
+            PIN_UNUSED,
+            PIN_UNUSED,
+            PIN_UNUSED,
+        ]);
         raw[len] = 0xAA;
         assert_eq!(
             resolve_board_peripherals(board, &raw[..len + 1]),
@@ -943,8 +954,14 @@ mod tests {
         );
 
         // Unknown reserved caps_bits rejected.
-        let (bad_caps, bc) =
-            frame_mhc1(&[TAG_WIRELESS_CAPS, 4, 1 << 7, PIN_UNUSED, PIN_UNUSED, PIN_UNUSED]);
+        let (bad_caps, bc) = frame_mhc1(&[
+            TAG_WIRELESS_CAPS,
+            4,
+            1 << 7,
+            PIN_UNUSED,
+            PIN_UNUSED,
+            PIN_UNUSED,
+        ]);
         assert_eq!(
             resolve_board_peripherals(board, &bad_caps[..bc]),
             (defaults, Some(ConfigError::InvalidField))

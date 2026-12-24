@@ -13,12 +13,15 @@
 pub mod battery;
 pub mod cadence;
 pub mod claim_window;
+pub mod clocks;
 pub mod config;
 pub mod crypto;
 pub mod dormant;
 pub mod lease;
 pub mod radio_bridge;
+pub mod retention;
 pub mod sleep_controller;
+pub mod sleep_lock;
 pub mod storage;
 pub mod tlv;
 pub mod wake_hooks;

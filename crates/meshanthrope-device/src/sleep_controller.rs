@@ -8,6 +8,7 @@
 use meshanthrope_core::boards::BoardTarget;
 use meshanthrope_core::power::{PowerState, SleepLockKind, SleepLockTable};
 
+use crate::clocks::CpuClockProfile;
 use crate::config::ResolvedBoardPeripherals;
 
 /// Ordered WiFi radio power hierarchy (`ESP32-S3` / `ESP32-C6` targets).
@@ -183,13 +184,19 @@ impl RailLease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardPowerPlan {
     pub mcu_state: PowerState,
+    pub cpu_clock: CpuClockProfile,
+    pub radio_rx_autonomous: bool,
     pub wifi: WifiPowerMode,
     pub ble: BlePowerMode,
     pub thread: ThreadPowerMode,
     pub flash: FlashPowerMode,
     pub display_powered: bool,
     pub gnss_powered: bool,
+    /// Park non-radio peripheral rails (`Vext`, `AdcCtrl`, `GnssPower`, `EinkPower`, `FlashCs`).
     pub apply_gpio_holds: bool,
+    /// Park LoRa radio shutdown pins (`RfSwitchRxEn=Low`, `TcxoEnable=Low`, `RadioReset=HiZ`);
+    /// always `false` when `radio_rx_autonomous == true` so `SX1262` stays powered in Light Sleep.
+    pub apply_radio_holds: bool,
     pub apply_amnesia: bool,
 }
 
@@ -395,8 +402,17 @@ impl SleepController {
             FlashPowerMode::Standby
         };
 
+        let cpu_clock =
+            if self.active_demand(PowerRail::Crypto, now_ms).is_some() || display_powered {
+                CpuClockProfile::HighMhz
+            } else {
+                CpuClockProfile::LowMhz
+            };
+
         BoardPowerPlan {
             mcu_state,
+            cpu_clock,
+            radio_rx_autonomous: false,
             wifi,
             ble,
             thread,
@@ -404,8 +420,58 @@ impl SleepController {
             display_powered,
             gnss_powered,
             apply_gpio_holds: mcu_state.is_low_power(),
+            apply_radio_holds: mcu_state.is_low_power(),
             apply_amnesia: matches!(mcu_state, PowerState::DeepSleep | PowerState::PowerDown),
         }
+    }
+
+    /// Evaluates [`BoardPowerPlan`] when an always-on radio (`SX1262` `RxContinuous`) can run
+    /// autonomously while the MCU sits in `PowerState::WarmSleep` (Light Sleep + `DIO1` wake).
+    ///
+    /// Unlike [`Self::evaluate`], `radio_rx_autonomous = true` raises the floor to
+    /// `PowerState::WarmSleep` (never `DeepSleep`/`PowerDown`) rather than pinning the MCU to
+    /// `PowerState::Active`, and keeps `apply_radio_holds = false` so `RfSwitchRxEn` and
+    /// `TcxoEnable` are never parked low while the `SX1262` listens.
+    pub fn evaluate_with_autonomous_rx(
+        &mut self,
+        now_ms: u64,
+        radio_floor: Option<PowerState>,
+        sleep_lock_floor: Option<PowerState>,
+        radio_rx_autonomous: bool,
+        warm_cache_retained: bool,
+        rtc_armed: bool,
+    ) -> BoardPowerPlan {
+        let mut plan = self.evaluate(
+            now_ms,
+            radio_floor,
+            false,
+            warm_cache_retained || radio_rx_autonomous,
+            rtc_armed,
+        );
+        let floor = match (plan.mcu_state, sleep_lock_floor) {
+            (cur, Some(sl)) if sl > cur => sl,
+            (cur, _) => cur,
+        };
+        plan.mcu_state = if radio_rx_autonomous && floor < PowerState::WarmSleep {
+            PowerState::WarmSleep
+        } else {
+            floor
+        };
+        plan.radio_rx_autonomous = radio_rx_autonomous;
+        plan.apply_gpio_holds = plan.mcu_state.is_low_power();
+        plan.apply_radio_holds = plan.mcu_state.is_low_power() && !radio_rx_autonomous;
+        plan.apply_amnesia = matches!(
+            plan.mcu_state,
+            PowerState::DeepSleep | PowerState::PowerDown
+        );
+        if self.active_demand(PowerRail::ExtFlash, now_ms).is_some() {
+            plan.flash = FlashPowerMode::Active;
+        } else if plan.mcu_state.is_low_power() && self.caps.flash_dpd {
+            plan.flash = FlashPowerMode::DeepPowerDown;
+        } else {
+            plan.flash = FlashPowerMode::Standby;
+        }
+        plan
     }
 
     /// Projects all active rail leases onto the formal 7-variant `SleepLockTable<8>`,

@@ -13,6 +13,7 @@ pub mod radio;
 pub mod repair_observer;
 pub mod scoped_scoring;
 pub mod server;
+pub mod sim_device;
 pub mod sim_ether;
 pub mod terrain;
 pub mod trace_replay;

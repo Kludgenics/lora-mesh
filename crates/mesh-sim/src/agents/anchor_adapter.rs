@@ -124,8 +124,12 @@ impl AnchorBeaconedSimAgent {
                 .round() as i16,
             alligator_cooldown_ms: 30_000,
             active_chat_hold_ms: prof.leaf_handheld_battery.active_chat_hold_ms,
-            clock_source: meshanthrope_core::rtc_margin::ClockSource::Xtal32k {
-                ppm: 20 + ((nd.id as u32 * 7) % 31),
+            clock_source: if nd.board.to_core().profile().has_ext_xtal32k {
+                meshanthrope_core::rtc_margin::ClockSource::Xtal32k {
+                    ppm: 20 + ((nd.id as u32 * 7) % 31),
+                }
+            } else {
+                meshanthrope_core::rtc_margin::ClockSource::UncalibratedRc
             },
             enable_inter_anchor_state_sync: prof.anchor_always_on.enable_inter_anchor_state_sync,
             state_sync_max_items: prof.anchor_always_on.state_sync_max_items,

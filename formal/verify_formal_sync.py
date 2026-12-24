@@ -356,7 +356,7 @@ def check_forwarding_kani_floor() -> list[str]:
     for path, floor in (
         (MESHTASTIC_KANI, 5),
         (FORWARD_API_KANI, 2),
-        (DEVICE_KANI, 12),
+        (DEVICE_KANI, 15),
         (SIM_SCORING_KANI, 23),
     ):
         if not path.exists():

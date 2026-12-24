@@ -1,6 +1,6 @@
-//! Bounded Kani model-checking proofs for `meshanthrope-device` (12 harnesses, `< 30 s` each).
+//! Bounded Kani model-checking proofs for `meshanthrope-device` (15 harnesses, `< 30 s` each).
 //!
-//! Enforced by `formal/verify_formal_sync.py` (`DEVICE_KANI` floor `= 12`).
+//! Enforced by `formal/verify_formal_sync.py` (`DEVICE_KANI` floor `= 15`).
 
 use meshanthrope_core::agent::{NodeOutput, OutputSink, RadioMode, TimerId, TxId};
 use meshanthrope_core::boards::BoardTarget;
@@ -16,7 +16,9 @@ use crate::config::{
     PinReservationSet, SleepPinPlan, CONFIG_HEADER_LEN, CONFIG_MAGIC, CONFIG_VERSION,
     MAX_SLEEP_PIN_HOLDS, PIN_UNUSED, TAG_POWER_RAILS, TAG_WIRELESS_CAPS,
 };
-use crate::dormant::{DormantPeripheral, IdleLeakFlags, PeripheralDormancy, RailGateError, RailPowerGate};
+use crate::dormant::{
+    DormantPeripheral, IdleLeakFlags, PeripheralDormancy, RailGateError, RailPowerGate,
+};
 use crate::lease::{ExclusiveOwner, PortableExclusiveOwner};
 use crate::radio_bridge::RadioBridge;
 use crate::sleep_controller::{
@@ -172,7 +174,10 @@ fn proof_pin_reservation_set_uniqueness_bounds_and_sentinel() {
         assert!(rc.is_ok());
         assert!(set.count() == count_before + 1 && set.contains(c));
     }
-    kani::cover!(rb == Err(ConfigError::DuplicatePin(b)), "duplicate rejected");
+    kani::cover!(
+        rb == Err(ConfigError::DuplicatePin(b)),
+        "duplicate rejected"
+    );
     kani::cover!(
         rc == Err(ConfigError::ReservationTableFull),
         "table full rejected"
@@ -243,7 +248,10 @@ fn proof_tlv_framing_and_reader_writer_bounds() {
             == (defaults, Some(ConfigError::BadMagic))
     );
     kani::cover!(wr.is_ok(), "tlv write succeeds");
-    kani::cover!(wr == Err(TlvError::BufferTooSmall), "tlv short buffer rejected");
+    kani::cover!(
+        wr == Err(TlvError::BufferTooSmall),
+        "tlv short buffer rejected"
+    );
 }
 
 /// Proof #4b: `decode_tlv_payload` accepts valid `TAG_WIRELESS_CAPS` records, enforces
@@ -320,85 +328,176 @@ fn proof_tlv_payload_validation_and_duplicate_pin_rejection() {
     kani::cover!(bad_den_zero, "divider_den zero rejected");
 }
 
-/// Proof #5: `BatterySamplerPolicy` enforces post-TX holdoff and keeps median/EMA bounded
-/// within `[min_sample, max_sample]` without overflow.
+/// Proof #5: `BatterySamplerPolicy` enforces active-load + post-TX holdoff across `u16::MAX -> 0`
+/// `sync_load_state` wraparound, rotates all 3 ring slots across 5+ samples (killing frozen-index
+/// bugs), and matches the exact rounded-EMA oracle.
 #[kani::proof]
 fn proof_battery_sampler_post_tx_holdoff_and_median_ema_bounds() {
+    use crate::battery::{is_battery_safe_for_flash_write, BatteryChemistry};
+
+    let holdoff: u64 = kani::any();
+    let interval: u64 = kani::any();
     let shift: u8 = kani::any();
-    kani::assume(shift >= 1 && shift <= 4);
-    let s1: u16 = kani::any();
-    let s2: u16 = kani::any();
-    let s3: u16 = kani::any();
-    kani::assume(s1 >= 1_500 && s1 <= 5_000);
-    kani::assume(s2 >= 1_500 && s2 <= 5_000);
-    kani::assume(s3 >= 1_500 && s3 <= 5_000);
+    let seq0: u16 = kani::any();
+    kani::assume(holdoff > 0 && holdoff <= 5_000 && interval > 0 && interval <= 5_000);
 
-    let mut policy = BatterySamplerPolicy::new(500, 1_000, shift);
-    policy.note_tx_end(1_000);
-    let dt: u64 = kani::any();
-    kani::assume(dt < 500);
-    assert!(policy.record_sample(1_000 + dt, s1).is_none());
+    let mut pol = BatterySamplerPolicy::new(holdoff, interval, shift);
+    assert!(pol.ema_alpha_shift() >= 1 && pol.ema_alpha_shift() <= 4);
 
-    let e1 = match policy.record_sample(1_500, s1) {
-        Some(v) => v,
-        None => panic!("sample at holdoff end must succeed"),
-    };
-    let e2 = match policy.record_sample(2_500, s2) {
-        Some(v) => v,
-        None => panic!("second sample must succeed"),
-    };
-    let e3 = match policy.record_sample(3_500, s3) {
-        Some(v) => v,
-        None => panic!("third sample must succeed"),
-    };
+    // Active load blocks sampling; load completion across u16::MAX -> 0 wraparound arms holdoff.
+    pol.sync_load_state(true, seq0, 1_000);
+    assert!(!pol.can_sample(1_000) && pol.record_sample(1_000, 3_800).is_none());
+    pol.sync_load_state(false, seq0.wrapping_add(1), 1_200);
+    assert!(!pol.can_sample(1_200 + holdoff - 1));
 
-    let lo = s1.min(s2).min(s3);
-    let hi = s1.max(s2).max(s3);
-    assert!(e1 == s1);
-    assert!(e2 >= lo && e2 <= hi);
-    assert!(e3 >= lo && e3 <= hi);
-    kani::cover!(e2 != e1, "ema smooths change");
+    // 5-sample discharge rotation check: 3 initial `hi` readings followed by 2 `lo` readings.
+    let hi: u16 = kani::any();
+    let lo: u16 = kani::any();
+    kani::assume(lo < hi && hi <= 5_000);
+    let mut t = 1_200 + holdoff;
+    assert!(pol.record_sample(t, hi) == Some(hi));
+    t += interval;
+    assert!(pol.record_sample(t, hi) == Some(hi));
+    t += interval;
+    assert!(pol.record_sample(t, hi) == Some(hi));
+    t += interval;
+    let e4 = match pol.record_sample(t, lo) {
+        Some(v) => v,
+        None => panic!("sample 4 must be accepted"),
+    };
+    assert!(e4 == hi); // single low spike filtered by median(lo, hi, hi) == hi
+    t += interval;
+    let e5 = match pol.record_sample(t, lo) {
+        Some(v) => v,
+        None => panic!("sample 5 must be accepted"),
+    };
+    let alp = pol.ema_alpha_shift() as u32;
+    let expected_e5 =
+        (((hi as u32) * ((1u32 << alp) - 1) + (lo as u32) + (1u32 << (alp - 1))) >> alp) as u16;
+    assert!(e5 == expected_e5 && e5 >= lo && e5 <= hi);
+    if hi - lo > (1u16 << (alp - 1)) {
+        assert!(e5 < hi);
+    }
+
+    let mv: u16 = kani::any();
+    assert!(is_battery_safe_for_flash_write(BatteryChemistry::LiIon, mv) == (mv >= 3_300));
+    kani::cover!(seq0 == u16::MAX, "u16 load_seq wraparound");
+    kani::cover!(hi - lo > 8 && e5 < hi, "ring rotation pulls EMA down");
 }
 
-/// Proof #6: `WakeScheduler` never exceeds `available_us - sleep_headroom_us` and suspends
-/// hooks after `max_overruns` consecutive budget overruns.
+/// Proof #6: `WakeScheduler` unifies `Overlap` and `PostWake` `required_headroom_us` margin,
+/// enforces `per_wake_budget_us` even on headroom-exempt (`min_radio_headroom_us == 0`) hooks,
+/// attributes `skipped_headroom` vs. `skipped_budget` distinctly, caps multi-wake aging `< 255`,
+/// and enforces overrun suspension / `unsuspend`.
 #[kani::proof]
+#[kani::unwind(5)]
 fn proof_wake_scheduler_budget_headroom_and_overrun_suspension() {
-    let headroom: u32 = kani::any();
-    let available: u32 = kani::any();
-    let b1: u32 = kani::any();
-    let b2: u32 = kani::any();
-    kani::assume(headroom <= 5_000 && available <= 10_000);
-    kani::assume(b1 <= 5_000 && b2 <= 5_000);
+    use crate::wake_hooks::{WakeQueue, MAX_AGED_PRIORITY};
 
-    let mut sched = WakeScheduler::<2>::new(headroom);
-    assert!(sched.register(HookSpec {
-        id: 1,
-        phase: WakePhase::PreSleep,
-        budget_us: b1,
-        max_overruns: 2,
-    }));
+    // 1. WakeQueue bounds: id < 32 accepted, id >= 32 rejected, take_mask clears.
+    let qid: u8 = kani::any();
+    let mut wq = WakeQueue::new();
+    assert!(wq.enqueue(qid) == (qid < 32));
+    let mask = wq.take_mask();
+    assert!(wq.is_empty());
+    if qid < 32 {
+        assert!(mask == (1u32 << qid));
+    } else {
+        assert!(mask == 0);
+    }
+
+    // 2. Unified Overlap/PostWake headroom margin & exempt per_wake_budget_us bound.
+    let safety_margin: u32 = kani::any();
+    let wake_budget: u32 = kani::any();
+    let budget_us: u32 = kani::any();
+    let min_headroom: u32 = kani::any();
+    let headroom: u32 = kani::any();
+    let is_overlap: bool = kani::any();
+    kani::assume(safety_margin <= 5_000 && wake_budget <= 5_000);
+    kani::assume(
+        budget_us > 0 && budget_us <= 5_000 && min_headroom <= 5_000 && headroom <= 15_000,
+    );
+
+    let phase = if is_overlap {
+        WakePhase::Overlap
+    } else {
+        WakePhase::PostWake
+    };
+    let mut sched = WakeScheduler::<2>::new(wake_budget, safety_margin);
     assert!(sched.register(HookSpec {
         id: 2,
-        phase: WakePhase::PreSleep,
-        budget_us: b2,
+        priority: 254,
+        phase,
+        interval_ms: 100,
+        budget_us,
+        min_radio_headroom_us: min_headroom,
         max_overruns: 2,
     }));
 
-    let usable = available.saturating_sub(headroom);
-    let plan = sched.plan(WakePhase::PreSleep, available);
-    assert!(plan.reserved_us <= usable);
+    let req = sched.required_headroom_us(2);
+    let plan = sched.plan_wake(100, 0, Some(headroom));
+    let hr_ok = min_headroom == 0 || headroom >= req;
+    let b_ok = is_overlap || wake_budget == 0 || budget_us <= wake_budget;
+    let st = match sched.stats(2) {
+        Some(s) => s,
+        None => panic!("registered hook must have stats"),
+    };
 
-    let o1 = sched.complete(1, b1.saturating_add(1));
-    assert!(o1 == HookOutcome::Overran);
-    let o2 = sched.complete(1, b1.saturating_add(1));
-    assert!(o2 == HookOutcome::Suspended);
+    if is_overlap {
+        assert!(plan.overlap.contains(2) == hr_ok);
+        assert!(st.skipped_headroom == u16::from(!hr_ok) && st.skipped_budget == 0);
+    } else if hr_ok && b_ok {
+        assert!(plan.post_wake.contains(2) && plan.planned_post_wake_us == budget_us);
+    } else {
+        assert!(!plan.post_wake.contains(2) && plan.planned_post_wake_us == 0);
+        if !hr_ok {
+            assert!(st.skipped_headroom == 1 && st.skipped_budget == 0);
+        } else {
+            assert!(st.skipped_headroom == 0 && st.skipped_budget == 1);
+        }
+    }
 
-    let plan_after = sched.plan(WakePhase::PreSleep, available);
-    assert!(plan_after.skipped_suspended == 1);
-    assert!(plan_after.reserved_us <= usable);
-    kani::cover!(plan.skipped_budget > 0, "hook skipped by budget");
-    kani::cover!(plan_after.skipped_suspended == 1, "overrunning hook suspended");
+    // 3. Multi-wake aging saturation `< 255` + non-consecutive overrun streak reset.
+    let mut age_sched = WakeScheduler::<2>::new(100, 0);
+    assert!(age_sched.register(HookSpec {
+        id: 1,
+        priority: 255,
+        phase: WakePhase::PostWake,
+        interval_ms: 100,
+        budget_us: 100,
+        min_radio_headroom_us: 0,
+        max_overruns: 0,
+    }));
+    assert!(age_sched.register(HookSpec {
+        id: 2,
+        priority: 254,
+        phase: WakePhase::PostWake,
+        interval_ms: 100,
+        budget_us: 100,
+        min_radio_headroom_us: 0,
+        max_overruns: 2,
+    }));
+    let p1 = age_sched.plan_wake(100, 0, None);
+    assert!(p1.post_wake.as_slice() == [1]);
+    let _ = age_sched.record_completion(1, 100, 50);
+    let p2 = age_sched.plan_wake(200, 0, None);
+    assert!(p2.post_wake.as_slice() == [1]);
+    let _ = age_sched.record_completion(1, 200, 50);
+    let p3 = age_sched.plan_wake(300, 0, None);
+    assert!(p3.post_wake.as_slice() == [1]);
+    assert!(MAX_AGED_PRIORITY == 254);
+
+    assert!(age_sched.record_completion(2, 300, 150) == HookOutcome::Overran);
+    assert!(age_sched.record_completion(2, 400, 80) == HookOutcome::Completed);
+    assert!(age_sched.record_completion(2, 500, 150) == HookOutcome::Overran);
+    assert!(age_sched.record_completion(2, 600, 150) == HookOutcome::Suspended);
+    assert!(age_sched.unsuspend(2));
+
+    kani::cover!(
+        !is_overlap && min_headroom == 0 && !b_ok,
+        "exempt hook bounded by wake_budget"
+    );
+    kani::cover!(is_overlap && !hr_ok, "overlap bounded by safety margin");
 }
 
 /// Proof #7: Relocated `SleepController` enforces WiFi, BLE, Thread SED, capability fail-closed
@@ -508,12 +607,20 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
         .acquire_rail(PowerRail::Ble, RailDemand::LowPower, now_ms + 6_100, 1_000)
         .is_ok());
     let still_active = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
-    assert!(still_active.ble == BlePowerMode::Active && still_active.mcu_state == PowerState::Active);
+    assert!(
+        still_active.ble == BlePowerMode::Active && still_active.mcu_state == PowerState::Active
+    );
     ctrl.reset();
     let after_reset = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
     assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.ble == BlePowerMode::Off);
-    kani::cover!(ctrl.supports_rail(PowerRail::Wifi) && wifi_active, "wifi active");
-    kani::cover!(thread_low && ctrl.supports_rail(PowerRail::Thread), "thread sed");
+    kani::cover!(
+        ctrl.supports_rail(PowerRail::Wifi) && wifi_active,
+        "wifi active"
+    );
+    kani::cover!(
+        thread_low && ctrl.supports_rail(PowerRail::Thread),
+        "thread sed"
+    );
     kani::cover!(flash_write, "flash active blocks dpd");
 }
 
@@ -523,10 +630,22 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
 #[kani::unwind(8)]
 fn proof_boot_log_streak_rollover_and_claim_window_token_fencing() {
     // NOR 1->0 bit check on legal and illegal transitions.
-    assert!(WordProgram::can_program(BOOT_ENTRY_ERASED, BOOT_ENTRY_STARTED));
-    assert!(WordProgram::can_program(BOOT_ENTRY_STARTED, BOOT_ENTRY_HEALTHY));
-    assert!(!WordProgram::can_program(BOOT_ENTRY_HEALTHY, BOOT_ENTRY_STARTED));
-    assert!(!WordProgram::can_program(BOOT_ENTRY_STARTED, BOOT_ENTRY_ERASED));
+    assert!(WordProgram::can_program(
+        BOOT_ENTRY_ERASED,
+        BOOT_ENTRY_STARTED
+    ));
+    assert!(WordProgram::can_program(
+        BOOT_ENTRY_STARTED,
+        BOOT_ENTRY_HEALTHY
+    ));
+    assert!(!WordProgram::can_program(
+        BOOT_ENTRY_HEALTHY,
+        BOOT_ENTRY_STARTED
+    ));
+    assert!(!WordProgram::can_program(
+        BOOT_ENTRY_STARTED,
+        BOOT_ENTRY_ERASED
+    ));
 
     let mut words = [BOOT_ENTRY_ERASED; 6];
     let mut expected_streak: u16 = 0;
@@ -786,7 +905,13 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     let boot_healthy: bool = kani::any();
     let committed_this_boot: bool = kani::any();
     let battery_safe: bool = kani::any();
-    let plan = plan_slot_commit(slot_a, slot_b, boot_healthy, committed_this_boot, battery_safe);
+    let plan = plan_slot_commit(
+        slot_a,
+        slot_b,
+        boot_healthy,
+        committed_this_boot,
+        battery_safe,
+    );
     if !boot_healthy {
         assert!(plan == Err(StorageError::UnconfirmedBoot));
     } else if committed_this_boot {
@@ -826,7 +951,10 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
         }
     }
 
-    kani::cover!(a_valid && b_valid && seq_a == seq_b, "equal seq fails closed");
+    kani::cover!(
+        a_valid && b_valid && seq_a == seq_b,
+        "equal seq fails closed"
+    );
     kani::cover!(
         streak >= BOOT_LOOP_THRESHOLD
             && streak < BOOT_LOOP_DEFAULTS_THRESHOLD
@@ -924,4 +1052,334 @@ fn proof_cadence_wifi_non_escalation_and_rail_power_gate_bounds() {
     assert!(gate.active_users() == 0);
     kani::cover!(m_after == WifiPowerMode::ModemSleep, "wifi modem sleep");
     kani::cover!(m_later == WifiPowerMode::Off, "wifi off");
+}
+
+/// Proof #13: Two-level `SleepLock` / `SleepGuard` (`Light` vs `Deep`) multi-nested out-of-order
+/// RAII invariants.
+#[kani::proof]
+fn proof_sleep_lock_nested_light_and_deep_guards() {
+    use crate::sleep_lock::{SleepLock, SleepLockPowerExt};
+    let lock = SleepLock::new();
+    let hold_deep_1: bool = kani::any();
+    let hold_deep_2: bool = kani::any();
+    let hold_light_1: bool = kani::any();
+    let hold_light_2: bool = kani::any();
+
+    {
+        let gd1 = if hold_deep_1 {
+            Some(lock.acquire_no_deep_sleep())
+        } else {
+            None
+        };
+        let gd2 = if hold_deep_2 {
+            Some(lock.acquire_no_deep_sleep())
+        } else {
+            None
+        };
+        let gl1 = if hold_light_1 {
+            Some(lock.acquire_no_light_sleep())
+        } else {
+            None
+        };
+        let gl2 = if hold_light_2 {
+            Some(lock.acquire_no_light_sleep())
+        } else {
+            None
+        };
+
+        let any_light = hold_light_1 || hold_light_2;
+        let any_deep = hold_deep_1 || hold_deep_2;
+        assert!(lock.can_light_sleep() == !any_light);
+        assert!(lock.can_deep_sleep() == (!any_light && !any_deep));
+        if any_light {
+            assert!(lock.min_power_state() == Some(PowerState::Active));
+        } else if any_deep {
+            assert!(lock.min_power_state() == Some(PowerState::WarmSleep));
+        } else {
+            assert!(lock.min_power_state().is_none());
+        }
+
+        // Drop one guard of each kind while the second may still be held.
+        drop(gd1);
+        drop(gl1);
+        assert!(lock.can_light_sleep() == !hold_light_2);
+        assert!(lock.can_deep_sleep() == (!hold_light_2 && !hold_deep_2));
+        drop(gd2);
+        drop(gl2);
+    }
+    assert!(lock.can_deep_sleep());
+    assert!(lock.active_light_guards() == 0 && lock.active_deep_guards() == 0);
+    assert!(lock.min_power_state().is_none());
+    kani::cover!(
+        hold_deep_1 && hold_deep_2 && !hold_light_1 && !hold_light_2,
+        "nested deep-only guards allow light sleep"
+    );
+    kani::cover!(
+        hold_light_1 && hold_light_2,
+        "nested light guards force Active until all drop"
+    );
+}
+
+/// Proof #14: `SleepController::evaluate_with_autonomous_rx` across all 6 boards with independent
+/// symbolic `radio_floor`, `sleep_lock_floor`, `warm_cache_retained`, `rtc_armed`, `Display`,
+/// `Crypto`, `ExtFlash`, and `apply_radio_holds` / `SleepPinPlan::from_resolved_for_mode` safety.
+#[kani::proof]
+fn proof_sleep_controller_autonomous_rx_allows_warm_sleep_and_forbids_deep_sleep() {
+    use crate::clocks::CpuClockProfile;
+    use meshanthrope_core::boards::PinFunction;
+
+    let board_sel: u8 = kani::any();
+    let board = match board_sel % 6 {
+        0 => BoardTarget::XiaoNrf52840Sx1262,
+        1 => BoardTarget::XiaoEsp32S3WioSx1262,
+        2 => BoardTarget::HeltecV3,
+        3 => BoardTarget::Rak4631WisBlock,
+        4 => BoardTarget::LilyGoTBeam,
+        _ => BoardTarget::LilyGoTEcho,
+    };
+    let mut ctrl = SleepController::new(board);
+    let autonomous_rx: bool = kani::any();
+    let active_tx: bool = kani::any();
+    let ext_flash: bool = kani::any();
+    let crypto_active: bool = kani::any();
+    let display_active: bool = kani::any();
+    let warm_cache_retained: bool = kani::any();
+    let rtc_armed: bool = kani::any();
+    let lock_sel: u8 = kani::any();
+
+    if ext_flash {
+        assert!(ctrl
+            .acquire_rail(PowerRail::ExtFlash, RailDemand::Active, 1_000, 500)
+            .is_ok());
+    }
+    if crypto_active {
+        assert!(ctrl
+            .acquire_rail(PowerRail::Crypto, RailDemand::Active, 1_000, 500)
+            .is_ok());
+    }
+    let display_on = display_active
+        && ctrl
+            .acquire_rail(PowerRail::Display, RailDemand::Active, 1_000, 500)
+            .is_ok();
+
+    let radio_floor = if active_tx {
+        Some(PowerState::Active)
+    } else {
+        None
+    };
+    // Independent symbolic sleep_lock_floor (not redundant with autonomous_rx!).
+    let sleep_lock_floor = match lock_sel % 3 {
+        0 => None,
+        1 => Some(PowerState::WarmSleep),
+        _ => Some(PowerState::Active),
+    };
+
+    let plan = ctrl.evaluate_with_autonomous_rx(
+        1_000,
+        radio_floor,
+        sleep_lock_floor,
+        autonomous_rx,
+        warm_cache_retained,
+        rtc_armed,
+    );
+    assert!(plan.radio_rx_autonomous == autonomous_rx);
+    assert!(plan.apply_gpio_holds == plan.mcu_state.is_low_power());
+    // Critical RF safety invariant: radio switch / TCXO holds MUST NOT assert while SX1262 listens autonomously!
+    assert!(plan.apply_radio_holds == (plan.mcu_state.is_low_power() && !autonomous_rx));
+
+    let defaults = BoardHardwareDefaults::for_board(board);
+    let pin_plan = SleepPinPlan::from_resolved_for_mode(&defaults, autonomous_rx);
+    if autonomous_rx {
+        assert!(plan.mcu_state >= PowerState::WarmSleep && !plan.apply_amnesia);
+        let w: usize = kani::any();
+        if let Some(h) = pin_plan.get(w) {
+            assert!(!matches!(
+                h.function,
+                PinFunction::RfSwitchRxEn | PinFunction::TcxoEnable | PinFunction::RadioReset
+            ));
+        }
+    }
+    if ext_flash {
+        assert!(plan.flash == FlashPowerMode::Active && plan.mcu_state == PowerState::Active);
+    }
+    if crypto_active || display_on {
+        assert!(plan.cpu_clock == CpuClockProfile::HighMhz && plan.mcu_state == PowerState::Active);
+    } else {
+        assert!(plan.cpu_clock == CpuClockProfile::LowMhz);
+    }
+    if autonomous_rx
+        && !active_tx
+        && !ext_flash
+        && !crypto_active
+        && !display_on
+        && sleep_lock_floor != Some(PowerState::Active)
+    {
+        assert!(plan.mcu_state == PowerState::WarmSleep && !plan.apply_radio_holds);
+    }
+    if !autonomous_rx
+        && !active_tx
+        && !ext_flash
+        && !crypto_active
+        && !display_on
+        && sleep_lock_floor.is_none()
+        && !warm_cache_retained
+        && !rtc_armed
+    {
+        assert!(plan.mcu_state == PowerState::PowerDown && plan.apply_amnesia);
+    }
+    kani::cover!(
+        autonomous_rx && plan.mcu_state == PowerState::WarmSleep,
+        "autonomous RX settles to WarmSleep without radio holds"
+    );
+    kani::cover!(
+        !crypto_active && display_on && plan.cpu_clock == CpuClockProfile::HighMhz,
+        "display boosts CPU clock"
+    );
+    kani::cover!(
+        plan.mcu_state == PowerState::PowerDown,
+        "power-down reached when RTC unarmed"
+    );
+}
+
+/// Proof #15: Real torn-write prefix rejection (`cut in 1..=(N+2)` over an already-valid block),
+/// `clocks` probe/plan/RC-cal gating (`period_q19 == 0` rejected), strict `InvalidPayload` flag
+/// validation, tag/version mismatch, and 128-bit single-bit-flip rejection.
+#[kani::proof]
+fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
+    use crate::clocks::{
+        clamp_sleep_clock_ppm, plan_sleep_clocks, BoardClocks, LowFreqClockDiscovery,
+        SleepClockState, XtalProbeOutcome, MAX_SLEEP_CLOCK_PPM, MIN_SLEEP_CLOCK_PPM,
+        RTC_CLOCK_RETENTION_WORDS,
+    };
+    use crate::retention::{RetentionError, RtcBlockTag, RtcRetentionSlot};
+
+    // 1. Real torn-write proof over an already-valid block in RAM: interrupting write_committed
+    // at ANY intermediate step `cut in 1..=(N+2)` MUST fail closed with `EmptyOrTorn`!
+    const N: usize = 2;
+    let old_payload: [u32; N] = [kani::any(), kani::any()];
+    let new_payload: [u32; N] = [kani::any(), kani::any()];
+    let mut ram = [0u32; N + 2];
+    assert!(RtcRetentionSlot::<N>::encode_to_slice(
+        RtcBlockTag::ClockPlan,
+        1,
+        &old_payload,
+        &mut ram,
+    ));
+    assert!(RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1) == Ok(old_payload));
+
+    let cut: usize = (kani::any::<usize>() % (N + 2)) + 1;
+    let mut step = 0usize;
+    RtcRetentionSlot::<N>::write_committed(
+        RtcBlockTag::ClockPlan,
+        1,
+        &new_payload,
+        |idx, val| {
+            if step < cut {
+                ram[idx] = val;
+            }
+            step += 1;
+        },
+        || {},
+    );
+    assert!(step == N + 3);
+    assert!(
+        RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1)
+            == Err(RetentionError::EmptyOrTorn)
+    );
+
+    // 2. PPM clamping + all discovery x probe combinations + zero-period rejection.
+    let raw_ppm: u16 = kani::any();
+    let clamped = clamp_sleep_clock_ppm(raw_ppm);
+    assert!(clamped >= MIN_SLEEP_CLOCK_PPM && clamped <= MAX_SLEEP_CLOCK_PPM);
+
+    let has_xtal: bool = kani::any();
+    let probe_sel: u8 = kani::any();
+    let probe = match probe_sel % 3 {
+        0 => XtalProbeOutcome::Skipped,
+        1 => XtalProbeOutcome::Oscillating,
+        _ => XtalProbeOutcome::TimedOut,
+    };
+    let clocks = BoardClocks {
+        lfclk: if has_xtal {
+            LowFreqClockDiscovery::ProbeExternalXtal32k {
+                xtal_accuracy_ppm: raw_ppm,
+                rc_accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
+            }
+        } else {
+            LowFreqClockDiscovery::InternalRcOnly {
+                accuracy_ppm: raw_ppm,
+            }
+        },
+    };
+    let plan = plan_sleep_clocks(clocks, probe);
+    assert!(plan.uses_ext_xtal32k == (has_xtal && probe == XtalProbeOutcome::Oscillating));
+    assert!(plan.needs_rc_calibration == !plan.uses_ext_xtal32k);
+
+    let mut state = SleepClockState::from_plan(plan);
+    let mut sched = WakeScheduler::<2>::new(4_000, 1_000);
+    assert!(state.sync_rc_cal_hook(&mut sched, 60_000, 800) == plan.needs_rc_calibration);
+
+    let period_q19: u32 = kani::any();
+    let recorded = state.record_rc_cal(period_q19);
+    assert!(recorded == (plan.needs_rc_calibration && period_q19 != 0));
+
+    let mut words = [0u32; RTC_CLOCK_RETENTION_WORDS];
+    assert!(state.save_to_storage(&mut words));
+    let restored = SleepClockState::load_from_storage(&words);
+    match (state, restored) {
+        (
+            SleepClockState::Xtal32k { accuracy_ppm: a },
+            Ok(SleepClockState::Xtal32k { accuracy_ppm: b }),
+        ) => {
+            assert!(a == b);
+        }
+        (
+            SleepClockState::InternalRc {
+                accuracy_ppm: a,
+                last_cal_period_q19: pa,
+                ..
+            },
+            Ok(SleepClockState::InternalRc {
+                accuracy_ppm: b,
+                last_cal_period_q19: pb,
+                ..
+            }),
+        ) => {
+            assert!(a == b && pa == pb);
+        }
+        _ => panic!("persisted clock state must roundtrip"),
+    }
+
+    // 3. Tag/version mismatch & strict InvalidPayload clock-flag validation.
+    assert!(
+        RtcRetentionSlot::<2>::validate(&words, RtcBlockTag::MarginHistogram, 1)
+            == Err(RetentionError::TagOrVersionMismatch)
+    );
+    let mut bad_words = [0u32; RTC_CLOCK_RETENTION_WORDS];
+    assert!(RtcRetentionSlot::<2>::encode_to_slice(
+        RtcBlockTag::ClockPlan,
+        1,
+        &[(1u32 << 19) | (1u32 << 17) | 30, 99],
+        &mut bad_words,
+    ));
+    assert!(SleepClockState::restore_retention(&bad_words) == Err(RetentionError::InvalidPayload));
+
+    // 4. Every single-bit flip across all 128 bits (4 x u32) is rejected!
+    let bit_idx: usize = kani::any();
+    kani::assume(bit_idx < 128);
+    let mut flipped = words;
+    flipped[bit_idx / 32] ^= 1u32 << (bit_idx % 32);
+    assert!(RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::ClockPlan, 1).is_err());
+    assert!(
+        RtcRetentionSlot::<2>::validate(&words[..3], RtcBlockTag::ClockPlan, 1)
+            == Err(RetentionError::EmptyOrTorn)
+    );
+
+    kani::cover!(cut == 1, "torn right after header invalidate");
+    kani::cover!(cut == N + 2, "torn right before final commit");
+    kani::cover!(
+        RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::ClockPlan, 1)
+            == Err(RetentionError::ChecksumMismatch),
+        "single-bit flip caught by checksum"
+    );
 }

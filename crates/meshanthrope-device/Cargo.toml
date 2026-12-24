@@ -8,6 +8,7 @@ description = "Board-agnostic #![no_std] device runtime invariants, config-drive
 [dependencies]
 meshanthrope-core = { path = "../meshanthrope-core", default-features = false }
 meshanthrope-crypto = { path = "../meshanthrope-crypto", default-features = false }
+miser = { git = "https://github.com/mgranberry/miser.git", rev = "8be4ac62a6ba3c6467e984ffd1e755559cbe950a", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

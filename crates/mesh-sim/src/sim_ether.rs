@@ -603,6 +603,7 @@ pub struct SimEther<'a> {
     rf: DynamicRfField<'a>,
     agents: Vec<Box<dyn SimProtocolAgent>>,
     radios: Vec<NodeRadioState>,
+    sim_devices: Vec<crate::sim_device::SimDevice>,
     node_timing: Vec<NodeRadioTiming>,
     active_air: Vec<AirTransmission>,
     heap: BinaryHeap<EtherEvent>,
@@ -1198,8 +1199,7 @@ impl<'a> SimEther<'a> {
             cfg,
             &mobile_indices,
         ));
-        let (wrapped, sleep_counters) =
-            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        let (wrapped, sleep_counters) = wrap_agents_with_schedule(agents, scenario, cfg, schedule);
         Self::run_with_record_observer_and_audience_and_schedule(
             proto,
             terrain,
@@ -1239,8 +1239,7 @@ impl<'a> SimEther<'a> {
         sample_ticks_ms: &'a [u64],
         schedule: &'a UserActionSchedule,
     ) -> ProtocolRunResult {
-        let (wrapped, sleep_counters) =
-            wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        let (wrapped, sleep_counters) = wrap_agents_with_schedule(agents, scenario, cfg, schedule);
         Self::run_with_record_observer_and_audience_and_schedule(
             proto,
             terrain,
@@ -1377,6 +1376,12 @@ impl<'a> SimEther<'a> {
                 NodeRadioState::with_profile(nd.board.to_core(), is_infra_node[i], ppm)
             })
             .collect();
+        let sim_devices: Vec<crate::sim_device::SimDevice> = scenario
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, nd)| crate::sim_device::SimDevice::new(nd.board.to_core(), is_infra_node[i]))
+            .collect();
 
         let mut uid_to_idx = HashMap::with_capacity(n);
         for nd in &scenario.nodes {
@@ -1434,6 +1439,7 @@ impl<'a> SimEther<'a> {
             rf,
             agents,
             radios,
+            sim_devices,
             node_timing: vec![NodeRadioTiming::IDLE; n],
             active_air: Vec::new(),
             heap: BinaryHeap::new(),
@@ -1566,6 +1572,7 @@ impl<'a> SimEther<'a> {
                 EtherEventKind::AppOrigin(ev_idx) => {
                     let app = &self.scenario.events[ev_idx];
                     let src = app.origin_idx;
+                    self.sim_devices[src].on_local_app_wake(now_ms);
                     if let Some(obs) = self.repair_observer.as_deref_mut() {
                         if !self.is_spammer_node[src] {
                             obs.observe_app_origin(src, ev_idx);
@@ -1606,6 +1613,7 @@ impl<'a> SimEther<'a> {
                     self.out_buf.0 = sink;
                 }
                 EtherEventKind::Timer { node_idx, timer_id } => {
+                    self.sim_devices[node_idx].on_timer_fired(now_ms);
                     let mut sink = std::mem::take(&mut self.out_buf.0);
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
@@ -1807,25 +1815,24 @@ impl<'a> SimEther<'a> {
                                 "PerLoss"
                             }
                         };
-                        let decoded_attr = if outcome_str == "Received"
-                            && !self.per_node_rx_attr.is_empty()
-                        {
-                            let d = SimTraceCollector::attribute_received_frame(
-                                self.node_protocols[src],
-                                src,
-                                rx,
-                                &bytes,
-                                self.scenario,
-                                &self.ev_id_to_idx,
-                                &self.record_id_to_ev_idx,
-                                self.scoped_audience.as_ref(),
-                            );
-                            self.per_node_rx_attr[rx] =
-                                self.per_node_rx_attr[rx].merge(d.attribution);
-                            Some(d)
-                        } else {
-                            None
-                        };
+                        let decoded_attr =
+                            if outcome_str == "Received" && !self.per_node_rx_attr.is_empty() {
+                                let d = SimTraceCollector::attribute_received_frame(
+                                    self.node_protocols[src],
+                                    src,
+                                    rx,
+                                    &bytes,
+                                    self.scenario,
+                                    &self.ev_id_to_idx,
+                                    &self.record_id_to_ev_idx,
+                                    self.scoped_audience.as_ref(),
+                                );
+                                self.per_node_rx_attr[rx] =
+                                    self.per_node_rx_attr[rx].merge(d.attribution);
+                                Some(d)
+                            } else {
+                                None
+                            };
                         if let Some(t) = self.trace.as_deref_mut() {
                             let (attr_kind, rb, ib, mb, cb, ub, item_cnt) = match decoded_attr {
                                 Some(d) => (
@@ -1884,6 +1891,9 @@ impl<'a> SimEther<'a> {
                         self.is_infra_node[src],
                     );
                     self.node_timing[src].finish_tx(now_ms);
+                    self.sim_devices[src].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+                    let src_hr = self.sim_devices[src].radio_headroom_us(now_ms);
+                    self.sim_devices[src].on_forced_wake_opt(now_ms, src_hr);
 
                     {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
@@ -1908,6 +1918,8 @@ impl<'a> SimEther<'a> {
                         if let Some(obs) = self.repair_observer.as_deref_mut() {
                             obs.observe_rx_frame(src, rx, &bytes);
                         }
+                        let rx_hr = self.sim_devices[rx].radio_headroom_us(now_ms);
+                        self.sim_devices[rx].on_forced_wake_opt(now_ms, rx_hr);
                         self.agents[rx].channel_utilization(channel_util);
                         let rssi_dbm = self.rf.rssi[src * n_nodes + rx].round() as i16;
                         let snr_db_x4 = (rx_snr * 4.0).round() as i16;
@@ -1977,6 +1989,9 @@ impl<'a> SimEther<'a> {
                 self.flush_scheduled_rx_on(i, self.scenario.duration_ms);
             }
         }
+        for dev in &mut self.sim_devices {
+            dev.finalize(self.scenario.duration_ms);
+        }
     }
 
     fn flush_scheduled_rx_on(&mut self, node_idx: usize, now_ms: u64) {
@@ -2028,8 +2043,16 @@ impl<'a> SimEther<'a> {
             let rx_h = (active_rx_ms as f64 / 3_600_000.0) * scale_to_day;
             let sleep_h = (sleep_ms as f64 / 3_600_000.0) * scale_to_day;
             tx_h * tx_ma + rx_h * cont_rx_ma + sleep_h * deep_ma
+        } else if self.is_infra_node[i] {
+            self.sim_devices[i]
+                .estimate_autonomous_rx_mah_per_day(self.scenario.duration_ms, r.total_tx_ms)
         } else {
-            r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on)
+            let base = r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on);
+            if !is_always_on {
+                base + self.sim_devices[i].extra_sleepy_mcu_mah_per_day(self.scenario.duration_ms)
+            } else {
+                base
+            }
         }
     }
 
@@ -2098,6 +2121,7 @@ impl<'a> SimEther<'a> {
 
     fn process_outputs(&mut self, node_idx: usize, now_ms: u64, outputs: &[NodeOutput]) {
         for out in outputs {
+            self.sim_devices[node_idx].on_node_output(now_ms, out);
             match *out {
                 NodeOutput::AppDeliver { event_id } => {
                     self.record_app_delivery(node_idx, now_ms, event_id, None);
@@ -2210,6 +2234,7 @@ impl<'a> SimEther<'a> {
                 } => {
                     let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
                     if len == 0 || len > MAX_INNER_MTU {
+                        self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
                         self.legal_tx_violations += 1;
                         self.report_radio_admission(
                             node_idx,
@@ -2220,6 +2245,7 @@ impl<'a> SimEther<'a> {
                         continue;
                     }
                     if start_ms >= self.scenario.duration_ms {
+                        self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
                         self.report_radio_admission(
                             node_idx,
                             now_ms,
@@ -2299,6 +2325,8 @@ impl<'a> SimEther<'a> {
                                     rx_asleep_count: 0,
                                 });
                             }
+                            self.sim_devices[node_idx]
+                                .on_tx_complete_or_rejected(now_ms, agent_tx_id);
                             self.report_radio_admission(
                                 node_idx,
                                 now_ms,
@@ -2345,10 +2373,10 @@ impl<'a> SimEther<'a> {
                             None,
                         );
                         if tx_attr.carries_relayed_item {
-                            self.per_node_rx_attr[node_idx].forwarding_relays =
-                                self.per_node_rx_attr[node_idx]
-                                    .forwarding_relays
-                                    .saturating_add(1);
+                            self.per_node_rx_attr[node_idx].forwarding_relays = self
+                                .per_node_rx_attr[node_idx]
+                                .forwarding_relays
+                                .saturating_add(1);
                         }
                     }
                     if let Some(observe) = &mut self.observe_tx {
@@ -2931,11 +2959,10 @@ impl<'a> SimEther<'a> {
         } else {
             delivery_ratio_pct
         };
-        let total_airtime_s = (self.airtime_p0_ms
-            + self.airtime_p1_ms
-            + self.airtime_p2_ms
-            + self.airtime_ctrl_ms) as f64
-            / 1000.0;
+        let total_airtime_s =
+            (self.airtime_p0_ms + self.airtime_p1_ms + self.airtime_p2_ms + self.airtime_ctrl_ms)
+                as f64
+                / 1000.0;
         let goodput_per_toa_s = if total_airtime_s > 0.0 {
             (msg_deliveries + state_fresh_hits) as f64 / total_airtime_s
         } else {
@@ -3034,11 +3061,7 @@ impl<'a> SimEther<'a> {
                     .audience_meta
                     .and_then(|m| m.node_cohorts().get(i))
                     .map(|c| format!("{c:?}"));
-                let rx_attr = self
-                    .per_node_rx_attr
-                    .get(i)
-                    .copied()
-                    .unwrap_or_default();
+                let rx_attr = self.per_node_rx_attr.get(i).copied().unwrap_or_default();
                 let relays = rx_attr.forwarding_relays;
                 t.nodes.push(NodeReportRow {
                     protocol: proto_name.clone(),
@@ -3093,6 +3116,12 @@ impl<'a> SimEther<'a> {
                     control_rx_bytes: rx_attr.control_bytes,
                     unknown_rx_bytes: rx_attr.unknown_bytes,
                     forwarding_relays: relays,
+                    uses_ext_xtal32k: self.sim_devices[i].uses_ext_xtal32k(),
+                    packed_wake_jobs: self.sim_devices[i].packed_wake_jobs,
+                    standalone_wakes: self.sim_devices[i].standalone_wakes,
+                    rc_cal_runs: self.sim_devices[i].rc_cal_runs,
+                    wake_hook_active_us: self.sim_devices[i].wake_hook_active_us,
+                    mcu_high_mhz_us: self.sim_devices[i].mcu_high_mhz_us,
                 });
             }
 
@@ -3271,13 +3300,11 @@ impl<'a> SimEther<'a> {
                     .radios
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| {
-                        NodeEnergyInput {
-                            mah_per_day: per_node_mah_day[i],
-                            rx_attempt_ms: r.total_rx_attempt_ms,
-                            failed_rx_attempt_ms: r.failed_rx_attempt_ms,
-                            rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
-                        }
+                    .map(|(i, r)| NodeEnergyInput {
+                        mah_per_day: per_node_mah_day[i],
+                        rx_attempt_ms: r.total_rx_attempt_ms,
+                        failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                        rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
                     })
                     .collect();
                 report.extended_metrics = Some(aud.score_extended(
@@ -3293,7 +3320,10 @@ impl<'a> SimEther<'a> {
         });
 
         let catchup_report = self.action_schedule.map(|schedule| {
-            let rx_times = self.scoped_rx_times.as_ref().expect("allocated for schedule");
+            let rx_times = self
+                .scoped_rx_times
+                .as_ref()
+                .expect("allocated for schedule");
             compute_catchup_report(
                 self.scenario,
                 self.audience_meta,

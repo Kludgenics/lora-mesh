@@ -59,9 +59,14 @@ impl RtcPolicy {
     }
 }
 
+/// Number of `u32` payload words for RTC retention of [`RtcMarginEstimator`].
+pub const RTC_MARGIN_PAYLOAD_WORDS: usize = 19;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Epoch {
-    bins: [u16; 32],
+    /// 32 × 2-bit saturating bin counts (`0..=3` per bin, 8 B instead of 64 B).
+    /// Rank selection only skips `k in {0, 1}` outliers, so saturating at 3 is exact.
+    bins: u64,
     count: u16,
     sum: i32,
     squares: u64,
@@ -70,10 +75,24 @@ struct Epoch {
 impl Epoch {
     const fn empty() -> Self {
         Self {
-            bins: [0; 32],
+            bins: 0,
             count: 0,
             sum: 0,
             squares: 0,
+        }
+    }
+
+    #[inline]
+    const fn bin_get(&self, i: usize) -> u8 {
+        ((self.bins >> (i * 2)) & 0b11) as u8
+    }
+
+    #[inline]
+    fn bin_inc(&mut self, i: usize) {
+        let shift = i * 2;
+        let cur = (self.bins >> shift) & 0b11;
+        if cur < 3 {
+            self.bins = (self.bins & !(0b11u64 << shift)) | ((cur + 1) << shift);
         }
     }
 }
@@ -185,12 +204,12 @@ impl RtcMarginEstimator {
         }
         if bin == LAST {
             self.reset();
-            self.current.bins[LAST] = 1;
+            self.current.bin_inc(LAST);
             return self.estimate();
         }
         self.fast.push(magnitude as u16);
         let epoch = &mut self.current;
-        epoch.bins[bin] += 1;
+        epoch.bin_inc(bin);
         epoch.count += 1;
         epoch.sum += if new < old {
             -(magnitude as i32)
@@ -207,7 +226,7 @@ impl RtcMarginEstimator {
             let mut idx = LAST;
             while idx > 0 {
                 idx -= 1;
-                let count = epoch.bins[idx] + self.previous.bins[idx];
+                let count = u16::from(epoch.bin_get(idx)) + u16::from(self.previous.bin_get(idx));
                 if count > skip {
                     rank = idx;
                     break;
@@ -239,7 +258,7 @@ impl RtcMarginEstimator {
             },
             samples,
             signed_sum_ppm: (self.current.sum as i64) + (self.previous.sum as i64),
-            sum_squares_ppm2: self.current.squares + self.previous.squares,
+            sum_squares_ppm2: self.current.squares.saturating_add(self.previous.squares),
             margin_ppm: if self.margin < RC_STOCK_FALLBACK_PPM {
                 Some(self.margin)
             } else {
@@ -260,6 +279,133 @@ impl RtcMarginEstimator {
             RC_STOCK_FALLBACK_PPM
         }
     }
+
+    pub const fn policy(&self) -> RtcPolicy {
+        self.policy
+    }
+
+    /// Encodes this estimator into a 19-word RTC retention payload (`OD-195` layout).
+    pub fn encode_retention_payload(&self) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
+        let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
+        let fast_next = (self.fast.next & 0x07) as u8;
+        payload[0] = u32::from(encode_policy_bits(self.policy))
+            | (u32::from(self.quiet) << 8)
+            | (u32::from(fast_next) << 16);
+        payload[1] = self.margin;
+        payload[2] = self.fast.ppm;
+
+        let mut i = 0usize;
+        while i < 4 {
+            let lo = u32::from(self.fast.recent[i * 2]);
+            let hi = u32::from(self.fast.recent[i * 2 + 1]);
+            payload[3 + i] = lo | (hi << 16);
+            i += 1;
+        }
+        write_epoch(&self.current, &mut payload, 7);
+        write_epoch(&self.previous, &mut payload, 13);
+        payload
+    }
+
+    /// Restores an [`RtcMarginEstimator`] from a 19-word RTC retention payload, validating
+    /// policy bits, bounds, and 2-bit bin count invariants, and clearing `previous_period` /
+    /// `previous_ms` so the sleep gap is never treated as a drift sample.
+    pub fn decode_retention_payload(
+        payload: &[u32; RTC_MARGIN_PAYLOAD_WORDS],
+        expected_policy: RtcPolicy,
+    ) -> Option<Self> {
+        let meta = payload[0];
+        let policy_bits = (meta & 0xFF) as u8;
+        let quiet = ((meta >> 8) & 0xFF) as u8;
+        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        if (meta >> 24) != 0 || policy_bits != encode_policy_bits(expected_policy) || fast_next >= 8
+        {
+            return None;
+        }
+        let margin = payload[1];
+        let fast_ppm = payload[2];
+        if margin > RC_STOCK_FALLBACK_PPM || fast_ppm > RC_STOCK_FALLBACK_PPM {
+            return None;
+        }
+
+        let mut recent = [0u16; 8];
+        let mut r = 0usize;
+        while r < 4 {
+            let w = payload[3 + r];
+            recent[r * 2] = (w & 0xFFFF) as u16;
+            recent[r * 2 + 1] = (w >> 16) as u16;
+            r += 1;
+        }
+        let current = read_epoch(payload, 7)?;
+        let previous = read_epoch(payload, 13)?;
+
+        Some(Self {
+            policy: expected_policy,
+            fast: FastEnvelope {
+                recent,
+                next: fast_next,
+                ppm: fast_ppm,
+            },
+            current,
+            previous,
+            margin,
+            quiet,
+            previous_period: 0,
+            previous_ms: 0,
+        })
+    }
+}
+
+const fn encode_policy_bits(policy: RtcPolicy) -> u8 {
+    let cov = match policy.coverage {
+        Coverage::P99 => 0u8,
+        Coverage::P999 => 1u8,
+    };
+    let conf = match policy.confidence {
+        Confidence::C95 => 0u8,
+        Confidence::C99 => 1u8,
+    };
+    cov | (conf << 1)
+}
+
+fn write_epoch(epoch: &Epoch, dst: &mut [u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) {
+    dst[base] = epoch.bins as u32;
+    dst[base + 1] = (epoch.bins >> 32) as u32;
+    dst[base + 2] = u32::from(epoch.count);
+    dst[base + 3] = epoch.sum as u32;
+    dst[base + 4] = epoch.squares as u32;
+    dst[base + 5] = (epoch.squares >> 32) as u32;
+}
+
+fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoch> {
+    let bins = u64::from(src[base]) | (u64::from(src[base + 1]) << 32);
+    let count_word = src[base + 2];
+    if count_word > u32::from(EPOCH) {
+        return None;
+    }
+    let count = count_word as u16;
+    let mut non_overflow_sum: u32 = 0;
+    let mut i = 0usize;
+    while i < LAST {
+        non_overflow_sum += ((bins >> (i * 2)) & 0b11) as u32;
+        i += 1;
+    }
+    if non_overflow_sum > u32::from(count) {
+        return None;
+    }
+    let sum = src[base + 3] as i32;
+    let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    let max_mag = (LAST as u64) * u64::from(WIDTH);
+    let max_sum = u64::from(count) * max_mag;
+    let max_squares = u64::from(count) * (max_mag * max_mag);
+    if u64::from(sum.unsigned_abs()) > max_sum || squares > max_squares {
+        return None;
+    }
+    Some(Epoch {
+        bins,
+        count,
+        sum,
+        squares,
+    })
 }
 
 /// Tracks installed vs. staged RC calibrations across sleep cycles (ported from Rodie).
@@ -309,6 +455,9 @@ impl CalibratedGuardState {
     }
 
     pub fn needs_refresh(&self, now_us: u64) -> bool {
+        if !self.idle_enabled {
+            return false;
+        }
         if let Some(pending_req) = self.pending_requested_us {
             return now_us.saturating_sub(pending_req) >= CALIBRATED_GUARD_RETRY_US;
         }
