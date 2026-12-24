@@ -2958,6 +2958,7 @@ impl<'a> SimEther<'a> {
             node_freshness_s,
             node_reconstructed_pct,
             scoped_score,
+            pair_loss: None,
         }
     }
 }

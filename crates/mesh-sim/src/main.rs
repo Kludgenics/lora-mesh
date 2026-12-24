@@ -4,7 +4,10 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 use clap::{Parser, Subcommand};
-use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions};
+use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
+use mesh_sim::loss_diagnostics::{
+    compute_pair_loss_report, PairedControlsReport, ProtocolControlResult,
+};
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans, run_head_to_head,
     run_head_to_head_with_audience, run_head_to_head_with_traces,
@@ -96,6 +99,24 @@ enum Commands {
         /// Uniform public broadcast control sharing the exact same cohort population, mobility, and inventory baseline.
         #[arg(long, default_value_t = false)]
         cohorts_uniform: bool,
+        /// Bursty multi-turn thread schedule control sharing the exact same event inventory as `--cohorts` (`MA-44`).
+        #[arg(long, default_value_t = false)]
+        cohorts_burst: bool,
+        /// Spatial clustering & terrain-exposure preset (`default|clustered|common-obstruction|differing-exposure`, `MA-44`).
+        #[arg(long, default_value = "default")]
+        spatial_preset: String,
+        /// Explicitly include optional `16–120 B` P2 map slices in cohort workloads (default: enabled).
+        #[arg(long, default_value_t = false)]
+        include_p2_maps: bool,
+        /// Disable optional `16–120 B` P2 map slices in cohort workloads.
+        #[arg(long, default_value_t = false)]
+        no_p2_maps: bool,
+        /// Compute strictly passive awake-pair loss diagnostics (`PairLossReport`, `MA-44`).
+        #[arg(long, default_value_t = false)]
+        pair_loss: bool,
+        /// Write a compact paired-control JSON report (digests, thread schedule, spatial centers, `PairLossReport`).
+        #[arg(long)]
+        controls_out_json: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
@@ -373,6 +394,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             realistic,
             cohorts,
             cohorts_uniform,
+            cohorts_burst,
+            spatial_preset,
+            include_p2_maps,
+            no_p2_maps,
+            pair_loss,
+            controls_out_json,
             fsk_local,
             no_fsk_local,
             cad_wake,
@@ -393,13 +420,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if trace.is_some() && trace_replay.is_some() {
                 return Err("--trace and --trace-replay cannot be combined".into());
             }
+            if cohorts_burst && cohorts_uniform {
+                return Err("--cohorts-burst and --cohorts-uniform cannot be combined".into());
+            }
+            if include_p2_maps && no_p2_maps {
+                return Err("--include-p2-maps and --no-p2-maps cannot be combined".into());
+            }
+            let parsed_spatial_preset = SpatialPreset::parse(&spatial_preset)?;
+            let include_p2_map_slices = !no_p2_maps || include_p2_maps;
             let generator_mode = validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
-                cohorts,
+                cohorts: cohorts || cohorts_burst,
                 cohorts_uniform,
                 realistic,
                 has_trace: trace.is_some() || trace_replay.is_some(),
             })
             .map_err(|err| err.message())?;
+            if controls_out_json.is_some()
+                && !matches!(
+                    generator_mode,
+                    GeneratorMode::Cohorts | GeneratorMode::CohortsUniform
+                )
+            {
+                return Err(
+                    "--controls-out-json requires --cohorts, --cohorts-burst, or --cohorts-uniform"
+                        .into(),
+                );
+            }
             let terrain = match terrain.to_ascii_lowercase().as_str() {
                 "hill" | "procedural" | "procedural_hill_country" => {
                     TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48)
@@ -462,11 +508,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             inject_new_client: opts.inject_new_client,
                             inject_spammer: opts.inject_spammer,
                             uniform_control: generator_mode == GeneratorMode::CohortsUniform,
+                            burst_threads: cohorts_burst,
+                            spatial_preset: parsed_spatial_preset,
+                            include_p2_map_slices,
                             ..CohortScenarioOptions::default()
                         },
                     )?;
                     println!(
-                        "Cohort workload: anchors={}, civic={} (new_client={}, spammer={}), tactical={:?}, quiet_sensors={}, exo_digest={}, workload_digest={}",
+                        "Cohort workload (burst={}, preset={:?}, p2_maps={}): anchors={}, civic={} (new_client={}, spammer={}), tactical={:?}, quiet_sensors={}, threads={}, truncated={}, exo_digest={}, inv_digest={}, workload_digest={}",
+                        bundle.meta.burst_threads,
+                        bundle.meta.spatial_preset,
+                        bundle.meta.include_p2_map_slices,
                         bundle.meta.counts.anchors,
                         bundle.meta.counts.civic_ordinary
                             + bundle.meta.counts.civic_new_client
@@ -475,7 +527,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bundle.meta.counts.spammer,
                         bundle.meta.counts.tactical_squads,
                         bundle.meta.counts.quiet_sensors,
+                        bundle.meta.threads.len(),
+                        bundle.meta.truncated_event_count,
                         bundle.meta.exogenous_digest,
+                        bundle.meta.inventory_digest,
                         bundle.meta.workload_digest,
                     );
                     Some(bundle)
@@ -516,7 +571,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .map(|b| &b.audience)
                 .or_else(|| replay_bundle.as_ref().map(|(_, a)| a));
-            let (result, traces) = match (parquet_dir.is_some(), audience_opt) {
+            let need_traces = parquet_dir.is_some() || pair_loss || controls_out_json.is_some();
+            let (mut result, traces) = match (need_traces, audience_opt) {
                 (true, Some(aud)) => {
                     let (res, tr) = run_head_to_head_with_traces_and_audience(
                         &terrain, &scenario, &cfg, aud, &[],
@@ -532,6 +588,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                 ),
                 (false, None) => (run_head_to_head(&terrain, &scenario, &cfg), None),
+            };
+            let pair_loss_reports = if let (true, Some(tr_ref)) =
+                (pair_loss || controls_out_json.is_some(), traces.as_ref())
+            {
+                let reps: Vec<_> = tr_ref
+                    .iter()
+                    .map(|(proto, tr)| compute_pair_loss_report(*proto, tr, audience_opt))
+                    .collect();
+                for (run, rep) in result.runs.iter_mut().zip(reps.iter()) {
+                    run.pair_loss = Some(rep.clone());
+                }
+                Some(reps)
+            } else {
+                None
             };
 
             println!(
@@ -579,6 +649,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let json = serde_json::to_string_pretty(&result)?;
                 std::fs::write(&out, json)?;
                 println!("Wrote full playback & summary JSON to {}", out.display());
+            }
+            if let (Some(ctrl_out), Some(bundle), Some(reps)) = (
+                controls_out_json,
+                cohort_bundle.as_ref(),
+                pair_loss_reports.as_ref(),
+            ) {
+                let protocol_results = result
+                    .runs
+                    .iter()
+                    .zip(reps.iter())
+                    .map(|(run, rep)| ProtocolControlResult {
+                        summary: run.summary.clone(),
+                        scoped_score: run.scoped_score.clone(),
+                        pair_loss: rep.clone(),
+                    })
+                    .collect();
+                let report = PairedControlsReport {
+                    duration_s,
+                    seed,
+                    region: cfg.region,
+                    phy: cfg.phy,
+                    terrain_source: terrain.source,
+                    cohort_meta: bundle.meta.clone(),
+                    protocol_results,
+                };
+                if let Some(parent) = ctrl_out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&ctrl_out, serde_json::to_string_pretty(&report)?)?;
+                println!(
+                    "Wrote paired controls report JSON to {}",
+                    ctrl_out.display()
+                );
             }
             if let (Some(dir), Some(traces)) = (parquet_dir, traces) {
                 for (proto, trace) in traces {

@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod cohorts;
+pub mod loss_diagnostics;
 pub mod parquet_report;
 pub mod protocols;
 pub mod radio;

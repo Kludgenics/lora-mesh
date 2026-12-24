@@ -516,6 +516,9 @@ pub struct ProtocolRunResult {
     /// read-only `AudienceMetadata` is provided to `SimEther`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_score: Option<ScopedScoreReport>,
+    /// Optional passive awake-pair loss diagnostics (`MA-44`), populated only when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_loss: Option<crate::loss_diagnostics::PairLossReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

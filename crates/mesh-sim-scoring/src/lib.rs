@@ -11,6 +11,7 @@ use meshanthrope_apps::KIND_POSITION;
 use meshanthrope_core::records::RECORD_FLAG_LATEST_WINS;
 
 pub mod cohorts;
+pub mod loss_controls;
 pub mod metrics;
 pub mod replay;
 
@@ -22,6 +23,13 @@ pub use cohorts::{
     ADAPTER_FLOODING_MAX_PAYLOAD, ADAPTER_MESHCORE_MAX_PAYLOAD, COHORT_PRESET_ANCHORS,
     COHORT_PRESET_CIVIC_TOTAL, COHORT_PRESET_QUIET_SENSORS, COHORT_PRESET_TACTICAL_TOTAL,
     COHORT_PRESET_TOTAL, COHORT_TACTICAL_SQUADS,
+};
+pub use loss_controls::{
+    check_burst_quiet_gap_ms, check_burst_turn_gap_ms, classify_pair_loss, schedule_burst_turn_ms,
+    validate_burst_thread_spec, BurstGapError, BurstSpecError, BurstThreadSpec, PairLossCounts,
+    PairLossOutcome, BURST_PARTICIPANTS_MAX, BURST_PARTICIPANTS_MIN, BURST_QUIET_GAP_MAX_MS,
+    BURST_QUIET_GAP_MIN_MS, BURST_TURNS_MAX, BURST_TURNS_MIN, BURST_TURN_GAP_MAX_MS,
+    BURST_TURN_GAP_MIN_MS,
 };
 pub use metrics::{
     attribute_frame_bytes, ceil_half, is_chat_deadline_event, median_u64_pair,

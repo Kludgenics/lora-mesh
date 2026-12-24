@@ -221,8 +221,12 @@ impl GeneratorFlagError {
             Self::CohortsWithRealistic => {
                 "--cohorts/--cohorts-uniform cannot be combined with --realistic"
             }
-            Self::CohortsWithTrace => "--cohorts/--cohorts-uniform cannot be combined with --trace",
-            Self::RealisticWithTrace => "--realistic cannot be combined with --trace",
+            Self::CohortsWithTrace => {
+                "--cohorts/--cohorts-uniform/--cohorts-burst cannot be combined with --trace/--trace-replay"
+            }
+            Self::RealisticWithTrace => {
+                "--realistic cannot be combined with --trace/--trace-replay"
+            }
         }
     }
 }

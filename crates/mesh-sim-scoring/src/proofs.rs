@@ -1777,3 +1777,255 @@ fn proof_squad_ttc50_half_threshold_and_right_censoring() {
     kani::cover!(total == 3 && resolved == 2 && med_rank == Some(1));
     kani::cover!(total == 0 && med_rank.is_none());
 }
+
+/// Proof 17: Awake-pair loss classifier partition, symmetry, accumulator conservation,
+/// and `complementary_fraction_pct` IEEE-754 bounds (`MA-44`).
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_pair_loss_classification_partition_and_symmetry() {
+    use crate::loss_controls::{classify_pair_loss, PairLossCounts, PairLossOutcome};
+
+    let awake_a: bool = kani::any();
+    let awake_b: bool = kani::any();
+    let rx_a: bool = kani::any();
+    let rx_b: bool = kani::any();
+
+    let out = classify_pair_loss(awake_a, awake_b, rx_a, rx_b);
+    let swapped = classify_pair_loss(awake_b, awake_a, rx_b, rx_a);
+
+    // Independent 4-way partition oracle.
+    let expected = if !awake_a || !awake_b {
+        None
+    } else if rx_a && rx_b {
+        Some(PairLossOutcome::BothReceived)
+    } else if !rx_a && !rx_b {
+        Some(PairLossOutcome::CommonMiss)
+    } else if rx_a && !rx_b {
+        Some(PairLossOutcome::ComplementaryAOnly)
+    } else {
+        Some(PairLossOutcome::ComplementaryBOnly)
+    };
+    assert!(out == expected);
+    assert!(swapped == out.map(PairLossOutcome::swap));
+
+    // Conservation, swap symmetry, and bounded f64 percentages over 3 symbolic observations.
+    let mut counts = PairLossCounts::default();
+    let mut counts_swapped = PairLossCounts::default();
+    let mut exp_comp_pairs = 0u64;
+    let mut exp_both = 0u64;
+    let mut exp_common = 0u64;
+    let mut exp_a = 0u64;
+    let mut exp_b = 0u64;
+    let mut exp_skip = 0u64;
+
+    let mut i = 0usize;
+    while i < 3 {
+        let aa: bool = kani::any();
+        let ab: bool = kani::any();
+        let ra: bool = kani::any();
+        let rb: bool = kani::any();
+        let r1 = counts.observe(aa, ab, ra, rb);
+        let r2 = counts_swapped.observe(ab, aa, rb, ra);
+        assert!(r2 == r1.map(PairLossOutcome::swap));
+
+        if !aa || !ab {
+            exp_skip += 1;
+        } else {
+            exp_comp_pairs += 1;
+            if ra && rb {
+                exp_both += 1;
+            } else if !ra && !rb {
+                exp_common += 1;
+            } else if ra {
+                exp_a += 1;
+            } else {
+                exp_b += 1;
+            }
+        }
+        i += 1;
+    }
+
+    assert!(counts.comparable_pairs == exp_comp_pairs);
+    assert!(counts.both_received == exp_both);
+    assert!(counts.common_miss == exp_common);
+    assert!(counts.complementary_a_only == exp_a);
+    assert!(counts.complementary_b_only == exp_b);
+    assert!(counts.skipped_not_both_awake == exp_skip);
+    assert!(counts.comparable_pairs + counts.skipped_not_both_awake == 3);
+    assert!(counts.is_conserved());
+    assert!(counts_swapped == counts.swap_endpoints());
+    assert!(counts.complementary_total() == exp_a + exp_b);
+
+    let pct = counts.complementary_fraction_pct();
+    let pct_swapped = counts_swapped.complementary_fraction_pct();
+    assert!(pct == pct_swapped);
+    if exp_comp_pairs == 0 {
+        assert!(pct.is_none());
+    } else {
+        let Some(v) = pct else {
+            panic!("non-zero comparable_pairs must produce Some(pct)");
+        };
+        assert!(v.is_finite() && !v.is_nan() && v >= 0.0 && v <= 100.0);
+        if exp_a + exp_b == 0 {
+            assert!(v == 0.0);
+        }
+        if exp_a + exp_b == exp_comp_pairs {
+            assert!(v == 100.0);
+        }
+    }
+
+    // `observe_many` matches repeated `observe` for bounded counts.
+    let mut bulk = PairLossCounts::default();
+    let bulk_n: u64 = kani::any();
+    kani::assume(bulk_n <= 4);
+    bulk.observe_many(awake_a, awake_b, rx_a, rx_b, bulk_n);
+    assert!(bulk.is_conserved());
+    assert!(bulk.comparable_pairs + bulk.skipped_not_both_awake == bulk_n);
+
+    kani::cover!(!awake_a && awake_b && out.is_none());
+    kani::cover!(awake_a && !awake_b && out.is_none());
+    kani::cover!(!awake_a && !awake_b && out.is_none());
+    kani::cover!(out == Some(PairLossOutcome::BothReceived));
+    kani::cover!(out == Some(PairLossOutcome::CommonMiss));
+    kani::cover!(out == Some(PairLossOutcome::ComplementaryAOnly));
+    kani::cover!(out == Some(PairLossOutcome::ComplementaryBOnly));
+    kani::cover!(exp_comp_pairs == 0 && pct.is_none());
+    kani::cover!(exp_comp_pairs > 0 && exp_a + exp_b == 0 && pct == Some(0.0));
+    kani::cover!(exp_comp_pairs > 0 && exp_a + exp_b == exp_comp_pairs && pct == Some(100.0));
+    kani::cover!(exp_comp_pairs == 3 && exp_a + exp_b == 1 && exp_common == 1 && exp_both == 1);
+}
+
+/// Proof 18: Burst thread spec bounds, turn/quiet gap checks, strict monotonicity,
+/// overflow-freedom, and horizon truncation (`MA-44`).
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_burst_gap_bounds_and_horizon_truncation() {
+    use crate::loss_controls::{
+        check_burst_quiet_gap_ms, check_burst_turn_gap_ms, schedule_burst_turn_ms,
+        validate_burst_thread_spec, BurstGapError, BurstSpecError, BurstThreadSpec,
+    };
+
+    // Part A: Exact spec validation against independent pinned literals.
+    let spec = BurstThreadSpec {
+        participants: kani::any(),
+        turns: kani::any(),
+        turn_gap_ms: kani::any(),
+        quiet_gap_ms: kani::any(),
+        start_ms: kani::any(),
+        duration_ms: kani::any(),
+    };
+    let spec_res = validate_burst_thread_spec(spec);
+    if spec.participants < 3 || spec.participants > 5 {
+        assert!(spec_res == Err(BurstSpecError::ParticipantsOutOfRange));
+    } else if spec.turns < 3 || spec.turns > 6 {
+        assert!(spec_res == Err(BurstSpecError::TurnsOutOfRange));
+    } else if spec.turn_gap_ms < 4_000 || spec.turn_gap_ms > 12_000 {
+        assert!(spec_res == Err(BurstSpecError::TurnGapOutOfRange));
+    } else if spec.quiet_gap_ms < 45_000 || spec.quiet_gap_ms > 120_000 {
+        assert!(spec_res == Err(BurstSpecError::QuietGapOutOfRange));
+    } else if spec.duration_ms == 0 {
+        assert!(spec_res == Err(BurstSpecError::ZeroDuration));
+    } else if spec.start_ms >= spec.duration_ms {
+        assert!(spec_res == Err(BurstSpecError::StartAtOrAfterHorizon));
+    } else {
+        assert!(spec_res == Ok(()));
+    }
+
+    // Part B: Inter-turn and inter-thread quiet gap validators against independent u128 oracle.
+    let prev_ms: u64 = kani::any();
+    let next_ms: u64 = kani::any();
+    let dur_ms: u64 = kani::any();
+    let turn_res = check_burst_turn_gap_ms(prev_ms, next_ms, dur_ms);
+    if prev_ms >= dur_ms || next_ms >= dur_ms {
+        assert!(turn_res == Err(BurstGapError::AtOrAfterHorizon));
+    } else if next_ms <= prev_ms {
+        assert!(turn_res == Err(BurstGapError::NotStrictlyMonotonic));
+    } else {
+        let gap = u128::from(next_ms) - u128::from(prev_ms);
+        if gap < 4_000 || gap > 12_000 {
+            assert!(turn_res == Err(BurstGapError::GapOutOfRange));
+        } else {
+            assert!(turn_res == Ok(gap as u64));
+        }
+    }
+
+    let quiet_res = check_burst_quiet_gap_ms(prev_ms, next_ms, dur_ms);
+    if prev_ms >= dur_ms || next_ms >= dur_ms {
+        assert!(quiet_res == Err(BurstGapError::AtOrAfterHorizon));
+    } else if next_ms <= prev_ms {
+        assert!(quiet_res == Err(BurstGapError::NotStrictlyMonotonic));
+    } else {
+        let gap = u128::from(next_ms) - u128::from(prev_ms);
+        if gap < 45_000 || gap > 120_000 {
+            assert!(quiet_res == Err(BurstGapError::GapOutOfRange));
+        } else {
+            assert!(quiet_res == Ok(gap as u64));
+        }
+    }
+
+    // Part C: Horizon-truncating turn scheduler loop (max 6 turns, incl. u64::MAX overflow edge).
+    let start_ms: u64 = kani::any();
+    let horizon_ms: u64 = kani::any();
+    let planned_turns: u8 = kani::any();
+    kani::assume(planned_turns >= 3 && planned_turns <= 6);
+    let mut emitted = 0u8;
+    let mut truncated = 0u8;
+    let mut saw_exact_trunc = false;
+    let mut saw_overflow = false;
+    if horizon_ms > 0 && start_ms < horizon_ms {
+        let mut cur = start_ms;
+        emitted = 1;
+        let mut t = 1u8;
+        let mut stopped = false;
+        while t < planned_turns {
+            if stopped {
+                truncated += 1;
+            } else {
+                let gap: u64 = kani::any();
+                kani::assume(gap >= 4_000 && gap <= 12_000);
+                let end_u128 = u128::from(cur) + u128::from(gap);
+                if end_u128 > u128::from(u64::MAX) {
+                    saw_overflow = true;
+                }
+                if end_u128 == u128::from(horizon_ms) {
+                    saw_exact_trunc = true;
+                }
+                match schedule_burst_turn_ms(cur, gap, horizon_ms) {
+                    Some(next) => {
+                        assert!(end_u128 < u128::from(horizon_ms));
+                        assert!(next == (end_u128 as u64));
+                        assert!(next > cur && next < horizon_ms);
+                        assert!(check_burst_turn_gap_ms(cur, next, horizon_ms) == Ok(gap));
+                        cur = next;
+                        emitted += 1;
+                    }
+                    None => {
+                        assert!(end_u128 >= u128::from(horizon_ms));
+                        stopped = true;
+                        truncated += 1;
+                    }
+                }
+            }
+            t += 1;
+        }
+        assert!(emitted + truncated == planned_turns);
+        assert!(emitted >= 1 && cur < horizon_ms);
+    }
+
+    kani::cover!(spec_res == Ok(()) && spec.participants == 3 && spec.turns == 3 && spec.turn_gap_ms == 4_000 && spec.quiet_gap_ms == 45_000);
+    kani::cover!(spec_res == Ok(()) && spec.participants == 5 && spec.turns == 6 && spec.turn_gap_ms == 12_000 && spec.quiet_gap_ms == 120_000);
+    kani::cover!(spec_res == Err(BurstSpecError::ParticipantsOutOfRange));
+    kani::cover!(spec_res == Err(BurstSpecError::TurnsOutOfRange));
+    kani::cover!(spec_res == Err(BurstSpecError::TurnGapOutOfRange));
+    kani::cover!(spec_res == Err(BurstSpecError::QuietGapOutOfRange));
+    kani::cover!(spec_res == Err(BurstSpecError::ZeroDuration));
+    kani::cover!(spec_res == Err(BurstSpecError::StartAtOrAfterHorizon));
+    kani::cover!(turn_res == Err(BurstGapError::NotStrictlyMonotonic));
+    kani::cover!(turn_res == Err(BurstGapError::GapOutOfRange));
+    kani::cover!(quiet_res == Ok(45_000));
+    kani::cover!(quiet_res == Ok(120_000));
+    kani::cover!(quiet_res == Err(BurstGapError::GapOutOfRange));
+    kani::cover!(saw_exact_trunc && truncated >= 1);
+    kani::cover!(saw_overflow && truncated >= 1);
+    kani::cover!(planned_turns == 6 && emitted == 6 && truncated == 0);
+}

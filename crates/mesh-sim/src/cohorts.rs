@@ -5,11 +5,15 @@
 //! Spec: `docs/16-ui-displays-and-pluggable-codec-vm.md`, `docs/19-layered-protocol-composition.md`,
 //!       `docs/22-mesh-data-records-and-stores.md`, Obsidian `Realistic User & Cohort Simulation Plan`
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use mesh_sim_scoring::{
-    allocate_cohort_counts, validate_encoded_record_fit, CohortAllocationError,
-    CohortAllocationInput, CohortCounts, RecordWireFitInput, WireFitError, COHORT_TACTICAL_SQUADS,
+    allocate_cohort_counts, check_burst_quiet_gap_ms, schedule_burst_turn_ms,
+    validate_encoded_record_fit, CohortAllocationError, CohortAllocationInput, CohortCounts,
+    RecordWireFitInput, WireFitError, BURST_PARTICIPANTS_MAX, BURST_PARTICIPANTS_MIN,
+    BURST_QUIET_GAP_MAX_MS, BURST_QUIET_GAP_MIN_MS, BURST_TURNS_MAX, BURST_TURNS_MIN,
+    BURST_TURN_GAP_MAX_MS, BURST_TURN_GAP_MIN_MS, COHORT_TACTICAL_SQUADS,
 };
 use meshanthrope_apps::board::{
     seal_board_record, BoardRecord, ChatMessage, BOARD_ENCRYPTED_OUTER_LEN, BOARD_INNER_HEADER_LEN,
@@ -68,8 +72,73 @@ const DOMAIN_MOBILITY: &[u8] = b"MSH-COHORT-MOBILITY-V1";
 const DOMAIN_TRAFFIC: &[u8] = b"MSH-COHORT-TRAFFIC-V1";
 const DOMAIN_ACTIVITY: &[u8] = b"MSH-COHORT-ACTIVITY-V1";
 const DOMAIN_RF_VAR: &[u8] = b"MSH-COHORT-RF-VAR-V1";
+const DOMAIN_BURST: &[u8] = b"MSH-COHORT-BURST-V1";
 const DOMAIN_EXOGENOUS_DIGEST: &[u8] = b"MSH-COHORT-EXO-V1";
+const DOMAIN_INVENTORY_DIGEST: &[u8] = b"MSH-COHORT-INVENTORY-V1";
 const DOMAIN_WORKLOAD_DIGEST: &[u8] = b"MSH-COHORT-WORKLOAD-V1";
+
+/// Spatial clustering & terrain-exposure preset for tactical squads (`MA-44`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpatialPreset {
+    #[default]
+    Default,
+    Clustered,
+    CommonObstruction,
+    DifferingExposure,
+}
+
+impl SpatialPreset {
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "clustered" => Ok(Self::Clustered),
+            "common-obstruction" | "common_obstruction" => Ok(Self::CommonObstruction),
+            "differing-exposure" | "differing_exposure" => Ok(Self::DifferingExposure),
+            _ => Err(
+                "unknown --spatial-preset; expected default|clustered|common-obstruction|differing-exposure",
+            ),
+        }
+    }
+}
+
+/// Feasible terrain cluster center & exposure summary for one tactical squad.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterCenterMeta {
+    pub squad_id: u8,
+    pub preset: SpatialPreset,
+    pub x_m: u32,
+    pub y_m: u32,
+    pub elev_dm: i32,
+    pub radius_m: u32,
+    pub local_relief_dm: u32,
+}
+
+/// Per-event scheduling metadata (associates bursty chat events with their `thread_id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventScheduleEntry {
+    pub event_id: u32,
+    pub tx_time_ms: u64,
+    pub scope_id: Option<u32>,
+    pub thread_id: Option<u32>,
+    pub turn_index: Option<u8>,
+    pub origin_idx: usize,
+}
+
+/// Per-thread summary for bursty multi-turn conversations (`MA-44`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummaryMeta {
+    pub thread_id: u32,
+    pub scope_id: u32,
+    pub is_tactical: bool,
+    pub participant_indices: Vec<usize>,
+    pub planned_turns: u8,
+    pub emitted_turns: u8,
+    pub truncated_turns: u8,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub quiet_gap_from_prev_ms: Option<u64>,
+}
 
 /// Typed user-activity dimension (decoupled from radio role, memberships, and mobility).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +186,7 @@ pub struct CohortStreamSeeds {
     pub traffic: u64,
     pub activity: u64,
     pub rf_variation: u64,
+    pub burst: u64,
 }
 
 /// Configuration for [`build_cohort_scenario`].
@@ -137,6 +207,12 @@ pub struct CohortScenarioOptions {
     pub traffic_intensity_pct: u16,
     /// Include optional `16..=120 B` P2 synthetic map-slice records on squad scopes.
     pub include_p2_map_slices: bool,
+    /// When `true`, reschedule the exact same thread-structured chat inventory into bursty
+    /// multi-turn threads (`4–12 s` inter-turn gaps, `45–120 s` inter-thread quiet intervals)
+    /// with clean truncation at `duration_s` (`MA-44`).
+    pub burst_threads: bool,
+    /// Spatial clustering & terrain-exposure preset (`MA-44`).
+    pub spatial_preset: SpatialPreset,
 }
 
 impl Default for CohortScenarioOptions {
@@ -152,6 +228,8 @@ impl Default for CohortScenarioOptions {
             uniform_control: false,
             traffic_intensity_pct: 100,
             include_p2_map_slices: true,
+            burst_threads: false,
+            spatial_preset: SpatialPreset::Default,
         }
     }
 }
@@ -219,12 +297,19 @@ pub struct CodecSizeAudit {
 pub struct CohortScenarioMeta {
     pub counts: CohortCountsSummary,
     pub uniform_control: bool,
+    pub burst_threads: bool,
+    pub spatial_preset: SpatialPreset,
     pub traffic_intensity_pct: u16,
     pub overlapping_squad_count: usize,
     pub include_p2_map_slices: bool,
     pub exogenous_digest: String,
+    pub inventory_digest: String,
     pub workload_digest: String,
     pub stream_seeds: CohortStreamSeeds,
+    pub spatial_centers: Vec<ClusterCenterMeta>,
+    pub event_schedule: Vec<EventScheduleEntry>,
+    pub threads: Vec<ThreadSummaryMeta>,
+    pub truncated_event_count: usize,
     pub personas: Vec<NodePersona>,
     pub codec_audit: CodecSizeAudit,
 }
@@ -299,6 +384,7 @@ pub fn derive_stream_seeds(base_seed: u64) -> CohortStreamSeeds {
         traffic: derive_stream_seed(base_seed, DOMAIN_TRAFFIC),
         activity: derive_stream_seed(base_seed, DOMAIN_ACTIVITY),
         rf_variation: derive_stream_seed(base_seed, DOMAIN_RF_VAR),
+        burst: derive_stream_seed(base_seed, DOMAIN_BURST),
     }
 }
 
@@ -760,6 +846,7 @@ fn compute_exogenous_digest(
     buf.extend_from_slice(&opts.duration_s.to_le_bytes());
     buf.push(u8::from(opts.inject_new_client));
     buf.push(u8::from(opts.inject_spammer));
+    buf.push(opts.spatial_preset as u8);
     buf.extend_from_slice(&(opts.overlapping_squad_count as u64).to_le_bytes());
 
     buf.extend_from_slice(&terrain.width_m.to_bits().to_le_bytes());
@@ -833,23 +920,27 @@ fn compute_exogenous_digest(
     hex_encode_32(&RustCryptoProvider.sha256(&buf))
 }
 
-fn compute_workload_digest(
+fn compute_inventory_digest(
     exogenous_digest: &str,
     opts: &CohortScenarioOptions,
     events: &[AppEvent],
     event_scopes: &[Option<u32>],
 ) -> String {
-    let mut buf = Vec::with_capacity(events.len() * 96 + 128);
-    buf.extend_from_slice(DOMAIN_WORKLOAD_DIGEST);
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by_key(|&i| events[i].event_id);
+
+    let mut buf = Vec::with_capacity(events.len() * 88 + 128);
+    buf.extend_from_slice(DOMAIN_INVENTORY_DIGEST);
     buf.extend_from_slice(exogenous_digest.as_bytes());
     buf.push(u8::from(opts.uniform_control));
     buf.extend_from_slice(&opts.traffic_intensity_pct.to_le_bytes());
     buf.push(u8::from(opts.include_p2_map_slices));
-    buf.extend_from_slice(&(events.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(order.len() as u64).to_le_bytes());
 
-    for (ev, &sc_opt) in events.iter().zip(event_scopes.iter()) {
+    for i in order {
+        let ev = &events[i];
+        let sc_opt = event_scopes[i];
         buf.extend_from_slice(&ev.event_id.to_le_bytes());
-        buf.extend_from_slice(&ev.tx_time_ms.to_le_bytes());
         buf.extend_from_slice(&(ev.origin_idx as u64).to_le_bytes());
         match ev.dest_idx {
             Some(d) => {
@@ -893,15 +984,230 @@ fn compute_workload_digest(
     hex_encode_32(&RustCryptoProvider.sha256(&buf))
 }
 
+fn compute_workload_digest(
+    exogenous_digest: &str,
+    inventory_digest: &str,
+    opts: &CohortScenarioOptions,
+    events: &[AppEvent],
+    event_scopes: &[Option<u32>],
+    event_schedule: &[EventScheduleEntry],
+) -> String {
+    let mut buf = Vec::with_capacity(events.len() * 112 + 192);
+    buf.extend_from_slice(DOMAIN_WORKLOAD_DIGEST);
+    buf.extend_from_slice(exogenous_digest.as_bytes());
+    buf.extend_from_slice(inventory_digest.as_bytes());
+    buf.push(u8::from(opts.uniform_control));
+    buf.push(u8::from(opts.burst_threads));
+    buf.extend_from_slice(&opts.traffic_intensity_pct.to_le_bytes());
+    buf.push(u8::from(opts.include_p2_map_slices));
+    buf.extend_from_slice(&(events.len() as u64).to_le_bytes());
+
+    for ((ev, &sc_opt), sched) in events.iter().zip(event_scopes.iter()).zip(event_schedule.iter())
+    {
+        buf.extend_from_slice(&ev.event_id.to_le_bytes());
+        buf.extend_from_slice(&ev.tx_time_ms.to_le_bytes());
+        match sched.thread_id {
+            Some(tid) => {
+                buf.push(1);
+                buf.extend_from_slice(&tid.to_le_bytes());
+                buf.push(sched.turn_index.unwrap_or(0));
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&(ev.origin_idx as u64).to_le_bytes());
+        match ev.dest_idx {
+            Some(d) => {
+                buf.push(1);
+                buf.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        match sc_opt {
+            Some(s) => {
+                buf.push(1);
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.push(ev.priority as u8);
+        let pn = ev.portnum.as_bytes();
+        buf.extend_from_slice(&(pn.len() as u64).to_le_bytes());
+        buf.extend_from_slice(pn);
+        buf.push(u8::from(ev.is_pli));
+        match ev.record_index {
+            Some(r) => {
+                buf.push(1);
+                buf.extend_from_slice(&r.record_id);
+                buf.extend_from_slice(&r.origin_uid.to_le_bytes());
+                buf.extend_from_slice(&r.ts_delta_ms.to_le_bytes());
+                buf.push(r.kind);
+                buf.extend_from_slice(&r.scope_id.to_le_bytes());
+                buf.extend_from_slice(&r.key.to_le_bytes());
+                buf.extend_from_slice(&r.version.to_le_bytes());
+                buf.extend_from_slice(&r.recipient_tag.to_le_bytes());
+                buf.push(r.flags);
+                buf.extend_from_slice(&r.body_len.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&(ev.payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&ev.payload);
+    }
+
+    hex_encode_32(&RustCryptoProvider.sha256(&buf))
+}
+
+struct PendingEvent {
+    ev: AppEvent,
+    scope_override: Option<u32>,
+    thread_id: Option<u32>,
+    turn_index: Option<u8>,
+}
+
 fn push_checked_event(
-    events: &mut Vec<(AppEvent, Option<u32>)>,
+    events: &mut Vec<PendingEvent>,
     ev: AppEvent,
     scope_override: Option<u32>,
     label: &'static str,
 ) -> Result<(), CohortBuildError> {
+    push_checked_thread_event(events, ev, scope_override, None, None, label)
+}
+
+fn push_checked_thread_event(
+    events: &mut Vec<PendingEvent>,
+    ev: AppEvent,
+    scope_override: Option<u32>,
+    thread_id: Option<u32>,
+    turn_index: Option<u8>,
+    label: &'static str,
+) -> Result<(), CohortBuildError> {
     preflight_event_all_adapters(&ev, label)?;
-    events.push((ev, scope_override));
+    events.push(PendingEvent {
+        ev,
+        scope_override,
+        thread_id,
+        turn_index,
+    });
     Ok(())
+}
+
+fn local_relief_and_uphill(terrain: &TerrainGrid, x_m: f64, y_m: f64, sample_r_m: f64) -> (f64, f64) {
+    let e0 = terrain.elevation_at(x_m, y_m);
+    let mut min_e = e0;
+    let mut max_e = e0;
+    let mut uphill_angle = 0.0f64;
+    let mut uphill_e = f64::NEG_INFINITY;
+    for k in 0..8usize {
+        let ang = (k as f64) * (std::f64::consts::TAU / 8.0);
+        let sx = (x_m + sample_r_m * ang.cos()).clamp(0.0, terrain.width_m);
+        let sy = (y_m + sample_r_m * ang.sin()).clamp(0.0, terrain.height_m);
+        let e = terrain.elevation_at(sx, sy);
+        min_e = min_e.min(e);
+        max_e = max_e.max(e);
+        if e > uphill_e {
+            uphill_e = e;
+            uphill_angle = ang;
+        }
+    }
+    (max_e - min_e, uphill_angle)
+}
+
+fn pick_separated_centers(
+    candidates: &[(f64, f64, f64, f64, f64)],
+    k: usize,
+    seps: &[f64],
+) -> Vec<(f64, f64, f64, f64, f64)> {
+    let mut chosen = Vec::with_capacity(k);
+    for &min_sep in seps {
+        for &cand in candidates {
+            if chosen.len() >= k {
+                return chosen;
+            }
+            let far = chosen.iter().all(|&(cx, cy, _, _, _)| {
+                ((cand.0 - cx).powi(2) + (cand.1 - cy).powi(2)).sqrt() >= min_sep
+            });
+            let dup = chosen
+                .iter()
+                .any(|&(cx, cy, _, _, _)| (cand.0 - cx).abs() < 1.0 && (cand.1 - cy).abs() < 1.0);
+            if far && !dup {
+                chosen.push(cand);
+            }
+        }
+    }
+    chosen
+}
+
+fn select_spatial_centers(
+    terrain: &TerrainGrid,
+    preset: SpatialPreset,
+    rng_place: &mut StdRng,
+) -> [(f64, f64, f64, f64, f64); COHORT_TACTICAL_SQUADS] {
+    if preset == SpatialPreset::Default {
+        let mut out = [(0.0, 0.0, 0.0, 0.0, 0.0); COHORT_TACTICAL_SQUADS];
+        for slot in &mut out {
+            let x = rng_place.random_range(terrain.width_m * 0.18..terrain.width_m * 0.82);
+            let y = rng_place.random_range(terrain.height_m * 0.18..terrain.height_m * 0.82);
+            let elev = terrain.elevation_at(x, y);
+            let (relief, uphill) = local_relief_and_uphill(terrain, x, y, 600.0);
+            *slot = (x, y, elev, relief, uphill);
+        }
+        return out;
+    }
+
+    let mut grid = Vec::with_capacity(21 * 21);
+    for ry in 0..21usize {
+        let fy = 0.18 + (ry as f64 / 20.0) * 0.64;
+        let y = fy * terrain.height_m;
+        for rx in 0..21usize {
+            let fx = 0.18 + (rx as f64 / 20.0) * 0.64;
+            let x = fx * terrain.width_m;
+            let elev = terrain.elevation_at(x, y);
+            let (relief, uphill) = local_relief_and_uphill(terrain, x, y, 600.0);
+            grid.push((x, y, elev, relief, uphill));
+        }
+    }
+    let min_dim = terrain.width_m.min(terrain.height_m);
+    let picked = match preset {
+        SpatialPreset::Clustered => {
+            for i in (1..grid.len()).rev() {
+                let j = rng_place.random_range(0..=i);
+                grid.swap(i, j);
+            }
+            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.26, min_dim * 0.15, 0.0])
+        }
+        SpatialPreset::CommonObstruction => {
+            grid.sort_by(|a, b| a.2.total_cmp(&b.2));
+            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.16, min_dim * 0.08, 0.0])
+        }
+        SpatialPreset::DifferingExposure => {
+            grid.sort_by(|a, b| b.3.total_cmp(&a.3));
+            pick_separated_centers(&grid, COHORT_TACTICAL_SQUADS, &[min_dim * 0.22, min_dim * 0.12, 0.0])
+        }
+        SpatialPreset::Default => unreachable!(),
+    };
+
+    let mut out = [(0.0, 0.0, 0.0, 0.0, 0.0); COHORT_TACTICAL_SQUADS];
+    for i in 0..COHORT_TACTICAL_SQUADS {
+        out[i] = picked[i.min(picked.len() - 1)];
+    }
+    out
+}
+
+/// Build a paired `(uniform, burst)` cohort scenario pair sharing the exact same exogenous
+/// world and thread-structured chat inventory (differing strictly in burst scheduling timing,
+/// subject only to horizon truncation when `duration_s` is shorter than the quiet intervals).
+pub fn build_paired_uniform_and_burst(
+    terrain: &TerrainGrid,
+    opts: &CohortScenarioOptions,
+) -> Result<(CohortScenarioBundle, CohortScenarioBundle), CohortBuildError> {
+    let mut u_opts = opts.clone();
+    u_opts.burst_threads = false;
+    let mut b_opts = opts.clone();
+    b_opts.burst_threads = true;
+    let uniform = build_cohort_scenario(terrain, &u_opts)?;
+    let burst = build_cohort_scenario(terrain, &b_opts)?;
+    debug_assert_eq!(uniform.meta.exogenous_digest, burst.meta.exogenous_digest);
+    Ok((uniform, burst))
 }
 
 /// Build one immutable `(Scenario, AudienceMetadata, CohortScenarioMeta)` bundle shared
@@ -1231,25 +1537,85 @@ pub fn build_cohort_scenario(
     }
 
     // 5. Tactical squads (4 squads, public scope 1 + scopes 101..=104, 1-3 km spatial clusters).
-    let mut squad_centers = [(0.0f64, 0.0f64); COHORT_TACTICAL_SQUADS];
-    for center in &mut squad_centers {
-        center.0 = rng_place.random_range(terrain.width_m * 0.18..terrain.width_m * 0.82);
-        center.1 = rng_place.random_range(terrain.height_m * 0.18..terrain.height_m * 0.82);
-    }
+    let squad_centers = select_spatial_centers(terrain, opts.spatial_preset, &mut rng_place);
+    let mut spatial_centers: Vec<ClusterCenterMeta> = Vec::with_capacity(COHORT_TACTICAL_SQUADS);
     let mut tactical_seen = 0usize;
     for (sq_idx, &sq_count) in counts.tactical_squads.iter().enumerate() {
         let primary_scope = SCOPE_SQUAD_BASE + sq_idx as u32;
-        let cluster_radius_m = rng_place.random_range(1_000.0..3_000.0);
-        let (cx, cy) = squad_centers[sq_idx];
+        let (cx, cy, c_elev, c_relief, uphill_angle) = squad_centers[sq_idx];
+        let cluster_radius_m: f64 = match opts.spatial_preset {
+            SpatialPreset::Default => rng_place.random_range(1_000.0..3_000.0),
+            SpatialPreset::Clustered => rng_place.random_range(1_000.0..2_000.0),
+            SpatialPreset::CommonObstruction => rng_place.random_range(1_000.0..1_500.0),
+            SpatialPreset::DifferingExposure => rng_place.random_range(1_200.0..2_800.0),
+        };
+        spatial_centers.push(ClusterCenterMeta {
+            squad_id: sq_idx as u8 + 1,
+            preset: opts.spatial_preset,
+            x_m: cx.round() as u32,
+            y_m: cy.round() as u32,
+            elev_dm: (c_elev * 10.0).round() as i32,
+            radius_m: cluster_radius_m.round() as u32,
+            local_relief_dm: (c_relief * 10.0).round() as u32,
+        });
         for member_i in 0..(sq_count as usize) {
             let id = nodes.len();
             let node_uid = 0x2000_0000 + id as u32;
-            let angle = rng_place.random_range(0.0..std::f64::consts::TAU);
-            let dist = rng_place.random_range(0.0..cluster_radius_m);
-            let base_x =
-                (cx + dist * angle.cos()).clamp(terrain.width_m * 0.04, terrain.width_m * 0.96);
-            let base_y =
-                (cy + dist * angle.sin()).clamp(terrain.height_m * 0.04, terrain.height_m * 0.96);
+            let (base_x, base_y) = match opts.spatial_preset {
+                SpatialPreset::Default => {
+                    let angle = rng_place.random_range(0.0..std::f64::consts::TAU);
+                    let dist = rng_place.random_range(0.0..cluster_radius_m);
+                    (
+                        (cx + dist * angle.cos())
+                            .clamp(terrain.width_m * 0.04, terrain.width_m * 0.96),
+                        (cy + dist * angle.sin())
+                            .clamp(terrain.height_m * 0.04, terrain.height_m * 0.96),
+                    )
+                }
+                SpatialPreset::Clustered => {
+                    let angle = rng_place.random_range(0.0..std::f64::consts::TAU);
+                    let dist = rng_place.random_range(0.0..(cluster_radius_m * 0.85));
+                    (
+                        (cx + dist * angle.cos())
+                            .clamp(terrain.width_m * 0.04, terrain.width_m * 0.96),
+                        (cy + dist * angle.sin())
+                            .clamp(terrain.height_m * 0.04, terrain.height_m * 0.96),
+                    )
+                }
+                SpatialPreset::CommonObstruction => {
+                    let mut best = (cx, cy, c_elev);
+                    for _ in 0..4 {
+                        let angle = rng_place.random_range(0.0..std::f64::consts::TAU);
+                        let dist = rng_place.random_range(0.0..(cluster_radius_m * 0.65));
+                        let px = (cx + dist * angle.cos())
+                            .clamp(terrain.width_m * 0.04, terrain.width_m * 0.96);
+                        let py = (cy + dist * angle.sin())
+                            .clamp(terrain.height_m * 0.04, terrain.height_m * 0.96);
+                        let pe = terrain.elevation_at(px, py);
+                        if pe < best.2 {
+                            best = (px, py, pe);
+                        }
+                    }
+                    (best.0, best.1)
+                }
+                SpatialPreset::DifferingExposure => {
+                    let flank = if member_i.is_multiple_of(2) {
+                        uphill_angle
+                    } else {
+                        uphill_angle + std::f64::consts::PI
+                    };
+                    let jitter = rng_place.random_range(-0.45..0.45);
+                    let dist =
+                        rng_place.random_range((cluster_radius_m * 0.40)..(cluster_radius_m * 0.82));
+                    let angle = flank + jitter;
+                    (
+                        (cx + dist * angle.cos())
+                            .clamp(terrain.width_m * 0.04, terrain.width_m * 0.96),
+                        (cy + dist * angle.sin())
+                            .clamp(terrain.height_m * 0.04, terrain.height_m * 0.96),
+                    )
+                }
+            };
 
             // Decoupled mobility chosen via activity/mobility streams (independent of radio role/membership).
             let rides_vehicle = rng_act.random_bool(0.15);
@@ -1269,11 +1635,25 @@ pub fn build_cohort_scenario(
                     },
                 )
             } else {
-                let walk_r = rng_mob.random_range(120.0..420.0);
+                let raw_walk_r: f64 = rng_mob.random_range(120.0..420.0);
                 let walk_speed = rng_mob.random_range(1.2..1.8);
                 let phase = rng_mob.random_range(0.0..std::f64::consts::TAU);
+                let (walk_cx, walk_cy, walk_r) = if opts.spatial_preset == SpatialPreset::Default {
+                    (base_x, base_y, raw_walk_r)
+                } else {
+                    let dx = base_x - cx;
+                    let dy = base_y - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let wr = raw_walk_r.min(cluster_radius_m * 0.16);
+                    if d + wr > cluster_radius_m && d > 1.0 {
+                        let scale = (cluster_radius_m - wr).max(0.0) / d;
+                        (cx + dx * scale, cy + dy * scale, wr)
+                    } else {
+                        (base_x, base_y, wr)
+                    }
+                };
                 let wps =
-                    build_pedestrian_waypoints(base_x, base_y, walk_r, walk_speed, phase, terrain);
+                    build_pedestrian_waypoints(walk_cx, walk_cy, walk_r, walk_speed, phase, terrain);
                 (
                     wps[0].x_m,
                     wps[0].y_m,
@@ -1417,7 +1797,8 @@ pub fn build_cohort_scenario(
         .map(|p| p.node_idx)
         .collect();
 
-    let mut raw_events: Vec<(AppEvent, Option<u32>)> = Vec::new();
+    let mut raw_events: Vec<PendingEvent> = Vec::new();
+    let mut thread_defs: Vec<(u32, u32, bool, Vec<usize>, u8)> = Vec::new();
     if duration_ms > 0 && opts.traffic_intensity_pct > 0 {
         let win_start = (duration_ms / 10).min(2_000);
         let win_end = duration_ms
@@ -1644,115 +2025,138 @@ pub fn build_cohort_scenario(
             }
         }
 
-        // C. Civic GeoChat, tactical squad GeoChat, occasional DMs, and rare P0 SOS (60..=150 B).
-        let base_chat = ((opts.duration_s as usize) / 10).clamp(4, 48);
-        let chat_count = scale_count(base_chat, opts.traffic_intensity_pct);
-        for c_k in 0..chat_count {
-            let is_tactical =
-                !tactical_ids.is_empty() && (c_k % 2 == 1 || civic_joined_ids.is_empty());
-            let origin_idx = if is_tactical {
-                tactical_ids[rng_traffic.random_range(0..tactical_ids.len())]
-            } else if !civic_joined_ids.is_empty() {
-                civic_joined_ids[rng_traffic.random_range(0..civic_joined_ids.len())]
-            } else {
-                all_joined_leaf_ids[rng_traffic.random_range(0..all_joined_leaf_ids.len())]
-            };
-            let persona = &personas[origin_idx];
-            let origin_uid = nodes[origin_idx].node_uid;
-            let is_sos = c_k % 12 == 0;
-            let wants_dm =
-                !is_sos && !is_tactical && c_k % 5 == 2 && all_joined_leaf_ids.len() >= 2;
-
-            let scoped_dest = if wants_dm {
-                let mut d =
-                    all_joined_leaf_ids[rng_traffic.random_range(0..all_joined_leaf_ids.len())];
-                if d == origin_idx {
-                    let pos = all_joined_leaf_ids
-                        .iter()
-                        .position(|&idx| idx == origin_idx)
-                        .unwrap_or(0);
-                    d = all_joined_leaf_ids[(pos + 1) % all_joined_leaf_ids.len()];
-                }
-                Some(d)
-            } else {
-                None
-            };
-            let dest_idx = if opts.uniform_control {
-                None
-            } else {
-                scoped_dest
-            };
-
-            let squad_scopes: Vec<u32> = persona
-                .memberships
+        // C. Thread-structured civic GeoChat, tactical squad GeoChat, occasional DMs, and rare P0 SOS (60..=150 B).
+        //    Both uniform and burst schedules share this exact inventory (same event_id, origin, dest,
+        //    scope, priority, portnum, payload, and RecordIndex); burst mode only reschedules tx_time_ms.
+        let mut next_thread_id = 1u32;
+        let mut global_turn_idx = 0usize;
+        let base_threads_per_lane = if opts.duration_s >= 300 { 2usize } else { 1usize };
+        let threads_per_lane = scale_count(base_threads_per_lane, opts.traffic_intensity_pct);
+        let mut lanes: Vec<(u32, bool, Vec<usize>)> = Vec::new();
+        if !civic_joined_ids.is_empty() {
+            lanes.push((SCOPE_PUBLIC, false, civic_joined_ids.clone()));
+        }
+        for sq_idx in 0..COHORT_TACTICAL_SQUADS {
+            let sq_scope = SCOPE_SQUAD_BASE + sq_idx as u32;
+            let sq_members: Vec<usize> = personas
                 .iter()
-                .copied()
-                .filter(|&s| (SCOPE_SQUAD_BASE..SCOPE_SENSOR).contains(&s))
+                .filter(|p| p.cohort == UserCohort::TacticalSquad(sq_idx as u8 + 1))
+                .map(|p| p.node_idx)
                 .collect();
-            let squad_pick = if squad_scopes.is_empty() {
-                0
-            } else {
-                rng_traffic.random_range(0..squad_scopes.len())
-            };
-            let target_scope = if opts.uniform_control {
-                SCOPE_PUBLIC
-            } else if is_tactical && !squad_scopes.is_empty() {
-                squad_scopes[squad_pick]
-            } else {
-                SCOPE_PUBLIC
-            };
-
-            let t_ms = pick_time(&mut rng_traffic, win_start, win_end);
-            let text_len = rng_traffic.random_range(GEOCHAT_MIN_TEXT_LEN..=GEOCHAT_MAX_TEXT_LEN);
-            let (priority, portnum, tag) = if is_sos {
-                (AppPriority::P0, "SOS_ALERT", "SOS:")
-            } else if dest_idx.is_some() {
-                (AppPriority::P1, "DM_APP", "DM:")
-            } else if is_tactical {
-                (AppPriority::P1, "TEXT_MESSAGE_APP", "SQCHAT:")
-            } else {
-                (AppPriority::P1, "BOARD_POST", "CHAT:")
-            };
-            let body = encode_geochat_body(target_scope, origin_uid, msg_seq, t_ms, text_len, tag)?;
-            let recipient_tag = dest_idx.map(|d| nodes[d].node_uid ^ 0xA5A5_5A5A);
-            let mut r_idx = build_record_index(
-                RecordIndexSpec {
-                    origin_uid,
-                    ts_delta_ms: t_ms as u32,
-                    kind: KIND_CHAT_MSG,
-                    scope_id: target_scope,
-                    key_and_version: Some((msg_seq, 1)),
-                    recipient_tag,
-                    encrypted: false,
-                    authenticated: false,
-                    tombstone: false,
-                    latest_wins: false,
-                    body_len: body.len() as u16,
-                },
-                &RustCryptoProvider,
-            );
-            if is_sos {
-                r_idx.flags |= RECORD_FLAG_PRIORITY_P0;
+            if !sq_members.is_empty() {
+                lanes.push((sq_scope, true, sq_members));
             }
-            push_checked_event(
-                &mut raw_events,
-                AppEvent {
-                    event_id: next_eid,
-                    tx_time_ms: t_ms,
-                    origin_idx,
-                    dest_idx,
-                    priority,
-                    portnum: portnum.to_string(),
-                    payload_bytes: body.len(),
-                    is_pli: false,
-                    payload: body,
-                    record_index: Some(r_idx),
-                },
-                Some(target_scope),
-                "GeoChat",
-            )?;
-            msg_seq += 1;
-            next_eid += 1;
+        }
+        for (lane_scope, is_tactical, lane_members) in lanes {
+            for _ in 0..threads_per_lane {
+                let desired_p = rng_traffic
+                    .random_range(BURST_PARTICIPANTS_MIN..=BURST_PARTICIPANTS_MAX)
+                    as usize;
+                let mut pool = lane_members.clone();
+                for i in (1..pool.len()).rev() {
+                    let j = rng_traffic.random_range(0..=i);
+                    pool.swap(i, j);
+                }
+                let p_count = desired_p.min(pool.len()).max(1);
+                pool.truncate(p_count);
+                let planned_turns =
+                    rng_traffic.random_range(BURST_TURNS_MIN..=BURST_TURNS_MAX);
+                let thread_id = next_thread_id;
+                next_thread_id += 1;
+                thread_defs.push((thread_id, lane_scope, is_tactical, pool.clone(), planned_turns));
+
+                for turn_idx in 0..planned_turns {
+                    let origin_idx = pool[(turn_idx as usize) % p_count];
+                    let origin_uid = nodes[origin_idx].node_uid;
+                    let is_sos = !is_tactical && global_turn_idx.is_multiple_of(12);
+                    let wants_dm = !is_sos
+                        && !is_tactical
+                        && global_turn_idx % 5 == 2
+                        && all_joined_leaf_ids.len() >= 2;
+                    global_turn_idx += 1;
+
+                    let scoped_dest = if wants_dm {
+                        let mut d = all_joined_leaf_ids
+                            [rng_traffic.random_range(0..all_joined_leaf_ids.len())];
+                        if d == origin_idx {
+                            let pos = all_joined_leaf_ids
+                                .iter()
+                                .position(|&idx| idx == origin_idx)
+                                .unwrap_or(0);
+                            d = all_joined_leaf_ids[(pos + 1) % all_joined_leaf_ids.len()];
+                        }
+                        Some(d)
+                    } else {
+                        None
+                    };
+                    let dest_idx = if opts.uniform_control {
+                        None
+                    } else {
+                        scoped_dest
+                    };
+                    let target_scope = if opts.uniform_control {
+                        SCOPE_PUBLIC
+                    } else {
+                        lane_scope
+                    };
+
+                    let t_ms = pick_time(&mut rng_traffic, win_start, win_end);
+                    let text_len =
+                        rng_traffic.random_range(GEOCHAT_MIN_TEXT_LEN..=GEOCHAT_MAX_TEXT_LEN);
+                    let (priority, portnum, tag) = if is_sos {
+                        (AppPriority::P0, "SOS_ALERT", "SOS:")
+                    } else if dest_idx.is_some() {
+                        (AppPriority::P1, "DM_APP", "DM:")
+                    } else if is_tactical {
+                        (AppPriority::P1, "TEXT_MESSAGE_APP", "SQCHAT:")
+                    } else {
+                        (AppPriority::P1, "BOARD_POST", "CHAT:")
+                    };
+                    let body =
+                        encode_geochat_body(target_scope, origin_uid, msg_seq, t_ms, text_len, tag)?;
+                    let recipient_tag = dest_idx.map(|d| nodes[d].node_uid ^ 0xA5A5_5A5A);
+                    let mut r_idx = build_record_index(
+                        RecordIndexSpec {
+                            origin_uid,
+                            ts_delta_ms: t_ms as u32,
+                            kind: KIND_CHAT_MSG,
+                            scope_id: target_scope,
+                            key_and_version: Some((msg_seq, 1)),
+                            recipient_tag,
+                            encrypted: false,
+                            authenticated: false,
+                            tombstone: false,
+                            latest_wins: false,
+                            body_len: body.len() as u16,
+                        },
+                        &RustCryptoProvider,
+                    );
+                    if is_sos {
+                        r_idx.flags |= RECORD_FLAG_PRIORITY_P0;
+                    }
+                    push_checked_thread_event(
+                        &mut raw_events,
+                        AppEvent {
+                            event_id: next_eid,
+                            tx_time_ms: t_ms,
+                            origin_idx,
+                            dest_idx,
+                            priority,
+                            portnum: portnum.to_string(),
+                            payload_bytes: body.len(),
+                            is_pli: false,
+                            payload: body,
+                            record_index: Some(r_idx),
+                        },
+                        Some(target_scope),
+                        Some(thread_id),
+                        Some(turn_idx),
+                        "GeoChat",
+                    )?;
+                    msg_seq += 1;
+                    next_eid += 1;
+                }
+            }
         }
 
         // D. Rare quiet-sensor threshold alerts (scope 200 unless uniform_control).
@@ -1973,16 +2377,162 @@ pub fn build_cohort_scenario(
         }
     }
 
-    raw_events.sort_by_key(|(ev, _)| (ev.tx_time_ms, ev.origin_idx, ev.event_id));
-    let mut events = Vec::with_capacity(raw_events.len());
-    let mut event_scopes = Vec::with_capacity(raw_events.len());
-    for (idx, (mut ev, sc_opt)) in raw_events.into_iter().enumerate() {
-        ev.event_id = (idx + 1) as u32;
-        events.push(ev);
-        event_scopes.push(sc_opt);
+    // Assign stable event_ids in the canonical uniform inventory order BEFORE burst rescheduling.
+    raw_events.sort_by_key(|pe| (pe.ev.tx_time_ms, pe.ev.origin_idx, pe.ev.event_id));
+    for (idx, pe) in raw_events.iter_mut().enumerate() {
+        pe.ev.event_id = (idx + 1) as u32;
     }
 
-    let workload_digest = compute_workload_digest(&exogenous_digest, opts, &events, &event_scopes);
+    let mut threads_meta: Vec<ThreadSummaryMeta> = Vec::new();
+    let mut truncated_event_count = 0usize;
+    if opts.burst_threads && duration_ms > 0 {
+        let mut rng_burst = StdRng::seed_from_u64(stream_seeds.burst);
+        let win_start = (duration_ms / 10).min(2_000);
+        let stagger_ms = (duration_ms / 100).min(3_000);
+
+        let mut thread_slots: HashMap<u32, Vec<(u8, usize)>> = HashMap::new();
+        for (pos, pe) in raw_events.iter().enumerate() {
+            if let Some(tid) = pe.thread_id {
+                thread_slots
+                    .entry(tid)
+                    .or_default()
+                    .push((pe.turn_index.unwrap_or(0), pos));
+            }
+        }
+        for slots in thread_slots.values_mut() {
+            slots.sort_by_key(|&(turn_idx, _)| turn_idx);
+        }
+
+        let mut lane_order: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut lane_next_start: HashMap<u32, u64> = HashMap::new();
+        let mut lane_prev_end: HashMap<u32, u64> = HashMap::new();
+        let mut keep_mask = vec![true; raw_events.len()];
+
+        for (thread_id, lane_scope, is_tactical, participant_indices, planned_turns) in thread_defs
+        {
+            let lane_slot = if let Some(&s) = lane_order.get(&lane_scope) {
+                s
+            } else {
+                let s = lane_order.len();
+                lane_order.insert(lane_scope, s);
+                s
+            };
+            let start_cand = *lane_next_start.entry(lane_scope).or_insert_with(|| {
+                win_start
+                    .saturating_add((lane_slot as u64).saturating_mul(stagger_ms))
+                    .min(duration_ms.saturating_sub(1))
+            });
+            let prev_end_opt = lane_prev_end.get(&lane_scope).copied();
+            let quiet_gap_from_prev_ms = prev_end_opt.and_then(|pe_ms| {
+                check_burst_quiet_gap_ms(pe_ms, start_cand, duration_ms).ok()
+            });
+
+            let slots = thread_slots.remove(&thread_id).unwrap_or_default();
+            let mut emitted_turns = 0u8;
+            let mut truncated_turns = 0u8;
+            let mut first_ms: Option<u64> = None;
+            let mut last_ms: Option<u64> = None;
+            let mut stopped = start_cand >= duration_ms;
+
+            for (turn_pos, &(_, raw_idx)) in slots.iter().enumerate() {
+                if stopped {
+                    keep_mask[raw_idx] = false;
+                    truncated_turns = truncated_turns.saturating_add(1);
+                    truncated_event_count = truncated_event_count.saturating_add(1);
+                    continue;
+                }
+                let scheduled_opt = if turn_pos == 0 {
+                    Some(start_cand)
+                } else {
+                    let gap_ms =
+                        rng_burst.random_range(BURST_TURN_GAP_MIN_MS..=BURST_TURN_GAP_MAX_MS);
+                    schedule_burst_turn_ms(last_ms.unwrap_or(start_cand), gap_ms, duration_ms)
+                };
+                match scheduled_opt {
+                    Some(tx_ms) => {
+                        raw_events[raw_idx].ev.tx_time_ms = tx_ms;
+                        if first_ms.is_none() {
+                            first_ms = Some(tx_ms);
+                        }
+                        last_ms = Some(tx_ms);
+                        emitted_turns = emitted_turns.saturating_add(1);
+                    }
+                    None => {
+                        stopped = true;
+                        keep_mask[raw_idx] = false;
+                        truncated_turns = truncated_turns.saturating_add(1);
+                        truncated_event_count = truncated_event_count.saturating_add(1);
+                    }
+                }
+            }
+
+            if let Some(end_ms) = last_ms {
+                let quiet_gap =
+                    rng_burst.random_range(BURST_QUIET_GAP_MIN_MS..=BURST_QUIET_GAP_MAX_MS);
+                lane_prev_end.insert(lane_scope, end_ms);
+                lane_next_start.insert(lane_scope, end_ms.saturating_add(quiet_gap));
+            } else {
+                lane_next_start.insert(lane_scope, duration_ms);
+            }
+
+            threads_meta.push(ThreadSummaryMeta {
+                thread_id,
+                scope_id: lane_scope,
+                is_tactical,
+                participant_indices,
+                planned_turns,
+                emitted_turns,
+                truncated_turns,
+                start_ms: first_ms,
+                end_ms: last_ms,
+                quiet_gap_from_prev_ms,
+            });
+        }
+
+        let mut kept = Vec::with_capacity(raw_events.len());
+        for (pe, keep) in raw_events.into_iter().zip(keep_mask) {
+            if keep {
+                kept.push(pe);
+            }
+        }
+        raw_events = kept;
+        raw_events.sort_by_key(|pe| (pe.ev.tx_time_ms, pe.ev.origin_idx, pe.ev.event_id));
+    }
+
+    let mut events = Vec::with_capacity(raw_events.len());
+    let mut event_scopes = Vec::with_capacity(raw_events.len());
+    let mut event_schedule = Vec::with_capacity(raw_events.len());
+    for pe in raw_events {
+        event_schedule.push(EventScheduleEntry {
+            event_id: pe.ev.event_id,
+            tx_time_ms: pe.ev.tx_time_ms,
+            scope_id: pe.scope_override,
+            thread_id: if opts.burst_threads {
+                pe.thread_id
+            } else {
+                None
+            },
+            turn_index: if opts.burst_threads {
+                pe.turn_index
+            } else {
+                None
+            },
+            origin_idx: pe.ev.origin_idx,
+        });
+        events.push(pe.ev);
+        event_scopes.push(pe.scope_override);
+    }
+
+    let inventory_digest =
+        compute_inventory_digest(&exogenous_digest, opts, &events, &event_scopes);
+    let workload_digest = compute_workload_digest(
+        &exogenous_digest,
+        &inventory_digest,
+        opts,
+        &events,
+        &event_scopes,
+        &event_schedule,
+    );
     let scenario = Scenario {
         duration_ms,
         nodes,
@@ -1998,12 +2548,19 @@ pub fn build_cohort_scenario(
         meta: CohortScenarioMeta {
             counts: counts.into(),
             uniform_control: opts.uniform_control,
+            burst_threads: opts.burst_threads,
+            spatial_preset: opts.spatial_preset,
             traffic_intensity_pct: opts.traffic_intensity_pct,
             overlapping_squad_count: opts.overlapping_squad_count,
             include_p2_map_slices: opts.include_p2_map_slices,
             exogenous_digest,
+            inventory_digest,
             workload_digest,
             stream_seeds,
+            spatial_centers,
+            event_schedule,
+            threads: threads_meta,
+            truncated_event_count,
             personas,
             codec_audit,
         },
