@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO_HOUR_ABSENCE_MS};
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
 use mesh_sim::loss_diagnostics::{
-    compute_pair_loss_report, PairedControlsReport, ProtocolControlResult,
+    PairedControlsReport, ProtocolControlResult,
 };
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans,
@@ -747,7 +747,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let repair_cfg = repair_observer
                 .then(|| RepairObserverConfig::default().with_baseline_mode(parsed_baseline_mode));
-            let need_traces = parquet_dir.is_some() || pair_loss || controls_out_json.is_some();
+            let need_traces = parquet_dir.is_some();
+            let need_pair_loss = pair_loss || controls_out_json.is_some();
             let (mut result, traces) = run_head_to_head_with_campaign_options(
                 &terrain,
                 &scenario,
@@ -756,6 +757,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     audience: audience_opt,
                     sample_ticks_ms: &[],
                     collect_traces: need_traces,
+                    collect_pair_loss: need_pair_loss,
                     repair_observer_cfg: repair_cfg.as_ref(),
                     schedule: absence_schedule.as_ref(),
                     compare_awake_control: causal_absence_2h,
@@ -768,16 +770,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             result.public_only = public_only.then_some(true);
             result.baseline_mode = repair_observer.then(|| parsed_baseline_mode.to_string());
             result.causal_absence_2h = causal_absence_2h.then_some(true);
-            let pair_loss_reports = if let (true, Some(tr_ref)) =
-                (pair_loss || controls_out_json.is_some(), traces.as_ref())
-            {
-                let reps: Vec<_> = tr_ref
+            let pair_loss_reports = if need_pair_loss {
+                let reps: Vec<_> = result
+                    .runs
                     .iter()
-                    .map(|(proto, tr)| compute_pair_loss_report(*proto, tr, audience_opt))
+                    .filter_map(|run| run.pair_loss.clone())
                     .collect();
-                for (run, rep) in result.runs.iter_mut().zip(reps.iter()) {
-                    run.pair_loss = Some(rep.clone());
-                }
                 Some(reps)
             } else {
                 None

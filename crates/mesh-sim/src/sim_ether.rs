@@ -19,6 +19,7 @@ use crate::causal_sleep::{
     compute_catchup_report, wrap_agents_with_schedule, AtomicCausalSleepCounters,
     UserActionSchedule,
 };
+use crate::loss_diagnostics::StreamingPairLossObserver;
 use crate::parquet_report::{
     DeliveryRow, EventReportRow, MembershipRow, MissingStateRow, NodeReportRow, RxOutcomeRow,
     SimTraceCollector, TxFrameRow, TxMultiChunkTracker,
@@ -655,6 +656,7 @@ pub struct SimEther<'a> {
     scheduled_rx_on_ms: Vec<u64>,
     scheduled_rx_on_span: Vec<Option<(u64, u64)>>,
     repair_observer: Option<&'a mut RepairOpportunityObserver>,
+    pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
 }
 
 impl<'a> SimEther<'a> {
@@ -1220,6 +1222,7 @@ impl<'a> SimEther<'a> {
             Some(schedule),
             sleep_counters,
             None,
+            None,
         )
     }
 
@@ -1255,6 +1258,7 @@ impl<'a> SimEther<'a> {
             sample_ticks_ms,
             Some(schedule),
             None,
+            None,
         )
     }
 
@@ -1275,6 +1279,7 @@ impl<'a> SimEther<'a> {
         sample_ticks_ms: &'a [u64],
         schedule: Option<&'a UserActionSchedule>,
         repair_observer: Option<&'a mut RepairOpportunityObserver>,
+        pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
     ) -> ProtocolRunResult {
         let (final_agents, sleep_counters) = match schedule {
             Some(sched) => wrap_agents_with_schedule(agents, scenario, cfg, sched),
@@ -1300,6 +1305,7 @@ impl<'a> SimEther<'a> {
             schedule,
             sleep_counters,
             repair_observer,
+            pair_loss_observer,
         )
     }
 
@@ -1343,6 +1349,7 @@ impl<'a> SimEther<'a> {
             None,
             Vec::new(),
             repair_observer,
+            None,
         )
     }
 
@@ -1367,6 +1374,7 @@ impl<'a> SimEther<'a> {
         action_schedule: Option<&'a UserActionSchedule>,
         sleep_counters: Vec<Option<Arc<AtomicCausalSleepCounters>>>,
         repair_observer: Option<&'a mut RepairOpportunityObserver>,
+        pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
@@ -1542,6 +1550,7 @@ impl<'a> SimEther<'a> {
                 Vec::new()
             },
             repair_observer,
+            pair_loss_observer,
         };
 
         ether.bootstrap_and_run();
@@ -1714,6 +1723,14 @@ impl<'a> SimEther<'a> {
                     let mut rx_hd_cnt = 0u32;
                     let mut rx_asleep_cnt = 0u32;
 
+                    if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                        let (msg_type, _, _, _, _) = SimTraceCollector::decode_wire_frame_meta(
+                            self.node_protocols[src] == ProtocolKind::AnchorBeaconed,
+                            &bytes,
+                        );
+                        pl.begin_frame(flash_kind == "beacon", msg_type);
+                    }
+
                     for &rx in &self.rf.audible[src] {
                         let rx_mode_str = match self.node_timing[rx].mode {
                             RadioMode::Sleep => "Sleep",
@@ -1724,6 +1741,9 @@ impl<'a> SimEther<'a> {
                         let snr_db = self.rf.snr[src * n_nodes + rx];
 
                         if self.scenario.nodes[rx].join_time_ms > tx.start_ms {
+                            if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                                pl.observe_rx(rx as u32, "NotJoined");
+                            }
                             if let Some(t) = self.trace.as_deref_mut() {
                                 t.rx_outcomes.push(RxOutcomeRow {
                                     protocol: proto_name.clone(),
@@ -1766,6 +1786,12 @@ impl<'a> SimEther<'a> {
                                 rx_phy_mis_cnt += 1;
                             } else {
                                 rx_asleep_cnt += 1;
+                            }
+                            if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                                pl.observe_rx(
+                                    rx as u32,
+                                    if is_phy_mis { "PhyMismatch" } else { "Asleep" },
+                                );
                             }
                             if let Some(t) = self.trace.as_deref_mut() {
                                 if is_phy_mis {
@@ -1915,6 +1941,9 @@ impl<'a> SimEther<'a> {
                                 bundle_item_count: item_cnt,
                             });
                         }
+                        if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                            pl.observe_rx(rx as u32, outcome_str);
+                        }
                         if let Some((bundle_rec_id, chunk_idx)) = pending_chunk {
                             self.tx_chunk_tracker.record_rx(
                                 bundle_rec_id,
@@ -1924,6 +1953,10 @@ impl<'a> SimEther<'a> {
                                 rx_outcome_row_idx,
                             );
                         }
+                    }
+
+                    if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                        pl.finish_frame();
                     }
 
                     if let (Some(row_idx), Some(t)) = (trace_tx_row_idx, self.trace.as_deref_mut())

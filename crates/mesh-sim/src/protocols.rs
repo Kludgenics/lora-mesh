@@ -541,6 +541,7 @@ pub struct HeadToHeadCampaignOptions<'a> {
     pub audience: Option<&'a AudienceMetadata>,
     pub sample_ticks_ms: &'a [u64],
     pub collect_traces: bool,
+    pub collect_pair_loss: bool,
     pub repair_observer_cfg: Option<&'a crate::repair_observer::RepairObserverConfig>,
     pub schedule: Option<&'a crate::causal_sleep::UserActionSchedule>,
     pub compare_awake_control: bool,
@@ -1358,7 +1359,10 @@ pub fn run_head_to_head_with_campaign_options(
                 rcfg.clone(),
             )
         });
-        let res = SimEther::run_with_observers_and_schedule(
+        let mut pair_loss_observer = opts
+            .collect_pair_loss
+            .then(|| crate::loss_diagnostics::StreamingPairLossObserver::new(proto, opts.audience));
+        let mut res = SimEther::run_with_observers_and_schedule(
             proto,
             terrain,
             scenario,
@@ -1374,7 +1378,11 @@ pub fn run_head_to_head_with_campaign_options(
             opts.sample_ticks_ms,
             opts.schedule,
             repair_observer.as_mut(),
+            pair_loss_observer.as_mut(),
         );
+        if let Some(pl) = pair_loss_observer {
+            res.pair_loss = Some(pl.into_report());
+        }
         (res, trace)
     })
     .collect();
