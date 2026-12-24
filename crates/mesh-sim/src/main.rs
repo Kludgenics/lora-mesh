@@ -346,6 +346,7 @@ fn build_two_hour_absence_schedule(
     let eligible = |idx: usize| -> bool {
         scenario.nodes.get(idx).is_some_and(|nd| {
             !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+                && !nd.is_micro_anchor
                 && nd.join_time_ms <= absence_start_ms
         })
     };
@@ -399,7 +400,7 @@ fn build_two_hour_absence_schedule(
         });
     }
     Ok((
-        UserActionSchedule::new(actions, std::collections::BTreeMap::new(), None),
+        UserActionSchedule::new(actions, std::collections::BTreeMap::new(), Some(1_800_000)),
         selected,
     ))
 }
@@ -784,7 +785,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!(
                 "=== LoRa Mesh 3-Protocol Head-to-Head Benchmark (200 nodes, {}s, {:?}, {:?}, terrain={:?}) ===",
-                duration_s, cfg.region, cfg.phy, terrain.source
+                scenario.duration_ms / 1_000, cfg.region, cfg.phy, terrain.source
             );
             println!(
                 "{:<30} | {:>6} | {:>6} | {:>7} | {:>7} | {:>7} | {:>16} | {:>7} | {:>8} | {:>9} | {:>6}",
@@ -857,6 +858,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     baseline_mode: repair_observer.then(|| parsed_baseline_mode.to_string()),
                     causal_absence_2h: causal_absence_2h.then_some(true),
                     control_summaries: result.control_summaries.clone(),
+                    iblt_profile_enabled: cfg.enable_iblt_sync
+                        || cfg.profiles.anchor_always_on.enable_iblt_sync,
                     cohort_meta: bundle.meta.clone(),
                     protocol_results,
                 };

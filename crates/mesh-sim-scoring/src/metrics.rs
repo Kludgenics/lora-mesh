@@ -426,6 +426,88 @@ pub const fn attribute_frame_bytes(
     }
 }
 
+/// Disposition of one item byte span inside a reassembled multi-chunk `DataBundle`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkItemDisposition {
+    Relevant = 0,
+    Irrelevant = 1,
+    Unknown = 2,
+}
+
+/// Half-open byte interval `[start, end)` for one item inside a reassembled `DataBundle` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkItemSpan {
+    pub start: u16,
+    pub end: u16,
+    pub disposition: ChunkItemDisposition,
+}
+
+/// Attribute a single transmitted/received chunk slice `[chunk_start, chunk_end)` inside a
+/// reassembled `DataBundle` payload `raw` of length `raw_total_len` across the 5 conserved RX
+/// byte buckets.
+///
+/// Fails closed to `unknown_bytes = frame_bytes` on invalid chunk bounds, empty `spans`,
+/// out-of-range/empty spans, or overlapping/unsorted spans. If `spans` are valid and non-empty
+/// but the chunk only overlaps the bundle preamble (zero item bytes), attributes `frame_bytes`
+/// to `mixed_frame_overhead_bytes`.
+pub fn attribute_chunk_byte_window(
+    frame_bytes: u64,
+    chunk_start: u16,
+    chunk_end: u16,
+    raw_total_len: u16,
+    spans: &[ChunkItemSpan],
+) -> RxByteAttribution {
+    if chunk_start >= chunk_end
+        || chunk_end > raw_total_len
+        || u64::from(chunk_end - chunk_start) > frame_bytes
+        || spans.is_empty()
+    {
+        return attribute_frame_bytes(frame_bytes, 0, 0, 0, false);
+    }
+
+    let mut rel = 0u64;
+    let mut irrel = 0u64;
+    let mut unk = 0u64;
+    let mut prev_end = 0u16;
+    let mut i = 0usize;
+    while i < spans.len() {
+        let s = spans[i];
+        if s.start >= s.end || s.end > raw_total_len || s.start < prev_end {
+            return attribute_frame_bytes(frame_bytes, 0, 0, 0, false);
+        }
+        prev_end = s.end;
+        let lo = if chunk_start > s.start {
+            chunk_start
+        } else {
+            s.start
+        };
+        let hi = if chunk_end < s.end { chunk_end } else { s.end };
+        if hi > lo {
+            let ov = u64::from(hi - lo);
+            match s.disposition {
+                ChunkItemDisposition::Relevant => rel = rel.saturating_add(ov),
+                ChunkItemDisposition::Irrelevant => irrel = irrel.saturating_add(ov),
+                ChunkItemDisposition::Unknown => unk = unk.saturating_add(ov),
+            }
+        }
+        i += 1;
+    }
+
+    if rel == 0 && irrel == 0 && unk == 0 {
+        return RxByteAttribution {
+            relevant_app_bytes: 0,
+            irrelevant_app_bytes: 0,
+            mixed_frame_overhead_bytes: frame_bytes,
+            control_bytes: 0,
+            unknown_bytes: 0,
+            forwarding_relays: 0,
+        };
+    }
+
+    attribute_frame_bytes(frame_bytes, rel, irrel, unk, false)
+}
+
 /// Exact integer-rank median of a sorted non-empty `f64` slice (`None` when empty).
 #[inline]
 pub fn sorted_median_f64(sorted: &[f64]) -> Option<f64> {

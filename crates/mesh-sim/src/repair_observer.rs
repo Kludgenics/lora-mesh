@@ -16,9 +16,9 @@ use mesh_sim_scoring::{
     DEFAULT_CODED_OUTER_HEADER_BYTES, XOR_OVERHEAD_BASELINE, XOR_OVERHEAD_SENSITIVITY_SWEEP,
 };
 use meshanthrope_core::codec::{
-    decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType,
-    APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN,
-    DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
+    decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, DataBundleReassembler,
+    HeaderProfile, MsgType, APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN,
+    CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
 };
 use meshanthrope_core::records::{BodyChunk, BodyReq, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
 use meshanthrope_core::toa::PhyModulation;
@@ -359,6 +359,68 @@ struct DecodedRepairFrame {
     unparseable: bool,
 }
 
+const MAX_REPAIR_REASM_SLOTS: usize = 4;
+
+struct RepairReasmSlot {
+    occupied: bool,
+    bundle_id: u16,
+    last_seq: u64,
+    reasm: DataBundleReassembler<1024, 4>,
+}
+
+impl Default for RepairReasmSlot {
+    fn default() -> Self {
+        Self {
+            occupied: false,
+            bundle_id: 0,
+            last_seq: 0,
+            reasm: DataBundleReassembler::new(),
+        }
+    }
+}
+
+fn ingest_chunk_into_slots(
+    slots: &mut [RepairReasmSlot; MAX_REPAIR_REASM_SLOTS],
+    seq: &mut u64,
+    bundle_id: u16,
+    body: &[u8],
+) -> Result<Option<Vec<u8>>, ()> {
+    let pick = slots
+        .iter()
+        .position(|s| s.occupied && s.bundle_id == bundle_id)
+        .or_else(|| slots.iter().position(|s| !s.occupied))
+        .unwrap_or_else(|| {
+            slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_seq)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        });
+    *seq = seq.saturating_add(1);
+    let slot = &mut slots[pick];
+    if !slot.occupied || slot.bundle_id != bundle_id {
+        slot.reasm.reset();
+        slot.occupied = true;
+        slot.bundle_id = bundle_id;
+    }
+    slot.last_seq = *seq;
+    match slot.reasm.ingest_body(body) {
+        Ok(Some(len)) => {
+            let data = slot.reasm.reassembled_bytes()[..len].to_vec();
+            slot.occupied = false;
+            slot.reasm.reset();
+            Ok(Some(data))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => {
+            slot.occupied = false;
+            slot.reasm.reset();
+            Err(())
+        }
+    }
+}
+
 /// Strictly passive read-only observer attached to `SimEther` when requested.
 pub struct RepairOpportunityObserver {
     protocol: ProtocolKind,
@@ -380,6 +442,9 @@ pub struct RepairOpportunityObserver {
     /// learned from `SUBTYPE_BODY_REQ` or `SyncCursorReq(last_seq == 0)` received by `sender`.
     feedback_lacks: Vec<HashSet<(usize, usize)>>,
     recent_repairs: Vec<Vec<RecentRepairTx>>,
+    tx_reasm: Vec<[RepairReasmSlot; MAX_REPAIR_REASM_SLOTS]>,
+    rx_reasm: HashMap<(usize, usize), [RepairReasmSlot; MAX_REPAIR_REASM_SLOTS]>,
+    reasm_seq: u64,
     omniscient_claimed: HashSet<u64>,
     feedback_claimed: HashSet<u64>,
     omniscient_lifetimes: Vec<u64>,
@@ -477,6 +542,9 @@ impl RepairOpportunityObserver {
             feedback_has: (0..n).map(|_| HashSet::new()).collect(),
             feedback_lacks: (0..n).map(|_| HashSet::new()).collect(),
             recent_repairs: (0..n).map(|_| Vec::new()).collect(),
+            tx_reasm: (0..n).map(|_| Default::default()).collect(),
+            rx_reasm: HashMap::new(),
+            reasm_seq: 0,
             omniscient_claimed: HashSet::new(),
             feedback_claimed: HashSet::new(),
             omniscient_lifetimes: Vec::new(),
@@ -552,6 +620,18 @@ impl RepairOpportunityObserver {
         if src_idx >= self.num_nodes || rx_idx >= self.num_nodes {
             return;
         }
+        if let Some((bundle_id, body)) = self.extract_anchor_multichunk_bundle(bytes) {
+            let slots = self.rx_reasm.entry((rx_idx, src_idx)).or_default();
+            if let Ok(Some(raw)) = ingest_chunk_into_slots(slots, &mut self.reasm_seq, bundle_id, body) {
+                let decoded = self.parse_reassembled_databundle_events(&raw);
+                if !decoded.unparseable {
+                    for (ev_idx, _) in decoded.carried {
+                        self.record_feedback_has(rx_idx, src_idx, ev_idx);
+                    }
+                }
+            }
+            return;
+        }
         let decoded = self.decode_frame_events(bytes);
         if decoded.unparseable {
             return;
@@ -576,6 +656,34 @@ impl RepairOpportunityObserver {
         audible_awake: Vec<usize>,
     ) {
         if src_idx >= self.num_nodes {
+            return;
+        }
+        if let Some((bundle_id, body)) = self.extract_anchor_multichunk_bundle(bytes) {
+            match ingest_chunk_into_slots(
+                &mut self.tx_reasm[src_idx],
+                &mut self.reasm_seq,
+                bundle_id,
+                body,
+            ) {
+                Ok(Some(raw)) => {
+                    let decoded = self.parse_reassembled_databundle_events(&raw);
+                    if !decoded.unparseable {
+                        for &(ev_idx, _) in &decoded.carried {
+                            self.ground_truth_has[src_idx].insert(ev_idx);
+                        }
+                    }
+                    self.omitted_multi_item_frames =
+                        self.omitted_multi_item_frames.saturating_add(1);
+                }
+                Ok(None) => {
+                    self.omitted_multi_item_frames =
+                        self.omitted_multi_item_frames.saturating_add(1);
+                }
+                Err(()) => {
+                    self.omitted_frames_unparseable =
+                        self.omitted_frames_unparseable.saturating_add(1);
+                }
+            }
             return;
         }
         let decoded = self.decode_frame_events(bytes);
@@ -920,6 +1028,167 @@ impl RepairOpportunityObserver {
         }
     }
 
+    fn extract_anchor_multichunk_bundle<'a>(&self, bytes: &'a [u8]) -> Option<(u16, &'a [u8])> {
+        if self.protocol != ProtocolKind::AnchorBeaconed || bytes.is_empty() {
+            return None;
+        }
+        if matches!(bytes.len(), BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
+            && (bytes[0] & 0xF0) == 0x10
+        {
+            return None;
+        }
+        let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+            return None;
+        };
+        if MsgType::from_u8(hdr.msg_type) != Some(MsgType::DataBundle) {
+            return None;
+        }
+        let Ok(bh) = DataBundleHeader::decode(body) else {
+            return None;
+        };
+        if (bh.flags & FLAG_CHUNKED) == 0 {
+            return None;
+        }
+        let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
+            return None;
+        };
+        if (2..=4).contains(&ch.total_chunks) {
+            Some((ch.bundle_id, body))
+        } else {
+            None
+        }
+    }
+
+    fn parse_reassembled_databundle_events(&self, raw: &[u8]) -> DecodedRepairFrame {
+        let empty_ctrl = DecodedRepairFrame {
+            is_control_only: true,
+            wire_item_count: 0,
+            carried: Vec::new(),
+            requested: Vec::new(),
+            unparseable: false,
+        };
+        let unparseable = DecodedRepairFrame {
+            is_control_only: false,
+            wire_item_count: 0,
+            carried: Vec::new(),
+            requested: Vec::new(),
+            unparseable: true,
+        };
+        if raw.len() < 7 {
+            return unparseable;
+        }
+        let cnt = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+        let pad = raw[6] as usize;
+        if cnt == 0 {
+            return empty_ctrl;
+        }
+        let mut carried = Vec::new();
+        let mut pos = 7usize;
+        let mut parsed = 0usize;
+        if pad == BUNDLE_PAD_RECORD_V1 as usize {
+            let mut prev_scope_id: Option<u32> = None;
+            let mut prev_ts_delta_ms: Option<u32> = None;
+            while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
+                let item_start = pos;
+                let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+                let entry_kind = raw[pos + 4];
+                pos += 5;
+                let mut has_inline_body = false;
+                match entry_kind {
+                    0 => {
+                        if pos + 9 > raw.len() {
+                            break;
+                        }
+                        pos += 9;
+                        has_inline_body = true;
+                    }
+                    1..=4 => {
+                        let is_compact = entry_kind >= 3;
+                        let Ok((idx, used)) = (if is_compact {
+                            RecordIndex::decode_compact(
+                                &raw[pos..],
+                                prev_scope_id,
+                                prev_ts_delta_ms,
+                                &RustCryptoProvider,
+                            )
+                        } else {
+                            RecordIndex::decode(&raw[pos..])
+                        }) else {
+                            break;
+                        };
+                        pos += used;
+                        prev_scope_id = Some(idx.scope_id);
+                        prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                        if entry_kind == 1 || entry_kind == 3 {
+                            let blen = idx.body_len as usize;
+                            if pos + blen > raw.len() {
+                                break;
+                            }
+                            pos += blen;
+                            has_inline_body = true;
+                        }
+                    }
+                    _ => break,
+                }
+                if has_inline_body {
+                    if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
+                        carried.push((ev_idx, pos - item_start));
+                    }
+                }
+                parsed += 1;
+            }
+        } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
+            let mut prev_eid = 0u32;
+            while parsed < cnt && parsed < 24 && pos < raw.len() {
+                let item_start = pos;
+                let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
+                    break;
+                };
+                let p1 = pos + u1;
+                let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
+                    break;
+                };
+                let p2 = p1 + u2;
+                if p2 >= raw.len() {
+                    break;
+                }
+                let is_backref = (raw[p2] & 0x80) != 0;
+                let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
+                if next_pos > raw.len() {
+                    break;
+                }
+                let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
+                let eid = prev_eid.wrapping_add(delta as u32);
+                prev_eid = eid;
+                pos = next_pos;
+                if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
+                    carried.push((ev_idx, pos - item_start));
+                }
+                parsed += 1;
+            }
+        } else {
+            let stride = 4usize.saturating_add(pad);
+            while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
+                let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+                pos += stride;
+                if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
+                    carried.push((ev_idx, stride));
+                }
+                parsed += 1;
+            }
+        }
+        if parsed != cnt {
+            return unparseable;
+        }
+        DecodedRepairFrame {
+            is_control_only: false,
+            wire_item_count: cnt,
+            carried,
+            requested: Vec::new(),
+            unparseable: false,
+        }
+    }
+
     fn decode_frame_events(&self, bytes: &[u8]) -> DecodedRepairFrame {
         let empty_ctrl = DecodedRepairFrame {
             is_control_only: true,
@@ -1089,124 +1358,7 @@ impl RepairOpportunityObserver {
                             }
                             &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..]
                         };
-                        if raw.len() < 7 {
-                            return unparseable;
-                        }
-                        let cnt = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-                        let pad = raw[6] as usize;
-                        if cnt == 0 {
-                            return empty_ctrl;
-                        }
-                        wire_item_count = cnt;
-                        let mut pos = 7usize;
-                        let mut parsed = 0usize;
-                        if pad == BUNDLE_PAD_RECORD_V1 as usize {
-                            let mut prev_scope_id: Option<u32> = None;
-                            let mut prev_ts_delta_ms: Option<u32> = None;
-                            while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
-                                let item_start = pos;
-                                let eid = u32::from_le_bytes([
-                                    raw[pos],
-                                    raw[pos + 1],
-                                    raw[pos + 2],
-                                    raw[pos + 3],
-                                ]);
-                                let entry_kind = raw[pos + 4];
-                                pos += 5;
-                                let mut has_inline_body = false;
-                                match entry_kind {
-                                    0 => {
-                                        if pos + 9 > raw.len() {
-                                            break;
-                                        }
-                                        pos += 9;
-                                        has_inline_body = true;
-                                    }
-                                    1..=4 => {
-                                        let is_compact = entry_kind >= 3;
-                                        let Ok((idx, used)) = (if is_compact {
-                                            RecordIndex::decode_compact(
-                                                &raw[pos..],
-                                                prev_scope_id,
-                                                prev_ts_delta_ms,
-                                                &RustCryptoProvider,
-                                            )
-                                        } else {
-                                            RecordIndex::decode(&raw[pos..])
-                                        }) else {
-                                            break;
-                                        };
-                                        pos += used;
-                                        prev_scope_id = Some(idx.scope_id);
-                                        prev_ts_delta_ms = Some(idx.ts_delta_ms);
-                                        if entry_kind == 1 || entry_kind == 3 {
-                                            let blen = idx.body_len as usize;
-                                            if pos + blen > raw.len() {
-                                                break;
-                                            }
-                                            pos += blen;
-                                            has_inline_body = true;
-                                        }
-                                    }
-                                    _ => break,
-                                }
-                                // Only inline body entries (0, 1, 3) prove the body crossed RF.
-                                // Index-only entries (2, 4) still count toward `wire_item_count`.
-                                if has_inline_body {
-                                    if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
-                                        carried.push((ev_idx, pos - item_start));
-                                    }
-                                }
-                                parsed += 1;
-                            }
-                        } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
-                            let mut prev_eid = 0u32;
-                            while parsed < cnt && parsed < 24 && pos < raw.len() {
-                                let item_start = pos;
-                                let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
-                                    break;
-                                };
-                                let p1 = pos + u1;
-                                let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
-                                    break;
-                                };
-                                let p2 = p1 + u2;
-                                if p2 >= raw.len() {
-                                    break;
-                                }
-                                let is_backref = (raw[p2] & 0x80) != 0;
-                                let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
-                                if next_pos > raw.len() {
-                                    break;
-                                }
-                                let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
-                                let eid = prev_eid.wrapping_add(delta as u32);
-                                prev_eid = eid;
-                                pos = next_pos;
-                                if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
-                                    carried.push((ev_idx, pos - item_start));
-                                }
-                                parsed += 1;
-                            }
-                        } else {
-                            let stride = 4usize.saturating_add(pad);
-                            while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
-                                let eid = u32::from_le_bytes([
-                                    raw[pos],
-                                    raw[pos + 1],
-                                    raw[pos + 2],
-                                    raw[pos + 3],
-                                ]);
-                                pos += stride;
-                                if let Some(&ev_idx) = self.ev_id_to_idx.get(&eid) {
-                                    carried.push((ev_idx, stride));
-                                }
-                                parsed += 1;
-                            }
-                        }
-                        if parsed != cnt {
-                            return unparseable;
-                        }
+                        return self.parse_reassembled_databundle_events(raw);
                     }
                     _ => return unparseable,
                 }

@@ -186,9 +186,9 @@ class TestMa48CampaignStats(unittest.TestCase):
             "total_disjoint_omniscient_pairs": 20,
             "total_disjoint_feedback_pairs": 6,
             "feedback_net_savings_us": {
-                "low": {"mean": 12000.0},
-                "baseline": {"mean": 8000.0},
-                "high": {"mean": 2000.0},
+                "low": {"mean": 12000.0, "n": 1},
+                "baseline": {"mean": 8000.0, "n": 1},
+                "high": {"mean": 2000.0, "n": 1},
             },
         }
         d2 = camp.evaluate_phase0_decisions(stats_pass)
@@ -199,6 +199,10 @@ class TestMa48CampaignStats(unittest.TestCase):
         self.assertEqual(
             d2["phase_0b_xor_index_coding"]["recommendation"],
             "RUN_FILTERED_UNCODED_MATCHED_BASELINE_BEFORE_XOR",
+        )
+        self.assertAlmostEqual(
+            d2["phase_0b_xor_index_coding"]["non_stress_anchor_fb_net_us_baseline"],
+            8000.0,
         )
 
         # Case 3: low raw WastedRx% masked by high unknown_bytes must NOT hide high known_app_irrelevant_pct.

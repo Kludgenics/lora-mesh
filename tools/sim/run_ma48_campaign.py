@@ -338,7 +338,7 @@ def parse_run_file(path: Path, is_controls_json: bool) -> dict[str, Any]:
             "causal_absence_2h": bool(raw.get("causal_absence_2h", False)),
             "truncated_event_count": raw["cohort_meta"].get("truncated_event_count", 0),
             "control_summaries": raw.get("control_summaries"),
-            "iblt_profile_enabled": True,
+            "iblt_profile_enabled": bool(raw.get("iblt_profile_enabled", True)),
             "protocols": by_proto,
         }
     by_proto = {}
@@ -764,12 +764,16 @@ def evaluate_phase0_decisions(summary_stats: dict[str, Any]) -> dict[str, Any]:
                 continue
             fb_pairs = int(rep.get("total_disjoint_feedback_pairs") or 0)
             omni_pairs = int(rep.get("total_disjoint_omniscient_pairs") or 0)
-            fb_base_mean = ((rep.get("feedback_net_savings_us") or {}).get("baseline") or {}).get("mean")
-            fb_low_mean = ((rep.get("feedback_net_savings_us") or {}).get("low") or {}).get("mean")
-            fb_high_mean = ((rep.get("feedback_net_savings_us") or {}).get("high") or {}).get("mean")
-            fb_base_sum = float(fb_base_mean or 0.0) * int(rep.get("n_seeds") or 0)
-            fb_low_sum = float(fb_low_mean or 0.0) * int(rep.get("n_seeds") or 0)
-            fb_high_sum = float(fb_high_mean or 0.0) * int(rep.get("n_seeds") or 0)
+            fb_base_entry = (rep.get("feedback_net_savings_us") or {}).get("baseline") or {}
+            fb_low_entry = (rep.get("feedback_net_savings_us") or {}).get("low") or {}
+            fb_high_entry = (rep.get("feedback_net_savings_us") or {}).get("high") or {}
+            rep_n = int(rep.get("n_seeds") or 0)
+            fb_base_n = int(fb_base_entry["n"]) if fb_base_entry.get("n") is not None else rep_n
+            fb_low_n = int(fb_low_entry["n"]) if fb_low_entry.get("n") is not None else rep_n
+            fb_high_n = int(fb_high_entry["n"]) if fb_high_entry.get("n") is not None else rep_n
+            fb_base_sum = float(fb_base_entry.get("mean") or 0.0) * fb_base_n
+            fb_low_sum = float(fb_low_entry.get("mean") or 0.0) * fb_low_n
+            fb_high_sum = float(fb_high_entry.get("mean") or 0.0) * fb_high_n
             if mdata.get("stress_case"):
                 stress_fb_pairs_total += fb_pairs
                 stress_fb_baseline_net_us += fb_base_sum

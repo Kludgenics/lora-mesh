@@ -310,6 +310,9 @@ pub struct NodeEnergyInput {
     pub rx_attempt_ms: u64,
     pub failed_rx_attempt_ms: u64,
     pub rx_attempt_energy_mah: f64,
+    /// Excludes infrastructure nodes (e.g., `MicroAnchor` relays) from battery-leaf `mAh/d`
+    /// median/p95 percentiles so cohort summaries match `SimEther`'s `summary.leaf_mah_per_day` SSOT.
+    pub is_infra_node: bool,
 }
 
 /// Serializable chat deadline window metrics (`5 s`, `15 s`, `30 s`).
@@ -793,7 +796,9 @@ impl ScopedAudienceIndex {
             let mut useful_unique_app_bytes = 0u64;
             for &u in &nodes {
                 if let Some(en) = per_node_energy.get(u) {
-                    mah_vals.push(en.mah_per_day);
+                    if !en.is_infra_node {
+                        mah_vals.push(en.mah_per_day);
+                    }
                     total_rx_attempt_ms = total_rx_attempt_ms.saturating_add(en.rx_attempt_ms);
                     failed_rx_attempt_ms =
                         failed_rx_attempt_ms.saturating_add(en.failed_rx_attempt_ms);

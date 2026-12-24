@@ -128,6 +128,8 @@ pub struct PairedControlsReport {
     pub causal_absence_2h: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_summaries: Option<Vec<ProtocolSummary>>,
+    #[serde(default)]
+    pub iblt_profile_enabled: bool,
     pub cohort_meta: CohortScenarioMeta,
     pub protocol_results: Vec<ProtocolControlResult>,
 }

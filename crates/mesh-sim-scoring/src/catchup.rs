@@ -314,6 +314,7 @@ pub struct StateCatchUpSlot {
     pub target: VersionStamp,
     pub pre_open_best: Option<VersionStamp>,
     pub best_received: Option<VersionStamp>,
+    pub updated_during_offline: bool,
     pub needs_catchup: bool,
     pub resolved: bool,
 }
@@ -326,14 +327,28 @@ impl StateCatchUpSlot {
         target: VersionStamp,
         pre_open_best: Option<VersionStamp>,
     ) -> Self {
+        Self::new_frozen_with_window(key_id, target, pre_open_best, 0)
+    }
+
+    /// Construct a frozen state slot scoped to offline updates with `tx_time_ms >= offline_since_ms`.
+    #[inline]
+    pub const fn new_frozen_with_window(
+        key_id: u32,
+        target: VersionStamp,
+        pre_open_best: Option<VersionStamp>,
+        offline_since_ms: u64,
+    ) -> Self {
+        let updated_during_offline = target.tx_time_ms >= offline_since_ms;
         let already_satisfied = satisfies_version(pre_open_best, target);
+        let needs_catchup = updated_during_offline && !already_satisfied;
         Self {
             key_id,
             target,
             pre_open_best,
             best_received: pre_open_best,
-            needs_catchup: !already_satisfied,
-            resolved: already_satisfied,
+            updated_during_offline,
+            needs_catchup,
+            resolved: !needs_catchup,
         }
     }
 
@@ -341,6 +356,21 @@ impl StateCatchUpSlot {
     /// in an order-independent manner.
     #[inline]
     pub const fn merge_freeze_update(&mut self, stamp: VersionStamp, received_before_open: bool) {
+        self.merge_freeze_update_with_window(stamp, received_before_open, 0);
+    }
+
+    /// Incorporate one pre-open (`tx_time_ms <= open_ms`) update into the frozen slot,
+    /// marking `updated_during_offline` when `stamp.tx_time_ms >= offline_since_ms`.
+    #[inline]
+    pub const fn merge_freeze_update_with_window(
+        &mut self,
+        stamp: VersionStamp,
+        received_before_open: bool,
+        offline_since_ms: u64,
+    ) {
+        if stamp.tx_time_ms >= offline_since_ms {
+            self.updated_during_offline = true;
+        }
         if is_version_newer_or_equal(stamp, self.target) {
             self.target = stamp;
         }
@@ -357,9 +387,9 @@ impl StateCatchUpSlot {
             };
         }
         let already_satisfied = satisfies_version(self.pre_open_best, self.target);
-        self.needs_catchup = !already_satisfied;
+        self.needs_catchup = self.updated_during_offline && !already_satisfied;
         self.best_received = self.pre_open_best;
-        self.resolved = already_satisfied;
+        self.resolved = !self.needs_catchup;
     }
 
     /// Observe one state update received during `[open_ms, horizon_ms)`.
@@ -410,6 +440,26 @@ pub const fn is_unread_unexpired_msg_target(
         Some(exp) => exp > open_ms,
         None => true,
     }
+}
+
+/// Offline-window-scoped variant excluding messages emitted strictly before `offline_since_ms`.
+#[inline]
+pub const fn is_unread_unexpired_msg_target_since(
+    tx_time_ms: u64,
+    expires_at_ms: Option<u64>,
+    received_before_open: bool,
+    offline_since_ms: u64,
+    open_ms: u64,
+    horizon_ms: u64,
+) -> bool {
+    tx_time_ms >= offline_since_ms
+        && is_unread_unexpired_msg_target(
+            tx_time_ms,
+            expires_at_ms,
+            received_before_open,
+            open_ms,
+            horizon_ms,
+        )
 }
 
 /// Single frozen immutable message entry inside [`CatchUpSession`].
@@ -608,6 +658,7 @@ impl CatchUpProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatchUpSession {
     node_idx: u16,
+    offline_since_ms: u64,
     progress: CatchUpProgress,
     state_slots: Vec<StateCatchUpSlot>,
     state_pos_by_key: BTreeMap<u32, usize>,
@@ -617,8 +668,18 @@ pub struct CatchUpSession {
 
 impl CatchUpSession {
     pub fn new(node_idx: u16, open_ms: u64, horizon_ms: u64) -> Self {
+        Self::new_with_offline_start(node_idx, 0, open_ms, horizon_ms)
+    }
+
+    pub fn new_with_offline_start(
+        node_idx: u16,
+        offline_since_ms: u64,
+        open_ms: u64,
+        horizon_ms: u64,
+    ) -> Self {
         Self {
             node_idx,
+            offline_since_ms,
             progress: CatchUpProgress::new(open_ms, horizon_ms),
             state_slots: Vec::new(),
             state_pos_by_key: BTreeMap::new(),
@@ -630,6 +691,11 @@ impl CatchUpSession {
     #[inline]
     pub fn node_idx(&self) -> u16 {
         self.node_idx
+    }
+
+    #[inline]
+    pub fn offline_since_ms(&self) -> u64 {
+        self.offline_since_ms
     }
 
     #[inline]
@@ -687,12 +753,20 @@ impl CatchUpSession {
             return false;
         }
         if let Some(&pos) = self.state_pos_by_key.get(&key_id) {
-            self.state_slots[pos].merge_freeze_update(stamp, received_before_open);
+            self.state_slots[pos].merge_freeze_update_with_window(
+                stamp,
+                received_before_open,
+                self.offline_since_ms,
+            );
         } else {
             let pre_open_best = received_before_open.then_some(stamp);
             let pos = self.state_slots.len();
-            self.state_slots
-                .push(StateCatchUpSlot::new_frozen(key_id, stamp, pre_open_best));
+            self.state_slots.push(StateCatchUpSlot::new_frozen_with_window(
+                key_id,
+                stamp,
+                pre_open_best,
+                self.offline_since_ms,
+            ));
             self.state_pos_by_key.insert(key_id, pos);
         }
         true
@@ -707,10 +781,11 @@ impl CatchUpSession {
         received_before_open: bool,
     ) -> bool {
         if self.progress.is_frozen()
-            || !is_unread_unexpired_msg_target(
+            || !is_unread_unexpired_msg_target_since(
                 tx_time_ms,
                 expires_at_ms,
                 received_before_open,
+                self.offline_since_ms,
                 self.progress.open_ms(),
                 self.progress.horizon_ms(),
             )

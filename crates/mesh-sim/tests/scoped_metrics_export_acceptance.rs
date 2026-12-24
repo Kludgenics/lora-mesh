@@ -1173,3 +1173,229 @@ fn cli_trace_replay_conflicts_and_smoke_parquet_export() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn multichunk_databundle_sim_ether_attributes_exact_bytes_and_excludes_infra_energy() {
+    struct TwoChunkBundleAgent {
+        idx: usize,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+        duration_ms: u64,
+        raw: Vec<u8>,
+    }
+
+    impl NodeAgent for TwoChunkBundleAgent {
+        fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
+            if let NodeInput::Timer { .. } = input {
+                if self.idx == 0 {
+                    let stride = 80usize.min(self.raw.len());
+                    let parts = [&self.raw[..stride], &self.raw[stride..]];
+                    for (ci, part) in parts.iter().enumerate() {
+                        let mut bh_b = [0u8; DATA_BUNDLE_HDR_LEN];
+                        DataBundleHeader {
+                            cell_id: 1,
+                            base_seq: 0,
+                            count: 2,
+                            flags: FLAG_CHUNKED,
+                        }
+                        .encode(&mut bh_b);
+                        let mut ch_b = [0u8; CHUNK_HDR_LEN];
+                        ChunkHeader {
+                            bundle_id: 42,
+                            chunk_idx: ci as u8,
+                            total_chunks: 2,
+                        }
+                        .encode(&mut ch_b);
+                        let mut body = Vec::with_capacity(DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + part.len());
+                        body.extend_from_slice(&bh_b);
+                        body.extend_from_slice(&ch_b);
+                        body.extend_from_slice(part);
+                        let hdr = FrameHeader {
+                            msg_type: MsgType::DataBundle as u8,
+                            proto_ver: 1,
+                            src_node: 100,
+                            dst_node: u32::MAX,
+                            epoch: 1,
+                            flags_suite: 1,
+                            scope_id: None,
+                        };
+                        let mut frame = [0u8; MAX_INNER_MTU];
+                        let flen = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame)
+                            .expect("encode chunk");
+                        let _ = out.push(NodeOutput::RadioTx {
+                            tx_id: TxId::from_sequence((ci + 1) as u64),
+                            freq_hz: self.freq_hz,
+                            phy: self.phy,
+                            bytes: frame,
+                            len: flen,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    impl SimProtocolAgent for TwoChunkBundleAgent {
+        fn bootstrap(&mut self, _now_ms: u64, out: &mut dyn OutputSink) {
+            let _ = out.push(NodeOutput::SetRadioMode(RadioMode::RxListen {
+                freq_hz: self.freq_hz,
+                phy: self.phy,
+                until_ms: self.duration_ms + 1_000,
+            }));
+            if self.idx == 0 {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: 2_000,
+                    timer_id: meshanthrope_core::agent::TimerId::BeaconTick,
+                });
+            }
+        }
+    }
+
+    let terrain = TerrainGrid::procedural_hill_country(2_000.0, 2_000.0, 16, 16);
+    let nodes = vec![
+        make_node(0, NodeRole::RepeaterHilltop, 0, 1_000.0, 1_000.0),
+        make_node(1, NodeRole::HandheldOutdoor, 0, 1_040.0, 1_000.0),
+        make_node(2, NodeRole::HandheldOutdoor, 0, 1_080.0, 1_000.0),
+        make_node(3, NodeRole::HandheldOutdoor, 0, 1_120.0, 1_000.0),
+    ];
+    // Both events originate at node 3 (so node 1 is eligible for squad 1, node 2 is eligible for squad 2,
+    // and hilltop node 0 relays both inside a 2-chunk DataBundle).
+    let ev_rel = make_chat_event(10, 1_000, 3, SCOPE_SQUAD_BASE, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 32);
+    let ev_irrel = make_chat_event(11, 1_000, 3, SCOPE_SQUAD_BASE + 1, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 32);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&2u32.to_le_bytes());
+    raw.extend_from_slice(&2u16.to_le_bytes());
+    raw.push(0xFE); // BUNDLE_PAD_RECORD_V1
+    for (eid, ev) in [(10u32, &ev_rel), (11u32, &ev_irrel)] {
+        raw.extend_from_slice(&eid.to_le_bytes());
+        raw.push(1);
+        let mut r = ev.record_index.unwrap();
+        r.flags |= RECORD_FLAG_INLINE_BODY;
+        let mut rbuf = [0u8; 48];
+        let rlen = r.encode(&mut rbuf).unwrap();
+        raw.extend_from_slice(&rbuf[..rlen]);
+        raw.extend_from_slice(&ev.payload);
+    }
+    assert!(raw.len() > 80 && raw.len() <= 200);
+
+    let scenario = Scenario {
+        duration_ms: 10_000,
+        nodes,
+        events: vec![ev_rel, ev_irrel],
+        roadways: Vec::new(),
+    };
+    let aud = AudienceMetadata::new(
+        &scenario,
+        vec![
+            UserCohort::Anchor,
+            UserCohort::TacticalSquad(1),
+            UserCohort::TacticalSquad(2),
+            UserCohort::CivicPublic,
+        ],
+        vec![
+            vec![],
+            vec![SCOPE_SQUAD_BASE],
+            vec![SCOPE_SQUAD_BASE + 1],
+            vec![SCOPE_PUBLIC],
+        ],
+        vec![],
+    );
+    let cfg = SimConfig::for_region(RegionConfig::Eu868, PhyPreset::EuDefFast);
+    let agents: Vec<Box<dyn SimProtocolAgent>> = (0..4)
+        .map(|idx| {
+            Box::new(TwoChunkBundleAgent {
+                idx,
+                freq_hz: cfg.region.default_freq_hz(),
+                phy: cfg.phy.to_modulation(),
+                duration_ms: scenario.duration_ms,
+                raw: raw.clone(),
+            }) as Box<dyn SimProtocolAgent>
+        })
+        .collect();
+    let mut trace = SimTraceCollector::new();
+    let res = SimEther::run_agents_with_trace_and_audience(
+        ProtocolKind::AnchorBeaconed,
+        &terrain,
+        &scenario,
+        &cfg,
+        agents,
+        &mut trace,
+        &aud,
+        &[],
+    );
+    let ext = res
+        .scoped_score
+        .as_ref()
+        .unwrap()
+        .extended_metrics
+        .as_ref()
+        .unwrap();
+    // Both chunks resolved via TxMultiChunkTracker -> zero unknown_bytes, exact conservation,
+    // and relay counted on node 0!
+    assert_eq!(ext.rx_attribution.unknown_bytes, 0);
+    assert!(ext.rx_attribution.relevant_app_bytes > 0);
+    assert!(ext.rx_attribution.irrelevant_app_bytes > 0);
+    assert!(ext.rx_attribution.mixed_frame_overhead_bytes > 0);
+    assert_eq!(ext.rx_attribution.forwarding_relays, 2);
+    for row in &trace.rx_outcomes {
+        if row.outcome == "Received" {
+            let sum5 = row.relevant_bytes
+                + row.irrelevant_bytes
+                + row.mixed_overhead_bytes
+                + row.control_bytes
+                + row.unknown_bytes;
+            assert_eq!(sum5, row.frame_bytes as u64);
+            assert_eq!(row.unknown_bytes, 0);
+            assert_ne!(row.attribution_kind, "pending_chunk");
+        }
+    }
+
+    // Verify is_infra_node excludes MicroAnchor relays from cohort battery-leaf percentiles.
+    let nodes2 = vec![
+        make_node(0, NodeRole::HandheldOutdoor, 0, 0.0, 0.0),
+        make_node(1, NodeRole::HandheldOutdoor, 0, 10.0, 0.0),
+        make_node(2, NodeRole::RooftopNode, 0, 20.0, 0.0),
+    ];
+    let scenario2 = Scenario {
+        duration_ms: 10_000,
+        nodes: nodes2,
+        events: Vec::new(),
+        roadways: Vec::new(),
+    };
+    let aud2 = AudienceMetadata::new(
+        &scenario2,
+        vec![
+            UserCohort::CivicPublic,
+            UserCohort::CivicPublic,
+            UserCohort::CivicPublic,
+        ],
+        vec![vec![SCOPE_PUBLIC]; 3],
+        vec![],
+    );
+    let idx2 = ScopedAudienceIndex::build(&scenario2, &aud2);
+    let energy = vec![
+        NodeEnergyInput {
+            mah_per_day: 2.0,
+            is_infra_node: false,
+            ..NodeEnergyInput::default()
+        },
+        NodeEnergyInput {
+            mah_per_day: 4.0,
+            is_infra_node: false,
+            ..NodeEnergyInput::default()
+        },
+        NodeEnergyInput {
+            mah_per_day: 1_015.0,
+            is_infra_node: true,
+            ..NodeEnergyInput::default()
+        },
+    ];
+    let ext2 = idx2.score_extended(&[0, 0, 0], 1, &HashMap::new(), &[], &energy, 10_000);
+    let civic = ext2
+        .cohort_energy
+        .iter()
+        .find(|c| c.cohort == UserCohort::CivicPublic)
+        .unwrap();
+    assert_eq!(civic.median_leaf_mah_per_day, Some(3.0));
+    assert_eq!(civic.p95_leaf_mah_per_day, Some(4.0));
+}

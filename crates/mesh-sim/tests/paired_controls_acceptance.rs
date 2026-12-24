@@ -808,3 +808,104 @@ fn cli_paired_controls_smoke_and_legacy_json_unchanged() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn multi_hour_burst_threads_span_full_horizon_and_absence_windows() {
+    let terrain = hill_terrain();
+    let b_3600 = build_cohort_scenario(
+        &terrain,
+        &CohortScenarioOptions {
+            seed: 42,
+            duration_s: 3_600,
+            burst_threads: true,
+            ..CohortScenarioOptions::default()
+        },
+    )
+    .expect("build 3600s burst");
+    let max_chat_3600 = b_3600
+        .scenario
+        .events
+        .iter()
+        .filter(|e| matches!(e.portnum.as_str(), "TEXT_MESSAGE_APP" | "BOARD_POST" | "DM_APP"))
+        .map(|e| e.tx_time_ms)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_chat_3600 > 2_500_000,
+        "3600s burst chat collapsed early at {max_chat_3600} ms"
+    );
+
+    let b_10800 = build_cohort_scenario(
+        &terrain,
+        &CohortScenarioOptions {
+            seed: 42,
+            duration_s: 10_800,
+            burst_threads: true,
+            ..CohortScenarioOptions::default()
+        },
+    )
+    .expect("build 10800s burst");
+    let chats_during_absence = b_10800
+        .scenario
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(e.portnum.as_str(), "TEXT_MESSAGE_APP" | "BOARD_POST" | "DM_APP")
+                && (600_000..7_800_000).contains(&e.tx_time_ms)
+        })
+        .count();
+    let chats_during_open = b_10800
+        .scenario
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(e.portnum.as_str(), "TEXT_MESSAGE_APP" | "BOARD_POST" | "DM_APP")
+                && (7_800_000..9_600_000).contains(&e.tx_time_ms)
+        })
+        .count();
+    assert!(
+        chats_during_absence > 0,
+        "10800s burst must emit chat during 2h absence [600s, 7800s)"
+    );
+    assert!(
+        chats_during_open > 0,
+        "10800s burst must emit chat during 30m LocalAppOpen [7800s, 9600s)"
+    );
+
+    // Every burst thread obeys strict 4-12 s turn spacing and 45-120 s quiet gaps.
+    let mut by_thread: HashMap<u32, Vec<(u8, u64)>> = HashMap::new();
+    for sched in &b_10800.meta.event_schedule {
+        assert!(sched.tx_time_ms < b_10800.scenario.duration_ms);
+        if let Some(tid) = sched.thread_id {
+            by_thread
+                .entry(tid)
+                .or_default()
+                .push((sched.turn_index.unwrap(), sched.tx_time_ms));
+        }
+    }
+    let mut lane_threads: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+    for th in &b_10800.meta.threads {
+        if th.emitted_turns == 0 {
+            continue;
+        }
+        let mut turns = by_thread.remove(&th.thread_id).expect("thread turns");
+        turns.sort_by_key(|&(t_idx, _)| t_idx);
+        for w in turns.windows(2) {
+            assert!(
+                check_burst_turn_gap_ms(w[0].1, w[1].1, b_10800.scenario.duration_ms).is_ok(),
+                "invalid turn gap in 10800s thread {}",
+                th.thread_id
+            );
+        }
+        lane_threads
+            .entry(th.scope_id)
+            .or_default()
+            .push((th.start_ms.unwrap(), th.end_ms.unwrap()));
+    }
+    for spans in lane_threads.values_mut() {
+        spans.sort_unstable();
+        for w in spans.windows(2) {
+            assert!(check_burst_quiet_gap_ms(w[0].1, w[1].0, b_10800.scenario.duration_ms).is_ok());
+        }
+    }
+}

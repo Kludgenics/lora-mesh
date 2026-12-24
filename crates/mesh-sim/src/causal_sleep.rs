@@ -184,6 +184,25 @@ impl UserActionSchedule {
             _ => None,
         })
     }
+
+    /// Return the start timestamp (`at_ms`) of the latest `AbsenceWindow` for `node_idx`
+    /// covering `open_ms`, or `0` if no preceding `AbsenceWindow` encloses `open_ms`.
+    pub fn offline_start_before(&self, node_idx: usize, open_ms: u64) -> u64 {
+        self.actions
+            .iter()
+            .filter_map(|act| match act.kind {
+                UserActionKind::AbsenceWindow { duration_ms }
+                    if act.node_idx == node_idx
+                        && act.at_ms <= open_ms
+                        && act.at_ms.saturating_add(duration_ms) >= open_ms =>
+                {
+                    Some(act.at_ms)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// Read-only causal sleep diagnostics snapshot.
@@ -292,30 +311,21 @@ impl OutputSink for SleepSuppressSink<'_> {
 }
 
 /// Sink forwarded to `inner` while the wrapped node is awake.
+///
+/// Faithfully forwards `inner`'s radio mode transitions (`RxListen`, `Sleep`, `Cad`) so each
+/// protocol retains sole ownership of its radio duty-cycling during awake windows (`Plan §2`).
 struct AwakeForwardSink<'a> {
     out: &'a mut dyn OutputSink,
     last_rx_mode: &'a mut Option<RadioMode>,
-    hold_awake_rx: Option<RadioMode>,
     counters: &'a AtomicCausalSleepCounters,
 }
 
 impl OutputSink for AwakeForwardSink<'_> {
     fn push(&mut self, output: NodeOutput) -> bool {
-        let mapped = match output {
-            NodeOutput::SetRadioMode(mode @ RadioMode::RxListen { .. }) => {
-                *self.last_rx_mode = Some(mode);
-                NodeOutput::SetRadioMode(mode)
-            }
-            NodeOutput::SetRadioMode(RadioMode::Sleep | RadioMode::Cad) => {
-                if let Some(hold) = self.hold_awake_rx {
-                    NodeOutput::SetRadioMode(hold)
-                } else {
-                    output
-                }
-            }
-            other => other,
-        };
-        let ok = self.out.push(mapped);
+        if let NodeOutput::SetRadioMode(mode @ RadioMode::RxListen { .. }) = output {
+            *self.last_rx_mode = Some(mode);
+        }
+        let ok = self.out.push(output);
         if !ok {
             self.counters
                 .rejected_outputs
@@ -437,19 +447,6 @@ impl CausalSleepAgent {
         }
     }
 
-    fn hold_awake_rx(&self) -> Option<RadioMode> {
-        if self.gate.state() == CausalSleepState::AppOpenActive {
-            let until_ms = self.active_window_until_ms.unwrap_or(self.sim_duration_ms);
-            Some(RadioMode::RxListen {
-                freq_hz: self.working_freq_hz,
-                phy: self.base_phy,
-                until_ms,
-            })
-        } else {
-            None
-        }
-    }
-
     fn push_or_defer(&mut self, output: NodeOutput, out: &mut dyn OutputSink) -> bool {
         if out.push(output) {
             true
@@ -508,7 +505,6 @@ impl CausalSleepAgent {
             return;
         }
         let timers = std::mem::take(&mut self.missed_timers);
-        let hold = self.hold_awake_rx();
         for timer_id in timers {
             if is_causal_tag(timer_id) {
                 continue;
@@ -516,7 +512,6 @@ impl CausalSleepAgent {
             let mut sink = AwakeForwardSink {
                 out,
                 last_rx_mode: &mut self.last_rx_mode,
-                hold_awake_rx: hold,
                 counters: &self.counters,
             };
             self.inner
@@ -725,8 +720,12 @@ impl CausalSleepAgent {
                 );
             }
             UserActionKind::CloseApp => {
-                let gen = self.gate.active_gen();
-                let _ = self.apply_window_expire_internal(gen, false, out);
+                // Only expire if still awake so simultaneous `TAG_CAUSAL_WINDOW_EXPIRE` + `CloseApp`
+                // at `open_ms + open_duration_ms` does not double-count `fenced_stale_timers`.
+                if self.gate.is_awake() {
+                    let gen = self.gate.active_gen();
+                    let _ = self.apply_window_expire_internal(gen, false, out);
+                }
             }
         }
     }
@@ -766,11 +765,9 @@ impl NodeAgent for CausalSleepAgent {
                     },
                     out,
                 );
-                let hold = self.hold_awake_rx();
                 let mut sink = AwakeForwardSink {
                     out,
                     last_rx_mode: &mut self.last_rx_mode,
-                    hold_awake_rx: hold,
                     counters: &self.counters,
                 };
                 self.inner.step(input, &mut sink);
@@ -785,11 +782,9 @@ impl NodeAgent for CausalSleepAgent {
                     };
                     self.inner.step(input, &mut sink);
                 } else {
-                    let hold = self.hold_awake_rx();
                     let mut sink = AwakeForwardSink {
                         out,
                         last_rx_mode: &mut self.last_rx_mode,
-                        hold_awake_rx: hold,
                         counters: &self.counters,
                     };
                     self.inner.step(input, &mut sink);
@@ -800,11 +795,9 @@ impl NodeAgent for CausalSleepAgent {
                 if self.gate.is_sleeping() {
                     return;
                 }
-                let hold = self.hold_awake_rx();
                 let mut sink = AwakeForwardSink {
                     out,
                     last_rx_mode: &mut self.last_rx_mode,
-                    hold_awake_rx: hold,
                     counters: &self.counters,
                 };
                 self.inner.step(input, &mut sink);
@@ -834,11 +827,9 @@ impl NodeAgent for CausalSleepAgent {
                         if self.gate.is_sleeping() {
                             record_missed_timer(&mut self.missed_timers, other);
                         } else {
-                            let hold = self.hold_awake_rx();
                             let mut sink = AwakeForwardSink {
                                 out,
                                 last_rx_mode: &mut self.last_rx_mode,
-                                hold_awake_rx: hold,
                                 counters: &self.counters,
                             };
                             self.inner.step(input, &mut sink);
@@ -928,11 +919,9 @@ impl SimProtocolAgent for CausalSleepAgent {
             };
             self.inner.radio_admission(now_ms, tx_id, result, &mut sink);
         } else {
-            let hold = self.hold_awake_rx();
             let mut sink = AwakeForwardSink {
                 out,
                 last_rx_mode: &mut self.last_rx_mode,
-                hold_awake_rx: hold,
                 counters: &self.counters,
             };
             self.inner.radio_admission(now_ms, tx_id, result, &mut sink);
@@ -1104,7 +1093,13 @@ pub(crate) fn compute_catchup_report(
 
     let mut sessions = Vec::with_capacity(app_opens.len());
     for &(node_idx, open_ms, _dur_ms) in &app_opens {
-        let mut session = CatchUpSession::new(node_idx as u16, open_ms, scenario.duration_ms);
+        let offline_since_ms = schedule.offline_start_before(node_idx, open_ms);
+        let mut session = CatchUpSession::new_with_offline_start(
+            node_idx as u16,
+            offline_since_ms,
+            open_ms,
+            scenario.duration_ms,
+        );
         let mut post_open_rx: Vec<(u64, usize)> = Vec::new();
 
         for (ev_idx, ev) in scenario.events.iter().enumerate() {
