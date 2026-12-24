@@ -1,17 +1,20 @@
-//! Move-only generation-token claim window fencing stale async completions.
+//! Move-only `NonZeroU32` generation-token claim window fencing stale async completions.
 
-/// Single-use, move-only generation token issued by [`ClaimWindow::begin`].
+use core::num::NonZeroU32;
+
+/// Single-use, move-only non-zero generation token issued by [`ClaimWindow::begin`].
 ///
-/// Intentionally neither `Clone` nor `Copy` with a private inner counter so a token cannot
-/// be forged, duplicated, or passed to [`ClaimWindow::complete`] twice.
+/// Backed by [`NonZeroU32`] so `Option<ClaimToken>` uses the 4-byte niche optimization,
+/// and intentionally neither `Clone` nor `Copy` with a private inner value so tokens
+/// cannot be forged, duplicated, or passed to [`ClaimWindow::complete`] twice.
 #[must_use = "ClaimToken must be passed to ClaimWindow::complete or dropped after cancel"]
 #[derive(Debug, PartialEq, Eq)]
-pub struct ClaimToken(u32);
+pub struct ClaimToken(NonZeroU32);
 
 impl ClaimToken {
     /// Returns the non-zero generation counter value for diagnostics or equality checks.
     pub const fn raw(&self) -> u32 {
-        self.0
+        self.0.get()
     }
 }
 
@@ -39,7 +42,7 @@ impl ClaimToken {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaimWindow {
     generation: u32,
-    active: Option<u32>,
+    active: Option<NonZeroU32>,
 }
 
 impl Default for ClaimWindow {
@@ -57,7 +60,10 @@ impl ClaimWindow {
     }
 
     pub const fn active_token(&self) -> Option<u32> {
-        self.active
+        match self.active {
+            Some(cur) => Some(cur.get()),
+            None => None,
+        }
     }
 
     pub const fn is_active(&self) -> bool {
@@ -73,13 +79,17 @@ impl ClaimWindow {
         if self.generation == 0 {
             self.generation = 1;
         }
-        self.active = Some(self.generation);
-        Some(ClaimToken(self.generation))
+        let nz = match NonZeroU32::new(self.generation) {
+            Some(v) => v,
+            None => unreachable!("generation is normalized to non-zero"),
+        };
+        self.active = Some(nz);
+        Some(ClaimToken(nz))
     }
 
     pub const fn is_current(&self, token: &ClaimToken) -> bool {
         match self.active {
-            Some(cur) => cur == token.0,
+            Some(cur) => cur.get() == token.0.get(),
             None => false,
         }
     }
@@ -111,7 +121,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claim_window_fences_stale_completions() {
+    fn claim_window_fences_stale_completions_and_uses_niche_option() {
+        assert_eq!(core::mem::size_of::<Option<ClaimToken>>(), 4);
+
         let mut w = ClaimWindow::new();
         let t1 = w.begin().unwrap();
         assert!(w.begin().is_none());

@@ -216,13 +216,17 @@ impl SlotHeader {
         if magic != CONFIG_SLOT_MAGIC {
             return Err(StorageError::InvalidHeader);
         }
+        let seq = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if seq == 0 {
+            return Err(StorageError::InvalidHeader);
+        }
         let payload_len = u16::from_le_bytes([raw[8], raw[9]]);
         if payload_len as usize > SECTOR_SIZE - SLOT_HEADER_LEN {
             return Err(StorageError::PayloadTooLarge);
         }
         Ok(Self {
             magic,
-            seq: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            seq,
             payload_len,
             flags: u16::from_le_bytes([raw[10], raw[11]]),
             crc16: u16::from_le_bytes([raw[12], raw[13]]),
@@ -425,6 +429,17 @@ pub const fn select_active_slot(
     slot_b: Option<SlotSummary>,
     streak: u16,
 ) -> SlotSelection {
+    // Two valid slots sharing the same sequence indicate cloned or corrupted flash metadata;
+    // fail closed to defaults and schedule both slots for reclaim.
+    if let (Some(a), Some(b)) = (slot_a, slot_b) {
+        if a.seq == b.seq {
+            return SlotSelection {
+                choice: ConfigLoadChoice::CompiledDefaults,
+                failed_sectors: FailedSectors::BOTH,
+            };
+        }
+    }
+
     if streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
         let failed_sectors = match (slot_a, slot_b) {
             (Some(_), Some(_)) => FailedSectors::BOTH,
@@ -441,7 +456,7 @@ pub const fn select_active_slot(
     if streak >= BOOT_LOOP_THRESHOLD {
         return match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
-                if a.seq >= b.seq {
+                if a.seq > b.seq {
                     SlotSelection {
                         choice: ConfigLoadChoice::Rollback {
                             sector: PersistentConfigStore::SECTOR_B,
@@ -478,7 +493,7 @@ pub const fn select_active_slot(
 
     let choice = match (slot_a, slot_b) {
         (Some(a), Some(b)) => {
-            if a.seq >= b.seq {
+            if a.seq > b.seq {
                 ConfigLoadChoice::Primary {
                     sector: PersistentConfigStore::SECTOR_A,
                     seq: a.seq,
@@ -531,7 +546,9 @@ pub const fn plan_slot_commit(
     }
     let (target_sector, max_seq) = match (slot_a, slot_b) {
         (Some(a), Some(b)) => {
-            if a.seq >= b.seq {
+            if a.seq == b.seq {
+                return Err(StorageError::InvalidHeader);
+            } else if a.seq > b.seq {
                 (PersistentConfigStore::SECTOR_B, a.seq)
             } else {
                 (PersistentConfigStore::SECTOR_A, b.seq)
@@ -973,6 +990,37 @@ mod tests {
                 &mut buf
             ),
             Err(StorageError::SequenceExhausted)
+        );
+
+        // 4. seq == 0 header rejected and equal non-zero seq fails closed.
+        let zero_hdr = SlotHeader {
+            magic: CONFIG_SLOT_MAGIC,
+            seq: 0,
+            payload_len: payload.len() as u16,
+            flags: 0,
+            crc16: crc16_ccitt_false(payload),
+            reserved: 0,
+        };
+        assert_eq!(
+            SlotHeader::decode(&zero_hdr.encode()),
+            Err(StorageError::InvalidHeader)
+        );
+        let eq_sel = select_active_slot(
+            Some(SlotSummary { seq: 42, len: 8 }),
+            Some(SlotSummary { seq: 42, len: 8 }),
+            0,
+        );
+        assert_eq!(eq_sel.choice, ConfigLoadChoice::CompiledDefaults);
+        assert_eq!(eq_sel.failed_sectors, FailedSectors::BOTH);
+        assert_eq!(
+            plan_slot_commit(
+                Some(SlotSummary { seq: 42, len: 8 }),
+                Some(SlotSummary { seq: 42, len: 8 }),
+                true,
+                false,
+                true,
+            ),
+            Err(StorageError::InvalidHeader)
         );
     }
 

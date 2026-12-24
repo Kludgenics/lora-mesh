@@ -87,6 +87,7 @@ fn proof_exclusive_owner_lease_mutual_exclusion_and_drop() {
         None => panic!("dropped portable lease must restore owner"),
     };
     assert!(pr == updated);
+    kani::cover!(init != updated, "value modified through lease");
 }
 
 /// Proof #2: `DormantPeripheral` sleeps on construction, wakes on borrow, and re-sleeps on drop
@@ -131,6 +132,8 @@ fn proof_dormant_peripheral_raii_wake_and_sleep_on_drop() {
     assert!(flags.contains(mask));
     flags.clear(mask);
     assert!(flags.is_clean());
+    kani::cover!(start_state, "peripheral starts awake");
+    kani::cover!(!start_state, "peripheral starts asleep");
 }
 
 /// Proof #3: `PinReservationSet` accepts `PIN_UNUSED` unconditionally, enforces bounds,
@@ -169,6 +172,11 @@ fn proof_pin_reservation_set_uniqueness_bounds_and_sentinel() {
         assert!(rc.is_ok());
         assert!(set.count() == count_before + 1 && set.contains(c));
     }
+    kani::cover!(rb == Err(ConfigError::DuplicatePin(b)), "duplicate rejected");
+    kani::cover!(
+        rc == Err(ConfigError::ReservationTableFull),
+        "table full rejected"
+    );
 }
 
 /// Proof #4a: `"MHC1"` pre-CRC framing gates (`TooShort`, `BadMagic`, `UnsupportedVersion`,
@@ -234,6 +242,8 @@ fn proof_tlv_framing_and_reader_writer_bounds() {
         resolve_board_peripherals(BoardTarget::XiaoNrf52840Sx1262, &bad_magic)
             == (defaults, Some(ConfigError::BadMagic))
     );
+    kani::cover!(wr.is_ok(), "tlv write succeeds");
+    kani::cover!(wr == Err(TlvError::BufferTooSmall), "tlv short buffer rejected");
 }
 
 /// Proof #4b: `decode_tlv_payload` accepts valid `TAG_WIRELESS_CAPS` records, enforces
@@ -306,6 +316,8 @@ fn proof_tlv_payload_validation_and_duplicate_pin_rejection() {
         BoardHardwareDefaults::decode_tlv_payload(&dup, board)
             == Err(ConfigError::DuplicatePin(dup_pin))
     );
+    kani::cover!(with_display, "board with display");
+    kani::cover!(bad_den_zero, "divider_den zero rejected");
 }
 
 /// Proof #5: `BatterySamplerPolicy` enforces post-TX holdoff and keeps median/EMA bounded
@@ -345,6 +357,7 @@ fn proof_battery_sampler_post_tx_holdoff_and_median_ema_bounds() {
     assert!(e1 == s1);
     assert!(e2 >= lo && e2 <= hi);
     assert!(e3 >= lo && e3 <= hi);
+    kani::cover!(e2 != e1, "ema smooths change");
 }
 
 /// Proof #6: `WakeScheduler` never exceeds `available_us - sleep_headroom_us` and suspends
@@ -384,6 +397,8 @@ fn proof_wake_scheduler_budget_headroom_and_overrun_suspension() {
     let plan_after = sched.plan(WakePhase::PreSleep, available);
     assert!(plan_after.skipped_suspended == 1);
     assert!(plan_after.reserved_us <= usable);
+    kani::cover!(plan.skipped_budget > 0, "hook skipped by budget");
+    kani::cover!(plan_after.skipped_suspended == 1, "overrunning hook suspended");
 }
 
 /// Proof #7: Relocated `SleepController` enforces WiFi, BLE, Thread SED, capability fail-closed
@@ -497,6 +512,9 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
     ctrl.reset();
     let after_reset = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
     assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.ble == BlePowerMode::Off);
+    kani::cover!(ctrl.supports_rail(PowerRail::Wifi) && wifi_active, "wifi active");
+    kani::cover!(thread_low && ctrl.supports_rail(PowerRail::Thread), "thread sed");
+    kani::cover!(flash_write, "flash active blocks dpd");
 }
 
 /// Proof #8: NOR `WordProgram` monotonicity, production `compute_boot_streak_words`,
@@ -548,11 +566,15 @@ fn proof_boot_log_streak_rollover_and_claim_window_token_fencing() {
         Some(t) => t,
         None => panic!("cancelled ClaimWindow must reissue token"),
     };
-    assert!(t2.raw() != t1.raw());
+    let t1_raw = t1.raw();
+    let t2_raw = t2.raw();
+    assert!(t2_raw != t1_raw);
     assert!(!win.complete(t1));
     assert!(win.is_current(&t2));
     assert!(win.complete(t2));
     assert!(!win.is_active());
+    kani::cover!(expected_streak >= 3, "boot loop streak reached");
+    kani::cover!(t2_raw != t1_raw, "claim token advanced");
 }
 
 /// Proof #10: `RadioBridge` commit-after-acceptance, retry preservation, control admission
@@ -642,11 +664,13 @@ fn proof_radio_bridge_commit_after_accept_retry_and_tx_id_fencing() {
     assert!(bridge.tx_load_seq() == 0);
     assert!(!bridge.has_pending_retry());
     assert!(bridge.staged_tx().is_none());
+    kani::cover!(fill_count == 2, "full queue retry path");
+    kani::cover!(fill_count == 1, "in-flight full queue control path");
+    kani::cover!(fill_count == 0, "in-flight open queue control path");
 }
 
-/// Proof #11: `select_active_slot` thresholds, `FailedSectors` reclaim fixed-point stability,
-/// and `plan_slot_commit` guards (`UnconfirmedBoot`, `AlreadyCommittedThisBoot`, `LowBattery`,
-/// `SequenceExhausted`, and never clobbering the highest-`seq` valid slot).
+/// Proof #11: `select_active_slot` thresholds, equal-`seq` fail-closed rejection,
+/// `FailedSectors` reclaim fixed-point stability, and `plan_slot_commit` guards.
 #[kani::proof]
 fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     let a_valid: bool = kani::any();
@@ -657,6 +681,9 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     let len_b: usize = kani::any();
     let streak: u16 = kani::any();
     kani::assume(len_a <= 2_048 && len_b <= 2_048);
+    // SlotHeader::decode rejects seq == 0.
+    kani::assume(!a_valid || seq_a > 0);
+    kani::assume(!b_valid || seq_b > 0);
 
     let slot_a = if a_valid {
         Some(SlotSummary {
@@ -676,13 +703,16 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     };
 
     let sel = select_active_slot(slot_a, slot_b, streak);
-    if streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
+    if a_valid && b_valid && seq_a == seq_b {
+        assert!(sel.choice == ConfigLoadChoice::CompiledDefaults);
+        assert!(sel.failed_sectors == FailedSectors::BOTH);
+    } else if streak >= BOOT_LOOP_DEFAULTS_THRESHOLD {
         assert!(sel.choice == ConfigLoadChoice::CompiledDefaults);
         assert!(sel.failed_sectors.contains(PersistentConfigStore::SECTOR_A) == a_valid);
         assert!(sel.failed_sectors.contains(PersistentConfigStore::SECTOR_B) == b_valid);
     } else if streak >= BOOT_LOOP_THRESHOLD {
         if a_valid && b_valid {
-            if seq_a >= seq_b {
+            if seq_a > seq_b {
                 assert!(
                     sel.choice
                         == ConfigLoadChoice::Rollback {
@@ -711,13 +741,13 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
     } else {
         assert!(sel.failed_sectors == FailedSectors::NONE);
         if a_valid && b_valid {
-            let expected_sector = if seq_a >= seq_b {
+            let expected_sector = if seq_a > seq_b {
                 PersistentConfigStore::SECTOR_A
             } else {
                 PersistentConfigStore::SECTOR_B
             };
-            let expected_seq = if seq_a >= seq_b { seq_a } else { seq_b };
-            let expected_len = if seq_a >= seq_b { len_a } else { len_b };
+            let expected_seq = if seq_a > seq_b { seq_a } else { seq_b };
+            let expected_len = if seq_a > seq_b { len_a } else { len_b };
             assert!(
                 sel.choice
                     == ConfigLoadChoice::Primary {
@@ -763,6 +793,8 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
         assert!(plan == Err(StorageError::AlreadyCommittedThisBoot));
     } else if !battery_safe {
         assert!(plan == Err(StorageError::LowBattery));
+    } else if a_valid && b_valid && seq_a == seq_b {
+        assert!(plan == Err(StorageError::InvalidHeader));
     } else {
         let max_seq = match (a_valid, b_valid) {
             (true, true) => seq_a.max(seq_b),
@@ -777,7 +809,7 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
                 Ok((target, next_seq)) => {
                     assert!(next_seq == max_seq + 1);
                     if a_valid && b_valid {
-                        let newest = if seq_a >= seq_b {
+                        let newest = if seq_a > seq_b {
                             PersistentConfigStore::SECTOR_A
                         } else {
                             PersistentConfigStore::SECTOR_B
@@ -793,6 +825,24 @@ fn proof_storage_slot_selection_rollback_reclaim_and_commit_guards() {
             }
         }
     }
+
+    kani::cover!(a_valid && b_valid && seq_a == seq_b, "equal seq fails closed");
+    kani::cover!(
+        streak >= BOOT_LOOP_THRESHOLD
+            && streak < BOOT_LOOP_DEFAULTS_THRESHOLD
+            && a_valid
+            && b_valid
+            && seq_a != seq_b,
+        "rollback path"
+    );
+    kani::cover!(
+        streak >= BOOT_LOOP_DEFAULTS_THRESHOLD && a_valid && b_valid,
+        "defaults threshold"
+    );
+    kani::cover!(
+        plan == Err(StorageError::SequenceExhausted),
+        "u32 max seq exhausted"
+    );
 }
 
 /// Proof #12: `WifiPowerPolicy` never escalates without `active_traffic`, `AdaptivePollCadence`
@@ -872,4 +922,6 @@ fn proof_cadence_wifi_non_escalation_and_rail_power_gate_bounds() {
     assert!(gate.release() == Err(RailGateError::AlreadyReleased));
     gate.reset();
     assert!(gate.active_users() == 0);
+    kani::cover!(m_after == WifiPowerMode::ModemSleep, "wifi modem sleep");
+    kani::cover!(m_later == WifiPowerMode::Off, "wifi off");
 }
