@@ -26,6 +26,7 @@ use crate::protocols::{
 use crate::radio::{
     evaluate_reception_flat_mw, AirTransmission, NodeRadioState, PhyPreset, RegionConfig,
 };
+use crate::repair_observer::RepairOpportunityObserver;
 use crate::scoped_scoring::{AudienceMetadata, NodeEnergyInput, ScopedAudienceIndex};
 use crate::terrain::TerrainGrid;
 use crate::workload::{AppEvent, NodeRole, Scenario};
@@ -644,6 +645,7 @@ pub struct SimEther<'a> {
     scoped_sample_ticks_ms: &'a [u64],
     record_id_to_ev_idx: HashMap<[u8; 16], usize>,
     per_node_rx_attr: Vec<RxByteAttribution>,
+    repair_observer: Option<&'a mut RepairOpportunityObserver>,
 }
 
 impl<'a> SimEther<'a> {
@@ -752,6 +754,54 @@ impl<'a> SimEther<'a> {
             true,
             Some(audience),
             sample_ticks_ms,
+            None,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with the strictly passive
+    /// `MA-45` two-record XOR repair opportunity observer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_repair_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        repair_observer: &'a mut RepairOpportunityObserver,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(repair_observer),
         )
     }
 
@@ -799,6 +849,7 @@ impl<'a> SimEther<'a> {
             true,
             Some(audience),
             sample_ticks_ms,
+            None,
         )
     }
 
@@ -996,6 +1047,44 @@ impl<'a> SimEther<'a> {
             true,
             audience,
             sample_ticks_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_repair_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        repair_observer: &'a mut RepairOpportunityObserver,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(repair_observer),
         )
     }
 
@@ -1032,6 +1121,7 @@ impl<'a> SimEther<'a> {
             true,
             audience,
             sample_ticks_ms,
+            None,
         )
     }
 
@@ -1069,6 +1159,7 @@ impl<'a> SimEther<'a> {
             collect_ticks,
             None,
             &[],
+            None,
         )
     }
 
@@ -1090,6 +1181,7 @@ impl<'a> SimEther<'a> {
         collect_ticks: bool,
         audience: Option<&'a AudienceMetadata>,
         sample_ticks_ms: &'a [u64],
+        repair_observer: Option<&'a mut RepairOpportunityObserver>,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
@@ -1250,6 +1342,7 @@ impl<'a> SimEther<'a> {
             scoped_sample_ticks_ms: sample_ticks_ms,
             record_id_to_ev_idx,
             per_node_rx_attr,
+            repair_observer,
         };
 
         ether.bootstrap_and_run();
@@ -1314,6 +1407,11 @@ impl<'a> SimEther<'a> {
                 EtherEventKind::AppOrigin(ev_idx) => {
                     let app = &self.scenario.events[ev_idx];
                     let src = app.origin_idx;
+                    if let Some(obs) = self.repair_observer.as_deref_mut() {
+                        if !self.is_spammer_node[src] {
+                            obs.observe_app_origin(src, ev_idx);
+                        }
+                    }
                     let plen = app.effective_payload(&mut payload_buf);
                     let dst_uid = app.dest_idx.map(|d| self.scenario.nodes[d].node_uid);
                     let mut sink = std::mem::take(&mut self.out_buf.0);
@@ -1648,6 +1746,9 @@ impl<'a> SimEther<'a> {
                     let tx_mod = tx.phy.to_modulation();
                     let channel_util = self.calc_util_pct(now_ms);
                     for &(rx, rx_snr) in &deliveries {
+                        if let Some(obs) = self.repair_observer.as_deref_mut() {
+                            obs.observe_rx_frame(src, rx, &bytes);
+                        }
                         self.agents[rx].channel_utilization(channel_util);
                         let rssi_dbm = self.rf.rssi[src * n_nodes + rx].round() as i16;
                         let snr_db_x4 = (rx_snr * 4.0).round() as i16;
@@ -1725,6 +1826,9 @@ impl<'a> SimEther<'a> {
             let app = &self.scenario.events[ev_idx];
             if self.is_spammer_node[app.origin_idx] {
                 return;
+            }
+            if let Some(obs) = self.repair_observer.as_deref_mut() {
+                obs.observe_app_delivery(node_idx, ev_idx);
             }
             if mark_rx(
                 &mut self.node_rx_bits,
@@ -2007,6 +2111,41 @@ impl<'a> SimEther<'a> {
                     }
                     if let Some(observe) = &mut self.observe_tx {
                         observe(node_idx, &bytes[..len]);
+                    }
+                    if let Some(obs) = self.repair_observer.as_deref_mut() {
+                        let probe_tx = AirTransmission {
+                            tx_id: 0,
+                            src_idx: node_idx,
+                            dst_idx: None,
+                            start_ms,
+                            end_ms,
+                            freq_hz: grant.freq_hz,
+                            phy: phy_preset,
+                            payload_bytes: len,
+                        };
+                        let mut audible_awake = Vec::new();
+                        for &rx in &self.rf.audible[node_idx] {
+                            if self.scenario.nodes[rx].join_time_ms <= start_ms {
+                                let is_conc =
+                                    self.cfg.is_hilltop_concentrator(self.scenario, rx);
+                                let listening = is_conc
+                                    || self.node_timing[rx]
+                                        .is_listening_for(&probe_tx, self.cfg.region);
+                                let hd_busy =
+                                    self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
+                                if listening && !hd_busy {
+                                    audible_awake.push(rx);
+                                }
+                            }
+                        }
+                        obs.observe_tx_frame(
+                            node_idx,
+                            start_ms,
+                            phy_preset.to_modulation(),
+                            grant.freq_hz,
+                            &bytes[..len],
+                            audible_awake,
+                        );
                     }
 
                     let telem = self.agents[node_idx].last_tx_telemetry();
@@ -2959,6 +3098,7 @@ impl<'a> SimEther<'a> {
             node_reconstructed_pct,
             scoped_score,
             pair_loss: None,
+            repair_opportunities: self.repair_observer.map(|obs| obs.build_report()),
         }
     }
 }
