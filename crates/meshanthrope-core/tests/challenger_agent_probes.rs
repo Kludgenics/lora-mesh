@@ -301,7 +301,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 1. HilltopAnchor BeaconTick, DiscoveryBeaconTick, InterAnchorSync near u64::MAX
     let mut cfg_a = AnchorAgentConfig::default_us915(0xA001, 0, NodeRoleKind::HilltopAnchor);
-    cfg_a.sim_duration_ms = 300_000;
+    cfg_a.sim.sim_duration_ms = 300_000;
     let mut anchor = AnchorBeaconedAgent::<8, _>::new(cfg_a, RustCryptoProvider);
     let mut out = AgentOutputBuf::<16>::new();
 
@@ -371,7 +371,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 2. MobileFerry FerrySync near u64::MAX
     let mut cfg_f = AnchorAgentConfig::default_us915(0xF001, 2, NodeRoleKind::MobileFerry);
-    cfg_f.sim_duration_ms = 300_000;
+    cfg_f.sim.sim_duration_ms = 300_000;
     let mut ferry = AnchorBeaconedAgent::<8, _>::new(cfg_f, RustCryptoProvider);
     ferry.step(
         NodeInput::Timer {
@@ -383,7 +383,7 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 3. BatteryLeaf DtnDrain & MicroAnchorPull near u64::MAX
     let mut cfg_l = AnchorAgentConfig::default_us915(0xB001, 3, NodeRoleKind::BatteryLeaf);
-    cfg_l.sim_duration_ms = 300_000;
+    cfg_l.sim.sim_duration_ms = 300_000;
     let mut leaf = AnchorBeaconedAgent::<8, _>::new(cfg_l, RustCryptoProvider);
     leaf.set_observed_util_pct(60);
     leaf.step(

@@ -617,6 +617,114 @@ pub trait NodeAgent {
     }
 }
 
+/// Mutually exclusive inter-anchor set-reconciliation protocol (`sync.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterAnchorReconcileMode {
+    /// Classic range-splitting `Negentropy-LoRa (0x61)`.
+    Negentropy,
+    /// Unfiltered 1-RTT 20-cell IBLT (`0x63`, 185 B).
+    UnfilteredIblt20,
+    /// Scope-filtered & watermark-fenced 1-RTT 20-cell IBLT (`0x64`, 197 B).
+    ScopedIblt20,
+    /// Integer-only streaming Rateless IBLT (`0x65`, 8-symbol initial + continuation).
+    RatelessIblt,
+}
+
+impl InterAnchorReconcileMode {
+    /// Single-boundary translation from legacy boolean flags.
+    pub const fn from_legacy_flags(
+        enable_scoped_sync: bool,
+        enable_iblt_sync: bool,
+        enable_rateless_iblt: bool,
+    ) -> Self {
+        if enable_scoped_sync && enable_rateless_iblt {
+            Self::RatelessIblt
+        } else if enable_scoped_sync && enable_iblt_sync {
+            Self::ScopedIblt20
+        } else if enable_iblt_sync {
+            Self::UnfilteredIblt20
+        } else {
+            Self::Negentropy
+        }
+    }
+
+    pub const fn uses_iblt(self) -> bool {
+        !matches!(self, Self::Negentropy)
+    }
+}
+
+/// Mutually exclusive multi-chunk `DataBundle` parity coding mode (`sync.rs`).
+/// Orthogonal to `enable_sack_rlnc` (SACK-driven 1-TX IDNC coded repair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkParityMode {
+    /// Systematic chunks only (no parity tail).
+    None,
+    /// Patent-free Single-Parity XOR FEC chunk appended to multi-chunk bundles (`total >= 2`).
+    XorFec,
+    /// GF(256) Random Linear Network Coding (RLNC) coded parity chunk (`total in 2..=4`).
+    RlncBroadcast,
+}
+
+/// Regional channel / frequency-reuse plan (`sync.rs`, `rx.rs`, `tx.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionalChannelPlan {
+    /// US915 50-channel FHSS / 500 kHz DTS.
+    Us915Fhss,
+    /// EU868 `h1.7` single wide channel (`869.525 MHz`).
+    Eu868H17Single,
+    /// EU868 `h1.7` split MicroAnchor reply channels (`869.4625` / `869.5875 MHz`; requires `bw_khz <= 125`).
+    Eu868H17MaSplit125k,
+    /// EU868 `h1.7` dual-cell frequency reuse + 2-slot Jump-Stay (`869.4625` / `869.5875 MHz`; requires `bw_khz <= 125`).
+    Eu868H17DualCell125k,
+}
+
+impl RegionalChannelPlan {
+    pub const fn is_eu_ma_split_ch(self) -> bool {
+        matches!(self, Self::Eu868H17MaSplit125k)
+    }
+
+    pub const fn is_eu_h17_dual_cell(self) -> bool {
+        matches!(self, Self::Eu868H17DualCell125k)
+    }
+}
+
+/// Simulator-only runtime hooks (zeroed / disabled on production MCU firmware).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimRuntimeHooks {
+    /// Optional simulation horizon in ms (`0` = unbounded production runtime).
+    pub sim_duration_ms: u64,
+    /// Optional beacon emission cap for short simulation runs (`0` = unbounded).
+    pub max_beacons_in_sim: u32,
+    /// Spammer workload test flag (always `false` on production firmware).
+    pub is_spammer: bool,
+    /// Simulator-only CPU speedup skipping `JoinReq` Hashcash PoW (always `false` on firmware).
+    pub skip_join_pow: bool,
+}
+
+impl SimRuntimeHooks {
+    /// Production MCU firmware defaults: unbounded runtime, zero spammer bypass,
+    /// mandatory real Hashcash PoW on `JoinReq`.
+    pub const PRODUCTION: Self = Self {
+        sim_duration_ms: 0,
+        max_beacons_in_sim: 0,
+        is_spammer: false,
+        skip_join_pow: false,
+    };
+}
+
+/// Explicit validation error for incompatible `AnchorAgentConfig` combinations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigValidationError {
+    /// `channel_plan` does not match `region` (`Us915Fhss` vs `Eu868*`).
+    ChannelPlanRegionMismatch,
+    /// `Eu868H17MaSplit125k` or `Eu868H17DualCell125k` requires `base_phy.bw_khz() <= 125`.
+    SplitChannelRequiresNarrowPhy,
+    /// `ScopedIblt20` or `RatelessIblt` requires `enable_scoped_sync == true`.
+    ScopedReconcileRequiresScopedSync,
+    /// `enable_eu_sf7_upshift` is only valid on `SimRegime::Eu868`.
+    EuSf7UpshiftRequiresEu868,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnchorAgentConfig {
     pub node_uid: u32,
@@ -624,7 +732,6 @@ pub struct AnchorAgentConfig {
     pub role: NodeRoleKind,
     pub board: BoardTarget,
     pub power_source: PowerSource,
-    pub is_spammer: bool,
     pub join_time_ms: u64,
     pub region: SimRegime,
     pub base_phy: PhyModulation,
@@ -633,10 +740,8 @@ pub struct AnchorAgentConfig {
     pub tx_power_cb: i32,
     pub antenna_gain_cb: i32,
     pub xtal_ppm: u32,
-    pub sim_duration_ms: u64,
     pub beacon_interval_s: u64,
     pub beacon_slot_offset_ms: u64,
-    pub max_beacons_in_sim: u32,
     pub inter_anchor_sync_interval_s: u64,
     pub upstream_sync_interval_s: u64,
     pub ferry_sync_interval_ms: u64,
@@ -685,33 +790,20 @@ pub struct AnchorAgentConfig {
     pub circuit_p2_suppress_util_pct: u8,
     /// Feature D: compact zig-zag varint + origin back-ref `DataBundle` wire packing (`0xFD`).
     pub enable_compact_bundle: bool,
-    /// Feature E: patent-free Single-Parity XOR FEC chunk appended to multi-chunk `DataBundle`s.
-    pub enable_xor_fec: bool,
-    /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync (falls back to
-    /// Negentropy-LoRa when symmetric difference exceeds sketch capacity). Default: `false`.
-    pub enable_iblt_sync: bool,
-    /// Opt-in GF(256) Random Linear Network Coding (RLNC) coded parity chunks on multi-chunk
-    /// `DataBundle` broadcasts (`total_chunks in 2..=4`). Default: `false`.
-    pub enable_rlnc_broadcast: bool,
-    /// SACK-driven GF(256) IDNC Coded Repair for anchor-to-leaf downlinks: leaves attach a
-    /// 64-bit SACK bitmap to `SyncCursorReq` when holding out-of-order holes, and anchors
-    /// emit 1 GF(256) coded repair frame whenever `>= 2` leaves hold complementary holes.
+    /// Mutually exclusive multi-chunk `DataBundle` parity coding mode (`None | XorFec | RlncBroadcast`).
+    pub chunk_parity_mode: ChunkParityMode,
+    /// Mutually exclusive inter-anchor set-reconciliation protocol (`Negentropy | UnfilteredIblt20 | ScopedIblt20 | RatelessIblt`).
+    pub reconcile_mode: InterAnchorReconcileMode,
+    /// SACK-driven GF(256) IDNC Coded Repair for anchor-to-leaf downlinks (orthogonal to `chunk_parity_mode`).
     pub enable_sack_rlnc: bool,
-    /// Opt-in coalescing schedule for `SyncCursorReq` -> broadcast `DataBundle` replies
-    /// (default: `CoalesceSchedule::Immediate`, featured off for Optuna tuning).
+    /// Opt-in coalescing schedule for `SyncCursorReq` -> broadcast `DataBundle` replies.
     pub coalesce_schedule: CoalesceSchedule,
-    /// Opt-in `MicroAnchor` `250 ms` broadcast coalescing + `55 s` EU868 pull cadence
-    /// (default: `false`, featured off for Optuna tuning).
+    /// Opt-in `MicroAnchor` broadcast coalescing + periodic pull cadence.
     pub enable_ma_coalesce: bool,
-    /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) adaptive PHY upshift on high-SNR (`>= 0 dB`)
-    /// `MicroAnchor` leased pulls (legal in `h1.7`/`h1.4`; default: `false` for Optuna tuning).
+    /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) adaptive PHY upshift on high-SNR `MicroAnchor` leased pulls.
     pub enable_eu_sf7_upshift: bool,
-    /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz`
-    /// `MicroAnchor` replies (`default: false` for Optuna tuning).
-    pub enable_eu_ma_split_ch: bool,
-    /// Opt-in EU868 `h1.7` dual-cell frequency reuse (`869.4625` / `869.5875 MHz`) + 2-slot
-    /// Jump-Stay rotating inter-anchor sync on single-radio SX1262 (`default: false`).
-    pub enable_eu_h17_dual_cell: bool,
+    /// Validated regional channel / frequency-reuse plan (`Us915Fhss | Eu868H17Single | Eu868H17MaSplit125k | Eu868H17DualCell125k`).
+    pub channel_plan: RegionalChannelPlan,
     /// Extracted Optuna knob: `Immediate` mode anchor flush delay (`50..=2_000 ms`, default `350`).
     pub immediate_flush_delay_ms: u64,
     /// Extracted Optuna knob: `MicroAnchor` coalescing delay (`50..=1_500 ms`, default `250`).
@@ -726,13 +818,8 @@ pub struct AnchorAgentConfig {
     pub ma_reply_cooldown_ms: u64,
     /// Path-1 Optuna knob: suppress `MicroAnchorPull` whenever the leaf has heard a `HilltopAnchor` beacon within `3×` `beacon_interval_s` (default `false`).
     pub ma_suppress_when_hilltop_heard: bool,
-    /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
-    /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
+    /// Phase 0A: Opt-in scope-filtered `SyncCursorReq` and anchor downlink `DataBundle`s.
     pub enable_scoped_sync: bool,
-    /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`, `8`-symbol `89 B` initial
-    /// batch + `12`-symbol streaming continuation fenced by `view_seq`) when `enable_scoped_sync`
-    /// is enabled. Default: `false`.
-    pub enable_rateless_iblt: bool,
     /// Subscribed `ScopeMask64` for this node (leaves propagate this in `SyncCursorReq` when
     /// `enable_scoped_sync == true`; anchors default to `ScopeMask64::ALL` and learn cell demand
     /// dynamically over RF).
@@ -740,12 +827,46 @@ pub struct AnchorAgentConfig {
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
-    /// Simulator-only CPU speedup: skip `JoinReq` Hashcash PoW solving/verification.
-    /// Defaults to `false` (mandatory real PoW on firmware and in security/Kani proofs).
-    pub skip_join_pow: bool,
+    /// Simulator-only runtime hooks (`SimRuntimeHooks::PRODUCTION` on real MCU firmware).
+    pub sim: SimRuntimeHooks,
 }
 
 impl AnchorAgentConfig {
+    /// Validate cross-field regional, PHY bandwidth, and reconciliation invariants.
+    pub const fn validate(&self) -> Result<(), ConfigValidationError> {
+        let plan_ok = matches!(
+            (self.region, self.channel_plan),
+            (SimRegime::Us915, RegionalChannelPlan::Us915Fhss)
+                | (
+                    SimRegime::Eu868,
+                    RegionalChannelPlan::Eu868H17Single
+                        | RegionalChannelPlan::Eu868H17MaSplit125k
+                        | RegionalChannelPlan::Eu868H17DualCell125k,
+                )
+        );
+        if !plan_ok {
+            return Err(ConfigValidationError::ChannelPlanRegionMismatch);
+        }
+        if matches!(
+            self.channel_plan,
+            RegionalChannelPlan::Eu868H17MaSplit125k | RegionalChannelPlan::Eu868H17DualCell125k
+        ) && self.base_phy.bw_khz() > 125
+        {
+            return Err(ConfigValidationError::SplitChannelRequiresNarrowPhy);
+        }
+        if matches!(
+            self.reconcile_mode,
+            InterAnchorReconcileMode::ScopedIblt20 | InterAnchorReconcileMode::RatelessIblt
+        ) && !self.enable_scoped_sync
+        {
+            return Err(ConfigValidationError::ScopedReconcileRequiresScopedSync);
+        }
+        if self.enable_eu_sf7_upshift && !matches!(self.region, SimRegime::Eu868) {
+            return Err(ConfigValidationError::EuSf7UpshiftRequiresEu868);
+        }
+        Ok(())
+    }
+
     pub const fn default_board_for_role(role: NodeRoleKind) -> BoardTarget {
         match role {
             NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor => {
@@ -770,7 +891,6 @@ impl AnchorAgentConfig {
             role,
             board: Self::default_board_for_role(role),
             power_source: Self::default_power_for_role(role),
-            is_spammer: false,
             join_time_ms: 0,
             region: SimRegime::Us915,
             base_phy: PhyModulation::SHORT_FAST,
@@ -779,66 +899,61 @@ impl AnchorAgentConfig {
             tx_power_cb: 2_000,
             antenna_gain_cb: 0,
             xtal_ppm: 30,
-            sim_duration_ms: 300_000,
-            beacon_interval_s: 55,
+            beacon_interval_s: 70,
             beacon_slot_offset_ms: 0,
-            max_beacons_in_sim: 64,
-            inter_anchor_sync_interval_s: 8,
-            upstream_sync_interval_s: 10,
+            inter_anchor_sync_interval_s: 22,
+            upstream_sync_interval_s: 16,
             ferry_sync_interval_ms: 18_000,
-            bundle_max_items_per_frame: 12,
-            bundle_burst_cap: 128,
-            ma_bundle_burst_cap: 32,
-            disc_dwell_ms: 600,
-            p2_suppress_util_pct: 37,
-            neg_mode1_split_k: 4,
+            bundle_max_items_per_frame: 18,
+            bundle_burst_cap: 80,
+            ma_bundle_burst_cap: 28,
+            disc_dwell_ms: 1_100,
+            p2_suppress_util_pct: 45,
+            neg_mode1_split_k: 6,
             tdma_overlap_beacons: 2,
             enable_cell_tdma: true,
             enable_uplink_ack: true,
             enable_adaptive_phy: false,
             enable_fsk_local: false,
             enable_cad_wake: false,
-            cad_wake_window_ms: 0,
-            cad_wake_cooldown_ms: 0,
-            cursor_backoff_base_ms: 80,
-            cursor_backoff_snr_scale_ms: 20,
-            anchor_hyst_db_x4: 18, // 4.5 dB
-            uplink_retry_limit: 2,
-            p2_defer_backoff_ms: 2_000,
-            direct_p2p_snr_margin_db_x4: 28, // 7.0 dB
+            cad_wake_window_ms: 120,
+            cad_wake_cooldown_ms: 1_500,
+            cursor_backoff_base_ms: 120,
+            cursor_backoff_snr_scale_ms: 15,
+            anchor_hyst_db_x4: 24, // 6.0 dB
+            uplink_retry_limit: 3,
+            p2_defer_backoff_ms: 2_500,
+            direct_p2p_snr_margin_db_x4: 16, // 4.0 dB
             alligator_cooldown_ms: 30_000,
-            active_chat_hold_ms: 0,
+            active_chat_hold_ms: 5_000,
             clock_source: ClockSource::Xtal32k { ppm: 30 },
             enable_inter_anchor_state_sync: false,
-            state_sync_max_items: 15,
+            state_sync_max_items: 12,
             enable_fast_backbone: false,
             backbone_phy_mode: 0,
             backbone_period_ms: 15_000,
             backbone_window_ms: 1_500,
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
-            enable_compact_bundle: false,
-            enable_xor_fec: false,
-            enable_iblt_sync: false,
-            enable_rlnc_broadcast: false,
+            enable_compact_bundle: true,
+            chunk_parity_mode: ChunkParityMode::None,
+            reconcile_mode: InterAnchorReconcileMode::UnfilteredIblt20,
             enable_sack_rlnc: true,
             coalesce_schedule: CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
-            enable_eu_ma_split_ch: false,
-            enable_eu_h17_dual_cell: false,
-            immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
-            micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
-            micro_pull_min_interval_ms: 0,
-            leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
-            adaptive_phy_snr_margin_qdb: 0,
+            channel_plan: RegionalChannelPlan::Us915Fhss,
+            immediate_flush_delay_ms: 250,
+            micro_anchor_coalesce_delay_ms: 300,
+            micro_pull_min_interval_ms: 15_000,
+            leaf_slot_rx_window_ms: 1_600,
+            adaptive_phy_snr_margin_qdb: 16,
             ma_reply_cooldown_ms: 0,
             ma_suppress_when_hilltop_heard: false,
             enable_scoped_sync: false,
-            enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
-            skip_join_pow: false,
+            sim: SimRuntimeHooks::PRODUCTION,
         }
     }
 
@@ -868,7 +983,6 @@ impl AnchorAgentConfig {
             role,
             board: Self::default_board_for_role(role),
             power_source: Self::default_power_for_role(role),
-            is_spammer: false,
             join_time_ms: 0,
             region: SimRegime::Eu868,
             base_phy: PhyModulation::SHORT_FAST,
@@ -877,12 +991,10 @@ impl AnchorAgentConfig {
             tx_power_cb: 1_400,
             antenna_gain_cb: 0,
             xtal_ppm: 30,
-            sim_duration_ms: 300_000,
             beacon_interval_s: 95,
             beacon_slot_offset_ms: 0,
-            max_beacons_in_sim: 64,
             inter_anchor_sync_interval_s: 16,
-            upstream_sync_interval_s: 18,
+            upstream_sync_interval_s: 12,
             ferry_sync_interval_ms: 25_000,
             bundle_max_items_per_frame: 8,
             bundle_burst_cap: 72,
@@ -896,8 +1008,8 @@ impl AnchorAgentConfig {
             enable_adaptive_phy: false,
             enable_fsk_local: false,
             enable_cad_wake: false,
-            cad_wake_window_ms: 0,
-            cad_wake_cooldown_ms: 0,
+            cad_wake_window_ms: 200,
+            cad_wake_cooldown_ms: 4_000,
             cursor_backoff_base_ms: 200,
             cursor_backoff_snr_scale_ms: 50,
             anchor_hyst_db_x4: 14, // 3.5 dB
@@ -916,15 +1028,13 @@ impl AnchorAgentConfig {
             enable_sync_circuit: false,
             circuit_p2_suppress_util_pct: 30,
             enable_compact_bundle: true,
-            enable_xor_fec: false,
-            enable_iblt_sync: true,
-            enable_rlnc_broadcast: false,
+            chunk_parity_mode: ChunkParityMode::None,
+            reconcile_mode: InterAnchorReconcileMode::UnfilteredIblt20,
             enable_sack_rlnc: true,
             coalesce_schedule: CoalesceSchedule::NextBeaconEpoch,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
-            enable_eu_ma_split_ch: false,
-            enable_eu_h17_dual_cell: false,
+            channel_plan: RegionalChannelPlan::Eu868H17Single,
             immediate_flush_delay_ms: 250,
             micro_anchor_coalesce_delay_ms: 200,
             micro_pull_min_interval_ms: 65_000,
@@ -933,10 +1043,9 @@ impl AnchorAgentConfig {
             ma_reply_cooldown_ms: 14_000,
             ma_suppress_when_hilltop_heard: false,
             enable_scoped_sync: false,
-            enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
-            skip_join_pow: false,
+            sim: SimRuntimeHooks::PRODUCTION,
         }
     }
 }
@@ -1913,7 +2022,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_always_on,
             cfg.working_freq_hz,
             cfg.base_phy,
-            cfg.sim_duration_ms.max(60_000),
+            cfg.sim.sim_duration_ms.max(60_000),
         );
         let init_hop_cursor = cfg.node_idx as usize;
         Self {
@@ -2013,7 +2122,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_always_on,
             cfg.working_freq_hz,
             cfg.base_phy,
-            cfg.sim_duration_ms.max(60_000),
+            cfg.sim.sim_duration_ms.max(60_000),
         );
 
         let init_hop_cursor = cfg.node_idx as usize;
@@ -2087,7 +2196,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub fn bootstrap(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         self.now_ms = now_ms;
         if self.is_always_on() {
-            let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
+            let until = self
+                .cfg
+                .sim
+                .sim_duration_ms
+                .max(now_ms.saturating_add(60_000));
             if !self.radio.ctrl.try_bootstrap_always_on(
                 now_ms,
                 self.cfg.working_freq_hz,
@@ -2154,7 +2267,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     });
                 }
             }
-        } else if !self.cfg.is_spammer {
+        } else if !self.cfg.sim.is_spammer {
             let jitter = if self.cfg.join_time_ms > 0 {
                 ((self.cfg.node_idx as u64).wrapping_mul(103)) % 250
             } else {
@@ -2399,7 +2512,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.local_groups[idx] = sched;
         let clock = self.effective_clock_source();
         let (wake_at, _) = sched.next_wake_window(clock, now_ms);
-        if self.cfg.sim_duration_ms == 0 || wake_at < self.cfg.sim_duration_ms {
+        if self.cfg.sim.sim_duration_ms == 0 || wake_at < self.cfg.sim.sim_duration_ms {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: wake_at,
                 timer_id: TimerId::LocalGroupWake { scope_id },
@@ -3118,7 +3231,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             return None;
         }
-        let until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(60_000));
+        let until = self
+            .cfg
+            .sim
+            .sim_duration_ms
+            .max(now_ms.saturating_add(60_000));
         if let Some(until_ms) = self
             .radio
             .discovery_until_ms
@@ -3290,7 +3407,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         // Solicit nearby HilltopAnchors (and escalate to MicroAnchors only after initial
         // hilltop-only scans via `CAP_JOIN_NEEDS_MICRO_ANCHOR`, verified in `eu868_discovery.qnt`).
-        if is_listening && !self.cfg.is_spammer {
+        if is_listening && !self.cfg.sim.is_spammer {
             let solicit_micro = crate::discovery::should_solicit_micro_anchor(
                 self.cfg.region,
                 self.cfg.working_freq_hz,
@@ -3305,7 +3422,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let jitter =
             ((self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31)) % 4_500;
         let retry_at = until.saturating_add(backoff).saturating_add(jitter);
-        if (retry_at < self.cfg.sim_duration_ms || self.cfg.sim_duration_ms == 0)
+        if (retry_at < self.cfg.sim.sim_duration_ms || self.cfg.sim.sim_duration_ms == 0)
             && self.leaf_sync.arm_discovery_scan_if_idle(now_ms, retry_at)
         {
             let _ = out.push(NodeOutput::SetTimer {

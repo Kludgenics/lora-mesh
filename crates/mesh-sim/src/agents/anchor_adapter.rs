@@ -5,7 +5,7 @@ use crate::protocols::{SimConfig, ANCHOR_MMR_CAPACITY};
 use crate::workload::{NodeRole, Scenario, SimNode};
 use meshanthrope_core::agent::{
     AgentStats, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
-    OutputSink, TimerId, TxTelemetry,
+    OutputSink, SimRuntimeHooks, TimerId, TxTelemetry,
 };
 use meshanthrope_core::codec::BEACON_EXT_LEN;
 use meshanthrope_core::reconcile::NodeRoleKind;
@@ -99,7 +99,7 @@ impl AnchorBeaconedSimAgent {
             cfg.phy.to_modulation(),
             cfg.region.default_freq_hz(),
             cell_parity,
-            cfg.enable_eu_h17_dual_cell,
+            cfg.channel_plan.to_core().is_eu_h17_dual_cell(),
         );
 
         let prof = &cfg.profiles;
@@ -109,7 +109,6 @@ impl AnchorBeaconedSimAgent {
             role,
             board: nd.board.to_core(),
             power_source: AnchorAgentConfig::default_power_for_role(role),
-            is_spammer,
             join_time_ms: nd.join_time_ms,
             region: cfg.region.to_sim_regime(),
             base_phy: cfg.phy.to_modulation(),
@@ -118,10 +117,8 @@ impl AnchorBeaconedSimAgent {
             tx_power_cb: nd.tx_power_dbm * 100,
             antenna_gain_cb: (nd.antenna_gain_dbi * 100.0).round() as i32,
             xtal_ppm: 20 + ((nd.id as u32 * 7) % 31),
-            sim_duration_ms: scenario.duration_ms,
             beacon_interval_s: effective_beacon_interval_s,
             beacon_slot_offset_ms,
-            max_beacons_in_sim: per_node_cap.max(1) as u32,
             inter_anchor_sync_interval_s: prof.anchor_always_on.inter_anchor_sync_interval_s,
             upstream_sync_interval_s: prof.micro_anchor_proxy.upstream_sync_interval_s,
             ferry_sync_interval_ms: if matches!(cfg.region, crate::radio::RegionConfig::Eu868) {
@@ -168,15 +165,13 @@ impl AnchorBeaconedSimAgent {
             enable_sync_circuit: prof.anchor_always_on.enable_sync_circuit,
             circuit_p2_suppress_util_pct: prof.anchor_always_on.circuit_p2_suppress_util_pct,
             enable_compact_bundle: prof.anchor_always_on.enable_compact_bundle,
-            enable_xor_fec: prof.anchor_always_on.enable_xor_fec,
-            enable_iblt_sync: cfg.enable_iblt_sync || prof.anchor_always_on.enable_iblt_sync,
-            enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
+            chunk_parity_mode: cfg.chunk_parity_mode.to_core(),
+            reconcile_mode: cfg.reconcile_mode.to_core(),
             enable_sack_rlnc: cfg.enable_sack_rlnc,
             coalesce_schedule: cfg.coalesce_schedule,
             enable_ma_coalesce: cfg.enable_ma_coalesce,
             enable_eu_sf7_upshift: cfg.enable_eu_sf7_upshift,
-            enable_eu_ma_split_ch: cfg.enable_eu_ma_split_ch,
-            enable_eu_h17_dual_cell: cfg.enable_eu_h17_dual_cell,
+            channel_plan: cfg.channel_plan.to_core(),
             immediate_flush_delay_ms: prof.anchor_always_on.immediate_flush_delay_ms,
             micro_anchor_coalesce_delay_ms: prof.micro_anchor_proxy.micro_anchor_coalesce_delay_ms,
             micro_pull_min_interval_ms: prof.micro_anchor_proxy.micro_pull_min_interval_ms,
@@ -185,7 +180,6 @@ impl AnchorBeaconedSimAgent {
             ma_reply_cooldown_ms: prof.micro_anchor_proxy.ma_reply_cooldown_ms,
             ma_suppress_when_hilltop_heard: prof.micro_anchor_proxy.ma_suppress_when_hilltop_heard,
             enable_scoped_sync: cfg.enable_scoped_sync,
-            enable_rateless_iblt: cfg.enable_rateless_iblt,
             local_scope_mask: if cfg.enable_scoped_sync
                 && !matches!(
                     role,
@@ -196,7 +190,12 @@ impl AnchorBeaconedSimAgent {
                 meshanthrope_core::iblt::ScopeMask64::ALL
             },
             is_concentrator: cfg.is_hilltop_concentrator(scenario, nd.id),
-            skip_join_pow: true,
+            sim: SimRuntimeHooks {
+                sim_duration_ms: scenario.duration_ms,
+                max_beacons_in_sim: per_node_cap.max(1) as u32,
+                is_spammer,
+                skip_join_pow: true,
+            },
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);

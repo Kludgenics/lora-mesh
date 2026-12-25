@@ -3,7 +3,10 @@
 //! Spec: `docs/10-prior-art-simulation-and-optuna.md` §1.4 & §4
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
-use crate::protocols::{run_head_to_head, HeadToHeadResult, RoleTuningProfileSet, SimConfig};
+use crate::protocols::{
+    run_head_to_head, HeadToHeadResult, RoleTuningProfileSet, SimChannelPlan, SimChunkParityMode,
+    SimConfig, SimReconcileMode,
+};
 use crate::radio::{PhyPreset, RegionConfig};
 use crate::terrain::{LinkProfile, TerrainGrid};
 use crate::workload::{build_scenario, Roadway, ScenarioOptions, SimNode};
@@ -112,19 +115,17 @@ pub fn serve_web(
                         tdma_overlap_beacons: 2,
                         enable_concentrator_anchors: false,
                         concentrator_anchor_pct: 0,
-                        enable_iblt_sync: false,
-                        enable_rlnc_broadcast: false,
+                        reconcile_mode: SimReconcileMode::UnfilteredIblt20,
+                        chunk_parity_mode: SimChunkParityMode::None,
                         enable_sack_rlnc: true,
                         coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
                         enable_ma_coalesce: false,
                         enable_eu_sf7_upshift: false,
-                        enable_eu_ma_split_ch: false,
-                        enable_eu_h17_dual_cell: false,
+                        channel_plan: SimChannelPlan::default_for_region(sim_req.region),
                         enable_lbt_cad: false,
                         lbt_max_retries: 4,
                         lbt_backoff_max_ms: 400,
                         enable_scoped_sync: false,
-                        enable_rateless_iblt: false,
                         enable_graph_color_beacons: false,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,

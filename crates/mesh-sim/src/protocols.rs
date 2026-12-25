@@ -18,6 +18,11 @@ use crate::scoped_scoring::{AudienceMetadata, ScopedScoreReport};
 use crate::sim_ether::{precompute_mobile_buckets, SimEther};
 use crate::terrain::TerrainGrid;
 use crate::workload::{NodeRole, Scenario};
+use meshanthrope_core::agent::{
+    AnchorAgentConfig, ChunkParityMode, CoalesceSchedule, InterAnchorReconcileMode,
+    RegionalChannelPlan,
+};
+use meshanthrope_core::reconcile::NodeRoleKind;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -48,6 +53,130 @@ fn default_backbone_window_ms() -> u16 {
 }
 fn default_circuit_p2_suppress_util_pct() -> u8 {
     30
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SimReconcileMode {
+    Negentropy,
+    UnfilteredIblt20,
+    ScopedIblt20,
+    RatelessIblt,
+}
+
+impl SimReconcileMode {
+    pub const fn to_core(self) -> InterAnchorReconcileMode {
+        match self {
+            Self::Negentropy => InterAnchorReconcileMode::Negentropy,
+            Self::UnfilteredIblt20 => InterAnchorReconcileMode::UnfilteredIblt20,
+            Self::ScopedIblt20 => InterAnchorReconcileMode::ScopedIblt20,
+            Self::RatelessIblt => InterAnchorReconcileMode::RatelessIblt,
+        }
+    }
+
+    pub const fn from_core(mode: InterAnchorReconcileMode) -> Self {
+        match mode {
+            InterAnchorReconcileMode::Negentropy => Self::Negentropy,
+            InterAnchorReconcileMode::UnfilteredIblt20 => Self::UnfilteredIblt20,
+            InterAnchorReconcileMode::ScopedIblt20 => Self::ScopedIblt20,
+            InterAnchorReconcileMode::RatelessIblt => Self::RatelessIblt,
+        }
+    }
+
+    pub const fn uses_iblt(self) -> bool {
+        !matches!(self, Self::Negentropy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SimChunkParityMode {
+    None,
+    XorFec,
+    RlncBroadcast,
+}
+
+impl SimChunkParityMode {
+    pub const fn to_core(self) -> ChunkParityMode {
+        match self {
+            Self::None => ChunkParityMode::None,
+            Self::XorFec => ChunkParityMode::XorFec,
+            Self::RlncBroadcast => ChunkParityMode::RlncBroadcast,
+        }
+    }
+
+    pub const fn from_core(mode: ChunkParityMode) -> Self {
+        match mode {
+            ChunkParityMode::None => Self::None,
+            ChunkParityMode::XorFec => Self::XorFec,
+            ChunkParityMode::RlncBroadcast => Self::RlncBroadcast,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SimChannelPlan {
+    Us915Fhss,
+    Eu868H17Single,
+    Eu868H17MaSplit125k,
+    Eu868H17DualCell125k,
+}
+
+impl SimChannelPlan {
+    pub const fn to_core(self) -> RegionalChannelPlan {
+        match self {
+            Self::Us915Fhss => RegionalChannelPlan::Us915Fhss,
+            Self::Eu868H17Single => RegionalChannelPlan::Eu868H17Single,
+            Self::Eu868H17MaSplit125k => RegionalChannelPlan::Eu868H17MaSplit125k,
+            Self::Eu868H17DualCell125k => RegionalChannelPlan::Eu868H17DualCell125k,
+        }
+    }
+
+    pub const fn from_core(plan: RegionalChannelPlan) -> Self {
+        match plan {
+            RegionalChannelPlan::Us915Fhss => Self::Us915Fhss,
+            RegionalChannelPlan::Eu868H17Single => Self::Eu868H17Single,
+            RegionalChannelPlan::Eu868H17MaSplit125k => Self::Eu868H17MaSplit125k,
+            RegionalChannelPlan::Eu868H17DualCell125k => Self::Eu868H17DualCell125k,
+        }
+    }
+
+    pub const fn default_for_region(region: RegionConfig) -> Self {
+        match region {
+            RegionConfig::Us915 => Self::Us915Fhss,
+            RegionConfig::Eu868 => Self::Eu868H17Single,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimCoalesceSchedule {
+    #[default]
+    Immediate,
+    #[serde(alias = "next_beacon_epoch", alias = "next_beacon")]
+    NextBeacon,
+    #[serde(alias = "post_beacon_slot", alias = "post_beacon")]
+    PostBeacon,
+}
+
+impl SimCoalesceSchedule {
+    pub const fn to_core(self) -> CoalesceSchedule {
+        match self {
+            Self::Immediate => CoalesceSchedule::Immediate,
+            Self::NextBeacon => CoalesceSchedule::NextBeaconEpoch,
+            Self::PostBeacon => CoalesceSchedule::PostBeaconSlot,
+        }
+    }
+
+    pub const fn from_core(s: CoalesceSchedule) -> Self {
+        match s {
+            CoalesceSchedule::Immediate => Self::Immediate,
+            CoalesceSchedule::NextBeaconEpoch => Self::NextBeacon,
+            CoalesceSchedule::PostBeaconSlot => Self::PostBeacon,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,6 +210,13 @@ pub struct AnchorAlwaysOnProfile {
     pub enable_xor_fec: bool,
     #[serde(default)]
     pub enable_iblt_sync: bool,
+    /// Optional canonical parity mode override (takes precedence over legacy `enable_xor_fec`,
+    /// rejecting conflicting explicit combinations at validation boundaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_parity_mode: Option<SimChunkParityMode>,
+    /// Optional canonical inter-anchor reconciliation mode override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_mode: Option<SimReconcileMode>,
     #[serde(default = "default_immediate_flush_delay_ms")]
     pub immediate_flush_delay_ms: u64,
 }
@@ -149,104 +285,69 @@ impl Default for RoleTuningProfileSet {
 }
 
 impl RoleTuningProfileSet {
-    /// Tuned regional defaults (`tools/optuna/best_profiles.json` verified across US915 & EU868).
+    /// Regional defaults derived directly from `meshanthrope_core::agent::AnchorAgentConfig`
+    /// (`default_us915` / `default_eu868` — single regional preset SSOT).
     pub fn for_region(region: RegionConfig) -> Self {
-        match region {
-            RegionConfig::Us915 => Self {
-                anchor_always_on: AnchorAlwaysOnProfile {
-                    beacon_interval_s: 70,
-                    inter_anchor_sync_interval_s: 22,
-                    bundle_max_items_per_frame: 18,
-                    bundle_burst_cap: 80,
-                    disc_dwell_ms: 1_100,
-                    p2_suppress_util_pct: 45,
-                    neg_mode1_split_k: 6,
-                    enable_inter_anchor_state_sync: false,
-                    state_sync_max_items: 12,
-                    enable_fast_backbone: false,
-                    backbone_phy_mode: 0,
-                    backbone_period_ms: 15_000,
-                    backbone_window_ms: 1_500,
-                    enable_sync_circuit: false,
-                    circuit_p2_suppress_util_pct: 30,
-                    enable_compact_bundle: true,
-                    enable_xor_fec: false,
-                    enable_iblt_sync: true,
-                    immediate_flush_delay_ms: 250,
-                },
-                micro_anchor_proxy: MicroAnchorProxyProfile {
-                    upstream_sync_interval_s: 16,
-                    pull_backoff_ms: 180,
-                    max_cached_items: 256,
-                    max_bundle_burst: 28,
-                    micro_anchor_coalesce_delay_ms: 300,
-                    micro_pull_min_interval_ms: 15_000,
-                    ma_reply_cooldown_ms: 0,
-                    ma_suppress_when_hilltop_heard: false,
-                },
-                leaf_handheld_battery: LeafHandheldBatteryProfile {
-                    wor_cad_interval_ms: 3_500,
-                    slotted_rx_stride: 1,
-                    cursor_backoff_base_ms: 120,
-                    cursor_backoff_snr_scale_ms: 15,
-                    anchor_hyst_db: 6.0,
-                    uplink_retry_limit: 3,
-                    p2_defer_backoff_ms: 2_500,
-                    direct_p2p_snr_margin_db: 4.0,
-                    cad_wake_window_ms: 120,
-                    cad_wake_cooldown_ms: 1_500,
-                    active_chat_hold_ms: 5_000,
-                    leaf_slot_rx_window_ms: 1_600,
-                    adaptive_phy_snr_margin_qdb: 16,
-                },
+        let base = match region {
+            RegionConfig::Us915 => {
+                AnchorAgentConfig::default_us915(0, 0, NodeRoleKind::HilltopAnchor)
+            }
+            RegionConfig::Eu868 => {
+                AnchorAgentConfig::default_eu868(0, 0, NodeRoleKind::HilltopAnchor)
+            }
+        };
+        let pull_backoff_ms = match region {
+            RegionConfig::Us915 => 180,
+            RegionConfig::Eu868 => 140,
+        };
+        Self {
+            anchor_always_on: AnchorAlwaysOnProfile {
+                beacon_interval_s: base.beacon_interval_s,
+                inter_anchor_sync_interval_s: base.inter_anchor_sync_interval_s,
+                bundle_max_items_per_frame: base.bundle_max_items_per_frame,
+                bundle_burst_cap: base.bundle_burst_cap,
+                disc_dwell_ms: base.disc_dwell_ms,
+                p2_suppress_util_pct: base.p2_suppress_util_pct,
+                neg_mode1_split_k: base.neg_mode1_split_k,
+                enable_inter_anchor_state_sync: base.enable_inter_anchor_state_sync,
+                state_sync_max_items: base.state_sync_max_items,
+                enable_fast_backbone: base.enable_fast_backbone,
+                backbone_phy_mode: base.backbone_phy_mode,
+                backbone_period_ms: base.backbone_period_ms,
+                backbone_window_ms: base.backbone_window_ms,
+                enable_sync_circuit: base.enable_sync_circuit,
+                circuit_p2_suppress_util_pct: base.circuit_p2_suppress_util_pct,
+                enable_compact_bundle: base.enable_compact_bundle,
+                enable_xor_fec: base.chunk_parity_mode == ChunkParityMode::XorFec,
+                enable_iblt_sync: base.reconcile_mode.uses_iblt(),
+                chunk_parity_mode: None,
+                reconcile_mode: None,
+                immediate_flush_delay_ms: base.immediate_flush_delay_ms,
             },
-            RegionConfig::Eu868 => Self {
-                anchor_always_on: AnchorAlwaysOnProfile {
-                    beacon_interval_s: 85,
-                    inter_anchor_sync_interval_s: 48,
-                    bundle_max_items_per_frame: 20,
-                    bundle_burst_cap: 64,
-                    disc_dwell_ms: 1_100,
-                    p2_suppress_util_pct: 45,
-                    neg_mode1_split_k: 8,
-                    enable_inter_anchor_state_sync: false,
-                    state_sync_max_items: 16,
-                    enable_fast_backbone: false,
-                    backbone_phy_mode: 0,
-                    backbone_period_ms: 15_000,
-                    backbone_window_ms: 1_500,
-                    enable_sync_circuit: false,
-                    circuit_p2_suppress_util_pct: 30,
-                    enable_compact_bundle: true,
-                    enable_xor_fec: false,
-                    enable_iblt_sync: true,
-                    immediate_flush_delay_ms: 100,
-                },
-                micro_anchor_proxy: MicroAnchorProxyProfile {
-                    upstream_sync_interval_s: 12,
-                    pull_backoff_ms: 140,
-                    max_cached_items: 256,
-                    max_bundle_burst: 44,
-                    micro_anchor_coalesce_delay_ms: 500,
-                    micro_pull_min_interval_ms: 105_000,
-                    ma_reply_cooldown_ms: 0,
-                    ma_suppress_when_hilltop_heard: false,
-                },
-                leaf_handheld_battery: LeafHandheldBatteryProfile {
-                    wor_cad_interval_ms: 3_500,
-                    slotted_rx_stride: 1,
-                    cursor_backoff_base_ms: 260,
-                    cursor_backoff_snr_scale_ms: 50,
-                    anchor_hyst_db: 3.5,
-                    uplink_retry_limit: 3,
-                    p2_defer_backoff_ms: 1_500,
-                    direct_p2p_snr_margin_db: 6.0,
-                    cad_wake_window_ms: 200,
-                    cad_wake_cooldown_ms: 4_000,
-                    active_chat_hold_ms: 3_000,
-                    leaf_slot_rx_window_ms: 1_300,
-                    adaptive_phy_snr_margin_qdb: 24,
-                },
+            micro_anchor_proxy: MicroAnchorProxyProfile {
+                upstream_sync_interval_s: base.upstream_sync_interval_s,
+                pull_backoff_ms,
+                max_cached_items: 256,
+                max_bundle_burst: base.ma_bundle_burst_cap,
+                micro_anchor_coalesce_delay_ms: base.micro_anchor_coalesce_delay_ms,
+                micro_pull_min_interval_ms: base.micro_pull_min_interval_ms,
+                ma_reply_cooldown_ms: base.ma_reply_cooldown_ms,
+                ma_suppress_when_hilltop_heard: base.ma_suppress_when_hilltop_heard,
+            },
+            leaf_handheld_battery: LeafHandheldBatteryProfile {
+                wor_cad_interval_ms: 3_500,
+                slotted_rx_stride: 1,
+                cursor_backoff_base_ms: base.cursor_backoff_base_ms,
+                cursor_backoff_snr_scale_ms: base.cursor_backoff_snr_scale_ms,
+                anchor_hyst_db: f32::from(base.anchor_hyst_db_x4) / 4.0,
+                uplink_retry_limit: base.uplink_retry_limit,
+                p2_defer_backoff_ms: base.p2_defer_backoff_ms,
+                direct_p2p_snr_margin_db: f32::from(base.direct_p2p_snr_margin_db_x4) / 4.0,
+                cad_wake_window_ms: base.cad_wake_window_ms,
+                cad_wake_cooldown_ms: base.cad_wake_cooldown_ms,
+                active_chat_hold_ms: base.active_chat_hold_ms,
+                leaf_slot_rx_window_ms: base.leaf_slot_rx_window_ms,
+                adaptive_phy_snr_margin_qdb: base.adaptive_phy_snr_margin_qdb,
             },
         }
     }
@@ -294,23 +395,22 @@ pub struct SimConfig {
     /// treated as `100%`. Spatially strided across hilltop anchors via `is_hilltop_concentrator`.
     #[serde(default)]
     pub concentrator_anchor_pct: u8,
-    /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync (`false` by default).
-    #[serde(default)]
-    pub enable_iblt_sync: bool,
-    /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts (`false` by default).
-    #[serde(default)]
-    pub enable_rlnc_broadcast: bool,
+    /// Canonical mutually-exclusive inter-anchor set-reconciliation wire mode.
+    #[serde(default = "default_reconcile_mode")]
+    pub reconcile_mode: SimReconcileMode,
+    /// Canonical mutually-exclusive multi-chunk `DataBundle` parity mode (`None | XorFec | RlncBroadcast`).
+    #[serde(default = "default_chunk_parity_mode")]
+    pub chunk_parity_mode: SimChunkParityMode,
+    /// Independent SACK-driven 1-TX GF(256) IDNC coded repair (composable with any `chunk_parity_mode`).
     pub enable_sack_rlnc: bool,
     #[serde(skip)]
     pub coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule,
     pub enable_ma_coalesce: bool,
+    /// Independent EU868 short-range adaptive link PHY upshift to SF7 (`Eu868` only).
     pub enable_eu_sf7_upshift: bool,
-    #[serde(default)]
-    pub enable_eu_ma_split_ch: bool,
-    /// Opt-in EU868 `h1.7` dual-cell frequency reuse (`869.4625` / `869.5875 MHz`) + 2-slot
-    /// Jump-Stay rotating inter-anchor sync on single-radio SX1262 (default: false).
-    #[serde(default)]
-    pub enable_eu_h17_dual_cell: bool,
+    /// Canonical mutually-exclusive regional channel plan (`Us915Fhss` or `Eu868H17*`).
+    #[serde(default = "default_channel_plan")]
+    pub channel_plan: SimChannelPlan,
     /// Opt-in SX1262 CAD Listen-Before-Talk (LBT) before non-beacon TX (default: false).
     #[serde(default)]
     pub enable_lbt_cad: bool,
@@ -318,19 +418,27 @@ pub struct SimConfig {
     pub lbt_max_retries: u8,
     #[serde(default = "default_lbt_backoff_max_ms")]
     pub lbt_backoff_max_ms: u16,
-    /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
-    /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
+    /// Phase 0A: Independent opt-in scope-filtered `SyncCursorReq` and anchor downlink filtering.
     #[serde(default)]
     pub enable_scoped_sync: bool,
-    /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`) when `enable_scoped_sync` is on.
-    #[serde(default)]
-    pub enable_rateless_iblt: bool,
     /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slot offsets (`false` by default).
     #[serde(default)]
     pub enable_graph_color_beacons: bool,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
+}
+
+fn default_reconcile_mode() -> SimReconcileMode {
+    SimReconcileMode::UnfilteredIblt20
+}
+
+fn default_chunk_parity_mode() -> SimChunkParityMode {
+    SimChunkParityMode::None
+}
+
+fn default_channel_plan() -> SimChannelPlan {
+    SimChannelPlan::Us915Fhss
 }
 
 impl SimConfig {
@@ -455,6 +563,51 @@ impl SimConfig {
         Some((slot_i, m))
     }
 
+    /// Validate simulator configuration against the single `meshanthrope_core::agent::AnchorAgentConfig::validate`
+    /// SSOT plus `RoleTuningProfileSet` internal consistency.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(prof_parity) = self.profiles.anchor_always_on.chunk_parity_mode {
+            if self.profiles.anchor_always_on.enable_xor_fec
+                && prof_parity != SimChunkParityMode::XorFec
+            {
+                return Err(format!(
+                    "conflicting profile fields: profiles.anchor_always_on.chunk_parity_mode={prof_parity:?} conflicts with legacy enable_xor_fec=true"
+                ));
+            }
+            if prof_parity != self.chunk_parity_mode {
+                return Err(format!(
+                    "conflicting fields: SimConfig.chunk_parity_mode={:?} conflicts with profiles.anchor_always_on.chunk_parity_mode={prof_parity:?}",
+                    self.chunk_parity_mode
+                ));
+            }
+        }
+        if let Some(prof_rec) = self.profiles.anchor_always_on.reconcile_mode {
+            if prof_rec != self.reconcile_mode {
+                return Err(format!(
+                    "conflicting fields: SimConfig.reconcile_mode={:?} conflicts with profiles.anchor_always_on.reconcile_mode={prof_rec:?}",
+                    self.reconcile_mode
+                ));
+            }
+        }
+        let mut probe = match self.region {
+            RegionConfig::Us915 => {
+                AnchorAgentConfig::default_us915(0, 0, NodeRoleKind::HilltopAnchor)
+            }
+            RegionConfig::Eu868 => {
+                AnchorAgentConfig::default_eu868(0, 0, NodeRoleKind::HilltopAnchor)
+            }
+        };
+        probe.base_phy = self.phy.to_modulation();
+        probe.channel_plan = self.channel_plan.to_core();
+        probe.reconcile_mode = self.reconcile_mode.to_core();
+        probe.chunk_parity_mode = self.chunk_parity_mode.to_core();
+        probe.enable_scoped_sync = self.enable_scoped_sync;
+        probe.enable_eu_sf7_upshift = self.enable_eu_sf7_upshift;
+        probe
+            .validate()
+            .map_err(|err| format!("invalid SimConfig ({err:?})"))
+    }
+
     pub fn for_region(region: RegionConfig, phy: PhyPreset) -> Self {
         let profiles = RoleTuningProfileSet::for_region(region);
         Self {
@@ -468,8 +621,8 @@ impl SimConfig {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
-            enable_iblt_sync: true,
-            enable_rlnc_broadcast: false,
+            reconcile_mode: SimReconcileMode::ScopedIblt20,
+            chunk_parity_mode: SimChunkParityMode::None,
             enable_sack_rlnc: true,
             coalesce_schedule: match region {
                 RegionConfig::Us915 => meshanthrope_core::agent::CoalesceSchedule::PostBeaconSlot,
@@ -477,13 +630,11 @@ impl SimConfig {
             },
             enable_ma_coalesce: region == RegionConfig::Us915,
             enable_eu_sf7_upshift: false,
-            enable_eu_ma_split_ch: false,
-            enable_eu_h17_dual_cell: false,
+            channel_plan: SimChannelPlan::default_for_region(region),
             enable_lbt_cad: false,
             lbt_max_retries: 4,
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
-            enable_rateless_iblt: false,
             enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
@@ -493,6 +644,7 @@ impl SimConfig {
 
 impl Default for SimConfig {
     fn default() -> Self {
+        let profiles = RoleTuningProfileSet::for_region(RegionConfig::Us915);
         Self {
             region: RegionConfig::Us915,
             phy: PhyPreset::ShortFast,
@@ -504,23 +656,286 @@ impl Default for SimConfig {
             tdma_overlap_beacons: 2,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
-            enable_iblt_sync: false,
-            enable_rlnc_broadcast: false,
+            reconcile_mode: SimReconcileMode::RatelessIblt,
+            chunk_parity_mode: SimChunkParityMode::None,
             enable_sack_rlnc: true,
             coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
-            enable_eu_ma_split_ch: false,
-            enable_eu_h17_dual_cell: false,
+            channel_plan: SimChannelPlan::Us915Fhss,
             enable_lbt_cad: false,
             lbt_max_retries: 4,
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
-            enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
-            beacon_interval_s: 55,
-            profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
+            beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+            profiles,
         }
+    }
+}
+
+/// Single-boundary JSON schema for `mesh-sim batch-eval` candidates (and Optuna trials).
+///
+/// Accepts both the canonical algebraic enums (`reconcile_mode`, `chunk_parity_mode`,
+/// `channel_plan`) and legacy boolean flags (`enable_iblt_sync`, `enable_rateless_iblt`,
+/// `enable_rlnc_broadcast`, `enable_eu_ma_split_ch`, `enable_eu_h17_dual_cell`), translating
+/// legacy fields once at deserialization and explicitly rejecting conflicting old/new fields
+/// or illegal PHY/channel-plan combinations with field-specific diagnostics.
+#[derive(Clone, Debug, Deserialize)]
+pub struct BatchCandidateSpec {
+    #[serde(default)]
+    pub id: usize,
+    #[serde(default = "default_true")]
+    pub enable_cell_tdma: bool,
+    #[serde(default = "default_tdma_overlap")]
+    pub tdma_overlap_beacons: u8,
+    #[serde(default = "default_true")]
+    pub enable_uplink_ack: bool,
+    #[serde(default)]
+    pub enable_adaptive_phy: bool,
+    #[serde(default)]
+    pub enable_fsk_local: bool,
+    #[serde(default)]
+    pub enable_cad_wake: bool,
+    #[serde(default)]
+    pub reconcile_mode: Option<SimReconcileMode>,
+    #[serde(default)]
+    pub chunk_parity_mode: Option<SimChunkParityMode>,
+    #[serde(default)]
+    pub channel_plan: Option<SimChannelPlan>,
+    #[serde(default)]
+    pub enable_iblt_sync: Option<bool>,
+    #[serde(default)]
+    pub enable_rlnc_broadcast: Option<bool>,
+    #[serde(default = "default_true")]
+    pub enable_scoped_sync: bool,
+    #[serde(default)]
+    pub enable_rateless_iblt: Option<bool>,
+    #[serde(default = "default_true")]
+    pub enable_sack_rlnc: bool,
+    #[serde(default)]
+    pub coalesce_mode: SimCoalesceSchedule,
+    #[serde(default)]
+    pub enable_ma_coalesce: bool,
+    #[serde(default)]
+    pub enable_eu_sf7_upshift: bool,
+    #[serde(default)]
+    pub enable_eu_ma_split_ch: Option<bool>,
+    #[serde(default)]
+    pub enable_eu_h17_dual_cell: Option<bool>,
+    #[serde(default)]
+    pub enable_lbt_cad: bool,
+    #[serde(default = "default_lbt_max_retries")]
+    pub lbt_max_retries: u8,
+    #[serde(default = "default_lbt_backoff_max_ms")]
+    pub lbt_backoff_max_ms: u16,
+    #[serde(default)]
+    pub enable_graph_color_beacons: bool,
+    pub profiles: RoleTuningProfileSet,
+}
+
+impl BatchCandidateSpec {
+    /// Resolve and validate a `BatchCandidateSpec` into a canonical `SimConfig`.
+    pub fn into_sim_config(
+        self,
+        region: RegionConfig,
+        phy: PhyPreset,
+    ) -> Result<SimConfig, String> {
+        // 1. Resolve `enable_scoped_sync` and `reconcile_mode`
+        let enable_scoped_sync = self.enable_scoped_sync
+            || self.enable_rateless_iblt == Some(true)
+            || matches!(
+                self.reconcile_mode,
+                Some(SimReconcileMode::ScopedIblt20 | SimReconcileMode::RatelessIblt)
+            );
+        let reconcile_mode = resolve_reconcile_mode(
+            self.reconcile_mode,
+            self.profiles.anchor_always_on.reconcile_mode,
+            enable_scoped_sync,
+            self.enable_iblt_sync,
+            self.enable_rateless_iblt,
+            self.profiles.anchor_always_on.enable_iblt_sync,
+        )?;
+
+        // 2. Resolve `chunk_parity_mode`
+        let chunk_parity_mode = resolve_chunk_parity_mode(
+            self.chunk_parity_mode,
+            self.profiles.anchor_always_on.chunk_parity_mode,
+            self.enable_rlnc_broadcast,
+            self.profiles.anchor_always_on.enable_xor_fec,
+        )?;
+
+        // 3. Resolve `channel_plan`
+        let channel_plan = resolve_channel_plan(
+            region,
+            self.channel_plan,
+            self.enable_eu_ma_split_ch,
+            self.enable_eu_h17_dual_cell,
+        )?;
+
+        let cfg = SimConfig {
+            region,
+            phy,
+            enable_cell_tdma: self.enable_cell_tdma,
+            tdma_overlap_beacons: self.tdma_overlap_beacons.clamp(1, 3),
+            enable_concentrator_anchors: false,
+            concentrator_anchor_pct: 0,
+            reconcile_mode,
+            chunk_parity_mode,
+            enable_sack_rlnc: self.enable_sack_rlnc,
+            coalesce_schedule: self.coalesce_mode.to_core(),
+            enable_ma_coalesce: self.enable_ma_coalesce,
+            enable_eu_sf7_upshift: self.enable_eu_sf7_upshift,
+            channel_plan,
+            enable_lbt_cad: self.enable_lbt_cad,
+            lbt_max_retries: self.lbt_max_retries.clamp(1, 8),
+            lbt_backoff_max_ms: self.lbt_backoff_max_ms.clamp(80, 2_000),
+            enable_scoped_sync,
+            enable_graph_color_beacons: self.enable_graph_color_beacons,
+            enable_uplink_ack: self.enable_uplink_ack,
+            enable_adaptive_phy: self.enable_adaptive_phy,
+            enable_fsk_local: self.enable_fsk_local,
+            enable_cad_wake: self.enable_cad_wake,
+            beacon_interval_s: self.profiles.anchor_always_on.beacon_interval_s,
+            profiles: self.profiles,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Resolve canonical `SimReconcileMode` from optional canonical enum + optional legacy booleans,
+/// rejecting conflicting explicit combinations.
+pub fn resolve_reconcile_mode(
+    canonical: Option<SimReconcileMode>,
+    profile_canonical: Option<SimReconcileMode>,
+    enable_scoped_sync: bool,
+    legacy_iblt_sync: Option<bool>,
+    legacy_rateless_iblt: Option<bool>,
+    profile_legacy_iblt_sync: bool,
+) -> Result<SimReconcileMode, String> {
+    if let (Some(c), Some(p)) = (canonical, profile_canonical) {
+        if c != p {
+            return Err(format!(
+                "conflicting fields: reconcile_mode={c:?} conflicts with profiles.anchor_always_on.reconcile_mode={p:?}"
+            ));
+        }
+    }
+    if let Some(mode) = canonical.or(profile_canonical) {
+        if let Some(rl) = legacy_rateless_iblt {
+            if rl != (mode == SimReconcileMode::RatelessIblt) {
+                return Err(format!(
+                    "conflicting fields: reconcile_mode={mode:?} conflicts with legacy enable_rateless_iblt={rl}"
+                ));
+            }
+        }
+        if let Some(iblt) = legacy_iblt_sync {
+            if iblt != mode.uses_iblt() {
+                return Err(format!(
+                    "conflicting fields: reconcile_mode={mode:?} conflicts with legacy enable_iblt_sync={iblt}"
+                ));
+            }
+        }
+        return Ok(mode);
+    }
+    let use_rateless = legacy_rateless_iblt.unwrap_or(enable_scoped_sync);
+    let use_iblt = legacy_iblt_sync.unwrap_or(profile_legacy_iblt_sync);
+    if use_rateless && !enable_scoped_sync {
+        return Err(
+            "conflicting legacy fields: enable_rateless_iblt=true requires enable_scoped_sync=true"
+                .to_string(),
+        );
+    }
+    Ok(SimReconcileMode::from_core(
+        InterAnchorReconcileMode::from_legacy_flags(enable_scoped_sync, use_iblt, use_rateless),
+    ))
+}
+
+/// Resolve canonical `SimChunkParityMode` from optional canonical enum + optional legacy booleans,
+/// rejecting conflicting explicit combinations.
+pub fn resolve_chunk_parity_mode(
+    canonical: Option<SimChunkParityMode>,
+    profile_canonical: Option<SimChunkParityMode>,
+    legacy_rlnc_broadcast: Option<bool>,
+    profile_legacy_xor_fec: bool,
+) -> Result<SimChunkParityMode, String> {
+    if let (Some(c), Some(p)) = (canonical, profile_canonical) {
+        if c != p {
+            return Err(format!(
+                "conflicting fields: chunk_parity_mode={c:?} conflicts with profiles.anchor_always_on.chunk_parity_mode={p:?}"
+            ));
+        }
+    }
+    if let Some(mode) = canonical.or(profile_canonical) {
+        if let Some(rlnc) = legacy_rlnc_broadcast {
+            if rlnc != (mode == SimChunkParityMode::RlncBroadcast) {
+                return Err(format!(
+                    "conflicting fields: chunk_parity_mode={mode:?} conflicts with legacy enable_rlnc_broadcast={rlnc}"
+                ));
+            }
+        }
+        if profile_legacy_xor_fec && mode != SimChunkParityMode::XorFec {
+            return Err(format!(
+                "conflicting fields: chunk_parity_mode={mode:?} conflicts with legacy profiles.anchor_always_on.enable_xor_fec=true"
+            ));
+        }
+        return Ok(mode);
+    }
+    let rlnc = legacy_rlnc_broadcast.unwrap_or(false);
+    if rlnc && profile_legacy_xor_fec {
+        return Err(
+            "conflicting legacy fields: enable_rlnc_broadcast=true and profiles.anchor_always_on.enable_xor_fec=true are mutually exclusive"
+                .to_string(),
+        );
+    }
+    Ok(if rlnc {
+        SimChunkParityMode::RlncBroadcast
+    } else if profile_legacy_xor_fec {
+        SimChunkParityMode::XorFec
+    } else {
+        SimChunkParityMode::None
+    })
+}
+
+/// Resolve canonical `SimChannelPlan` from optional canonical enum + optional legacy booleans,
+/// rejecting conflicting explicit combinations.
+pub fn resolve_channel_plan(
+    region: RegionConfig,
+    canonical: Option<SimChannelPlan>,
+    legacy_eu_ma_split_ch: Option<bool>,
+    legacy_eu_h17_dual_cell: Option<bool>,
+) -> Result<SimChannelPlan, String> {
+    if let Some(plan) = canonical {
+        if let Some(split) = legacy_eu_ma_split_ch {
+            if split != (plan == SimChannelPlan::Eu868H17MaSplit125k) {
+                return Err(format!(
+                    "conflicting fields: channel_plan={plan:?} conflicts with legacy enable_eu_ma_split_ch={split}"
+                ));
+            }
+        }
+        if let Some(dual) = legacy_eu_h17_dual_cell {
+            if dual != (plan == SimChannelPlan::Eu868H17DualCell125k) {
+                return Err(format!(
+                    "conflicting fields: channel_plan={plan:?} conflicts with legacy enable_eu_h17_dual_cell={dual}"
+                ));
+            }
+        }
+        return Ok(plan);
+    }
+    let split = legacy_eu_ma_split_ch.unwrap_or(false);
+    let dual = legacy_eu_h17_dual_cell.unwrap_or(false);
+    if split && dual {
+        return Err(
+            "conflicting legacy fields: enable_eu_ma_split_ch=true and enable_eu_h17_dual_cell=true are mutually exclusive"
+                .to_string(),
+        );
+    }
+    if dual {
+        Ok(SimChannelPlan::Eu868H17DualCell125k)
+    } else if split {
+        Ok(SimChannelPlan::Eu868H17MaSplit125k)
+    } else {
+        Ok(SimChannelPlan::default_for_region(region))
     }
 }
 

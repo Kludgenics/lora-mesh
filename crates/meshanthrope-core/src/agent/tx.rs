@@ -182,7 +182,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             (PhyLeaseToken::Peer(lease), false) => lease.authorized_phy(dst_uid, now_ms),
             (PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }, false)
                 if self.cfg.role == NodeRoleKind::MicroAnchor
-                    && self.cfg.enable_eu_ma_split_ch
+                    && self.cfg.channel_plan.is_eu_ma_split_ch()
                     && self.cfg.region == SimRegime::Eu868
                     && self.cfg.base_phy.bw_khz() <= 125
                     && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
@@ -192,7 +192,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             (PhyLeaseToken::ScheduledSyncHop { freq_hz }, false)
                 if self.cfg.role == NodeRoleKind::HilltopAnchor
-                    && self.cfg.enable_eu_h17_dual_cell
+                    && self.cfg.channel_plan.is_eu_h17_dual_cell()
                     && self.cfg.region == SimRegime::Eu868
                     && self.cfg.base_phy.bw_khz() <= 125
                     && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
@@ -285,7 +285,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             Ok(tok) => tok,
             Err(_) => {
                 self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-                if self.cfg.is_spammer {
+                if self.cfg.sim.is_spammer {
                     self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
                 }
                 return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
@@ -560,7 +560,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             pow_nonce: 0,
             cap_bitmap,
         };
-        if !self.cfg.skip_join_pow {
+        if !self.cfg.sim.skip_join_pow {
             let pow_bits = required_pow_bits(self.util_pct);
             #[cfg(kani)]
             const POW_SOLVE_MAX_ITERS: u32 = 4;
@@ -734,7 +734,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.util_pct
             };
         let Some(dtn_res) = self.reg.admit_dtn(priority, toa_ms, effective_util) else {
-            if self.cfg.is_spammer {
+            if self.cfg.sim.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
             return;
@@ -1058,7 +1058,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // TDMA snoop deferral for leaves listening to PostBeaconBroadcast
         if self.cfg.enable_cell_tdma
             && self.cfg.role == NodeRoleKind::BatteryLeaf
-            && !self.cfg.is_spammer
+            && !self.cfg.sim.is_spammer
             && self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop)
             && now_ms < self.radio.rx_until_ms()
         {
@@ -1088,7 +1088,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.util_pct
             };
         let Some(dtn_res) = self.reg.admit_dtn(priority, toa_ms, effective_util) else {
-            if self.cfg.is_spammer {
+            if self.cfg.sim.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             } else if priority == Priority::P2Backfill
                 && self
@@ -1218,7 +1218,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             PhyLeaseToken::Base
         };
         let will_retry_on_busy = !self.is_infra_role()
-            && !self.cfg.is_spammer
+            && !self.cfg.sim.is_spammer
             && self.cfg.enable_uplink_ack
             && !is_direct_p2p
             && matches!(priority, Priority::P0Sos | Priority::P1Standard)
@@ -1289,7 +1289,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     timer_id: TimerId::P2pFallbackCheck { event_id },
                 });
             } else if !self.is_infra_role()
-                && !self.cfg.is_spammer
+                && !self.cfg.sim.is_spammer
                 && self.cfg.enable_uplink_ack
                 && matches!(priority, Priority::P0Sos | Priority::P1Standard)
             {
@@ -1329,7 +1329,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 });
             }
         } else if !self.is_infra_role()
-            && !self.cfg.is_spammer
+            && !self.cfg.sim.is_spammer
             && self.cfg.enable_uplink_ack
             && !is_direct_p2p
             && matches!(priority, Priority::P0Sos | Priority::P1Standard)

@@ -616,12 +616,13 @@ fn dtn_p2_suppression_deferral_and_drain() {
     assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
     complete_tx(&mut leaf, 1_200, &mut out);
 
-    // Once util recovers (< 37%), DtnDrain transmits deferred P2 item
+    // Once util recovers (< 37%) and backoff elapses, DtnDrain transmits deferred P2 item
     out.clear();
     leaf.set_observed_util_pct(10);
+    let drain_at_ms = 1_000 + leaf.cfg.p2_defer_backoff_ms;
     leaf.step(
         NodeInput::Timer {
-            now_ms: 3_000,
+            now_ms: drain_at_ms,
             timer_id: TimerId::DtnDrain,
         },
         &mut out,
@@ -1040,7 +1041,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
     for replace_config in [false, true] {
         let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
         // Suppress the new discovery solicitation to isolate outputs from stale work.
-        leaf.cfg.is_spammer = true;
+        leaf.cfg.sim.is_spammer = true;
         let cfg = leaf.cfg;
         let mut out = AgentOutputBuf::<16>::new();
         let ctx = leaf.power_eval_context();
@@ -1369,7 +1370,8 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
         assert_eq!(agent.reg.fhss_hop_cursor(), hop_cursor);
         assert!(used_airtime(&agent) <= charged);
         assert!(agent.radio.ctrl_queue.slot(0).is_some());
-        assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
+        // 1 rejected SetRadioMode(RxListen) for rolling production RX horizon + 1 rejected RadioTx
+        assert_eq!(agent.telemetry_stats().radio_output_rejected, 2);
 
         out.clear();
         agent.pump_queues(1_001, &mut out);
@@ -1609,12 +1611,12 @@ fn stale_tx_completion_cannot_finish_the_transmission_started_after_reset() {
         out.clear();
         if cold_boot {
             // Keep the next application TX independent of the discovery solicitation.
-            agent.cfg.is_spammer = true;
+            agent.cfg.sim.is_spammer = true;
             agent.cold_boot(2_000, &mut out);
         } else {
             agent.reset_with_config(agent.cfg, DeterministicTestHash);
         }
-        agent.cfg.is_spammer = false;
+        agent.cfg.sim.is_spammer = false;
         out.clear();
         agent.step_app_tx(3_000, 2, Priority::P1Standard, None, &[2], &mut out);
         let new_tx = out
@@ -3608,10 +3610,13 @@ fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
     for use_rlnc in [false, true] {
         let mut cfg_a = AnchorAgentConfig::default_us915(0xA000, 0, NodeRoleKind::HilltopAnchor);
         let mut cfg_l = AnchorAgentConfig::default_us915(0x1001, 1, NodeRoleKind::BatteryLeaf);
-        cfg_a.enable_rlnc_broadcast = use_rlnc;
-        cfg_a.enable_xor_fec = !use_rlnc;
-        cfg_l.enable_rlnc_broadcast = use_rlnc;
-        cfg_l.enable_xor_fec = !use_rlnc;
+        let parity = if use_rlnc {
+            ChunkParityMode::RlncBroadcast
+        } else {
+            ChunkParityMode::XorFec
+        };
+        cfg_a.chunk_parity_mode = parity;
+        cfg_l.chunk_parity_mode = parity;
 
         let mut anchor =
             AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_a, DeterministicTestHash);
@@ -3795,8 +3800,7 @@ fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
 #[test]
 fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue() {
     let mut cfg = AnchorAgentConfig::default_us915(0xA000, 0, NodeRoleKind::HilltopAnchor);
-    cfg.enable_xor_fec = false;
-    cfg.enable_rlnc_broadcast = false;
+    cfg.chunk_parity_mode = ChunkParityMode::None;
     let mut anchor =
         AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
@@ -4132,12 +4136,10 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
 
     let mut cfg_a = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
     cfg_a.enable_scoped_sync = true;
-    cfg_a.enable_rateless_iblt = true;
-    cfg_a.enable_iblt_sync = true;
+    cfg_a.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
     let mut cfg_b = AnchorAgentConfig::default_us915(20, 1, NodeRoleKind::HilltopAnchor);
     cfg_b.enable_scoped_sync = true;
-    cfg_b.enable_rateless_iblt = true;
-    cfg_b.enable_iblt_sync = true;
+    cfg_b.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
 
     let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
     let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
@@ -4231,12 +4233,10 @@ fn rateless_iblt_eviction_watermark_prevents_repush_of_evicted_history() {
 
     let mut cfg_a = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
     cfg_a.enable_scoped_sync = true;
-    cfg_a.enable_rateless_iblt = true;
-    cfg_a.enable_iblt_sync = true;
+    cfg_a.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
     let mut cfg_b = AnchorAgentConfig::default_us915(20, 1, NodeRoleKind::HilltopAnchor);
     cfg_b.enable_scoped_sync = true;
-    cfg_b.enable_rateless_iblt = true;
-    cfg_b.enable_iblt_sync = true;
+    cfg_b.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
 
     let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
     let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
@@ -4641,7 +4641,7 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
 
     // 2. EU868 dual-channel split: TxDone opens RxListen on lease.freq_hz (869_462_500 Hz for even uid=20).
     let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
-    leaf.cfg.enable_eu_ma_split_ch = true;
+    leaf.cfg.channel_plan = RegionalChannelPlan::Eu868H17MaSplit125k;
     let split_freq = micro_anchor_reply_freq_hz(
         SimRegime::Eu868,
         leaf.cfg.working_freq_hz,
@@ -4681,8 +4681,8 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
 #[test]
 fn zombie_periodic_timers_are_fenced_across_rediscovery_and_early_reschedule() {
     let mut cfg = AnchorAgentConfig::default_eu868(0x5099, 12, NodeRoleKind::BatteryLeaf);
-    cfg.skip_join_pow = true;
-    cfg.sim_duration_ms = 3_600_000;
+    cfg.sim.skip_join_pow = true;
+    cfg.sim.sim_duration_ms = 3_600_000;
     let mut leaf =
         AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();

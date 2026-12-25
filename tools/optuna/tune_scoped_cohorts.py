@@ -8,6 +8,7 @@ per region) with bounded batch parallelism (`RAYON_NUM_THREADS=10`, < 600 MB RAM
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -21,109 +22,22 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "mesh-sim"
+BEST_PROFILES_PATH = ROOT / "tools" / "optuna" / "best_profiles.json"
+
+_BEST_PROFILES_CACHE: dict[str, Any] | None = None
 
 
 def base_profile(region: str) -> dict[str, Any]:
-    if region == "eu868":
-        return {
-            "anchor_always_on": {
-                "beacon_interval_s": 75,
-                "inter_anchor_sync_interval_s": 22,
-                "bundle_max_items_per_frame": 12,
-                "bundle_burst_cap": 72,
-                "disc_dwell_ms": 1100,
-                "p2_suppress_util_pct": 45,
-                "neg_mode1_split_k": 8,
-                "enable_inter_anchor_state_sync": False,
-                "state_sync_max_items": 16,
-                "enable_fast_backbone": False,
-                "backbone_phy_mode": 0,
-                "backbone_period_ms": 15000,
-                "backbone_window_ms": 1500,
-                "enable_sync_circuit": False,
-                "circuit_p2_suppress_util_pct": 30,
-                "enable_compact_bundle": True,
-                "enable_xor_fec": False,
-                "enable_iblt_sync": True,
-                "immediate_flush_delay_ms": 350,
-            },
-            "micro_anchor_proxy": {
-                "upstream_sync_interval_s": 12,
-                "pull_backoff_ms": 140,
-                "max_cached_items": 256,
-                "max_bundle_burst": 24,
-                "micro_anchor_coalesce_delay_ms": 250,
-                "micro_pull_min_interval_ms": 0,
-                "ma_reply_cooldown_ms": 0,
-                "ma_suppress_when_hilltop_heard": False,
-            },
-            "leaf_handheld_battery": {
-                "wor_cad_interval_ms": 3500,
-                "slotted_rx_stride": 1,
-                "cursor_backoff_base_ms": 80,
-                "cursor_backoff_snr_scale_ms": 50,
-                "anchor_hyst_db": 3.5,
-                "uplink_retry_limit": 1,
-                "p2_defer_backoff_ms": 1500,
-                "direct_p2p_snr_margin_db": 6.0,
-                "cad_wake_window_ms": 200,
-                "cad_wake_cooldown_ms": 4000,
-                "active_chat_hold_ms": 0,
-                "leaf_slot_rx_window_ms": 1500,
-                "adaptive_phy_snr_margin_qdb": 0,
-            },
-        }
-    return {
-        "anchor_always_on": {
-            "beacon_interval_s": 70,
-            "inter_anchor_sync_interval_s": 22,
-            "bundle_max_items_per_frame": 18,
-            "bundle_burst_cap": 64,
-            "disc_dwell_ms": 1100,
-            "p2_suppress_util_pct": 45,
-            "neg_mode1_split_k": 6,
-            "enable_inter_anchor_state_sync": False,
-            "state_sync_max_items": 12,
-            "enable_fast_backbone": False,
-            "backbone_phy_mode": 0,
-            "backbone_period_ms": 15000,
-            "backbone_window_ms": 1500,
-            "enable_sync_circuit": False,
-            "circuit_p2_suppress_util_pct": 30,
-            "enable_compact_bundle": True,
-            "enable_xor_fec": False,
-            "enable_iblt_sync": True,
-            "immediate_flush_delay_ms": 350,
-        },
-        "micro_anchor_proxy": {
-            "upstream_sync_interval_s": 16,
-            "pull_backoff_ms": 180,
-            "max_cached_items": 256,
-            "max_bundle_burst": 24,
-            "micro_anchor_coalesce_delay_ms": 250,
-            "micro_pull_min_interval_ms": 0,
-            "ma_reply_cooldown_ms": 0,
-            "ma_suppress_when_hilltop_heard": False,
-        },
-        "leaf_handheld_battery": {
-            "wor_cad_interval_ms": 3500,
-            "slotted_rx_stride": 1,
-            "cursor_backoff_base_ms": 120,
-            "cursor_backoff_snr_scale_ms": 15,
-            "anchor_hyst_db": 6.0,
-            "uplink_retry_limit": 2,
-            "p2_defer_backoff_ms": 2500,
-            "direct_p2p_snr_margin_db": 4.0,
-            "cad_wake_window_ms": 120,
-            "cad_wake_cooldown_ms": 1500,
-            "active_chat_hold_ms": 5000,
-            "leaf_slot_rx_window_ms": 1500,
-            "adaptive_phy_snr_margin_qdb": 0,
-        },
-    }
+    """Load regional baseline profile read-only from `tools/optuna/best_profiles.json`."""
+    global _BEST_PROFILES_CACHE
+    if _BEST_PROFILES_CACHE is None:
+        with BEST_PROFILES_PATH.open("r", encoding="utf-8") as f:
+            _BEST_PROFILES_CACHE = json.load(f)
+    key = "eu868" if region == "eu868" else "us915"
+    return copy.deepcopy(_BEST_PROFILES_CACHE[key])
 
 
-def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
+def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, Any]:
     prof = base_profile(region)
     a = prof["anchor_always_on"]
     m = prof["micro_anchor_proxy"]
@@ -159,12 +73,16 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
 
     if region == "eu868":
         enable_eu_sf7_upshift = trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
-        enable_eu_ma_split_ch = trial.suggest_categorical("enable_eu_ma_split_ch", [False, True])
-        enable_eu_h17_dual_cell = trial.suggest_categorical("enable_eu_h17_dual_cell", [False, True])
+        if phy in ("short_fast", "sf7_250k", "sf8_250k"):
+            channel_plan = "eu868_h17_single"
+        else:
+            channel_plan = trial.suggest_categorical(
+                "channel_plan",
+                ["eu868_h17_single", "eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"],
+            )
     else:
         enable_eu_sf7_upshift = False
-        enable_eu_ma_split_ch = False
-        enable_eu_h17_dual_cell = False
+        channel_plan = "us915_fhss"
 
     return {
         "id": trial.number,
@@ -174,16 +92,14 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
         "enable_adaptive_phy": enable_adaptive_phy,
         "enable_fsk_local": enable_fsk_local,
         "enable_cad_wake": False,
-        "enable_iblt_sync": True,
-        "enable_rlnc_broadcast": False,
+        "reconcile_mode": "rateless_iblt",
+        "chunk_parity_mode": "none",
         "enable_scoped_sync": True,
-        "enable_rateless_iblt": True,
         "enable_sack_rlnc": enable_sack_rlnc,
         "coalesce_mode": coalesce_mode,
         "enable_ma_coalesce": enable_ma_coalesce,
         "enable_eu_sf7_upshift": enable_eu_sf7_upshift,
-        "enable_eu_ma_split_ch": enable_eu_ma_split_ch,
-        "enable_eu_h17_dual_cell": enable_eu_h17_dual_cell,
+        "channel_plan": channel_plan,
         "enable_lbt_cad": enable_lbt_cad,
         "lbt_max_retries": lbt_max_retries,
         "lbt_backoff_max_ms": lbt_backoff_max_ms,
@@ -253,13 +169,14 @@ def run_region_sweep(
         base_cand = {
             "id": 999999,
             "enable_adaptive_phy": region == "eu868",
+            "reconcile_mode": "rateless_iblt",
+            "chunk_parity_mode": "none",
             "enable_scoped_sync": True,
-            "enable_rateless_iblt": True,
             "enable_sack_rlnc": True,
             "coalesce_mode": "immediate",
             "enable_ma_coalesce": False,
             "enable_eu_sf7_upshift": False,
-            "enable_eu_ma_split_ch": False,
+            "channel_plan": "eu868_h17_single" if region == "eu868" else "us915_fhss",
             "profiles": base_profile(region),
         }
         proc.stdin.write(json.dumps([base_cand]) + "\n")
@@ -278,7 +195,7 @@ def run_region_sweep(
         while done < trials:
             n = min(batch_size, trials - done)
             batch_trials = [study.ask() for _ in range(n)]
-            batch_cands = [sample_candidate(tr, region) for tr in batch_trials]
+            batch_cands = [sample_candidate(tr, region, phy) for tr in batch_trials]
             proc.stdin.write(json.dumps(batch_cands) + "\n")
             proc.stdin.flush()
             line = proc.stdout.readline()

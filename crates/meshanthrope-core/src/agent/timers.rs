@@ -180,7 +180,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         self.cfg.sync_schedule_tuning(),
                     );
                     let at_ms = now_ms.saturating_add(ma_ms);
-                    if (self.cfg.sim_duration_ms == 0 || at_ms < self.cfg.sim_duration_ms)
+                    if (self.cfg.sim.sim_duration_ms == 0 || at_ms < self.cfg.sim.sim_duration_ms)
                         && out.push(NodeOutput::SetTimer {
                             at_ms,
                             timer_id: TimerId::MicroAnchorPull {
@@ -389,9 +389,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         );
                     }
                 } else if !self.reg.dtn_queue_is_empty()
-                    && (self.cfg.sim_duration_ms == 0
+                    && (self.cfg.sim.sim_duration_ms == 0
                         || now_ms.saturating_add(self.cfg.p2_defer_backoff_ms)
-                            < self.cfg.sim_duration_ms)
+                            < self.cfg.sim.sim_duration_ms)
                 {
                     let next_at = now_ms.saturating_add(self.cfg.p2_defer_backoff_ms);
                     if self.radio.dtn_drain_timer.try_arm_earlier(now_ms, next_at) {
@@ -434,7 +434,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         );
                     }
                     let (next_wake, _) = sched.next_wake_window(clock, win_until);
-                    if self.cfg.sim_duration_ms == 0 || next_wake < self.cfg.sim_duration_ms {
+                    if self.cfg.sim.sim_duration_ms == 0 || next_wake < self.cfg.sim.sim_duration_ms
+                    {
                         let _ = out.push(NodeOutput::SetTimer {
                             at_ms: next_wake,
                             timer_id: TimerId::LocalGroupWake { scope_id },
@@ -522,8 +523,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn should_suppress_micro_pull_now(&self, now_ms: u64) -> bool {
         let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
         let has_active_or_terminal_wake = self.leaf_sync.is_beacon_wake_armed(now_ms)
-            || (self.cfg.sim_duration_ms > 0
-                && now_ms.saturating_add(bcn_interval_ms) >= self.cfg.sim_duration_ms);
+            || (self.cfg.sim.sim_duration_ms > 0
+                && now_ms.saturating_add(bcn_interval_ms) >= self.cfg.sim.sim_duration_ms);
         let has_healthy_hilltop = self.leaf_sync.best_anchor_cell_id().is_some_and(|cid| {
             self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
                 crate::discovery::is_hilltop_sync_healthy(
@@ -625,8 +626,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // Schedule next periodic BeaconTick
         let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
         self.next_beacon_at_ms = now_ms.saturating_add(interval_ms);
-        if self.cfg.sim_duration_ms == 0
-            || now_ms.saturating_add(interval_ms) < self.cfg.sim_duration_ms
+        if self.cfg.sim.sim_duration_ms == 0
+            || now_ms.saturating_add(interval_ms) < self.cfg.sim.sim_duration_ms
         {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(interval_ms),
@@ -634,7 +635,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             });
         }
 
-        if self.cfg.max_beacons_in_sim > 0 && self.beacons_emitted >= self.cfg.max_beacons_in_sim {
+        if self.cfg.sim.max_beacons_in_sim > 0
+            && self.beacons_emitted >= self.cfg.sim.max_beacons_in_sim
+        {
             return;
         }
 
@@ -716,7 +719,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let interval_ms =
             crate::discovery::discovery_beacon_interval_ms(self.cfg.beacon_interval_s);
         let next_at = now_ms.saturating_add(interval_ms);
-        if (self.cfg.sim_duration_ms == 0 || next_at < self.cfg.sim_duration_ms)
+        if (self.cfg.sim.sim_duration_ms == 0 || next_at < self.cfg.sim.sim_duration_ms)
             && self.radio.discovery_beacon_timer.replace_arm(next_at)
         {
             let _ = out.push(NodeOutput::SetTimer {

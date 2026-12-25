@@ -77,17 +77,17 @@ struct ReplayRig {
 impl ReplayRig {
     fn new() -> Self {
         let mut leaf_cfg = AnchorAgentConfig::default_us915(10, 10, NodeRoleKind::BatteryLeaf);
-        leaf_cfg.skip_join_pow = true;
+        leaf_cfg.sim.skip_join_pow = true;
         leaf_cfg.enable_uplink_ack = true;
         leaf_cfg.uplink_retry_limit = 2;
         leaf_cfg.enable_adaptive_phy = false;
 
         let mut peer_cfg = AnchorAgentConfig::default_us915(20, 20, NodeRoleKind::MicroAnchor);
-        peer_cfg.skip_join_pow = true;
+        peer_cfg.sim.skip_join_pow = true;
         peer_cfg.enable_adaptive_phy = false;
 
         let mut anchor_cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::HilltopAnchor);
-        anchor_cfg.skip_join_pow = true;
+        anchor_cfg.sim.skip_join_pow = true;
         anchor_cfg.enable_uplink_ack = true;
         anchor_cfg.enable_adaptive_phy = false;
 

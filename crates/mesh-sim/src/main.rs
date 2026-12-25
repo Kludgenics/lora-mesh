@@ -8,9 +8,11 @@ use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
 use mesh_sim::loss_diagnostics::{PairedControlsReport, ProtocolControlResult};
 use mesh_sim::protocols::{
-    precompute_scenario, run_anchor_batch_precomputed, run_execution_plans,
-    run_head_to_head_with_campaign_options, run_protocol, ExecutionPlan, HeadToHeadCampaignOptions,
-    ProtocolKind, RoleTuningProfileSet, ScenarioDigests, SimConfig,
+    precompute_scenario, resolve_channel_plan, resolve_chunk_parity_mode, resolve_reconcile_mode,
+    run_anchor_batch_precomputed, run_execution_plans, run_head_to_head_with_campaign_options,
+    run_protocol, BatchCandidateSpec, ExecutionPlan, HeadToHeadCampaignOptions, ProtocolKind,
+    RoleTuningProfileSet, ScenarioDigests, SimChannelPlan, SimChunkParityMode, SimConfig,
+    SimReconcileMode,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::repair_observer::{
@@ -37,6 +39,64 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum CliReconcileMode {
+    Negentropy,
+    UnfilteredIblt20,
+    ScopedIblt20,
+    RatelessIblt,
+}
+
+impl CliReconcileMode {
+    fn to_sim(self) -> SimReconcileMode {
+        match self {
+            Self::Negentropy => SimReconcileMode::Negentropy,
+            Self::UnfilteredIblt20 => SimReconcileMode::UnfilteredIblt20,
+            Self::ScopedIblt20 => SimReconcileMode::ScopedIblt20,
+            Self::RatelessIblt => SimReconcileMode::RatelessIblt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum CliChunkParityMode {
+    None,
+    XorFec,
+    RlncBroadcast,
+}
+
+impl CliChunkParityMode {
+    fn to_sim(self) -> SimChunkParityMode {
+        match self {
+            Self::None => SimChunkParityMode::None,
+            Self::XorFec => SimChunkParityMode::XorFec,
+            Self::RlncBroadcast => SimChunkParityMode::RlncBroadcast,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+enum CliChannelPlan {
+    Us915Fhss,
+    Eu868H17Single,
+    Eu868H17MaSplit125k,
+    Eu868H17DualCell125k,
+}
+
+impl CliChannelPlan {
+    fn to_sim(self) -> SimChannelPlan {
+        match self {
+            Self::Us915Fhss => SimChannelPlan::Us915Fhss,
+            Self::Eu868H17Single => SimChannelPlan::Eu868H17Single,
+            Self::Eu868H17MaSplit125k => SimChannelPlan::Eu868H17MaSplit125k,
+            Self::Eu868H17DualCell125k => SimChannelPlan::Eu868H17DualCell125k,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Deserialize)]
@@ -182,7 +242,16 @@ enum Commands {
         /// Partial SX1302 concentrator deployment percentage (`0..=100`, default `0`).
         #[arg(long, default_value_t = 0)]
         concentrator_pct: u8,
-        /// Opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync.
+        /// Canonical inter-anchor reconciliation mode (`negentropy|unfiltered-iblt20|scoped-iblt20|rateless-iblt`).
+        #[arg(long, value_enum)]
+        reconcile_mode: Option<CliReconcileMode>,
+        /// Canonical multi-chunk `DataBundle` parity mode (`none|xor-fec|rlnc-broadcast`).
+        #[arg(long, value_enum)]
+        chunk_parity_mode: Option<CliChunkParityMode>,
+        /// Canonical regional channel plan (`us915-fhss|eu868-h17-single|eu868-h17-ma-split125k|eu868-h17-dual-cell125k`).
+        #[arg(long, value_enum)]
+        channel_plan: Option<CliChannelPlan>,
+        /// Legacy alias: opt-in 1-RTT 20-cell IBLT set reconciliation for inter-anchor sync.
         #[arg(long, default_value_t = false)]
         iblt_sync: bool,
         /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
@@ -293,66 +362,6 @@ struct ExecutionSpec {
 struct RegionalBestProfiles {
     us915: Option<RoleTuningProfileSet>,
     eu868: Option<RoleTuningProfileSet>,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_tdma_overlap() -> u8 {
-    2
-}
-fn default_lbt_max_retries() -> u8 {
-    4
-}
-fn default_lbt_backoff_max_ms() -> u16 {
-    400
-}
-
-#[derive(Deserialize)]
-struct BatchCandidate {
-    #[serde(default)]
-    id: usize,
-    #[serde(default = "default_true")]
-    enable_cell_tdma: bool,
-    #[serde(default = "default_tdma_overlap")]
-    tdma_overlap_beacons: u8,
-    #[serde(default = "default_true")]
-    enable_uplink_ack: bool,
-    #[serde(default)]
-    enable_adaptive_phy: bool,
-    #[serde(default)]
-    enable_fsk_local: bool,
-    #[serde(default)]
-    enable_cad_wake: bool,
-    #[serde(default)]
-    enable_iblt_sync: bool,
-    #[serde(default)]
-    enable_rlnc_broadcast: bool,
-    #[serde(default = "default_true")]
-    enable_scoped_sync: bool,
-    #[serde(default = "default_true")]
-    enable_rateless_iblt: bool,
-    #[serde(default = "default_true")]
-    enable_sack_rlnc: bool,
-    #[serde(default)]
-    coalesce_mode: CliCoalesceSchedule,
-    #[serde(default)]
-    enable_ma_coalesce: bool,
-    #[serde(default)]
-    enable_eu_sf7_upshift: bool,
-    #[serde(default)]
-    enable_eu_ma_split_ch: bool,
-    #[serde(default)]
-    enable_eu_h17_dual_cell: bool,
-    #[serde(default)]
-    enable_lbt_cad: bool,
-    #[serde(default = "default_lbt_max_retries")]
-    lbt_max_retries: u8,
-    #[serde(default = "default_lbt_backoff_max_ms")]
-    lbt_backoff_max_ms: u16,
-    #[serde(default)]
-    enable_graph_color_beacons: bool,
-    profiles: RoleTuningProfileSet,
 }
 
 fn load_profiles(
@@ -633,6 +642,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tdma_overlap,
             concentrator_anchors,
             concentrator_pct,
+            reconcile_mode,
+            chunk_parity_mode,
+            channel_plan,
             iblt_sync,
             rlnc_broadcast,
             no_sack_rlnc,
@@ -727,9 +739,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     adaptive_phy || (!no_adaptive_phy && !fsk_local),
                 ),
             };
+            let parsed_phy = parse_phy(&phy);
+            let enable_scoped_sync = scoped_sync || !no_scoped_sync;
+            let legacy_rateless = if rateless_iblt {
+                Some(true)
+            } else if no_rateless_iblt {
+                Some(false)
+            } else {
+                None
+            };
+            let resolved_reconcile_mode = resolve_reconcile_mode(
+                reconcile_mode.map(CliReconcileMode::to_sim),
+                profiles.anchor_always_on.reconcile_mode,
+                enable_scoped_sync,
+                iblt_sync.then_some(true),
+                legacy_rateless,
+                profiles.anchor_always_on.enable_iblt_sync,
+            )
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+            let resolved_chunk_parity_mode = resolve_chunk_parity_mode(
+                chunk_parity_mode.map(CliChunkParityMode::to_sim),
+                profiles.anchor_always_on.chunk_parity_mode,
+                rlnc_broadcast.then_some(true),
+                profiles.anchor_always_on.enable_xor_fec,
+            )
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+            let resolved_channel_plan = resolve_channel_plan(
+                parsed_region,
+                channel_plan.map(CliChannelPlan::to_sim),
+                eu_ma_split_ch.then_some(true),
+                eu_h17_dual_cell.then_some(true),
+            )
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
             let cfg = SimConfig {
                 region: parsed_region,
-                phy: parse_phy(&phy),
+                phy: parsed_phy,
                 enable_fsk_local,
                 enable_cad_wake: cad_wake,
                 enable_adaptive_phy,
@@ -744,24 +788,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0
                 },
-                enable_iblt_sync: iblt_sync,
-                enable_rlnc_broadcast: rlnc_broadcast,
+                reconcile_mode: resolved_reconcile_mode,
+                chunk_parity_mode: resolved_chunk_parity_mode,
                 enable_sack_rlnc: !no_sack_rlnc,
                 coalesce_schedule: coalesce_mode.to_core(),
                 enable_ma_coalesce: ma_coalesce,
                 enable_eu_sf7_upshift: eu_sf7_upshift,
-                enable_eu_ma_split_ch: eu_ma_split_ch,
-                enable_eu_h17_dual_cell: eu_h17_dual_cell,
+                channel_plan: resolved_channel_plan,
                 enable_lbt_cad: lbt_cad,
                 lbt_max_retries: lbt_max_retries.clamp(1, 8),
                 lbt_backoff_max_ms: lbt_backoff_max_ms.clamp(80, 2_000),
-                enable_scoped_sync: scoped_sync || !no_scoped_sync,
-                enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
-                    && (scoped_sync || !no_scoped_sync),
+                enable_scoped_sync,
                 enable_graph_color_beacons: graph_color_beacons,
                 beacon_interval_s,
                 profiles,
             };
+            cfg.validate()
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
             let cohort_bundle = match generator_mode {
                 GeneratorMode::Cohorts | GeneratorMode::CohortsUniform => {
                     let bundle = build_cohort_scenario(
@@ -980,8 +1023,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     baseline_mode: repair_observer.then(|| parsed_baseline_mode.to_string()),
                     causal_absence_2h: causal_absence_2h.then_some(true),
                     control_summaries: result.control_summaries.clone(),
-                    iblt_profile_enabled: cfg.enable_iblt_sync
-                        || cfg.profiles.anchor_always_on.enable_iblt_sync,
+                    iblt_profile_enabled: cfg.reconcile_mode.uses_iblt(),
                     cohort_meta: bundle.meta.clone(),
                     protocol_results,
                 };
@@ -1080,47 +1122,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 (build_scenario(&terrain_grid, &opts, trace.as_deref()), None)
             };
-            let base_cfg = SimConfig {
-                region: region_cfg,
-                phy: phy_cfg,
-                profiles: RoleTuningProfileSet::for_region(region_cfg),
-                ..SimConfig::default()
-            };
+            let base_cfg = SimConfig::for_region(region_cfg, phy_cfg);
             let pre = precompute_scenario(&terrain_grid, &scenario, &base_cfg);
 
             let eval_batch = |raw: &str| -> Result<String, Box<dyn std::error::Error>> {
-                let cands: Vec<BatchCandidate> = serde_json::from_str(raw)?;
-                let cfgs: Vec<SimConfig> = cands
-                    .iter()
-                    .map(|c| SimConfig {
-                        region: region_cfg,
-                        phy: phy_cfg,
-                        enable_cell_tdma: c.enable_cell_tdma,
-                        tdma_overlap_beacons: c.tdma_overlap_beacons.clamp(1, 3),
-                        enable_concentrator_anchors: false,
-                        concentrator_anchor_pct: 0,
-                        enable_iblt_sync: c.enable_iblt_sync,
-                        enable_rlnc_broadcast: c.enable_rlnc_broadcast,
-                        enable_sack_rlnc: c.enable_sack_rlnc,
-                        coalesce_schedule: c.coalesce_mode.to_core(),
-                        enable_ma_coalesce: c.enable_ma_coalesce,
-                        enable_eu_sf7_upshift: c.enable_eu_sf7_upshift,
-                        enable_eu_ma_split_ch: c.enable_eu_ma_split_ch,
-                        enable_eu_h17_dual_cell: c.enable_eu_h17_dual_cell,
-                        enable_lbt_cad: c.enable_lbt_cad,
-                        lbt_max_retries: c.lbt_max_retries.clamp(1, 8),
-                        lbt_backoff_max_ms: c.lbt_backoff_max_ms.clamp(80, 2_000),
-                        enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
-                        enable_rateless_iblt: c.enable_rateless_iblt,
-                        enable_graph_color_beacons: c.enable_graph_color_beacons,
-                        enable_uplink_ack: c.enable_uplink_ack,
-                        enable_adaptive_phy: c.enable_adaptive_phy,
-                        enable_fsk_local: c.enable_fsk_local,
-                        enable_cad_wake: c.enable_cad_wake,
-                        beacon_interval_s: c.profiles.anchor_always_on.beacon_interval_s,
-                        profiles: c.profiles.clone(),
-                    })
-                    .collect();
+                let cands: Vec<BatchCandidateSpec> = serde_json::from_str(raw)?;
+                let mut cfgs: Vec<SimConfig> = Vec::with_capacity(cands.len());
+                for c in &cands {
+                    let cfg = c
+                        .clone()
+                        .into_sim_config(region_cfg, phy_cfg)
+                        .map_err(|msg| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("candidate id={}: {msg}", c.id),
+                            )
+                        })?;
+                    cfgs.push(cfg);
+                }
                 let out_rows: Vec<serde_json::Value> = if let Some(aud) = audience.as_ref() {
                     let results = mesh_sim::protocols::run_anchor_batch_precomputed_with_audience(
                         &terrain_grid,

@@ -139,9 +139,9 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
 #[test]
 fn probe_micro_anchor_zero_beacons_and_no_chaining_to_micro_anchor() {
     let mut cfg_ma1 = AnchorAgentConfig::default_us915(0x2001, 10, NodeRoleKind::MicroAnchor);
-    cfg_ma1.sim_duration_ms = 120_000;
+    cfg_ma1.sim.sim_duration_ms = 120_000;
     let mut cfg_ma2 = AnchorAgentConfig::default_us915(0x2002, 11, NodeRoleKind::MicroAnchor);
-    cfg_ma2.sim_duration_ms = 120_000;
+    cfg_ma2.sim.sim_duration_ms = 120_000;
 
     let mut ma1 = AnchorBeaconedAgent::<16, _>::new(cfg_ma1, RustCryptoProvider);
     let mut ma2 = AnchorBeaconedAgent::<16, _>::new(cfg_ma2, RustCryptoProvider);

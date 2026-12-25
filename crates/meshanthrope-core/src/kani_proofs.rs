@@ -6284,3 +6284,106 @@ fn proof_wire_intent_encoder_p2p_and_uplink() {
         kani::cover!(true);
     }
 }
+
+/// Slice 2: Exhaustively proves `AnchorAgentConfig::validate()` matches the independent
+/// regional/PHY/channel-plan/reconcile-mode compatibility oracle across all combinations,
+/// and proves `default_us915` / `default_eu868` are always valid with `SimRuntimeHooks::PRODUCTION`.
+#[kani::proof]
+fn proof_anchor_config_validate_invariants() {
+    use crate::agent::{
+        AnchorAgentConfig, ChunkParityMode, ConfigValidationError, InterAnchorReconcileMode,
+        RegionalChannelPlan, SimRuntimeHooks,
+    };
+    use crate::reconcile::NodeRoleKind;
+    use crate::regulatory::SimRegime;
+    use crate::toa::PhyModulation;
+
+    let def_us = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::HilltopAnchor);
+    assert!(def_us.validate().is_ok());
+    assert!(def_us.sim == SimRuntimeHooks::PRODUCTION);
+    let def_eu = AnchorAgentConfig::default_eu868(2, 1, NodeRoleKind::BatteryLeaf);
+    assert!(def_eu.validate().is_ok());
+    assert!(def_eu.sim == SimRuntimeHooks::PRODUCTION);
+
+    let reg_idx: u8 = kani::any();
+    kani::assume(reg_idx < 3);
+    let region = match reg_idx {
+        0 => SimRegime::Us915,
+        1 => SimRegime::Eu868,
+        _ => SimRegime::Unknown,
+    };
+
+    let phy_idx: u8 = kani::any();
+    kani::assume(phy_idx < 4);
+    let base_phy = match phy_idx {
+        0 => PhyModulation::SHORT_FAST,  // 250 kHz
+        1 => PhyModulation::EU_DEF_FAST, // 125 kHz
+        2 => PhyModulation::MEDIUM_FAST, // 250 kHz
+        _ => PhyModulation::FSK_50K,     // 125 kHz
+    };
+
+    let plan_idx: u8 = kani::any();
+    kani::assume(plan_idx < 4);
+    let channel_plan = match plan_idx {
+        0 => RegionalChannelPlan::Us915Fhss,
+        1 => RegionalChannelPlan::Eu868H17Single,
+        2 => RegionalChannelPlan::Eu868H17MaSplit125k,
+        _ => RegionalChannelPlan::Eu868H17DualCell125k,
+    };
+
+    let rec_idx: u8 = kani::any();
+    kani::assume(rec_idx < 4);
+    let reconcile_mode = match rec_idx {
+        0 => InterAnchorReconcileMode::Negentropy,
+        1 => InterAnchorReconcileMode::UnfilteredIblt20,
+        2 => InterAnchorReconcileMode::ScopedIblt20,
+        _ => InterAnchorReconcileMode::RatelessIblt,
+    };
+
+    let parity_idx: u8 = kani::any();
+    kani::assume(parity_idx < 3);
+    let chunk_parity_mode = match parity_idx {
+        0 => ChunkParityMode::None,
+        1 => ChunkParityMode::XorFec,
+        _ => ChunkParityMode::RlncBroadcast,
+    };
+
+    let enable_scoped_sync: bool = kani::any();
+    let enable_eu_sf7_upshift: bool = kani::any();
+
+    let mut cfg = def_us;
+    cfg.region = region;
+    cfg.base_phy = base_phy;
+    cfg.channel_plan = channel_plan;
+    cfg.reconcile_mode = reconcile_mode;
+    cfg.chunk_parity_mode = chunk_parity_mode;
+    cfg.enable_scoped_sync = enable_scoped_sync;
+    cfg.enable_eu_sf7_upshift = enable_eu_sf7_upshift;
+
+    let res = cfg.validate();
+
+    // Independent oracle over raw enum tags & bandwidths
+    let plan_is_us = plan_idx == 0;
+    let plan_is_eu_split = plan_idx == 2 || plan_idx == 3;
+    let phy_is_wide_250k = phy_idx == 0 || phy_idx == 2;
+    let rec_needs_scope = rec_idx == 2 || rec_idx == 3;
+
+    let expected = if (plan_is_us && reg_idx != 0) || (!plan_is_us && reg_idx != 1) {
+        Err(ConfigValidationError::ChannelPlanRegionMismatch)
+    } else if plan_is_eu_split && phy_is_wide_250k {
+        Err(ConfigValidationError::SplitChannelRequiresNarrowPhy)
+    } else if rec_needs_scope && !enable_scoped_sync {
+        Err(ConfigValidationError::ScopedReconcileRequiresScopedSync)
+    } else if enable_eu_sf7_upshift && reg_idx != 1 {
+        Err(ConfigValidationError::EuSf7UpshiftRequiresEu868)
+    } else {
+        Ok(())
+    };
+
+    assert!(res == expected);
+    kani::cover!(res.is_ok());
+    kani::cover!(res == Err(ConfigValidationError::ChannelPlanRegionMismatch));
+    kani::cover!(res == Err(ConfigValidationError::SplitChannelRequiresNarrowPhy));
+    kani::cover!(res == Err(ConfigValidationError::ScopedReconcileRequiresScopedSync));
+    kani::cover!(res == Err(ConfigValidationError::EuSf7UpshiftRequiresEu868));
+}

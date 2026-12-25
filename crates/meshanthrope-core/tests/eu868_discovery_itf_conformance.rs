@@ -117,9 +117,9 @@ fn make_eu868_agent(
     role: NodeRoleKind,
 ) -> Box<AnchorBeaconedAgent<64, RustCryptoProvider, 4096>> {
     let mut cfg = AnchorAgentConfig::default_eu868(uid, node_idx, role);
-    cfg.skip_join_pow = true;
+    cfg.sim.skip_join_pow = true;
     cfg.disc_dwell_ms = 1_100;
-    cfg.sim_duration_ms = 3_600_000;
+    cfg.sim.sim_duration_ms = 3_600_000;
     let mut agent = Box::new(AnchorBeaconedAgent::new(cfg, RustCryptoProvider));
     let mut out = AgentOutputBuf::<16>::new();
     agent.bootstrap(0, &mut out);

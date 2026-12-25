@@ -480,7 +480,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(20_000)
         };
         let at_ms = now_ms.saturating_add(grace);
-        if (self.cfg.sim_duration_ms == 0 || at_ms < self.cfg.sim_duration_ms)
+        if (self.cfg.sim.sim_duration_ms == 0 || at_ms < self.cfg.sim.sim_duration_ms)
             && out.push(NodeOutput::SetTimer {
                 at_ms,
                 timer_id: TimerId::MicroAnchorPull {
@@ -556,7 +556,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .saturating_sub(guard)
             .saturating_sub(20)
             .max(now_ms.saturating_add(50));
-        if (self.cfg.sim_duration_ms == 0 || wake_at < self.cfg.sim_duration_ms)
+        if (self.cfg.sim.sim_duration_ms == 0 || wake_at < self.cfg.sim.sim_duration_ms)
             && self.leaf_sync.arm_beacon_wake(now_ms, wake_at)
         {
             let _ = out.push(NodeOutput::SetTimer {
@@ -708,7 +708,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let req_pow_bits = required_pow_bits(self.util_pct);
-        if !self.cfg.skip_join_pow && !verify_join_pow(&req, req_pow_bits, &self.crypto) {
+        if !self.cfg.sim.skip_join_pow && !verify_join_pow(&req, req_pow_bits, &self.crypto) {
             self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             return;
         }
@@ -803,7 +803,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let head_seq = decoded.head_seq;
         let cell_id = ack.repeater_id;
         let working_freq_hz = ack.working_freq_hz;
-        if self.cfg.enable_eu_h17_dual_cell
+        if self.cfg.channel_plan.is_eu_h17_dual_cell()
             && (working_freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
                 || working_freq_hz == EU868_MA_SPLIT_FREQ_B_HZ)
         {
@@ -995,7 +995,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if head <= eff_last_seq {
             return;
         }
-        let split_ma_ch = self.cfg.enable_eu_ma_split_ch
+        let split_ma_ch = self.cfg.channel_plan.is_eu_ma_split_ch()
             && is_micro_pull
             && !sender_is_ma
             && self.cfg.role == NodeRoleKind::MicroAnchor;

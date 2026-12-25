@@ -846,7 +846,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 )
             };
 
-        let split_ma_ch = self.cfg.enable_eu_ma_split_ch
+        let split_ma_ch = self.cfg.channel_plan.is_eu_ma_split_ch()
             && is_micro_anchor_pull
             && self.cfg.role != NodeRoleKind::MicroAnchor;
         let reply_freq_hz = micro_anchor_reply_freq_hz(
@@ -1376,14 +1376,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
         let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-        let stride = if self.cfg.enable_rlnc_broadcast {
-            // Reserve 6 bytes in RLNC coded chunk for `orig_total_len: u16` + `coeffs: [u8; 4]`.
-            (max_body - overhead - 6).min(crate::rlnc::RLNC_MAX_PAYLOAD)
-        } else if self.cfg.enable_xor_fec {
-            // Reserve 2 bytes in XOR parity chunk for `orig_total_len: u16`.
-            max_body - overhead - 2
-        } else {
-            max_body - overhead
+        let stride = match self.cfg.chunk_parity_mode {
+            ChunkParityMode::RlncBroadcast => {
+                // Reserve 6 bytes in RLNC coded chunk for `orig_total_len: u16` + `coeffs: [u8; 4]`.
+                (max_body - overhead - 6).min(crate::rlnc::RLNC_MAX_PAYLOAD)
+            }
+            ChunkParityMode::XorFec => {
+                // Reserve 2 bytes in XOR parity chunk for `orig_total_len: u16`.
+                max_body - overhead - 2
+            }
+            ChunkParityMode::None => max_body - overhead,
         };
         let total = if payload_len == 0 {
             1
@@ -1430,12 +1432,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let idx = chunk.idx as usize;
         let stride = chunk.stride;
         let plen = chunk.payload_len;
-        let is_rlnc_chunk = self.cfg.enable_rlnc_broadcast
+        let is_rlnc_chunk = self.cfg.chunk_parity_mode == ChunkParityMode::RlncBroadcast
             && chunk.total >= 2
             && (chunk.total as usize) <= crate::rlnc::RLNC_MAX_K
             && chunk.idx == chunk.total;
-        let is_parity_chunk = !is_rlnc_chunk
-            && self.cfg.enable_xor_fec
+        let is_parity_chunk = self.cfg.chunk_parity_mode == ChunkParityMode::XorFec
             && chunk.total >= 2
             && chunk.idx == chunk.total;
         let mut parity_buf = [0u8; MAX_INNER_MTU];
@@ -1539,8 +1540,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if chunk.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
-        let has_parity_tail = (self.cfg.enable_xor_fec && chunk.total >= 2)
-            || (self.cfg.enable_rlnc_broadcast
+        let has_parity_tail = (self.cfg.chunk_parity_mode == ChunkParityMode::XorFec
+            && chunk.total >= 2)
+            || (self.cfg.chunk_parity_mode == ChunkParityMode::RlncBroadcast
                 && chunk.total >= 2
                 && (chunk.total as usize) <= crate::rlnc::RLNC_MAX_K);
         let last_chunk_idx = if has_parity_tail {
@@ -1592,8 +1594,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
                 }
                 if let Some(active_chunk) = &mut active.chunk {
-                    let end_idx = if (self.cfg.enable_xor_fec && active_chunk.total >= 2)
-                        || (self.cfg.enable_rlnc_broadcast
+                    let end_idx = if (self.cfg.chunk_parity_mode == ChunkParityMode::XorFec
+                        && active_chunk.total >= 2)
+                        || (self.cfg.chunk_parity_mode == ChunkParityMode::RlncBroadcast
                             && active_chunk.total >= 2
                             && (active_chunk.total as usize) <= crate::rlnc::RLNC_MAX_K)
                     {
@@ -1764,7 +1767,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let period = (self.cfg.backbone_period_ms as u64).max(4_000);
         let next_start = now_ms.saturating_add(period);
-        if self.cfg.sim_duration_ms == 0 || next_start < self.cfg.sim_duration_ms {
+        if self.cfg.sim.sim_duration_ms == 0 || next_start < self.cfg.sim.sim_duration_ms {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: next_start,
                 timer_id: TimerId::Custom {
@@ -1818,7 +1821,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         ) {
             self.radio.pending_burst.clear();
         }
-        let resume_until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(300_000));
+        let resume_until = self
+            .cfg
+            .sim
+            .sim_duration_ms
+            .max(now_ms.saturating_add(300_000));
         self.open_rx_listen(
             now_ms,
             self.cfg.working_freq_hz,
@@ -2166,7 +2173,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             self.cfg.bundle_burst_cap
         };
-        let flush_token = if is_ma && self.cfg.enable_eu_ma_split_ch {
+        let flush_token = if is_ma && self.cfg.channel_plan.is_eu_ma_split_ch() {
             let split_freq = micro_anchor_reply_freq_hz(
                 self.cfg.region,
                 self.cfg.working_freq_hz,
@@ -2218,7 +2225,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !self.cfg.enable_fast_backbone {
             let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
             let next_at = now_ms.saturating_add(inter_ms);
-            if (self.cfg.sim_duration_ms == 0 || next_at < self.cfg.sim_duration_ms)
+            if (self.cfg.sim.sim_duration_ms == 0 || next_at < self.cfg.sim.sim_duration_ms)
                 && self.radio.inter_anchor_sync_timer.replace_arm(next_at)
             {
                 let _ = out.push(NodeOutput::SetTimer {
@@ -2242,7 +2249,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.neg.is_empty() {
             return;
         }
-        if self.cfg.enable_eu_h17_dual_cell && self.cfg.region == SimRegime::Eu868 {
+        if self.cfg.channel_plan.is_eu_h17_dual_cell() && self.cfg.region == SimRegime::Eu868 {
             let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
             let sync_epoch = (now_ms / inter_ms) as u32;
             let sync_freq = jump_stay_sync_freq_hz(
@@ -2294,30 +2301,35 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let target_uid = self.neighbors[t_idx].uid;
         let peer_fp = self.neighbors[t_idx].peer_neg_fp;
         let min_ts_ms = self.neg.eviction_watermark_ts_ms();
-        if self.cfg.enable_scoped_sync && self.cfg.enable_rateless_iblt {
-            let mask = self.effective_cell_scope_mask();
-            self.send_rateless_iblt_batch(
-                now_ms,
-                target_uid,
-                mask,
-                min_ts_ms,
-                0,
-                crate::rateless_iblt::RATELESS_INIT_SYMS,
-                out,
-            );
-        } else if self.cfg.enable_scoped_sync && self.cfg.enable_iblt_sync {
-            let mask = self.effective_cell_scope_mask();
-            self.send_scoped_iblt_sync_frame(now_ms, target_uid, mask, min_ts_ms, out);
-        } else if self.cfg.enable_iblt_sync {
-            self.send_iblt_sync_frame(now_ms, target_uid, out);
-        } else {
-            let lo_ts = self.neg.oldest_ts_delta_ms();
-            let hi_ts = ((now_ms as u32).saturating_add(10))
-                .max(lo_ts.saturating_add(1))
-                .min(MAX_EPOCH_TS_DELTA_MS);
-            self.send_neg_sync_frame(
-                now_ms, lo_ts, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
-            );
+        match self.cfg.reconcile_mode {
+            InterAnchorReconcileMode::RatelessIblt => {
+                let mask = self.effective_cell_scope_mask();
+                self.send_rateless_iblt_batch(
+                    now_ms,
+                    target_uid,
+                    mask,
+                    min_ts_ms,
+                    0,
+                    crate::rateless_iblt::RATELESS_INIT_SYMS,
+                    out,
+                );
+            }
+            InterAnchorReconcileMode::ScopedIblt20 => {
+                let mask = self.effective_cell_scope_mask();
+                self.send_scoped_iblt_sync_frame(now_ms, target_uid, mask, min_ts_ms, out);
+            }
+            InterAnchorReconcileMode::UnfilteredIblt20 => {
+                self.send_iblt_sync_frame(now_ms, target_uid, out);
+            }
+            InterAnchorReconcileMode::Negentropy => {
+                let lo_ts = self.neg.oldest_ts_delta_ms();
+                let hi_ts = ((now_ms as u32).saturating_add(10))
+                    .max(lo_ts.saturating_add(1))
+                    .min(MAX_EPOCH_TS_DELTA_MS);
+                self.send_neg_sync_frame(
+                    now_ms, lo_ts, hi_ts, &peer_fp, 0, target_uid, true, false, false, out,
+                );
+            }
         }
         self.last_inter_anchor_sync_ms = now_ms;
     }
@@ -2602,7 +2614,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let interval = self.cfg.ferry_sync_interval_ms.max(5_000);
         let next_at = now_ms.saturating_add(interval);
-        if (self.cfg.sim_duration_ms == 0 || next_at < self.cfg.sim_duration_ms)
+        if (self.cfg.sim.sim_duration_ms == 0 || next_at < self.cfg.sim.sim_duration_ms)
             && self.radio.ferry_sync_timer.replace_arm(next_at)
         {
             let _ = out.push(NodeOutput::SetTimer {
