@@ -4412,3 +4412,65 @@ fn proof_pending_burst_fsm_and_ctrl_queue_invariants() {
     q.remove(idx1);
     assert!(q.is_empty());
 }
+
+/// Proof 63: `LeafSyncFsm` anti-churn micro-anchor stability, atomic beacon-wake consumption,
+/// and `LeafSyncMode` liveness invariants across hilltop, micro-anchor fallback, and reset.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
+    use crate::agent::leaf_sync::{LeafSyncFsm, LeafSyncMode};
+
+    let mut fsm = LeafSyncFsm::new();
+    let now_ms: u64 = kani::any();
+    kani::assume(now_ms >= 1_000 && now_ms <= u64::MAX - 150_000);
+    assert!(matches!(
+        fsm.mode(now_ms, false),
+        LeafSyncMode::UnkeyedDiscovery { attempts: 0 }
+    ));
+
+    let ma1: u32 = kani::any();
+    let ma2: u32 = kani::any();
+    kani::assume(ma1 != 0 && ma2 != 0 && ma1 != ma2);
+
+    // 1. First MicroAnchor binds and arms periodic pull -> MicroAnchorFallback mode.
+    let active = fsm.consider_micro_anchor(ma1, None, now_ms);
+    assert!(active == ma1);
+    assert!(fsm.arm_micro_pull(now_ms, active, now_ms + 10_000));
+    assert!(fsm.has_active_sync_path(now_ms, false));
+    assert!(matches!(
+        fsm.mode(now_ms, false),
+        LeafSyncMode::MicroAnchorFallback { cell_id, .. } if cell_id == ma1
+    ));
+
+    // 2. Simultaneous JoinAck from ma2 while ma1 is fresh must NOT churn ma1.
+    let after = fsm.consider_micro_anchor(ma2, Some(now_ms), now_ms + 50);
+    assert!(after == ma1);
+    assert!(fsm.best_micro_cell_id() == Some(ma1));
+
+    // 3. Stale ma1 (> 60s sticky freshness window) allows clean failover to ma2.
+    let failover = fsm.consider_micro_anchor(ma2, Some(now_ms), now_ms + 65_000);
+    assert!(failover == ma2);
+    assert!(fsm.best_micro_cell_id() == Some(ma2));
+
+    // 4. Hilltop beacon wake arming & atomic consumption.
+    let hilltop: u32 = kani::any();
+    kani::assume(hilltop != 0);
+    fsm.set_best_anchor(Some(hilltop));
+    assert!(fsm.arm_beacon_wake(now_ms, now_ms + 60_000));
+    assert!(matches!(
+        fsm.mode(now_ms, true),
+        LeafSyncMode::HilltopSynced { cell_id, .. } if cell_id == hilltop
+    ));
+    let prev = fsm.consume_beacon_wake(now_ms + 60_000);
+    assert!(prev == 0);
+    assert!(fsm.last_bcn_wake_ms() == now_ms + 60_000);
+    assert!(fsm.scheduled_beacon_wake_ms() == 0);
+
+    // 5. Reset atomically clears every volatile binding and timer.
+    fsm.reset();
+    assert!(fsm.best_anchor_cell_id().is_none());
+    assert!(fsm.best_micro_cell_id().is_none());
+    assert!(fsm.scheduled_beacon_wake_ms() == 0);
+    assert!(fsm.scheduled_micro_pull().is_none());
+    kani::cover!(true);
+}

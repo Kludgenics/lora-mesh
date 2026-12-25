@@ -160,11 +160,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 periodic,
             } => {
-                if self.best_micro_cell_id != Some(peer_cell.0) {
+                if !self.leaf_sync.on_micro_pull_fired(peer_cell.0) {
                     return;
                 }
                 if periodic {
-                    self.scheduled_micro_pull = None;
                     let ma_ms =
                         (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(25_000);
                     let at_ms = now_ms.saturating_add(ma_ms);
@@ -178,17 +177,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             },
                         })
                     {
-                        self.scheduled_micro_pull = Some(ScheduledMicroPull {
-                            cell_id: peer_cell.0,
-                            at_ms,
-                        });
+                        self.leaf_sync
+                            .set_scheduled_micro_pull(Some(ScheduledMicroPull {
+                                cell_id: peer_cell.0,
+                                at_ms,
+                            }));
                     }
                 }
                 let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-                let has_active_or_terminal_wake = self.scheduled_beacon_wake_ms > now_ms
+                let has_active_or_terminal_wake = self.leaf_sync.is_beacon_wake_armed(now_ms)
                     || (self.cfg.sim_duration_ms > 0
                         && now_ms.saturating_add(bcn_interval_ms) >= self.cfg.sim_duration_ms);
-                let has_healthy_hilltop = self.best_anchor_cell_id.is_some_and(|cid| {
+                let has_healthy_hilltop = self.leaf_sync.best_anchor_cell_id().is_some_and(|cid| {
                     self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
                         crate::discovery::is_hilltop_sync_healthy(
                             has_active_or_terminal_wake,
@@ -277,7 +277,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if up.acked {
                     return;
                 }
-                if let Some(cid) = self.best_anchor_cell_id {
+                if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
                     self.penalize_uplink_ewma(cid, now_ms, false);
                 }
                 if attempt < self.cfg.uplink_retry_limit {
@@ -476,9 +476,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn on_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         if self.cfg.role == NodeRoleKind::BatteryLeaf {
-            let prev_bcn_wake_ms = self.last_bcn_wake_ms;
-            self.last_bcn_wake_ms = now_ms;
-            self.scheduled_beacon_wake_ms = 0;
+            let prev_bcn_wake_ms = self.leaf_sync.consume_beacon_wake(now_ms);
             let ppm = self.effective_sleep_clock_ppm(now_ms);
             let decision = self.rendezvous.evaluate_leaf_beacon_wake(
                 now_ms,
@@ -514,7 +512,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 out,
             );
             if proactive_sync {
-                if let Some(best_cid) = self.best_anchor_cell_id {
+                if let Some(best_cid) = self.leaf_sync.best_anchor_cell_id() {
                     if let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) {
                         let in_cooldown =
                             self.tracked_anchors[a_idx].alligator_cooldown_until_ms > now_ms;

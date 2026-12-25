@@ -10,9 +10,11 @@
 
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
+pub mod leaf_sync;
 pub mod radio_power;
 pub mod regulatory_gate;
 pub mod tx_scheduler;
+pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
@@ -1517,8 +1519,7 @@ pub struct AnchorBeaconedAgent<
     forced_util_pct: Option<u8>,
     util_pct: u8,
     tracked_anchors: [TrackedAnchor; MAX_TRACKED_ANCHORS],
-    best_anchor_cell_id: Option<u32>,
-    best_micro_cell_id: Option<u32>,
+    leaf_sync: LeafSyncFsm,
     micro_upstream_cell_id: Option<u32>,
     micro_policy: Option<MicroAnchorProxyPolicy>,
     neighbors: [NeighborEntry; MAX_NEIGHBORS],
@@ -1529,10 +1530,6 @@ pub struct AnchorBeaconedAgent<
     next_beacon_seq: u16,
     next_bundle_id: u16,
     next_beacon_at_ms: u64,
-    scheduled_beacon_wake_ms: u64,
-    scheduled_micro_pull: Option<ScheduledMicroPull>,
-    last_bcn_wake_ms: u64,
-    disc_attempts: u8,
     inter_anchor_rr: usize,
     last_inter_anchor_sync_ms: u64,
     concentrator_adr_tier: u8,
@@ -1652,8 +1649,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             forced_util_pct: None,
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
-            best_anchor_cell_id: None,
-            best_micro_cell_id: None,
+            leaf_sync: LeafSyncFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -1664,10 +1660,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
-            scheduled_beacon_wake_ms: 0,
-            scheduled_micro_pull: None,
-            last_bcn_wake_ms: 0,
-            disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
@@ -1754,8 +1746,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             forced_util_pct: None,
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
-            best_anchor_cell_id: None,
-            best_micro_cell_id: None,
+            leaf_sync: LeafSyncFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -1766,10 +1757,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
-            scheduled_beacon_wake_ms: 0,
-            scheduled_micro_pull: None,
-            last_bcn_wake_ms: 0,
-            disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
@@ -1851,12 +1838,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.forced_util_pct = None;
         self.util_pct = 0;
         self.tracked_anchors = [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS];
-        self.best_anchor_cell_id = None;
-        self.best_micro_cell_id = None;
-        self.scheduled_beacon_wake_ms = 0;
-        self.scheduled_micro_pull = None;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset();
         self.micro_upstream_cell_id = None;
         self.micro_policy = None;
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
@@ -1867,10 +1849,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_beacon_seq = 1;
         self.next_bundle_id = 1;
         self.next_beacon_at_ms = 0;
-        self.scheduled_beacon_wake_ms = 0;
-        self.scheduled_micro_pull = None;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
         self.inter_anchor_rr = 0;
         self.last_inter_anchor_sync_ms = 0;
         self.concentrator_adr_tier = 0;
@@ -1992,15 +1970,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         );
         self.rtc_valid = false;
         self.rendezvous.force_discovery_reset();
-        self.scheduled_micro_pull = None;
         self.rendezvous.phase = rec.next_phase;
         self.ulp_cache = RtcBeaconCache::EMPTY;
-        self.best_anchor_cell_id = None;
-        self.best_micro_cell_id = None;
-        self.scheduled_beacon_wake_ms = 0;
-        self.scheduled_micro_pull = None;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
         self.pending_uplinks = [PendingUplink::EMPTY; 8];
@@ -2568,15 +2540,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn best_anchor_id(&self) -> Option<u32> {
-        self.best_anchor_cell_id
+        self.leaf_sync.best_anchor_cell_id()
     }
 
     pub fn best_micro_anchor_id(&self) -> Option<u32> {
-        self.best_micro_cell_id
+        self.leaf_sync.best_micro_cell_id()
     }
 
     pub fn best_upstream_id(&self) -> Option<u32> {
-        self.best_anchor_cell_id.or(self.best_micro_cell_id)
+        self.leaf_sync.primary_cell_id()
     }
 
     pub fn uplink_ewma_permille(&self, peer_cell_id: u32) -> u16 {
@@ -3023,13 +2995,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .disc_dwell_ms
             .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
-        self.scheduled_micro_pull = None;
+        let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
         // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker than
         // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC). Alternate odd attempts onto
         // `working_freq_hz` so distant rooftops/indoor leaves never strand at 0% PDR.
         let use_working_fallback = self.cfg.region == SimRegime::Eu868
             && self.cfg.discovery_freq_hz != self.cfg.working_freq_hz
-            && (self.disc_attempts % 2 == 1);
+            && is_odd_attempt;
         let (scan_freq, scan_phy) = if use_working_fallback {
             (self.cfg.working_freq_hz, self.cfg.base_phy)
         } else {
@@ -3051,9 +3023,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         // Schedule jittered follow-up discovery retry if still unkeyed after dwell
-        self.disc_attempts = self.disc_attempts.saturating_add(1);
-        let backoff =
-            4_000u64.saturating_add((self.disc_attempts.min(5) as u64).saturating_mul(3_000));
+        let backoff = 4_000u64.saturating_add((attempts_after.min(5) as u64).saturating_mul(3_000));
         let jitter =
             ((self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31)) % 4_500;
         let retry_at = until.saturating_add(backoff).saturating_add(jitter);
@@ -3119,7 +3089,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut k = 0;
         while k < MAX_TRACKED_ANCHORS {
             let cid = self.tracked_anchors[k].cell_id;
-            if Some(cid) != self.best_anchor_cell_id && Some(cid) != self.best_micro_cell_id {
+            if Some(cid) != self.leaf_sync.best_anchor_cell_id()
+                && Some(cid) != self.leaf_sync.best_micro_cell_id()
+            {
                 let better = match victim {
                     None => true,
                     Some(v) => {
@@ -3299,7 +3271,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn failover_from_alligator(&mut self, failed_cell_id: u32, now_ms: u64) {
-        if self.best_anchor_cell_id == Some(failed_cell_id) {
+        if self.leaf_sync.best_anchor_cell_id() == Some(failed_cell_id) {
             let mut best_cand: Option<(u32, i32)> = None;
             let mut i = 0;
             while i < MAX_TRACKED_ANCHORS {
@@ -3318,10 +3290,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 i += 1;
             }
             if let Some((cid, _)) = best_cand {
-                self.best_anchor_cell_id = Some(cid);
+                self.leaf_sync.set_best_anchor(Some(cid));
                 self.ulp_cache.cell_id = cid;
-            } else if self.best_micro_cell_id.is_some() {
-                self.best_anchor_cell_id = None;
+            } else if self.leaf_sync.best_micro_cell_id().is_some() {
+                self.leaf_sync.set_best_anchor(None);
             }
         }
         if self.cfg.role == NodeRoleKind::MicroAnchor
@@ -3359,7 +3331,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn best_healthy_anchor_uid(&self, now_ms: u64) -> u32 {
-        if let Some(cid) = self.best_anchor_cell_id {
+        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
             if let Some(idx) = self.find_anchor_idx(CellId(cid)) {
                 let a = &self.tracked_anchors[idx];
                 if a.alligator_cooldown_until_ms <= now_ms && a.uplink_ewma_permille >= 350 {
@@ -3387,7 +3359,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if let Some((uid, _)) = best_hilltop {
             return uid;
         }
-        if let Some(mcid) = self.best_micro_cell_id {
+        if let Some(mcid) = self.leaf_sync.best_micro_cell_id() {
             if let Some(idx) = self.find_anchor_idx(CellId(mcid)) {
                 return self.tracked_anchors[idx].peer_uid;
             }

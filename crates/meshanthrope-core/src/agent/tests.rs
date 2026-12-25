@@ -1467,7 +1467,7 @@ fn periodic_micro_anchor_pull_keeps_the_full_cell_id() {
     let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     leaf.upsert_tracked_anchor(7, 70, true).unwrap();
     leaf.upsert_tracked_anchor(high_cell, 71, true).unwrap();
-    leaf.best_micro_cell_id = Some(high_cell);
+    leaf.leaf_sync.set_best_micro_for_test(Some(high_cell));
     let mut out = AgentOutputBuf::<16>::new();
     let timer_id = TimerId::MicroAnchorPull {
         peer_cell: CellId::from_wire(high_cell),
@@ -2679,7 +2679,7 @@ fn require_signed_discovery_fails_closed_for_unknown_peers() {
         &mut out,
     );
     assert_eq!(leaf.stats.spam_rejected, 1);
-    assert!(leaf.best_anchor_cell_id.is_none());
+    assert!(leaf.leaf_sync.best_anchor_cell_id().is_none());
 }
 
 #[test]
@@ -3280,7 +3280,7 @@ fn leaf_with_hilltop_and_micro_anchor_recovers_from_discovery_join_ack_without_c
         },
         &mut out,
     );
-    leaf.best_micro_cell_id = Some(0xB000);
+    leaf.leaf_sync.set_best_micro_for_test(Some(0xB000));
     let _ = leaf.upsert_tracked_anchor(0xB000, 0xB000, true);
 
     // 2. Three missed beacons force FailoverToDiscovery (clearing scheduled_beacon_wake_ms).
@@ -3295,7 +3295,7 @@ fn leaf_with_hilltop_and_micro_anchor_recovers_from_discovery_join_ack_without_c
         );
     }
     assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
-    assert_eq!(leaf.scheduled_beacon_wake_ms, 0);
+    assert_eq!(leaf.leaf_sync.scheduled_beacon_wake_ms(), 0);
     // Complete the FailoverToDiscovery JoinReq TX so radio is free for MicroAnchorPull below.
     complete_tx(&mut leaf, 91_600, &mut out);
 
@@ -3361,7 +3361,7 @@ fn leaf_with_hilltop_and_micro_anchor_recovers_from_discovery_join_ack_without_c
     );
 
     // 4. Fire the periodic MicroAnchorPull while hilltop is unscheduled/stale -> must emit SyncCursorReq.
-    leaf.scheduled_beacon_wake_ms = 0;
+    leaf.leaf_sync.clear_beacon_wake();
     out.clear();
     leaf.step(
         NodeInput::Timer {
@@ -3445,14 +3445,14 @@ fn simultaneous_micro_anchor_join_acks_preserve_periodic_pull_liveness() {
             _ => None,
         })
         .expect("first MicroAnchor JoinAck must schedule periodic MicroAnchorPull");
-    assert_eq!(leaf.best_micro_cell_id, Some(0xB001));
+    assert_eq!(leaf.leaf_sync.best_micro_cell_id(), Some(0xB001));
 
     out.clear();
     send_ma_ack(&mut leaf, 0xB002, 48, 10_826, &mut out);
     out.clear();
     send_ma_ack(&mut leaf, 0xB003, 60, 10_826, &mut out);
     assert_eq!(
-        leaf.best_micro_cell_id,
+        leaf.leaf_sync.best_micro_cell_id(),
         Some(0xB001),
         "fresh best_micro_cell_id must not churn on simultaneous JoinAcks"
     );
@@ -3470,7 +3470,10 @@ fn simultaneous_micro_anchor_join_acks_preserve_periodic_pull_liveness() {
         },
         &mut out,
     );
-    assert_eq!(leaf.scheduled_micro_pull.map(|s| s.cell_id), Some(0xB001));
+    assert_eq!(
+        leaf.leaf_sync.scheduled_micro_pull().map(|s| s.cell_id),
+        Some(0xB001)
+    );
 
     // Active periodic MicroAnchorPull for 0xB001 fires, re-arms itself, and transmits.
     out.clear();

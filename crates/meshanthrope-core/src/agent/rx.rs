@@ -284,7 +284,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.stats.ulp_main_wakes = self.stats.ulp_main_wakes.saturating_add(1);
         self.last_sync_ms = now_ms;
         self.rtc_valid = true;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset_disc_attempts();
         self.rendezvous
             .record_beacon_lock(beacon.cell_id, beacon.epoch.max(1));
         self.warm.cached_working_cell = Some(WorkingCellLease {
@@ -300,7 +300,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // Bidirectional anchor selection
         let up_ewma = self.tracked_anchors[a_idx].uplink_ewma_permille;
         let score = Self::anchor_score_x4(SnrQuarterDb(snr_db_x4), up_ewma);
-        let update_anchor = match self.best_anchor_cell_id {
+        let update_anchor = match self.leaf_sync.best_anchor_cell_id() {
             None => true,
             Some(cur_cid) => {
                 if cur_cid == beacon.cell_id {
@@ -321,17 +321,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         if update_anchor {
             if self
-                .best_anchor_cell_id
+                .leaf_sync
+                .best_anchor_cell_id()
                 .is_some_and(|prev| prev != beacon.cell_id)
             {
                 self.stats.anchor_switches = self.stats.anchor_switches.saturating_add(1);
             }
-            self.best_anchor_cell_id = Some(beacon.cell_id);
+            self.leaf_sync.set_best_anchor(Some(beacon.cell_id));
             self.ulp_cache.cell_id = beacon.cell_id;
         }
         self.schedule_next_slotted_beacon_wake(now_ms, out);
         let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
-        if self.best_anchor_cell_id != Some(beacon.cell_id) {
+        if self.leaf_sync.best_anchor_cell_id() != Some(beacon.cell_id) {
             if has_post_bcast {
                 self.open_rx_listen_kind(
                     now_ms,
@@ -411,12 +412,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn should_replace_micro_anchor(&self, cand_cell_id: u32, now_ms: u64) -> bool {
-        let cur = self.best_micro_cell_id.and_then(|cur_cid| {
-            self.find_anchor_idx(CellId(cur_cid))
-                .map(|idx| (cur_cid, self.tracked_anchors[idx].last_heard_ms))
-        });
-        crate::discovery::should_replace_micro_anchor(cur, cand_cell_id, now_ms)
+    fn select_or_keep_micro_anchor(&mut self, cand_cell_id: u32, now_ms: u64) -> u32 {
+        let cur_heard = self
+            .leaf_sync
+            .best_micro_cell_id()
+            .and_then(|cur_cid| self.find_anchor_idx(CellId(cur_cid)))
+            .map(|idx| self.tracked_anchors[idx].last_heard_ms);
+        self.leaf_sync
+            .consider_micro_anchor(cand_cell_id, cur_heard, now_ms)
     }
 
     fn has_tracked_hilltop_schedule(&self) -> bool {
@@ -439,12 +442,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ) {
         if self.is_infra_role()
             || self
-                .scheduled_micro_pull
+                .leaf_sync
+                .scheduled_micro_pull()
                 .is_some_and(|s| s.cell_id == peer_cell.0 && s.at_ms > now_ms)
         {
             return;
         }
-        let grace = if self.best_anchor_cell_id.is_none() {
+        let grace = if self.leaf_sync.best_anchor_cell_id().is_none() {
             22_000 + ((self.cfg.node_idx as u64 * 173) % 5_000)
         } else {
             (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(20_000)
@@ -460,10 +464,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 },
             })
         {
-            self.scheduled_micro_pull = Some(ScheduledMicroPull {
-                cell_id: peer_cell.0,
-                at_ms,
-            });
+            let _ = self.leaf_sync.arm_micro_pull(now_ms, peer_cell.0, at_ms);
         }
     }
 
@@ -475,14 +476,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.is_infra_role() {
             return;
         }
-        if self.scheduled_beacon_wake_ms > now_ms {
+        if self.leaf_sync.is_beacon_wake_armed(now_ms) {
             return;
         }
         let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
         let guard = (self.rendezvous.max_guard_ms as u64).clamp(40, MAX_SLOTTED_BEACON_GUARD_MS);
         let min_t = now_ms.saturating_add(guard).saturating_add(60);
         let min_gap_ms = (interval_ms / 3).max(16_000);
-        let spaced_floor = self.last_bcn_wake_ms.saturating_add(min_gap_ms).max(min_t);
+        let spaced_floor = self
+            .leaf_sync
+            .last_bcn_wake_ms()
+            .saturating_add(min_gap_ms)
+            .max(min_t);
 
         let mut best_anchor_next: Option<u64> = None;
         let mut earliest_spaced: Option<u64> = None;
@@ -497,7 +502,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 } else {
                     raw_t
                 };
-                if self.best_anchor_cell_id == Some(a.cell_id)
+                if self.leaf_sync.best_anchor_cell_id() == Some(a.cell_id)
                     && best_anchor_next.is_none_or(|b| t < b)
                 {
                     best_anchor_next = Some(t);
@@ -525,8 +530,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .saturating_sub(guard)
             .saturating_sub(20)
             .max(now_ms.saturating_add(50));
-        if self.cfg.sim_duration_ms == 0 || wake_at < self.cfg.sim_duration_ms {
-            self.scheduled_beacon_wake_ms = wake_at;
+        if (self.cfg.sim_duration_ms == 0 || wake_at < self.cfg.sim_duration_ms)
+            && self.leaf_sync.arm_beacon_wake(now_ms, wake_at)
+        {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: wake_at,
                 timer_id: TimerId::BeaconTick,
@@ -582,16 +588,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.is_infra_role() {
             return;
         }
-        if !is_ma && self.best_anchor_cell_id.is_none() {
-            self.best_anchor_cell_id = Some(adv.repeater_id);
+        if !is_ma && self.leaf_sync.best_anchor_cell_id().is_none() {
+            self.leaf_sync.set_best_anchor(Some(adv.repeater_id));
             self.ulp_cache.cell_id = adv.repeater_id;
-            self.disc_attempts = 0;
+            self.leaf_sync.reset_disc_attempts();
             self.schedule_next_slotted_beacon_wake(now_ms, out);
         }
         if self.rendezvous.phase != RendezvousPhase::LocalWorkingSlot {
             self.last_sync_ms = now_ms;
             self.rtc_valid = true;
-            self.disc_attempts = 0;
+            self.leaf_sync.reset_disc_attempts();
             self.rendezvous
                 .record_beacon_lock(adv.repeater_id, adv.epoch.max(1));
             self.warm.cached_working_cell = Some(WorkingCellLease {
@@ -604,16 +610,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 },
             });
             if !is_ma {
-                self.best_anchor_cell_id.get_or_insert(adv.repeater_id);
+                self.leaf_sync.set_best_anchor_if_none(adv.repeater_id);
                 self.ulp_cache.cell_id = adv.repeater_id;
                 self.schedule_next_slotted_beacon_wake(now_ms, out);
             } else {
-                if self.should_replace_micro_anchor(adv.repeater_id, now_ms) {
-                    self.best_micro_cell_id = Some(adv.repeater_id);
-                }
-                if let Some(mcid) = self.best_micro_cell_id {
-                    self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
-                }
+                let mcid = self.select_or_keep_micro_anchor(adv.repeater_id, now_ms);
+                self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
                 if self.has_tracked_hilltop_schedule() {
                     self.schedule_next_slotted_beacon_wake(now_ms, out);
                 }
@@ -786,7 +788,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         self.last_sync_ms = now_ms;
         self.rtc_valid = true;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset_disc_attempts();
         self.rendezvous.record_beacon_lock(cell_id, active_epoch);
         self.warm.cached_working_cell = Some(WorkingCellLease {
             cell_id,
@@ -799,17 +801,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         });
 
         if is_ma {
-            if self.should_replace_micro_anchor(cell_id, now_ms) {
-                self.best_micro_cell_id = Some(cell_id);
-            }
-            if let Some(mcid) = self.best_micro_cell_id {
-                self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
-            }
+            let mcid = self.select_or_keep_micro_anchor(cell_id, now_ms);
+            self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
             if self.has_tracked_hilltop_schedule() {
                 self.schedule_next_slotted_beacon_wake(now_ms, out);
             }
         } else {
-            self.best_anchor_cell_id.get_or_insert(cell_id);
+            self.leaf_sync.set_best_anchor_if_none(cell_id);
             self.ulp_cache.cell_id = cell_id;
             self.schedule_next_slotted_beacon_wake(now_ms, out);
         }
@@ -1479,7 +1477,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     if at_head && cur >= batch_end_seq {
                         self.tracked_anchors[a_idx].last_known_head_seq = cur;
                         if self.tracked_anchors[a_idx].last_beacon_fp != 0
-                            && (self.best_anchor_cell_id == Some(bh.cell_id)
+                            && (self.leaf_sync.best_anchor_cell_id() == Some(bh.cell_id)
                                 || self.micro_upstream_cell_id == Some(bh.cell_id))
                         {
                             self.ulp_cache.cached_state_fp =
@@ -1531,7 +1529,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if self.tracked_anchors[a_idx].leaf_cursor
                     >= self.tracked_anchors[a_idx].last_known_head_seq
                     && self.tracked_anchors[a_idx].last_beacon_fp != 0
-                    && (self.best_anchor_cell_id == Some(bh.cell_id)
+                    && (self.leaf_sync.best_anchor_cell_id() == Some(bh.cell_id)
                         || self.micro_upstream_cell_id == Some(bh.cell_id))
                 {
                     self.ulp_cache.cached_state_fp = self.tracked_anchors[a_idx].last_beacon_fp;

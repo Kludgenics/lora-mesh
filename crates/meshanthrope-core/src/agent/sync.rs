@@ -1230,7 +1230,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     /// the leaf's best anchor advertised `FLAG_BEACON_CONCENTRATOR` (SX1302/SX1303 multi-channel
     /// multi-SF RX bank). Falls back to `PhyLeaseToken::Base` for single-radio anchors.
     pub(super) fn negotiated_concentrator_uplink_token(&self, salt: u32) -> PhyLeaseToken {
-        let Some(best_cid) = self.best_anchor_cell_id else {
+        let Some(best_cid) = self.leaf_sync.best_anchor_cell_id() else {
             return PhyLeaseToken::Base;
         };
         let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) else {
