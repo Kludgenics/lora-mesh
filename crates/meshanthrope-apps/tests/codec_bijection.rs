@@ -4,7 +4,7 @@
 use meshanthrope_apps::board::{
     encode_board_chunk, open_board_record, seal_board_record, BoardChunkReassembler, BoardRecord,
     BulletinPost, ChatMessage, BOARD_CHUNK_HEADER_LEN, BOARD_INNER_HEADER_LEN,
-    BOARD_PUBLIC_OUTER_LEN, MAX_BULLETIN_BODY_LEN, MAX_CHAT_BODY_LEN, MAX_SEALED_BOARD_PAYLOAD,
+    BOARD_PUBLIC_OUTER_LEN, MAX_BULLETIN_BODY_LEN, MAX_SEALED_BOARD_PAYLOAD,
 };
 use meshanthrope_apps::keys::{
     decode_owner_binding, encode_owner_binding, open_pairwise_dm, seal_pairwise_dm,
@@ -14,9 +14,7 @@ use meshanthrope_apps::keys::{
 use meshanthrope_apps::location::{
     PositionDelta, PositionFix, POSITION_DELTA_WIRE_LEN, POSITION_FIX_WIRE_LEN, POS_FLAG_3D_FIX,
 };
-use meshanthrope_apps::roster::{
-    NodeInfoCard, RosterStub, MAX_LONG_NAME_LEN, ROSTER_STUB_WIRE_LEN,
-};
+use meshanthrope_apps::roster::{NodeInfoCard, RosterStub, ROSTER_STUB_WIRE_LEN};
 use meshanthrope_apps::state_digest::{StateBucketDigest16, STATE_DIGEST_WIRE_LEN};
 use meshanthrope_apps::telemetry::{
     OwnerDiagnostics, PublicVitals, TelemetryRequest, TelemetryResponse, OWNER_DIAG_WIRE_LEN,
@@ -76,11 +74,6 @@ fn roster_stub_and_node_info_card_bijection_and_canonicality() {
             NodeInfoCard::decode(&buf[..n + 1]),
             Err(AppError::TruncatedInput)
         );
-
-        // Non-zero tail padding in `long_name` must fail closed on encode.
-        let mut dirty = card;
-        dirty.long_name[MAX_LONG_NAME_LEN - 1] = 0xFF;
-        assert_eq!(dirty.encode(&mut buf), Err(AppError::InvalidRequest));
     }
 }
 
@@ -327,35 +320,21 @@ fn board_records_and_chunk_bijection_and_canonical_rejection() {
         open_board_record(&bad_ver[..pub_len], 7, None, &crypto),
         Err(AppError::InvalidRequest)
     );
-    // Non-zero tail padding inside ChatMessage must fail closed on encode.
-    let mut dirty_chat = match chat {
-        BoardRecord::Chat(c) => c,
-        _ => unreachable!(),
-    };
-    dirty_chat.body[MAX_CHAT_BODY_LEN - 1] = 0xAA;
-    assert_eq!(
-        seal_board_record(&BoardRecord::Chat(dirty_chat), None, &crypto, &mut wire),
-        Err(AppError::InvalidRequest)
-    );
-
     let enc_len = seal_board_record(&chat, Some((&scope_key, &nonce)), &crypto, &mut wire).unwrap();
     assert_eq!(
         open_board_record(&wire[..enc_len], 7, Some(&scope_key), &crypto),
         Ok(chat)
     );
 
-    // Tombstone with dirty body_len or non-zero tail must fail closed on encode.
-    let mut dirty_tomb = BulletinPost::tombstone(7, 5, 42, 2, 6_000).unwrap();
-    dirty_tomb.body_len = 1;
+    // Tombstone roundtrip (non-empty tombstone body is unrepresentable via BulletinBody::Tombstone).
+    let tomb = BulletinPost::tombstone(7, 5, 42, 2, 6_000).unwrap();
+    assert!(tomb.is_tombstone());
+    assert!(tomb.body_bytes().is_empty());
+    let tomb_rec = BoardRecord::Bulletin(tomb);
+    let tlen = seal_board_record(&tomb_rec, None, &crypto, &mut wire).unwrap();
     assert_eq!(
-        seal_board_record(&BoardRecord::Bulletin(dirty_tomb), None, &crypto, &mut wire),
-        Err(AppError::InvalidRequest)
-    );
-    dirty_tomb.body_len = 0;
-    dirty_tomb.body[MAX_BULLETIN_BODY_LEN - 1] = 0x01;
-    assert_eq!(
-        seal_board_record(&BoardRecord::Bulletin(dirty_tomb), None, &crypto, &mut wire),
-        Err(AppError::InvalidRequest)
+        open_board_record(&wire[..tlen], 7, None, &crypto),
+        Ok(tomb_rec)
     );
 
     // Multi-chunk 512 B bulletin roundtrip + reserved chunk byte rejection.

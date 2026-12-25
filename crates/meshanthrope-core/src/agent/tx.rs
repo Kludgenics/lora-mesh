@@ -99,6 +99,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         )
     }
 
+    /// Transmit a `SyncCursorReq` immediately or queue it into `ctrl_queue`, carrying the
+    /// `TxPurpose::CursorSync` obligation so `pending_cursor_tx` and `CursorSyncTimeout`
+    /// are armed identically at the moment the frame hits the air (immediate OR deferred).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_or_queue_cursor_sync(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        peer_uid: u32,
+        peer_cell_id: u32,
+        known_seq: u32,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
+        let Ok(frame) = MtuFrame::new(frame_bytes) else {
+            return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
+        };
+        self.transmit_mtu_frame(
+            now_ms,
+            phy_token,
+            false,
+            false,
+            TxPurpose::CursorSync {
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+            },
+            Some(NodeUid(peer_uid)),
+            frame,
+            true,
+            out,
+        )
+    }
+
     pub(super) fn send_beacon_frame(
         &mut self,
         now_ms: u64,
@@ -275,6 +314,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }),
                 )
             }
+            TxPurpose::CursorSync {
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+            } => {
+                if let Some(a_idx) = self.find_anchor_idx(CellId(peer_cell_id)) {
+                    self.tracked_anchors[a_idx].pending_cursor_tx = Some(tx_id);
+                    self.tracked_anchors[a_idx].pending_cursor_start_seq = known_seq;
+                    self.tracked_anchors[a_idx].pending_cursor_target_seq = target_seq;
+                }
+                let timeout_ms = if is_micro_anchor_pull {
+                    1_200
+                } else if self.cfg.enable_cell_tdma {
+                    1_800
+                } else {
+                    1_200
+                };
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(timeout_ms),
+                    timer_id: TimerId::CursorSyncTimeout {
+                        peer_cell: CellId(peer_cell_id),
+                        request_tx: tx_id,
+                        attempt,
+                    },
+                });
+                if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
+                    let _ = self.open_rx_listen(
+                        now_ms,
+                        self.cfg.working_freq_hz,
+                        self.cfg.base_phy,
+                        now_ms.saturating_add(toa_ms).saturating_add(timeout_ms),
+                        false,
+                        out,
+                    );
+                }
+                (TxTrafficClass::ControlSync, None)
+            }
         };
         let then_listen = match phy_token {
             PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
@@ -363,6 +441,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
             ) {
                 self.radio.ctrl_queue.remove(idx);
+                if matches!(result, TxSubmitOutcome::Rejected(_)) {
+                    if let TxPurpose::CursorSync {
+                        peer_cell_id,
+                        attempt,
+                        is_micro_anchor_pull,
+                        ..
+                    } = item.purpose
+                    {
+                        if attempt < self.cfg.uplink_retry_limit {
+                            let retry_timer = if is_micro_anchor_pull {
+                                TimerId::MicroAnchorPull {
+                                    peer_cell: CellId(peer_cell_id),
+                                    attempt: attempt + 1,
+                                    periodic: false,
+                                }
+                            } else {
+                                TimerId::LeafCursorSync {
+                                    peer_cell: CellId(peer_cell_id),
+                                    attempt: attempt + 1,
+                                }
+                            };
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(800),
+                                timer_id: retry_timer,
+                            });
+                        }
+                    }
+                }
             }
             return;
         }
@@ -969,24 +1075,57 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             PhyLeaseToken::Base
         };
-        let tx_result = self.try_transmit_no_queue(
-            now_ms,
-            uplink_tok,
-            false,
-            priority == Priority::P2Backfill,
-            class,
-            dst_opt,
-            &frame[..tx_len],
-            out,
-        );
-        if matches!(tx_result, Err(TxRejectReason::OutputRejected)) {
+        let will_retry_on_busy = !self.is_infra_role()
+            && !self.cfg.is_spammer
+            && self.cfg.enable_uplink_ack
+            && !is_direct_p2p
+            && matches!(priority, Priority::P0Sos | Priority::P1Standard)
+            && attempt < self.cfg.uplink_retry_limit;
+        let tx_outcome = if will_retry_on_busy {
+            match self.try_transmit_no_queue(
+                now_ms,
+                uplink_tok,
+                false,
+                priority == Priority::P2Backfill,
+                class,
+                dst_opt,
+                &frame[..tx_len],
+                out,
+            ) {
+                Ok(receipt) => TxSubmitOutcome::Sent(receipt),
+                Err(reason) => TxSubmitOutcome::Rejected(reason),
+            }
+        } else {
+            self.try_transmit_or_queue_ctrl(
+                now_ms,
+                uplink_tok,
+                false,
+                priority == Priority::P2Backfill,
+                class,
+                dst_opt,
+                &frame[..tx_len],
+                out,
+            )
+        };
+        if matches!(
+            tx_outcome,
+            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
+        ) {
             dtn_res.rollback(&mut self.reg);
         } else {
             dtn_res.commit();
         }
-        if let Ok(TxReceipt {
+        if let TxSubmitOutcome::QueuedCtrl = tx_outcome {
+            // Frame is queued in ctrl_queue for automatic TX on TxDone; commit local
+            // delivery and infra MMR recording so no originated message is lost.
+            self.emit_app_deliver_once(event_id, out);
+            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+                let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
+                self.record_item_in_mmr(event_id, self.cfg.node_uid, ts_d, priority, is_pli);
+            }
+        } else if let TxSubmitOutcome::Sent(TxReceipt {
             toa_ms: actual_toa, ..
-        }) = tx_result
+        }) = tx_outcome
         {
             self.emit_app_deliver_once(event_id, out);
             if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {

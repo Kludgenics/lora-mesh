@@ -492,13 +492,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         };
         let sent = if rx_ready {
-            self.try_transmit_or_queue_ctrl(
+            self.try_transmit_or_queue_cursor_sync(
                 now_ms,
                 phy_token,
-                false,
-                false,
-                TxTrafficClass::ControlSync,
-                Some(peer_uid),
+                peer_uid,
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
                 &req_buf[..req_len],
                 out,
             )
@@ -506,28 +508,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
         };
         match sent {
-            TxSubmitOutcome::Sent(receipt) => {
-                self.tracked_anchors[anchor_idx].pending_cursor_tx = Some(receipt.tx_id);
-                self.tracked_anchors[anchor_idx].pending_cursor_start_seq = known_seq;
-                self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
-                let timeout_ms = if is_micro_anchor_pull {
-                    1_200
-                } else if self.cfg.enable_cell_tdma {
-                    1_800
-                } else {
-                    1_200
-                };
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(timeout_ms),
-                    timer_id: TimerId::CursorSyncTimeout {
-                        peer_cell: CellId(peer_cell_id),
-                        request_tx: receipt.tx_id,
-                        attempt,
-                    },
-                });
-            }
-            TxSubmitOutcome::QueuedCtrl => {
-                // Already queued in ctrl_queue for automatic TX on TxDone; do NOT schedule a duplicate retry.
+            TxSubmitOutcome::Sent(_) | TxSubmitOutcome::QueuedCtrl => {
+                // `TxPurpose::CursorSync` carries the `pending_cursor_tx` + `CursorSyncTimeout`
+                // obligation identically on immediate TX and deferred `pump_queues` TX.
             }
             TxSubmitOutcome::Rejected(_) if attempt < self.cfg.uplink_retry_limit => {
                 let retry_timer = if is_micro_anchor_pull {

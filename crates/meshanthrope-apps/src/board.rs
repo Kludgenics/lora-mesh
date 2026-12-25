@@ -9,7 +9,7 @@
 use meshanthrope_core::codec::MAX_LORA_PAYLOAD_BYTES;
 use meshanthrope_core::crypto::{AeadCipher, CryptoError};
 
-use crate::{AppError, KIND_BULLETIN_POST, KIND_CHAT_MSG};
+use crate::{AppError, BoundedBytes, KIND_BULLETIN_POST, KIND_CHAT_MSG};
 
 pub const BOARD_WIRE_MAGIC: u8 = 0xB1;
 pub const BOARD_SCHEMA_VER: u8 = 1;
@@ -51,8 +51,7 @@ pub struct ChatMessage {
     pub origin_uid: u32,
     pub msg_seq: u32,
     pub ts_ms: u64,
-    pub body: [u8; MAX_CHAT_BODY_LEN],
-    pub body_len: u16,
+    pub body: BoundedBytes<MAX_CHAT_BODY_LEN>,
 }
 
 impl ChatMessage {
@@ -65,25 +64,28 @@ impl ChatMessage {
         ts_ms: u64,
         text: &[u8],
     ) -> Result<Self, AppError> {
-        if text.len() > MAX_CHAT_BODY_LEN {
-            return Err(AppError::FieldTooLong);
-        }
-        let mut body = [0u8; MAX_CHAT_BODY_LEN];
-        body[..text.len()].copy_from_slice(text);
         Ok(Self {
             scope_id,
             origin_uid,
             msg_seq,
             ts_ms,
-            body,
-            body_len: text.len() as u16,
+            body: BoundedBytes::new(text)?,
         })
     }
 
     pub fn body_bytes(&self) -> &[u8] {
-        let len = (self.body_len as usize).min(MAX_CHAT_BODY_LEN);
-        &self.body[..len]
+        self.body.as_bytes()
     }
+}
+
+/// Content or tombstone payload of a [`BulletinPost`].
+///
+/// Makes a tombstone with non-empty body bytes unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum BulletinBody {
+    Content(BoundedBytes<MAX_BULLETIN_BODY_LEN>),
+    Tombstone,
 }
 
 /// Latest-wins / tombstoned persistent bulletin post (`KIND_BULLETIN_POST = 3`).
@@ -94,9 +96,7 @@ pub struct BulletinPost {
     pub origin_uid: u32,
     pub version: u16,
     pub ts_ms: u64,
-    pub tombstone: bool,
-    pub body: [u8; MAX_BULLETIN_BODY_LEN],
-    pub body_len: u16,
+    pub content: BulletinBody,
 }
 
 impl BulletinPost {
@@ -113,20 +113,13 @@ impl BulletinPost {
         if version == 0 {
             return Err(AppError::InvalidRequest);
         }
-        if text.len() > MAX_BULLETIN_BODY_LEN {
-            return Err(AppError::FieldTooLong);
-        }
-        let mut body = [0u8; MAX_BULLETIN_BODY_LEN];
-        body[..text.len()].copy_from_slice(text);
         Ok(Self {
             scope_id,
             post_key,
             origin_uid,
             version,
             ts_ms,
-            tombstone: false,
-            body,
-            body_len: text.len() as u16,
+            content: BulletinBody::Content(BoundedBytes::new(text)?),
         })
     }
 
@@ -147,18 +140,19 @@ impl BulletinPost {
             origin_uid,
             version,
             ts_ms,
-            tombstone: true,
-            body: [0u8; MAX_BULLETIN_BODY_LEN],
-            body_len: 0,
+            content: BulletinBody::Tombstone,
         })
     }
 
+    #[inline]
+    pub const fn is_tombstone(&self) -> bool {
+        matches!(self.content, BulletinBody::Tombstone)
+    }
+
     pub fn body_bytes(&self) -> &[u8] {
-        if self.tombstone {
-            &[]
-        } else {
-            let len = (self.body_len as usize).min(MAX_BULLETIN_BODY_LEN);
-            &self.body[..len]
+        match &self.content {
+            BulletinBody::Content(b) => b.as_bytes(),
+            BulletinBody::Tombstone => &[],
         }
     }
 }
@@ -194,14 +188,6 @@ fn build_board_aad(enc_flag: u8, scope_id: u32, nonce12: &[u8; 12]) -> [u8; BOAR
     aad[2..6].copy_from_slice(&scope_id.to_le_bytes());
     aad[6..18].copy_from_slice(nonce12);
     aad
-}
-
-const ZERO_BOARD_TAIL: [u8; MAX_BULLETIN_BODY_LEN] = [0u8; MAX_BULLETIN_BODY_LEN];
-
-#[inline]
-fn has_nonzero_tail(buf: &[u8], start: usize) -> bool {
-    let tail = &buf[start..];
-    tail != &ZERO_BOARD_TAIL[..tail.len()]
 }
 
 /// Canonical 28-byte inner header shared by `ChatMessage` and `BulletinPost`.
@@ -317,13 +303,7 @@ impl BoardInnerHeader {
 fn encode_inner(record: &BoardRecord, out: &mut [u8]) -> Result<usize, AppError> {
     let (hdr, body): (BoardInnerHeader, &[u8]) = match record {
         BoardRecord::Chat(m) => {
-            let len = m.body_len as usize;
-            if len > MAX_CHAT_BODY_LEN {
-                return Err(AppError::FieldTooLong);
-            }
-            if has_nonzero_tail(&m.body, len) {
-                return Err(AppError::InvalidRequest);
-            }
+            let bytes = m.body.as_bytes();
             (
                 BoardInnerHeader {
                     kind: KIND_CHAT_MSG,
@@ -333,37 +313,31 @@ fn encode_inner(record: &BoardRecord, out: &mut [u8]) -> Result<usize, AppError>
                     key_or_seq: m.msg_seq,
                     version: 1,
                     ts_ms: m.ts_ms,
-                    body_len: m.body_len,
+                    body_len: bytes.len() as u16,
                 },
-                &m.body[..len],
+                bytes,
             )
         }
         BoardRecord::Bulletin(b) => {
             if b.version == 0 {
                 return Err(AppError::InvalidRequest);
             }
-            if b.tombstone && b.body_len != 0 {
-                return Err(AppError::InvalidRequest);
-            }
-            let len = if b.tombstone { 0 } else { b.body_len as usize };
-            if len > MAX_BULLETIN_BODY_LEN {
-                return Err(AppError::FieldTooLong);
-            }
-            if has_nonzero_tail(&b.body, len) {
-                return Err(AppError::InvalidRequest);
-            }
+            let (flags, bytes): (u8, &[u8]) = match &b.content {
+                BulletinBody::Tombstone => (INNER_FLAG_TOMBSTONE, &[]),
+                BulletinBody::Content(buf) => (0, buf.as_bytes()),
+            };
             (
                 BoardInnerHeader {
                     kind: KIND_BULLETIN_POST,
-                    flags: if b.tombstone { INNER_FLAG_TOMBSTONE } else { 0 },
+                    flags,
                     scope_id: b.scope_id,
                     origin_uid: b.origin_uid,
                     key_or_seq: b.post_key,
                     version: b.version,
                     ts_ms: b.ts_ms,
-                    body_len: len as u16,
+                    body_len: bytes.len() as u16,
                 },
-                &b.body[..len],
+                bytes,
             )
         }
     };
@@ -872,7 +846,7 @@ impl<const MAX_CHAT: usize, const MAX_BULLETINS: usize> MessageBoardApp<MAX_CHAT
                     *existing = post;
                     return Ok(BoardIngestOutcome::BulletinSuperseded {
                         old_version,
-                        tombstoned: post.tombstone,
+                        tombstoned: post.is_tombstone(),
                     });
                 }
                 None if empty_idx.is_none() => {
@@ -896,7 +870,7 @@ impl<const MAX_CHAT: usize, const MAX_BULLETINS: usize> MessageBoardApp<MAX_CHAT
         while j < MAX_BULLETINS {
             if let Some(existing) = &self.bulletins[j] {
                 let rank = (
-                    if existing.tombstone { 0u8 } else { 1u8 },
+                    if existing.is_tombstone() { 0u8 } else { 1u8 },
                     existing.ts_ms,
                     existing.post_key,
                 );
@@ -973,7 +947,7 @@ impl<const MAX_CHAT: usize, const MAX_BULLETINS: usize> MessageBoardApp<MAX_CHAT
         let mut i = 0;
         while i < MAX_BULLETINS && n < out.len() {
             if let Some(b) = self.bulletins[i] {
-                if b.scope_id == scope_id && (include_tombstones || !b.tombstone) {
+                if b.scope_id == scope_id && (include_tombstones || !b.is_tombstone()) {
                     out[n] = b;
                     n += 1;
                 }

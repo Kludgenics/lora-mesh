@@ -10,7 +10,8 @@ use meshanthrope_core::identity::{CryptoHash, DeviceId, OwnerId};
 use meshanthrope_core::reconcile::NodeRoleKind;
 
 use crate::{
-    board_target_from_u8, node_role_from_u8, AppError, DEFAULT_PEER_TABLE_CAP, KIND_NODE_INFO,
+    board_target_from_u8, node_role_from_u8, AppError, BoundedBytes, DEFAULT_PEER_TABLE_CAP,
+    KIND_NODE_INFO,
 };
 
 pub const NODE_INFO_SCHEMA_VER: u8 = 1;
@@ -111,8 +112,7 @@ pub fn owner_id_digest(owner_id: &OwnerId, hasher: &impl CryptoHash) -> [u8; 16]
 pub struct NodeInfoCard {
     pub version: u16,
     pub short_name: [u8; 4],
-    pub long_name: [u8; MAX_LONG_NAME_LEN],
-    pub long_name_len: u8,
+    pub long_name: BoundedBytes<MAX_LONG_NAME_LEN>,
     pub board: BoardTarget,
     pub role: NodeRoleKind,
     pub ed25519_pk: [u8; 32],
@@ -138,16 +138,10 @@ impl NodeInfoCard {
         if version == 0 {
             return Err(AppError::InvalidRequest);
         }
-        if long_name.len() > MAX_LONG_NAME_LEN {
-            return Err(AppError::FieldTooLong);
-        }
-        let mut buf = [0u8; MAX_LONG_NAME_LEN];
-        buf[..long_name.len()].copy_from_slice(long_name);
         Ok(Self {
             version,
             short_name,
-            long_name: buf,
-            long_name_len: long_name.len() as u8,
+            long_name: BoundedBytes::new(long_name)?,
             board,
             role,
             ed25519_pk,
@@ -157,8 +151,7 @@ impl NodeInfoCard {
     }
 
     pub fn long_name_bytes(&self) -> &[u8] {
-        let len = (self.long_name_len as usize).min(MAX_LONG_NAME_LEN);
-        &self.long_name[..len]
+        self.long_name.as_bytes()
     }
 
     /// Derive the canonical 32-bit `node_uid` from `ed25519_pk`.
@@ -172,7 +165,7 @@ impl NodeInfoCard {
     }
 
     pub fn encoded_len(&self) -> usize {
-        let name_len = (self.long_name_len as usize).min(MAX_LONG_NAME_LEN);
+        let name_len = self.long_name.len();
         let owner_len = if self.owner_id_digest.is_some() {
             16
         } else {
@@ -185,19 +178,8 @@ impl NodeInfoCard {
         if self.version == 0 {
             return Err(AppError::InvalidRequest);
         }
-        let name_len = self.long_name_len as usize;
-        if name_len > MAX_LONG_NAME_LEN {
-            return Err(AppError::FieldTooLong);
-        }
-        let mut tail = name_len;
-        let mut dirty = false;
-        while tail < MAX_LONG_NAME_LEN {
-            dirty |= self.long_name[tail] != 0;
-            tail += 1;
-        }
-        if dirty {
-            return Err(AppError::InvalidRequest);
-        }
+        let name_bytes = self.long_name.as_bytes();
+        let name_len = name_bytes.len();
         let needed = self.encoded_len();
         if needed > MAX_LORA_PAYLOAD_BYTES {
             return Err(AppError::PayloadExceedsMtu);
@@ -224,9 +206,9 @@ impl NodeInfoCard {
         pos += 1;
         out[pos..pos + 4].copy_from_slice(&self.short_name);
         pos += 4;
-        out[pos] = self.long_name_len;
+        out[pos] = name_len as u8;
         pos += 1;
-        out[pos..pos + name_len].copy_from_slice(&self.long_name[..name_len]);
+        out[pos..pos + name_len].copy_from_slice(name_bytes);
         pos += name_len;
         out[pos..pos + 32].copy_from_slice(&self.ed25519_pk);
         pos += 32;
@@ -272,9 +254,7 @@ impl NodeInfoCard {
         }
 
         let mut pos = 11usize;
-        let mut long_name = [0u8; MAX_LONG_NAME_LEN];
-        long_name[..long_name_len as usize]
-            .copy_from_slice(&buf[pos..pos + long_name_len as usize]);
+        let long_name = BoundedBytes::new(&buf[pos..pos + long_name_len as usize])?;
         pos += long_name_len as usize;
 
         let mut ed25519_pk = [0u8; 32];
@@ -297,7 +277,6 @@ impl NodeInfoCard {
             version,
             short_name,
             long_name,
-            long_name_len,
             board,
             role,
             ed25519_pk,
@@ -564,8 +543,7 @@ impl<const CAP: usize> NodeListView<CAP> {
         let placeholder_card = NodeInfoCard {
             version: 0,
             short_name: *b"KEY?",
-            long_name: [0u8; MAX_LONG_NAME_LEN],
-            long_name_len: 0,
+            long_name: BoundedBytes::EMPTY,
             board: BoardTarget::XiaoNrf52840Sx1262,
             role: NodeRoleKind::BatteryLeaf,
             ed25519_pk,

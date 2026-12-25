@@ -3859,7 +3859,9 @@ fn busy_radio_uplinks_and_cursor_sync_never_duplicate_into_ctrl_queue() {
         "busy handle_record_tx must schedule AppOriginRetry"
     );
 
-    // 2. Busy-radio send_sync_cursor_req queues into ctrl_queue and MUST NOT schedule a duplicate retry timer.
+    // 2. Busy-radio send_sync_cursor_req queues into ctrl_queue with `TxPurpose::CursorSync`
+    //    and arms `CursorSyncTimeout` at the exact moment `pump_queues` transmits it on TxDone
+    //    (zero duplicate retry timers while queued!).
     out.clear();
     let aidx = leaf.upsert_tracked_anchor(9, 99, false).unwrap();
     leaf.send_sync_cursor_req(1_030, aidx, 4, 0, false, &mut out);
@@ -3876,5 +3878,21 @@ fn busy_radio_uplinks_and_cursor_sync_never_duplicate_into_ctrl_queue() {
             }
         )),
         "QueuedCtrl send_sync_cursor_req must NOT schedule a duplicate retry timer"
+    );
+    out.clear();
+    complete_tx(&mut leaf, 1_100, &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::CursorSyncTimeout {
+                    peer_cell,
+                    attempt: 0,
+                    ..
+                },
+                ..
+            } if *peer_cell == CellId::from_wire(9)
+        )),
+        "deferred ctrl_queue emission of SyncCursorReq MUST arm CursorSyncTimeout via TxPurpose::CursorSync"
     );
 }

@@ -38,6 +38,7 @@ Read [docs/README.md](./docs/README.md) and the relevant numbered design specs (
    - **No uncoupled `(Option<Peer>, deadline_ms)` state/timer pairs:** Bundle peer identity, lease/capability, and next-wake timestamp inside one sum-type FSM variant so peer switches cannot orphan timers or leave active modes timerless.
    - **No `pub` fixed-array + `pub` length pairs (`pub buf: [u8; N], pub len: u16`):** Encapsulate in a private-field bounded-buffer newtype so non-zero tails and out-of-bounds lengths are unconstructible.
    - **Separate queueable control paths from immediate-slot state-machine paths:** Never route multi-step/chunked state-machine transmissions through a helper that silently falls back to a generic queue when busy; require a typed idle/slot permit so busy-path duplication is a compile error.
+   - **Deferred-queue entries MUST carry their completion/timeout obligation:** Never strip caller post-TX continuations (timeouts, delivery commits, lease arming) when deferring work into a queue (`ctrl_queue`, `dtn_queue`); encode the obligation inside the queued entry (e.g., `TxPurpose`) so immediate and deferred execution run the exact same post-commit handler.
    - **Enforce cross-crate timing and capacity contracts with `const assert!` and capability tokens:** Gate optional feature emissions on private-field capability witnesses minted from config, and assert cross-crate cadence/capacity invariants at compile time (`const _: () = assert!(...);`).
 
 ## 6. Anti-Apotheosis Covenant & Self-Maintaining `ARCHITECTURE.md` Registry

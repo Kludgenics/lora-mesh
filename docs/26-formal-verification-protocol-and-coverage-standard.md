@@ -63,7 +63,8 @@ Formal proofs catch what the type system cannot; the type system must first make
 2. **No uncoupled `(Option<Peer>, deadline_ms)` state/timer pairs:** Bundle peer identity, lease, and next-wake timestamp into a single sum-type FSM enum variant so peer switches cannot churn or orphan timers and active modes cannot exist without an armed wake path.
 3. **No `pub` fixed-buffer + `pub` length pairs:** Encapsulate `[u8; N]` + `len` behind private-field bounded-buffer newtypes whose constructors guarantee zeroed tails and in-bounds lengths.
 4. **Separate queueable control TX from immediate-slot state-machine TX:** Never route stateful/chunked transmissions through a helper that silently enqueues into a fallback queue when busy; require a typed idle/slot permit so busy-path duplication is a compile error.
-5. **Capability tokens & `const assert!` for feature flags and cross-crate contracts:** Gate optional feature emissions on private-field capability witnesses minted from config, and assert cross-crate timing/capacity bounds at compile time (`const _: () = assert!(...);`).
+5. **Deferred-queue entries MUST carry their completion/timeout obligation:** Never strip caller post-TX hooks (timeouts, delivery commits, lease arming) when work is queued (`ctrl_queue`, `dtn_queue`); carry the typed obligation inside the queued entry (`TxPurpose`) so immediate and deferred emission run the exact same post-TX handler.
+6. **Capability tokens & `const assert!` for feature flags and cross-crate contracts:** Gate optional feature emissions on private-field capability witnesses minted from config, and assert cross-crate timing/capacity bounds at compile time (`const _: () = assert!(...);`).
 
 ---
 

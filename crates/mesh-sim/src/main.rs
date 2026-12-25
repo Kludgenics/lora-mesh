@@ -6,9 +6,7 @@
 use clap::{Parser, Subcommand};
 use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO_HOUR_ABSENCE_MS};
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
-use mesh_sim::loss_diagnostics::{
-    PairedControlsReport, ProtocolControlResult,
-};
+use mesh_sim::loss_diagnostics::{PairedControlsReport, ProtocolControlResult};
 use mesh_sim::protocols::{
     precompute_scenario, run_anchor_batch_precomputed, run_execution_plans,
     run_head_to_head_with_campaign_options, run_protocol, ExecutionPlan, HeadToHeadCampaignOptions,

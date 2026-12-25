@@ -241,25 +241,18 @@ fn proof_telemetry_rpc_req_resp_bijective_roundtrip() {
 fn proof_node_info_card_bijective_wire_roundtrip() {
     let version: u16 = kani::any();
     let has_owner: bool = kani::any();
-    let mut long_name = [0u8; MAX_LONG_NAME_LEN];
     let n0: u8 = kani::any();
     let n1: u8 = kani::any();
     let n2: u8 = kani::any();
     let n3: u8 = kani::any();
-    let dirty_tail: bool = kani::any();
-    long_name[0] = n0;
-    long_name[1] = n1;
-    long_name[2] = n2;
-    long_name[3] = n3;
-    if dirty_tail {
-        long_name[MAX_LONG_NAME_LEN - 1] = 1;
-    }
+    let Ok(long_name) = crate::BoundedBytes::new(&[n0, n1, n2, n3]) else {
+        panic!("4-byte long_name must fit");
+    };
 
     let card = NodeInfoCard {
         version,
         short_name: kani::any(),
         long_name,
-        long_name_len: 4,
         board: BoardTarget::XiaoNrf52840Sx1262,
         role: NodeRoleKind::BatteryLeaf,
         ed25519_pk: [0x11; 32],
@@ -272,7 +265,7 @@ fn proof_node_info_card_bijective_wire_roundtrip() {
     let mut buf = [0u8; LEN_OWNER];
     let res = card.encode(&mut buf);
 
-    if version == 0 || dirty_tail {
+    if version == 0 {
         assert!(res == Err(AppError::InvalidRequest));
     } else if has_owner {
         assert!(LEN_OWNER <= MAX_LORA_PAYLOAD_BYTES);
@@ -285,9 +278,8 @@ fn proof_node_info_card_bijective_wire_roundtrip() {
     }
 
     kani::cover!(version == 0);
-    kani::cover!(version > 0 && dirty_tail);
-    kani::cover!(version > 0 && !dirty_tail && has_owner);
-    kani::cover!(version > 0 && !dirty_tail && !has_owner);
+    kani::cover!(version > 0 && has_owner);
+    kani::cover!(version > 0 && !has_owner);
 }
 
 #[kani::proof]
@@ -353,16 +345,9 @@ fn proof_board_chat_bijective_canonical() {
     let Ok(mut msg) = ChatMessage::new(scope_id, origin_uid, msg_seq, ts_ms, &text) else {
         panic!("valid chat");
     };
-    let dirty_tail: bool = kani::any();
-    msg.body[MAX_CHAT_BODY_LEN - 1] = if dirty_tail { 1 } else { 0 };
     let rec = BoardRecord::Chat(msg);
     let mut wire = [0u8; WLEN];
     let res = seal_board_record(&rec, None, &UnusedCipher, &mut wire);
-    if dirty_tail {
-        assert!(res == Err(AppError::InvalidRequest));
-        kani::cover!(dirty_tail);
-        return;
-    }
     assert!(res == Ok(WLEN));
     let Ok(BoardRecord::Chat(dec)) = open_board_record(&wire, scope_id, None, &UnusedCipher) else {
         panic!("chat decode");
@@ -371,18 +356,12 @@ fn proof_board_chat_bijective_canonical() {
     assert!(dec.origin_uid == origin_uid);
     assert!(dec.msg_seq == msg_seq);
     assert!(dec.ts_ms == ts_ms);
-    assert!(dec.body_len == 4);
-    assert!(dec.body[0] == text[0]);
-    assert!(dec.body[1] == text[1]);
-    assert!(dec.body[2] == text[2]);
-    assert!(dec.body[3] == text[3]);
-    let mut tail_or = 0u8;
-    let mut i = 4usize;
-    while i < MAX_CHAT_BODY_LEN {
-        tail_or |= dec.body[i];
-        i += 1;
-    }
-    assert!(tail_or == 0);
+    let dec_bytes = dec.body_bytes();
+    assert!(dec_bytes.len() == 4);
+    assert!(dec_bytes[0] == text[0]);
+    assert!(dec_bytes[1] == text[1]);
+    assert!(dec_bytes[2] == text[2]);
+    assert!(dec_bytes[3] == text[3]);
 
     // Reserved inner byte [3] must fail closed.
     let mut bad_inner = wire;
@@ -391,7 +370,7 @@ fn proof_board_chat_bijective_canonical() {
         open_board_record(&bad_inner, scope_id, None, &UnusedCipher)
             == Err(AppError::InvalidMagicOrVersion)
     );
-    kani::cover!(!dirty_tail);
+    kani::cover!(true);
 }
 
 #[kani::proof]

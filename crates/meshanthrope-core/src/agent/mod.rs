@@ -83,6 +83,21 @@ use crate::state_plane::{LatestStateSlot, LatestStateTable};
 use crate::toa::{phy_toa_ms_ceil, BandwidthKhz, PhyModulation, SpreadingFactor};
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
 
+/// Named key-table entry replacing raw `(u32, [u8; 32], bool)` tuples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeySlot {
+    id: u32,
+    key: [u8; 32],
+}
+
+// Compile-time cross-module wire & timing contracts (AGENTS.md §5.8).
+const _: () = assert!(
+    SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + crate::codec::DATA_BUNDLE_HDR_LEN
+        <= crate::codec::HeaderProfile::Baseline.max_payload()
+);
+const _: () = assert!(MAX_SLOTTED_BEACON_GUARD_MS <= 2_500);
+const _: () = assert!(crate::codec::DATA_BUNDLE_MAX_ITEM_COUNT == 0x3F);
+
 pub const DEFAULT_AGENT_OUT_CAP: usize = 16;
 pub const MAX_TRACKED_ANCHORS: usize = 16;
 pub const MAX_NEIGHBORS: usize = 16;
@@ -1136,7 +1151,18 @@ impl<'a> MtuFrame<'a> {
 #[derive(Clone, Copy)]
 enum TxPurpose {
     Traffic(TxTrafficClass),
-    Beacon { broadcast_base_seq: Option<u32> },
+    Beacon {
+        broadcast_base_seq: Option<u32>,
+    },
+    /// Carries the cursor-sync timeout/tracking obligation across both immediate TX
+    /// and deferred `ctrl_queue` TX so queued requests never lose `CursorSyncTimeout`.
+    CursorSync {
+        peer_cell_id: u32,
+        known_seq: u32,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1493,8 +1519,8 @@ pub struct AnchorBeaconedAgent<
     active_chat_until_ms: Option<u64>,
     local_groups: [LocalGroupSchedule; MAX_LOCAL_GROUPS],
     rtc_estimator: RtcMarginEstimator,
-    scope_keys: [(u32, [u8; 32], bool); MAX_SCOPE_KEYS],
-    peer_pubkeys: [(u32, [u8; 32], bool); MAX_PEER_PUBKEYS],
+    scope_keys: [Option<KeySlot>; MAX_SCOPE_KEYS],
+    peer_pubkeys: [Option<KeySlot>; MAX_PEER_PUBKEYS],
     require_signed_discovery: bool,
     nonce_guard: RebootNonceGuard,
     rx_replay: ReplayWindow,
@@ -1623,8 +1649,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 coverage: Coverage::P99,
                 confidence: Confidence::C95,
             }),
-            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
-            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            scope_keys: [None; MAX_SCOPE_KEYS],
+            peer_pubkeys: [None; MAX_PEER_PUBKEYS],
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
@@ -1720,8 +1746,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 coverage: Coverage::P99,
                 confidence: Confidence::C95,
             }),
-            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
-            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            scope_keys: [None; MAX_SCOPE_KEYS],
+            peer_pubkeys: [None; MAX_PEER_PUBKEYS],
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
@@ -1817,8 +1843,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
-        self.scope_keys = [(0, [0u8; 32], false); MAX_SCOPE_KEYS];
-        self.peer_pubkeys = [(0, [0u8; 32], false); MAX_PEER_PUBKEYS];
+        self.scope_keys = [None; MAX_SCOPE_KEYS];
+        self.peer_pubkeys = [None; MAX_PEER_PUBKEYS];
         self.require_signed_discovery = false;
         self.nonce_guard = RebootNonceGuard::new(1);
         self.rx_replay = ReplayWindow::new();
@@ -2194,16 +2220,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub fn register_scope_key(&mut self, scope_id: u32, key: [u8; 32]) -> bool {
         let mut i = 0;
         while i < MAX_SCOPE_KEYS {
-            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
-                self.scope_keys[i].1 = key;
-                return true;
+            if let Some(slot) = &mut self.scope_keys[i] {
+                if slot.id == scope_id {
+                    slot.key = key;
+                    return true;
+                }
             }
             i += 1;
         }
         let mut j = 0;
         while j < MAX_SCOPE_KEYS {
-            if !self.scope_keys[j].2 {
-                self.scope_keys[j] = (scope_id, key, true);
+            if self.scope_keys[j].is_none() {
+                self.scope_keys[j] = Some(KeySlot { id: scope_id, key });
                 return true;
             }
             j += 1;
@@ -2214,8 +2242,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn lookup_scope_key(&self, scope_id: u32) -> Option<[u8; 32]> {
         let mut i = 0;
         while i < MAX_SCOPE_KEYS {
-            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
-                return Some(self.scope_keys[i].1);
+            if let Some(slot) = self.scope_keys[i] {
+                if slot.id == scope_id {
+                    return Some(slot.key);
+                }
             }
             i += 1;
         }
@@ -2226,16 +2256,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub fn register_peer_pubkey(&mut self, peer_uid: u32, pubkey: [u8; 32]) -> bool {
         let mut i = 0;
         while i < MAX_PEER_PUBKEYS {
-            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
-                self.peer_pubkeys[i].1 = pubkey;
-                return true;
+            if let Some(slot) = &mut self.peer_pubkeys[i] {
+                if slot.id == peer_uid {
+                    slot.key = pubkey;
+                    return true;
+                }
             }
             i += 1;
         }
         let mut j = 0;
         while j < MAX_PEER_PUBKEYS {
-            if !self.peer_pubkeys[j].2 {
-                self.peer_pubkeys[j] = (peer_uid, pubkey, true);
+            if self.peer_pubkeys[j].is_none() {
+                self.peer_pubkeys[j] = Some(KeySlot {
+                    id: peer_uid,
+                    key: pubkey,
+                });
                 return true;
             }
             j += 1;
@@ -2246,8 +2281,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn lookup_peer_pubkey(&self, peer_uid: u32) -> Option<[u8; 32]> {
         let mut i = 0;
         while i < MAX_PEER_PUBKEYS {
-            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
-                return Some(self.peer_pubkeys[i].1);
+            if let Some(slot) = self.peer_pubkeys[i] {
+                if slot.id == peer_uid {
+                    return Some(slot.key);
+                }
             }
             i += 1;
         }
@@ -2424,6 +2461,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_micro_anchor_pull: bool,
         progress: BurstProgress,
     ) -> Option<BurstId> {
+        // Evict any expired Peer/Backbone lease burst before checking `InFlightChunked`
+        // so an expired leased burst can never permanently wedge `pending_burst`.
+        if let Some(existing) = self.radio.pending_burst.as_ref() {
+            let expired = matches!(existing.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(self.now_ms))
+                || matches!(existing.phy_token, PhyLeaseToken::ScheduledBackbone { .. } if !self.is_backbone_window_active(self.now_ms));
+            if expired {
+                self.radio.pending_burst.clear();
+            }
+        }
         let id = self.next_burst_id;
         let burst = ActiveBurst {
             id,
