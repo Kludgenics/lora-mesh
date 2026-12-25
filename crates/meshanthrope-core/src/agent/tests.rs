@@ -667,8 +667,10 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     ma.record_item_in_mmr(3002, 0xA000, 600, Priority::P1Standard, false);
 
     let mut cfg_leaf = AnchorAgentConfig::default_eu868(0x5002, 13, NodeRoleKind::BatteryLeaf);
+    cfg_leaf.base_phy = PhyModulation::EU_DEF_FAST;
     cfg_leaf.enable_adaptive_phy = true;
     cfg_leaf.enable_fsk_local = true;
+    cfg_leaf.adaptive_phy_snr_margin_qdb = 0;
     let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg_leaf, DeterministicTestHash);
 
     let mut out_l = AgentOutputBuf::<16>::new();
@@ -1233,7 +1235,10 @@ fn snr_mean_and_discovery_power_preserve_signed_extremes() {
 #[test]
 fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.cfg.base_phy = PhyModulation::EU_DEF_FAST;
+    leaf.cfg.enable_adaptive_phy = true;
     leaf.cfg.enable_fsk_local = true;
+    leaf.cfg.adaptive_phy_snr_margin_qdb = 0;
     let idx = leaf.upsert_tracked_anchor(3, 20, true).unwrap();
     leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
     let mut out = AgentOutputBuf::<16>::new();
@@ -4573,6 +4578,7 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
     // 1. Always-on MicroAnchor opening a ShortFast RxPhyLease MUST arm SleepLockReap and return
     //    to (working_freq_hz, EU_DEF_FAST) when the lease expires (never stranded off-PHY).
     let mut ma = make_agent(20, 2, NodeRoleKind::MicroAnchor, SimRegime::Eu868);
+    ma.cfg.base_phy = PhyModulation::EU_DEF_FAST;
     ma.cfg.enable_eu_sf7_upshift = true;
     let mut out = AgentOutputBuf::<16>::new();
     ma.bootstrap(0, &mut out);

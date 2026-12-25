@@ -355,37 +355,43 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--sampler", choices=["tpe", "nsga2"], default="tpe")
+    ap.add_argument("--eu-phy", type=str, default="eu_def_fast")
+    ap.add_argument("--region", choices=["both", "eu868", "us915"], default="both")
     ap.add_argument("--out-tag", type=str, default=None)
     args = ap.parse_args()
 
     tag = args.out_tag or f"{args.duration_s}s"
     out_dir = ROOT / "tools" / "optuna"
-    eu_pareto = run_region_sweep(
-        args.bin,
-        "eu868",
-        "eu_def_fast",
-        "hill_country",
-        args.duration_s,
-        args.trials,
-        args.batch_size,
-        args.threads,
-        args.sampler,
-        args.seed,
-        out_dir / f"scoped_cohorts_eu868_{tag}_pareto.json",
-    )
-    us_pareto = run_region_sweep(
-        args.bin,
-        "us915",
-        "short_fast",
-        "austin",
-        args.duration_s,
-        args.trials,
-        args.batch_size,
-        args.threads,
-        args.sampler,
-        args.seed,
-        out_dir / f"scoped_cohorts_us915_{tag}_pareto.json",
-    )
+    eu_pareto = []
+    us_pareto = []
+    if args.region in ("both", "eu868"):
+        eu_pareto = run_region_sweep(
+            args.bin,
+            "eu868",
+            args.eu_phy,
+            "hill_country",
+            args.duration_s,
+            args.trials,
+            args.batch_size,
+            args.threads,
+            args.sampler,
+            args.seed,
+            out_dir / f"scoped_cohorts_eu868_{tag}_pareto.json",
+        )
+    if args.region in ("both", "us915"):
+        us_pareto = run_region_sweep(
+            args.bin,
+            "us915",
+            "short_fast",
+            "austin",
+            args.duration_s,
+            args.trials,
+            args.batch_size,
+            args.threads,
+            args.sampler,
+            args.seed,
+            out_dir / f"scoped_cohorts_us915_{tag}_pareto.json",
+        )
     print(f"\nSaved EU868 ({len(eu_pareto)} Pareto) & US915 ({len(us_pareto)} Pareto) results.")
 
 

@@ -1,10 +1,10 @@
 {
   "us915": {
     "anchor_always_on": {
-      "beacon_interval_s": 70,
-      "inter_anchor_sync_interval_s": 22,
-      "bundle_max_items_per_frame": 18,
-      "bundle_burst_cap": 80,
+      "beacon_interval_s": 90,
+      "inter_anchor_sync_interval_s": 36,
+      "bundle_max_items_per_frame": 10,
+      "bundle_burst_cap": 24,
       "disc_dwell_ms": 1100,
       "p2_suppress_util_pct": 45,
       "neg_mode1_split_k": 6,
@@ -19,20 +19,22 @@
       "enable_compact_bundle": true,
       "enable_xor_fec": false,
       "enable_iblt_sync": true,
-      "immediate_flush_delay_ms": 250
+      "immediate_flush_delay_ms": 300
     },
     "micro_anchor_proxy": {
       "upstream_sync_interval_s": 16,
       "pull_backoff_ms": 180,
       "max_cached_items": 256,
-      "max_bundle_burst": 28,
-      "micro_anchor_coalesce_delay_ms": 300,
-      "micro_pull_min_interval_ms": 15000
+      "max_bundle_burst": 36,
+      "micro_anchor_coalesce_delay_ms": 250,
+      "micro_pull_min_interval_ms": 75000,
+      "ma_reply_cooldown_ms": 4000,
+      "ma_suppress_when_hilltop_heard": false
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
       "slotted_rx_stride": 1,
-      "cursor_backoff_base_ms": 120,
+      "cursor_backoff_base_ms": 220,
       "cursor_backoff_snr_scale_ms": 15,
       "anchor_hyst_db": 6.0,
       "uplink_retry_limit": 3,
@@ -40,18 +42,18 @@
       "direct_p2p_snr_margin_db": 4.0,
       "cad_wake_window_ms": 120,
       "cad_wake_cooldown_ms": 1500,
-      "active_chat_hold_ms": 5000,
-      "leaf_slot_rx_window_ms": 1600,
-      "adaptive_phy_snr_margin_qdb": 16
+      "active_chat_hold_ms": 6000,
+      "leaf_slot_rx_window_ms": 1200,
+      "adaptive_phy_snr_margin_qdb": 12
     }
   },
   "eu868": {
     "anchor_always_on": {
-      "beacon_interval_s": 85,
-      "inter_anchor_sync_interval_s": 48,
-      "bundle_max_items_per_frame": 20,
-      "bundle_burst_cap": 64,
-      "disc_dwell_ms": 1100,
+      "beacon_interval_s": 95,
+      "inter_anchor_sync_interval_s": 16,
+      "bundle_max_items_per_frame": 8,
+      "bundle_burst_cap": 72,
+      "disc_dwell_ms": 1400,
       "p2_suppress_util_pct": 45,
       "neg_mode1_split_k": 8,
       "enable_inter_anchor_state_sync": false,
@@ -65,34 +67,36 @@
       "enable_compact_bundle": true,
       "enable_xor_fec": false,
       "enable_iblt_sync": true,
-      "immediate_flush_delay_ms": 100
+      "immediate_flush_delay_ms": 250
     },
     "micro_anchor_proxy": {
       "upstream_sync_interval_s": 12,
       "pull_backoff_ms": 140,
       "max_cached_items": 256,
-      "max_bundle_burst": 44,
-      "micro_anchor_coalesce_delay_ms": 500,
-      "micro_pull_min_interval_ms": 105000
+      "max_bundle_burst": 28,
+      "micro_anchor_coalesce_delay_ms": 200,
+      "micro_pull_min_interval_ms": 65000,
+      "ma_reply_cooldown_ms": 14000,
+      "ma_suppress_when_hilltop_heard": false
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
       "slotted_rx_stride": 1,
-      "cursor_backoff_base_ms": 260,
+      "cursor_backoff_base_ms": 200,
       "cursor_backoff_snr_scale_ms": 50,
       "anchor_hyst_db": 3.5,
-      "uplink_retry_limit": 3,
+      "uplink_retry_limit": 2,
       "p2_defer_backoff_ms": 1500,
       "direct_p2p_snr_margin_db": 6.0,
       "cad_wake_window_ms": 200,
       "cad_wake_cooldown_ms": 4000,
-      "active_chat_hold_ms": 3000,
-      "leaf_slot_rx_window_ms": 1300,
-      "adaptive_phy_snr_margin_qdb": 24
+      "active_chat_hold_ms": 5000,
+      "leaf_slot_rx_window_ms": 1400,
+      "adaptive_phy_snr_margin_qdb": 20
     }
   },
   "promoted_from": {
-    "us915": "tools/optuna/scoped_cohorts_us915_3600s_tpe_pareto.json Trial 24 + scoped Iblt20 ablation (3600s Austin cohorts-burst: sPDR=91.61%, sMsg=97.33%, Leaf=69.56 mAh/d, TgtDrop=0, LegalV=0)",
-    "eu868": "tools/optuna/scoped_cohorts_eu868_3600s_tpe_pareto.json Trial 60 (3600s Hill Country cohorts-burst: sPDR=55.74%, sMsg=42.24%, Util=271.8%, Leaf=27.77 mAh/d, TgtDrop=0, LegalV=0)"
+    "us915": "tools/optuna/scoped_cohorts_us915_3600s_us_tpe_pareto.json Trial 52 (3600s Austin cohorts-burst, ShortFast + PostBeaconSlot + ma_coalesce + LBT + SACK-RLNC: sPDR=94.48%, sMsg=94.43%, Util=229.6%, Leaf=53.53 mAh/d, TgtDrop=0, LegalV=0)",
+    "eu868": "tools/optuna/scoped_cohorts_eu868_3600s_sf_tpe_pareto.json Trial 40 (3600s Hill Country cohorts-burst, ShortFast SF7/250kHz h1.7, NextBeaconEpoch + LBT + graph_color + SACK-RLNC: sPDR=74.81%, sMsg=73.42%, Util=94.2%, Leaf=14.92 mAh/d, TgtDrop=0, LegalV=0)"
   }
 }
