@@ -49,7 +49,6 @@ struct PendingMcRelay {
     event_id: u32,
     hops_left: u8,
     prio_u8: u8,
-    is_record: bool,
     payload: Vec<u8>,
 }
 
@@ -140,17 +139,22 @@ impl MeshCoreAgent {
         freq
     }
 
-    fn mark_seen(&mut self, event_id: u32, payload: &[u8]) -> bool {
+    fn mark_seen(&mut self, event_id: u32, wire_payload: &[u8], app_body: &[u8]) -> bool {
         let newly = self.seen_events.insert(event_id);
         if newly {
-            let clamped = payload[..payload.len().min(MAX_MC_DATA_PAYLOAD)].to_vec();
-            self.received_payloads.insert(event_id, clamped.clone());
+            self.received_payloads.insert(
+                event_id,
+                app_body[..app_body.len().min(MAX_MC_DATA_PAYLOAD)].to_vec(),
+            );
             while self.seen_events.contains(&self.contiguous_watermark) {
                 self.contiguous_watermark = self.contiguous_watermark.saturating_add(1);
             }
             if self.is_repeater && !self.room_store.contains(&event_id) {
                 self.room_store.push(event_id);
-                self.room_payloads.insert(event_id, clamped);
+                self.room_payloads.insert(
+                    event_id,
+                    wire_payload[..wire_payload.len().min(MAX_MC_DATA_PAYLOAD)].to_vec(),
+                );
             }
         }
         newly
@@ -196,7 +200,6 @@ impl MeshCoreAgent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_data_frame(
         &self,
         src_uid: u32,
@@ -204,7 +207,6 @@ impl MeshCoreAgent {
         event_id: u32,
         hops_left: u8,
         prio_u8: u8,
-        is_record: bool,
         payload: &[u8],
     ) -> Option<([u8; MAX_INNER_MTU], usize)> {
         let plen = payload.len().min(MAX_MC_DATA_PAYLOAD);
@@ -221,11 +223,7 @@ impl MeshCoreAgent {
             src_node: src_uid,
             dst_node: dst_uid,
             epoch: 1,
-            flags_suite: if is_record {
-                self.flags_suite() | FLAG_MC_RECORD
-            } else {
-                self.flags_suite()
-            },
+            flags_suite: self.flags_suite() | FLAG_MC_RECORD,
             scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
@@ -259,49 +257,6 @@ impl MeshCoreAgent {
 impl NodeAgent for MeshCoreAgent {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
         match input {
-            NodeInput::AppTx {
-                now_ms,
-                event_id,
-                priority,
-                dst,
-                payload,
-            } => {
-                if now_ms < self.join_time_ms {
-                    return;
-                }
-                self.mark_seen(event_id, payload);
-                self.relayed_events.insert(event_id);
-                let _ = out.push(NodeOutput::AppDeliver { event_id });
-
-                let prio_u8 = Self::priority_to_u8(priority);
-                let dst_hint = self.cached_repeater_uid.or(dst);
-                let dst_uid = dst_hint.unwrap_or(u32::MAX);
-                if let Some((frame, len)) = self.encode_data_frame(
-                    self.node_uid,
-                    dst_uid,
-                    event_id,
-                    3,
-                    prio_u8,
-                    false,
-                    payload,
-                ) {
-                    let class = match priority {
-                        Priority::P0Sos => TxTrafficClass::P0,
-                        Priority::P1Standard => TxTrafficClass::P1,
-                        Priority::P2Backfill => TxTrafficClass::P2,
-                    };
-                    self.emit_or_queue_tx(
-                        frame,
-                        len,
-                        TxTelemetry {
-                            class,
-                            dst_uid: dst_hint,
-                            is_discovery: false,
-                        },
-                        out,
-                    );
-                }
-            }
             NodeInput::RecordTx {
                 now_ms,
                 event_id,
@@ -313,17 +268,16 @@ impl NodeAgent for MeshCoreAgent {
                 if now_ms < self.join_time_ms {
                     return;
                 }
+                let Ok(envelope) = RecordEnvelope::new(index, body) else {
+                    return;
+                };
                 let mut wire_buf = [0u8; MAX_MC_DATA_PAYLOAD];
                 if let Ok(idx_len) = index.encode(&mut wire_buf) {
                     let body_copy = body.len().min(MAX_MC_DATA_PAYLOAD.saturating_sub(idx_len));
                     wire_buf[idx_len..idx_len + body_copy].copy_from_slice(&body[..body_copy]);
-                    self.mark_seen(event_id, &wire_buf[..idx_len + body_copy]);
+                    self.mark_seen(event_id, &wire_buf[..idx_len + body_copy], body);
                     self.relayed_events.insert(event_id);
-                    if let Ok(envelope) = RecordEnvelope::new(index, body) {
-                        let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
-                    } else {
-                        let _ = out.push(NodeOutput::AppDeliver { event_id });
-                    }
+                    let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
 
                     let prio_u8 = Self::priority_to_u8(priority);
                     let dst_hint = self.cached_repeater_uid.or(dst);
@@ -334,7 +288,6 @@ impl NodeAgent for MeshCoreAgent {
                         event_id,
                         3,
                         prio_u8,
-                        true,
                         &wire_buf[..idx_len + body_copy],
                     ) {
                         let class = match priority {
@@ -378,30 +331,24 @@ impl NodeAgent for MeshCoreAgent {
                 }
 
                 match body[0] {
-                    MC_SUBTYPE_DATA if body.len() >= MC_DATA_HDR_LEN => {
+                    MC_SUBTYPE_DATA
+                        if body.len() >= MC_DATA_HDR_LEN
+                            && (hdr.flags_suite & FLAG_MC_RECORD) != 0 =>
+                    {
                         let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
                         let hops_left = body[5];
                         let prio_u8 = body[6];
                         let rx_payload = &body[MC_DATA_HDR_LEN..];
-                        let is_record = (hdr.flags_suite & FLAG_MC_RECORD) != 0;
-                        let newly = self.mark_seen(event_id, rx_payload);
+                        let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) else {
+                            return;
+                        };
+                        let rec_body = &rx_payload[idx_len..];
+                        let Ok(envelope) = RecordEnvelope::new(index, rec_body) else {
+                            return;
+                        };
+                        let newly = self.mark_seen(event_id, rx_payload, rec_body);
                         if newly {
-                            if is_record {
-                                if let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) {
-                                    if let Ok(envelope) =
-                                        RecordEnvelope::new(index, &rx_payload[idx_len..])
-                                    {
-                                        let _ = out
-                                            .push(NodeOutput::RecordDeliver { event_id, envelope });
-                                    } else {
-                                        let _ = out.push(NodeOutput::AppDeliver { event_id });
-                                    }
-                                } else {
-                                    let _ = out.push(NodeOutput::AppDeliver { event_id });
-                                }
-                            } else {
-                                let _ = out.push(NodeOutput::AppDeliver { event_id });
-                            }
+                            let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
                             if self.is_repeater
                                 && hops_left > 1
                                 && self.relayed_events.insert(event_id)
@@ -420,7 +367,6 @@ impl NodeAgent for MeshCoreAgent {
                                         event_id,
                                         hops_left: hops_left - 1,
                                         prio_u8,
-                                        is_record,
                                         payload: rx_payload.to_vec(),
                                     },
                                 );
@@ -505,8 +451,16 @@ impl NodeAgent for MeshCoreAgent {
                             }
                             let rx_payload = &body[pos..pos + plen];
                             pos += plen;
-                            if self.mark_seen(eid, rx_payload) {
-                                let _ = out.push(NodeOutput::AppDeliver { event_id: eid });
+                            if let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) {
+                                let rec_body = &rx_payload[idx_len..];
+                                if let Ok(envelope) = RecordEnvelope::new(index, rec_body) {
+                                    if self.mark_seen(eid, rx_payload, rec_body) {
+                                        let _ = out.push(NodeOutput::RecordDeliver {
+                                            event_id: eid,
+                                            envelope,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -526,7 +480,6 @@ impl NodeAgent for MeshCoreAgent {
                             relay.event_id,
                             relay.hops_left,
                             relay.prio_u8,
-                            relay.is_record,
                             &relay.payload,
                         ) {
                             self.emit_or_queue_tx(
@@ -813,16 +766,26 @@ mod tests {
         let mut rep = MeshCoreAgent::for_node(&rep_node, 60_000, &cfg);
         let mut leaf = MeshCoreAgent::for_node(&leaf_node, 60_000, &cfg);
         let payload = b"RoomServer real payload 2026";
+        let index = crate::workload::synthetic_record_index(
+            rep_node.node_uid,
+            "BOARD_POST",
+            1,
+            1,
+            1_000,
+            crate::workload::AppPriority::P1,
+            payload.len(),
+        );
 
         // Repeater originates event 1
         let mut out_rep = AgentOutputBuf::<8>::new();
         rep.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 1_000,
                 event_id: 1,
                 priority: Priority::P1Standard,
                 dst: None,
-                payload,
+                index,
+                body: payload,
             },
             &mut out_rep,
         );

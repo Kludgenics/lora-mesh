@@ -261,7 +261,7 @@ fn exclusions_cover_missing_channels_unknown_recipients_oversized_control_and_br
     assert_eq!(report.replay_histogram.total_records, 3);
     assert_eq!(report.replay_histogram.broadcast_count, 3);
 
-    // Strict adapter limit (208 B) rejects the 220 B record instead of clamping it.
+    // Strict adapter limit (175 B = 208 B uplink - 33 B inline RecordIndex) rejects the 220 B record.
     let (_sc2, _aud2, report_208) = load_scoped_replay_scenario(
         &path,
         &tiny_terrain(),
@@ -269,16 +269,16 @@ fn exclusions_cover_missing_channels_unknown_recipients_oversized_control_and_br
         &ReplayConfig::for_all_sim_adapters(),
     )
     .unwrap();
-    assert_eq!(ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES, 208);
+    assert_eq!(ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES, 175);
     assert_eq!(report_208.mapped_events, 2);
     assert_eq!(report_208.exclusions.oversized, 2);
     assert!(report_208.exclusions.is_conserved(9, 2));
 
-    // Boundary check at 208 B (accepted) vs 209 B (rejected as oversized) under adapter limit.
+    // Boundary check at 175 B (accepted) vs 176 B (rejected as oversized) under adapter limit.
     let bnd_path = dir.join("boundary_208.jsonl");
     let bnd_records = [
-        serde_json::json!({"tx_time_ms": 1_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 208}),
-        serde_json::json!({"tx_time_ms": 2_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 209}),
+        serde_json::json!({"tx_time_ms": 1_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 175}),
+        serde_json::json!({"tx_time_ms": 2_000, "origin_node": 10, "dest_node": BROADCAST_NODE_ID, "channel_id": "LongFast", "priority": "P1", "portnum": "TEXT_MESSAGE_APP", "app_payload_bytes": 176}),
     ];
     fs::write(
         &bnd_path,
@@ -298,8 +298,8 @@ fn exclusions_cover_missing_channels_unknown_recipients_oversized_control_and_br
     .unwrap();
     assert_eq!(rep_bnd.mapped_events, 1);
     assert_eq!(rep_bnd.exclusions.oversized, 1);
-    assert_eq!(sc_bnd.events[0].payload_bytes, 208);
-    assert_eq!(sc_bnd.events[0].payload.len(), 208);
+    assert_eq!(sc_bnd.events[0].payload_bytes, 175);
+    assert_eq!(sc_bnd.events[0].payload.len(), 175);
     assert!(rep_bnd.exclusions.is_conserved(2, 1));
     let _ = fs::remove_dir_all(&dir);
 }

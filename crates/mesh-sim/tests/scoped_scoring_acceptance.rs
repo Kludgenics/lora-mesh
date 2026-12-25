@@ -80,7 +80,7 @@ fn make_event(
         payload_bytes: 24,
         is_pli,
         payload: vec![0x42; 24],
-        record_index: Some(r_idx),
+        record_index: r_idx,
     }
 }
 
@@ -137,10 +137,12 @@ fn independent_set_oracle(
         let cur = &scenario.events[cur_idx];
         let vc = cand
             .record_index
-            .and_then(|r| r.has_key().then_some(r.version));
+            .has_key()
+            .then_some(cand.record_index.version);
         let vr = cur
             .record_index
-            .and_then(|r| r.has_key().then_some(r.version));
+            .has_key()
+            .then_some(cur.record_index.version);
         (vc.is_some(), vc.unwrap_or(0), cand.tx_time_ms, cand_idx)
             >= (vr.is_some(), vr.unwrap_or(0), cur.tx_time_ms, cur_idx)
     };
@@ -197,10 +199,8 @@ fn independent_set_oracle(
             pre_join_backlog_eligible += pre_join.len() as u64;
             pre_join_backlog_deliveries += pre_delivered;
 
-            let is_state = match ev.record_index {
-                Some(r) => r.kind == KIND_POSITION || (r.flags & RECORD_FLAG_LATEST_WINS) != 0,
-                None => ev.portnum == "POSITION_APP" || ev.is_pli || ev.portnum == "NODEINFO_APP",
-            };
+            let r = ev.record_index;
+            let is_state = r.kind == KIND_POSITION || (r.flags & RECORD_FLAG_LATEST_WINS) != 0;
             if !is_state {
                 scoped_msg_eligible += elig.len() as u64;
                 scoped_msg_deliveries += delivered;
@@ -223,16 +223,11 @@ fn independent_set_oracle(
         if !is_scored(ev) {
             return None;
         }
-        let is_pos = match ev.record_index {
-            Some(r) => r.kind == KIND_POSITION,
-            None => ev.portnum == "POSITION_APP" || (ev.is_pli && ev.portnum != "NODEINFO_APP"),
-        };
-        if !is_pos {
+        let r = ev.record_index;
+        if r.kind != KIND_POSITION {
             return None;
         }
-        let (kind, logical_key) = ev.record_index.map_or((KIND_POSITION, None), |r| {
-            (r.kind, r.has_key().then_some(r.key))
-        });
+        let (kind, logical_key) = (r.kind, r.has_key().then_some(r.key));
         Some(FreshnessKey {
             origin_idx: ev.origin_idx,
             scope_id: ev_scopes[ev_idx],
@@ -291,16 +286,10 @@ fn independent_set_oracle(
                 }
                 Some(rx_idx) => {
                     ages.push(tick.saturating_sub(scenario.events[rx_idx].tx_time_ms));
+                    let a = scenario.events[rx_idx].record_index;
+                    let b = scenario.events[latest_ev_idx].record_index;
                     let same_ver = rx_idx == latest_ev_idx
-                        || match (
-                            scenario.events[rx_idx].record_index,
-                            scenario.events[latest_ev_idx].record_index,
-                        ) {
-                            (Some(a), Some(b)) => {
-                                a.has_key() && b.has_key() && a.version >= b.version
-                            }
-                            _ => false,
-                        };
+                        || (a.has_key() && b.has_key() && a.version >= b.version);
                     if same_ver {
                         fresh_hits += 1;
                     } else {
@@ -845,7 +834,7 @@ fn unkeyed_positions_do_not_share_a_phantom_version_zero() {
         roadways: vec![],
     };
     for e in &mut scenario.events {
-        e.record_index.as_mut().unwrap().flags = RECORD_FLAG_LATEST_WINS;
+        e.record_index.flags = RECORD_FLAG_LATEST_WINS;
     }
     let meta = AudienceMetadata::new(
         &scenario,
@@ -866,7 +855,7 @@ fn explicit_wire_kind_overrides_stale_fallback_flags_and_out_of_bounds_dest_has_
     //    `is_pli = true` or `portnum = "POSITION_APP"` MUST obey its explicit wire `RecordIndex`
     //    (`ImmutableMessage`, NOT `LatestWinsPosition`), so wire schema is authoritative.
     let mut non_pos_with_pli_flag = make_event(1, 5_000, 0, None, "POSITION_APP", true, 1, 1);
-    let r_idx = non_pos_with_pli_flag.record_index.as_mut().unwrap();
+    let r_idx = &mut non_pos_with_pli_flag.record_index;
     r_idx.kind = KIND_BULLETIN_POST;
     r_idx.flags = RECORD_FLAG_HAS_KEY; // immutable append-only bulletin/chat wire flags
 
@@ -913,16 +902,16 @@ fn unsorted_and_duplicate_multi_tick_streaming_matches_set_oracle_with_mixed_key
     // position streams from the same origin/scope, delayed receipts arriving between ticks,
     // Causal violation (`rx < tx`, ignored), and unsorted + duplicate sampling ticks.
     let mut unkeyed_early = make_event(1, 10_000, 0, None, "POSITION_APP", true, 101, 0);
-    unkeyed_early.record_index.as_mut().unwrap().flags = RECORD_FLAG_LATEST_WINS;
+    unkeyed_early.record_index.flags = RECORD_FLAG_LATEST_WINS;
 
     let mut unkeyed_late = make_event(2, 25_000, 0, None, "POSITION_APP", true, 101, 0);
-    unkeyed_late.record_index.as_mut().unwrap().flags = RECORD_FLAG_LATEST_WINS;
+    unkeyed_late.record_index.flags = RECORD_FLAG_LATEST_WINS;
 
     let keyed_zero_v2 = make_event(3, 12_000, 0, None, "POSITION_APP", true, 101, 2);
     let keyed_zero_v1_replay = make_event(4, 22_000, 0, None, "POSITION_APP", true, 101, 1);
 
     let mut keyed_seven = make_event(5, 18_000, 0, None, "POSITION_APP", true, 101, 1);
-    keyed_seven.record_index.as_mut().unwrap().key = 7;
+    keyed_seven.record_index.key = 7;
 
     // Deliberately place events out of chronological `tx_time_ms` order in `Scenario.events`.
     let scenario = Scenario {

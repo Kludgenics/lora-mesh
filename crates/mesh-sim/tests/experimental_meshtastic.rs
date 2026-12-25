@@ -83,7 +83,15 @@ fn sim_ether_reports_permanent_regulatory_denial_to_meshtastic_agent() {
             payload_bytes: 12,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                1,
+                "TEXT_MESSAGE_APP",
+                1,
+                42,
+                1000,
+                AppPriority::P1,
+                12,
+            ),
         }],
         roadways: vec![],
     };
@@ -140,7 +148,15 @@ fn sim_ether_experimental_mode_is_legal_and_delivers_in_both_regions() {
             payload_bytes: 12,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                1,
+                "TEXT_MESSAGE_APP",
+                1,
+                42,
+                1000,
+                AppPriority::P1,
+                12,
+            ),
         }],
         roadways: vec![],
     };

@@ -1,18 +1,21 @@
 use super::*;
 
 /// Zig-zag encode a signed 32-bit delta into an unsigned `u32` for compact varint encoding.
+#[cfg(kani)]
 #[inline]
 pub(crate) const fn zigzag_encode_i32(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
 /// Zig-zag decode an unsigned `u32` back to a signed 32-bit delta.
+#[cfg(kani)]
 #[inline]
 pub(crate) const fn zigzag_decode_u32(z: u32) -> i32 {
     ((z >> 1) as i32) ^ -((z & 1) as i32)
 }
 
 /// Encode `val` as LEB128 varint into `buf[pos..]`; returns new position or `None` if full.
+#[cfg(kani)]
 #[inline]
 pub(crate) fn encode_varint_u32(mut val: u32, buf: &mut [u8], mut pos: usize) -> Option<usize> {
     loop {
@@ -33,6 +36,7 @@ pub(crate) fn encode_varint_u32(mut val: u32, buf: &mut [u8], mut pos: usize) ->
 }
 
 /// Decode LEB128 varint from `buf[pos..]`; returns `(val, new_pos)` or `None` if truncated/overflow.
+#[cfg(kani)]
 #[inline]
 pub(crate) fn decode_varint_u32(buf: &[u8], mut pos: usize) -> Option<(u32, usize)> {
     let mut val = 0u32;
@@ -550,7 +554,7 @@ pub const fn coalesce_cursor_seq(existing_min: u32, incoming_seq: u32, oldest_se
 
 pub(super) struct DecodedRepairItem<'a> {
     pub(super) meta: CompactItemMeta,
-    pub(super) record: Option<(RecordIndex, &'a [u8])>,
+    pub(super) record: (RecordIndex, &'a [u8]),
 }
 
 struct CollectedCursorReply {
@@ -565,6 +569,7 @@ struct CollectedCursorReply {
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
     AnchorBeaconedAgent<W, H, R>
 {
+    #[cfg(test)]
     pub(super) fn record_item_in_mmr(
         &mut self,
         event_id: u32,
@@ -610,9 +615,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let kind_tag = record_id
                 .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
                 .unwrap_or(0);
-            let _ = self
-                .state_plane
-                .upsert(origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty);
+            let _ = self.state_plane.upsert_with_record(
+                origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty, record_id,
+            );
             return self.mmr.head_seq;
         }
 
@@ -664,7 +669,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 ts_delta_ms: slot.ts_delta_ms,
                 priority_flags: slot.priority_flags,
                 occupied: true,
-                record_id: None,
+                record_id: slot.record_id,
             };
         }
         CompactItemMeta {
@@ -828,24 +833,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             l
         };
 
-        // For `enable_cell_tdma` non-MicroAnchor pulls, `tx.rs` (`TxPurpose::CursorSync`) is the
-        // single owner of post-TX RX listen / sleep-until-slot wake / `CursorSyncTimeout` so leaves
-        // never stay awake unnecessarily while queued or waiting for a scheduled broadcast slot.
-        let rx_ready =
-            if self.is_always_on() || (!is_micro_anchor_pull && self.cfg.enable_cell_tdma) {
-                true
-            } else {
-                let rx_win_ms: u64 = if is_micro_anchor_pull { 550 } else { 1_500 };
-                self.open_rx_listen(
-                    now_ms,
-                    self.cfg.working_freq_hz,
-                    self.cfg.base_phy,
-                    now_ms.saturating_add(rx_win_ms),
-                    false,
-                    out,
-                )
-            };
-
         let split_ma_ch = self.cfg.channel_plan.is_eu_ma_split_ch()
             && is_micro_anchor_pull
             && self.cfg.role != NodeRoleKind::MicroAnchor;
@@ -872,26 +859,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     reply_freq_hz,
                 }
             };
-        let sent = if rx_ready {
-            self.try_transmit_or_queue_cursor_sync(
-                now_ms,
-                phy_token,
-                peer_uid,
-                peer_cell_id,
-                known_seq,
-                target_seq,
-                attempt,
-                is_micro_anchor_pull,
-                &req_buf[..req_len],
-                out,
-            )
-        } else {
-            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
-        };
+        let sent = self.try_transmit_or_queue_cursor_sync(
+            now_ms,
+            phy_token,
+            peer_uid,
+            peer_cell_id,
+            known_seq,
+            target_seq,
+            attempt,
+            is_micro_anchor_pull,
+            &req_buf[..req_len],
+            out,
+        );
         match sent {
             TxSubmitOutcome::Sent(_) | TxSubmitOutcome::QueuedCtrl => {
-                // `TxPurpose::CursorSync` carries the `pending_cursor_tx` + `CursorSyncTimeout`
-                // obligation identically on immediate TX and deferred `pump_queues` TX.
+                // `TxPurpose::CursorSync` inside `transmit_mtu_frame` owns both
+                // `CursorSyncTimeout` and the post-TX RX plan atomically at air-TX commit time.
             }
             TxSubmitOutcome::Rejected(_) if attempt < self.cfg.uplink_retry_limit => {
                 let retry_timer = if is_micro_anchor_pull {
@@ -987,97 +970,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.pump_burst_frame(now_ms, out)
     }
 
-    fn pack_burst_items(&self, header_word: u32, eids: &[u32]) -> ([u8; 384], usize, usize) {
-        let mut has_record = false;
-        let mut check = 0;
-        while check < eids.len() {
-            let meta = self.lookup_item_meta(eids[check]);
-            if let Some(rid) = meta.record_id {
-                if self.record_store.contains(&rid) {
-                    has_record = true;
-                    break;
-                }
-            }
-            check += 1;
-        }
-
-        let mut payload = [0u8; 384];
+    fn pack_burst_items(
+        &self,
+        header_word: u32,
+        eids: &[u32],
+    ) -> ([u8; MAX_BUNDLE_PAYLOAD_BYTES], usize, usize) {
+        let mut payload = [0u8; MAX_BUNDLE_PAYLOAD_BYTES];
         let mut plen = 7usize;
         payload[0..4].copy_from_slice(&header_word.to_le_bytes());
-
-        if !has_record {
-            if self.cfg.enable_compact_bundle && !eids.is_empty() {
-                payload[6] = BUNDLE_PAD_COMPACT_V1;
-                let mut prev_eid = 0u32;
-                let mut prev_ts = 0u32;
-                let mut origins = [0u32; 24];
-                let mut actual_count = 0usize;
-                let mut i = 0;
-                while i < eids.len() && actual_count < 24 {
-                    let meta = self.lookup_item_meta(eids[i]);
-                    let eid_zz = zigzag_encode_i32(meta.event_id.wrapping_sub(prev_eid) as i32);
-                    let ts_zz = zigzag_encode_i32(meta.ts_delta_ms.wrapping_sub(prev_ts) as i32);
-                    let mut backref: Option<u8> = None;
-                    let mut o = 0usize;
-                    while o < actual_count {
-                        if origins[o] == meta.origin_uid {
-                            backref = Some(o as u8);
-                            break;
-                        }
-                        o += 1;
-                    }
-                    let mut tmp = [0u8; 16];
-                    let Some(p1) = encode_varint_u32(eid_zz, &mut tmp, 0) else {
-                        break;
-                    };
-                    let Some(p2) = encode_varint_u32(ts_zz, &mut tmp, p1) else {
-                        break;
-                    };
-                    let (pf_byte, extra_len) = if let Some(idx) = backref {
-                        tmp[p2] = (meta.priority_flags & 0x7F) | 0x80;
-                        tmp[p2 + 1] = idx;
-                        (tmp[p2], 2usize)
-                    } else {
-                        tmp[p2] = meta.priority_flags & 0x7F;
-                        tmp[p2 + 1..p2 + 5].copy_from_slice(&meta.origin_uid.to_le_bytes());
-                        (tmp[p2], 5usize)
-                    };
-                    let _ = pf_byte;
-                    let item_len = p2 + extra_len;
-                    if plen + item_len > 384 {
-                        break;
-                    }
-                    payload[plen..plen + item_len].copy_from_slice(&tmp[..item_len]);
-                    plen += item_len;
-                    origins[actual_count] = meta.origin_uid;
-                    prev_eid = meta.event_id;
-                    prev_ts = meta.ts_delta_ms;
-                    actual_count += 1;
-                    i += 1;
-                }
-                payload[4..6].copy_from_slice(&(actual_count as u16).to_le_bytes());
-                return (payload, plen, actual_count);
-            }
-            let mut actual_count = 0usize;
-            let mut i = 0;
-            while i < eids.len() {
-                if plen + 13 > 384 {
-                    break;
-                }
-                let meta = self.lookup_item_meta(eids[i]);
-                payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-                payload[plen + 4..plen + 8].copy_from_slice(&meta.origin_uid.to_le_bytes());
-                payload[plen + 8..plen + 12].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-                payload[plen + 12] = meta.priority_flags;
-                plen += 13;
-                actual_count += 1;
-                i += 1;
-            }
-            payload[4..6].copy_from_slice(&(actual_count as u16).to_le_bytes());
-            payload[6] = 9;
-            return (payload, plen, actual_count);
-        }
-
         payload[6] = BUNDLE_PAD_RECORD_V1;
         let mut actual_count: u16 = 0;
         let mut prev_scope_id: Option<u32> = None;
@@ -1085,53 +985,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut i = 0;
         while i < eids.len() {
             let meta = self.lookup_item_meta(eids[i]);
-            if let Some(rid) = meta.record_id {
-                if let Some((idx, body)) = self.record_store.get(&rid) {
-                    let inline_body = body.len() <= INLINE_BODY_MAX_LEN;
-                    let extra = if inline_body { body.len() } else { 0 };
-                    let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
-                    let (entry_tag, written) = match idx.encode_compact(
-                        prev_scope_id,
-                        prev_ts_delta_ms,
-                        &self.crypto,
-                        &mut tmp_idx,
-                    ) {
-                        Ok(Some(n)) => (if inline_body { 3u8 } else { 4u8 }, n),
-                        _ => match idx.encode(&mut tmp_idx) {
-                            Ok(n) => (if inline_body { 1u8 } else { 2u8 }, n),
-                            Err(_) => {
-                                i += 1;
-                                continue;
-                            }
-                        },
-                    };
-                    if plen + 5 + written + extra > 384 {
-                        break;
+            let Some(rid) = meta.record_id else {
+                i += 1;
+                continue;
+            };
+            let Some((idx, body)) = self.record_store.get(&rid) else {
+                i += 1;
+                continue;
+            };
+            let inline_body = body.len() <= INLINE_BODY_MAX_LEN;
+            let extra = if inline_body { body.len() } else { 0 };
+            let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
+            let compact_res = if self.cfg.enable_compact_bundle {
+                idx.encode_compact(prev_scope_id, prev_ts_delta_ms, &self.crypto, &mut tmp_idx)
+            } else {
+                Ok(None)
+            };
+            let (entry_tag, written) = match compact_res {
+                Ok(Some(n)) => (if inline_body { 3u8 } else { 4u8 }, n),
+                _ => match idx.encode(&mut tmp_idx) {
+                    Ok(n) => (if inline_body { 1u8 } else { 2u8 }, n),
+                    Err(_) => {
+                        i += 1;
+                        continue;
                     }
-                    payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-                    payload[plen + 4] = entry_tag;
-                    payload[plen + 5..plen + 5 + written].copy_from_slice(&tmp_idx[..written]);
-                    plen += 5 + written;
-                    if inline_body && !body.is_empty() {
-                        payload[plen..plen + body.len()].copy_from_slice(body);
-                        plen += body.len();
-                    }
-                    prev_scope_id = Some(idx.scope_id);
-                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
-                    actual_count = actual_count.saturating_add(1);
-                    i += 1;
-                    continue;
-                }
-            }
-            if plen + 4 + 1 + 9 > 384 {
+                },
+            };
+            if plen + 5 + written + extra > MAX_BUNDLE_PAYLOAD_BYTES {
                 break;
             }
             payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-            payload[plen + 4] = 0;
-            payload[plen + 5..plen + 9].copy_from_slice(&meta.origin_uid.to_le_bytes());
-            payload[plen + 9..plen + 13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-            payload[plen + 13] = meta.priority_flags;
-            plen += 14;
+            payload[plen + 4] = entry_tag;
+            payload[plen + 5..plen + 5 + written].copy_from_slice(&tmp_idx[..written]);
+            plen += 5 + written;
+            if inline_body && !body.is_empty() {
+                payload[plen..plen + body.len()].copy_from_slice(body);
+                plen += body.len();
+            }
+            prev_scope_id = Some(idx.scope_id);
+            prev_ts_delta_ms = Some(idx.ts_delta_ms);
             actual_count = actual_count.saturating_add(1);
             i += 1;
         }
@@ -1826,12 +1718,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .sim
             .sim_duration_ms
             .max(now_ms.saturating_add(300_000));
-        self.open_rx_listen(
+        self.open_rx_listen_kind(
             now_ms,
             self.cfg.working_freq_hz,
             self.cfg.base_phy,
             resume_until,
-            false,
+            RxKind::AlwaysOn,
             out,
         );
     }
@@ -2644,15 +2536,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.neg.fingerprint_range(0, hi_ts, &self.crypto) == sentinel_fp {
             sentinel_fp[0] ^= 0x01;
         }
-        self.open_rx_listen(
-            now_ms,
-            self.cfg.working_freq_hz,
-            self.cfg.base_phy,
-            now_ms.saturating_add(1_500),
-            false,
-            out,
-        );
-        self.send_neg_sync_frame(
+        let _ = self.send_neg_sync_frame(
             now_ms,
             0,
             hi_ts,
@@ -2679,7 +2563,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_ferry: bool,
         force_mode2_if_small: bool,
         out: &mut dyn OutputSink,
-    ) {
+    ) -> bool {
         let hi_clamped = hi_ts.clamp(lo_ts.saturating_add(1), MAX_EPOCH_TS_DELTA_MS);
         let mut neg_buf = [0u8; MAX_INNER_MTU];
         let neg_len = if force_mode2_if_small {
@@ -2706,19 +2590,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &ids[..cnt],
                     &mut neg_buf,
                 ) else {
-                    return;
+                    return false;
                 };
                 n
             } else {
                 let Some(n) = self.encode_neg_mode1_bounded(lo_ts, hi_clamped, &mut neg_buf) else {
-                    return;
+                    return false;
                 };
                 n
             }
         } else {
             let local_fp = self.neg.fingerprint_range(lo_ts, hi_clamped, &self.crypto);
             if local_fp == *peer_fp {
-                return;
+                return false;
             }
             let items = self.neg.as_slice();
             let mut in_range = 0usize;
@@ -2746,21 +2630,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &ids[..c],
                     &mut neg_buf,
                 ) else {
-                    return;
+                    return false;
                 };
                 n
             } else {
                 let Some(n) = self.encode_neg_mode1_bounded(lo_ts, hi_clamped, &mut neg_buf) else {
-                    return;
+                    return false;
                 };
                 n
             }
         };
 
         if 6 + neg_len > HeaderProfile::Baseline.max_payload() {
-            return;
+            return false;
         }
-        let mut body = [0u8; 216];
+        let mut body = [0u8; MAX_INNER_MTU];
+        let body_cap = HeaderProfile::Baseline.max_payload().min(body.len());
+        let _ = body_cap;
         body[0..4].copy_from_slice(&lo_ts.to_le_bytes());
         body[4] = depth;
         body[5] = 0; // req_phy_hint
@@ -2800,17 +2686,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 PhyLeaseToken::Base
             };
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
-                phy_token,
-                false,
-                false,
-                class,
-                Some(dst_uid),
-                &frame[..len],
-                out,
+            let post_tx_rx = if is_ferry && !self.is_always_on() {
+                PostTxRxIntent::fixed(self.cfg.working_freq_hz, self.cfg.base_phy, 1_500)
+            } else {
+                PostTxRxIntent::PreservePrior
+            };
+            return matches!(
+                self.try_transmit_or_queue_ctrl_with_rx(
+                    now_ms,
+                    phy_token,
+                    false,
+                    false,
+                    class,
+                    post_tx_rx,
+                    Some(dst_uid),
+                    &frame[..len],
+                    out,
+                ),
+                TxSubmitOutcome::Sent(_) | TxSubmitOutcome::QueuedCtrl
             );
         }
+        false
     }
 
     fn encode_neg_mode1_bounded(
@@ -2912,69 +2808,39 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !meta.occupied || meta.event_id != event_id {
             return None;
         }
-        if let Some(rid) = meta.record_id {
-            if let Some((idx, body)) = self.record_store.get(&rid) {
-                if body.len() > INLINE_BODY_MAX_LEN {
-                    return None;
-                }
-                let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
-                let idx_len = idx.encode(&mut tmp_idx).ok()?;
-                let total = 1 + 4 + 4 + 4 + 1 + 1 + idx_len + 1 + body.len();
-                if total > crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN {
-                    return None;
-                }
-                out[0] = 0x01;
-                out[1..5].copy_from_slice(&meta.event_id.to_le_bytes());
-                out[5..9].copy_from_slice(&meta.origin_uid.to_le_bytes());
-                out[9..13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
-                out[13] = meta.priority_flags;
-                out[14] = idx_len as u8;
-                out[15..15 + idx_len].copy_from_slice(&tmp_idx[..idx_len]);
-                let blen_off = 15 + idx_len;
-                out[blen_off] = body.len() as u8;
-                out[blen_off + 1..blen_off + 1 + body.len()].copy_from_slice(body);
-                return Some(total);
-            }
+        let rid = meta.record_id?;
+        let (idx, body) = self.record_store.get(&rid)?;
+        if body.len() > INLINE_BODY_MAX_LEN {
             return None;
         }
-        // Non-record compact item (`14 B`).
-        out[0] = 0x00;
+        let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
+        let idx_len = idx.encode(&mut tmp_idx).ok()?;
+        let total = 1 + 4 + 4 + 4 + 1 + 1 + idx_len + 1 + body.len();
+        if total > crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN {
+            return None;
+        }
+        out[0] = 0x01;
         out[1..5].copy_from_slice(&meta.event_id.to_le_bytes());
         out[5..9].copy_from_slice(&meta.origin_uid.to_le_bytes());
         out[9..13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
         out[13] = meta.priority_flags;
-        Some(14)
+        out[14] = idx_len as u8;
+        out[15..15 + idx_len].copy_from_slice(&tmp_idx[..idx_len]);
+        let blen_off = 15 + idx_len;
+        out[blen_off] = body.len() as u8;
+        out[blen_off + 1..blen_off + 1 + body.len()].copy_from_slice(body);
+        Some(total)
     }
 
-    /// Inverse of `encode_canonical_repair_item` (strict length check, zero trailing bytes).
+    /// Inverse of `encode_canonical_repair_item` (strict length check, zero trailing bytes, indexed records only).
     pub(super) fn decode_canonical_repair_item(src: &[u8]) -> Option<DecodedRepairItem<'_>> {
-        if src.len() < 14 {
+        if src.len() < 16 || src[0] != 0x01 {
             return None;
         }
-        let kind = src[0];
         let event_id = u32::from_le_bytes([src[1], src[2], src[3], src[4]]);
         let origin_uid = u32::from_le_bytes([src[5], src[6], src[7], src[8]]);
         let ts_delta_ms = u32::from_le_bytes([src[9], src[10], src[11], src[12]]);
         let priority_flags = src[13];
-        if kind == 0x00 {
-            if src.len() != 14 {
-                return None;
-            }
-            return Some(DecodedRepairItem {
-                meta: CompactItemMeta {
-                    event_id,
-                    origin_uid,
-                    ts_delta_ms,
-                    priority_flags,
-                    occupied: true,
-                    record_id: None,
-                },
-                record: None,
-            });
-        }
-        if kind != 0x01 || src.len() < 16 {
-            return None;
-        }
         let idx_len = src[14] as usize;
         if idx_len == 0 || 15 + idx_len + 1 > src.len() {
             return None;
@@ -2999,7 +2865,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         Some(DecodedRepairItem {
             meta,
-            record: Some((idx, body)),
+            record: (idx, body),
         })
     }
 

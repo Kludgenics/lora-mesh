@@ -22,6 +22,68 @@ use crate::agent::{NodeOutput, OutputSink, RadioMode, TxId};
 use crate::power::{PowerState, SleepLockError, SleepLockKind, SleepLockTable};
 use crate::toa::PhyModulation;
 
+/// Explicit post-TX radio disposition committed atomically inside
+/// [`RadioController::commit_tx_started`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostTxRxPlan<RxMeta = ()> {
+    /// No post-TX RX override beyond preserving any unexpired non-CAD pre-TX `RxWindow`
+    /// (`AlwaysOn`, `Discovery`, `PostBeaconSnoop`, or `Ordinary`) as `resume_rx`.
+    PreservePrior,
+    /// Atomically open or extend an RX window when TX commits, merging with any active
+    /// same-channel non-`AlwaysOn` `RxWindow` (keeping the later `until_ms` and preserving
+    /// `PostBeaconSnoop`/`Discovery` when the override is `Ordinary`) or replacing an
+    /// off-channel `resume_rx`.
+    OpenOrExtend {
+        freq_hz: u32,
+        phy: PhyModulation,
+        until_ms: u64,
+        kind: RxKind,
+        meta: RxMeta,
+    },
+}
+
+/// Merge a requested RX window into `cur_win` using the single authoritative rule shared by
+/// [`RadioController::try_open_rx`] and [`RadioController::commit_tx_started`].
+fn compute_merged_rx_window<RxMeta: Copy>(
+    now_ms: u64,
+    cur_win: Option<RxWindow<RxMeta>>,
+    freq_hz: u32,
+    phy: PhyModulation,
+    until_ms: u64,
+    kind: RxKind,
+    meta_update: impl FnOnce(Option<RxMeta>) -> RxMeta,
+) -> RxWindow<RxMeta> {
+    let target_until = until_ms.max(now_ms);
+    // Never merge a temporary window's duration onto an AlwaysOn sentinel (`sim_duration_ms`).
+    let same_active_channel = cur_win.is_some_and(|cur| {
+        cur.freq_hz == freq_hz
+            && cur.phy == phy
+            && cur.until_ms >= now_ms
+            && cur.kind != RxKind::AlwaysOn
+    });
+    let eff_until = if same_active_channel {
+        cur_win.unwrap().until_ms.max(target_until)
+    } else {
+        target_until
+    };
+    // Preserve `PostBeaconSnoop` / `Discovery` ONLY when the incoming `Ordinary` request fits
+    // strictly inside the existing deadline (`target_until <= cur.until_ms`). Letting `Ordinary`
+    // requests extend `PostBeaconSnoop` past its original deadline creates an infinite uplink-
+    // deferral livelock (`BODY_REQ` loop pinning `PostBeaconSnoop` forever).
+    let eff_kind = if same_active_channel
+        && kind == RxKind::Ordinary
+        && cur_win.is_some_and(|cur| {
+            matches!(cur.kind, RxKind::PostBeaconSnoop | RxKind::Discovery)
+                && target_until <= cur.until_ms
+        }) {
+        cur_win.unwrap().kind
+    } else {
+        kind
+    };
+    let next_meta = meta_update(cur_win.map(|w| w.meta));
+    RxWindow::new(now_ms, freq_hz, phy, eff_until, eff_kind, next_meta)
+}
+
 /// Error returned when a radio transition is rejected by the bounded `OutputSink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioTransitionError {
@@ -612,34 +674,14 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         ctx: PowerEvalContext,
         out: &mut dyn OutputSink,
     ) -> Result<u64, RadioTransitionError> {
-        let target_until = until_ms.max(now_ms);
         let cur_win = self.rx_window().copied();
-        let same_active_channel = cur_win
-            .is_some_and(|cur| cur.freq_hz == freq_hz && cur.phy == phy && cur.until_ms >= now_ms);
-        let eff_until = if same_active_channel {
-            cur_win.unwrap().until_ms.max(target_until)
-        } else {
-            target_until
-        };
-        let eff_kind = if same_active_channel
-            && kind == RxKind::Ordinary
-            && cur_win.is_some_and(|cur| cur.kind == RxKind::PostBeaconSnoop)
-        {
-            RxKind::PostBeaconSnoop
-        } else {
-            kind
-        };
-        let next_mode = RadioMode::RxListen {
-            freq_hz,
-            phy,
-            until_ms: eff_until,
-        };
-        if !self.push_mode_if_changed(next_mode, out) {
+        let next_win =
+            compute_merged_rx_window(now_ms, cur_win, freq_hz, phy, until_ms, kind, meta_update);
+        let eff_until = next_win.until_ms;
+        if !self.push_mode_if_changed(next_win.wire_mode(), out) {
             return Err(RadioTransitionError::OutputRejected);
         }
 
-        let next_meta = meta_update(cur_win.map(|w| w.meta));
-        let next_win = RxWindow::new(now_ms, freq_hz, phy, eff_until, eff_kind, next_meta);
         match self.state {
             RadioPowerState::Tx {
                 ref mut resume_rx, ..
@@ -655,24 +697,31 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
     }
 
     /// Commit transition into `RadioPowerState::Tx` **after** `NodeOutput::RadioTx` has been
-    /// accepted by `OutputSink`.
+    /// accepted by `OutputSink`, atomically applying `plan` (`PostTxRxPlan`).
     ///
     /// Captures any unexpired non-CAD `RxWindow` into `resume_rx` so `on_tx_done` can cleanly
     /// resume interrupted discovery/working RX windows. `CadArmed` and `RxKind::CadWake` are
     /// explicitly dropped so `RadioTxActive` and `CadWorArmed` can never coexist.
+    ///
+    /// If `plan` is `PostTxRxPlan::OpenOrExtend` and `OutputSink` rejects `SetRadioMode`,
+    /// the TX itself still commits (because `RadioTx` was already accepted on air) and
+    /// `resume_rx` falls back to `prior_resume_rx`, returning `Err(OutputRejected)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_tx_started(
         &mut self,
         now_ms: u64,
         tx_id: TxId,
         toa_ms: u64,
         meta: TxMeta,
+        plan: PostTxRxPlan<RxMeta>,
         ctx: PowerEvalContext,
-    ) {
+        out: &mut dyn OutputSink,
+    ) -> Result<Option<u64>, RadioTransitionError> {
         let lock_ttl = (toa_ms as u32)
             .saturating_add(2)
             .min(SleepLockKind::RadioTxActive.max_ttl_ms());
         let lock_until_ms = now_ms.saturating_add(lock_ttl.max(1) as u64);
-        let resume_rx = match self.state {
+        let prior_resume_rx = match self.state {
             RadioPowerState::Rx(win)
                 if win.kind != RxKind::CadWake
                     && (win.kind == RxKind::AlwaysOn || win.until_ms > now_ms) =>
@@ -682,6 +731,31 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
             RadioPowerState::Tx { resume_rx, .. } => resume_rx,
             _ => None,
         };
+        let (resume_rx, result) = match plan {
+            PostTxRxPlan::PreservePrior => (prior_resume_rx, Ok(None)),
+            PostTxRxPlan::OpenOrExtend {
+                freq_hz,
+                phy,
+                until_ms,
+                kind,
+                meta: rx_meta,
+            } => {
+                let merged = compute_merged_rx_window(
+                    now_ms,
+                    prior_resume_rx,
+                    freq_hz,
+                    phy,
+                    until_ms,
+                    kind,
+                    |_| rx_meta,
+                );
+                if self.push_mode_if_changed(merged.wire_mode(), out) {
+                    (Some(merged), Ok(Some(merged.until_ms)))
+                } else {
+                    (prior_resume_rx, Err(RadioTransitionError::OutputRejected))
+                }
+            }
+        };
         self.state = RadioPowerState::Tx {
             tx_id,
             started_at_ms: now_ms,
@@ -690,6 +764,7 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
             resume_rx,
         };
         self.recompute_power_state(now_ms, ctx);
+        result
     }
 
     /// Handle `NodeInput::TxDone`: validates `tx_id` and `now_ms >= started_at_ms`, consumes `Tx`,
@@ -741,6 +816,9 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
             return false;
         }
         if ctx.is_always_on {
+            if win.kind != RxKind::AlwaysOn && now_ms < win.until_ms {
+                return true;
+            }
             return self.settle_idle(now_ms, ctx, always_on_idle, out);
         }
         let target_mode = if ctx.uses_cad_wor {
@@ -763,6 +841,50 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         true
     }
 
+    /// Explicitly restore an always-on node to its `RxKind::AlwaysOn` idle window — e.g., when
+    /// releasing a finished off-PHY `RxPhyLease` early (`leased_response && at_head`) or ending
+    /// a scheduled backbone window — while keeping `settle_idle` / `end_rx_and_settle`
+    /// unexpired-window protection intact for ambient idle checks.
+    pub fn restore_always_on_idle(
+        &mut self,
+        now_ms: u64,
+        ctx: PowerEvalContext,
+        idle: AlwaysOnIdleRx<RxMeta>,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        if !ctx.is_always_on {
+            return false;
+        }
+        let next_mode = RadioMode::RxListen {
+            freq_hz: idle.freq_hz,
+            phy: idle.phy,
+            until_ms: idle.until_ms,
+        };
+        if !self.push_mode_if_changed(next_mode, out) {
+            return false;
+        }
+        let next_win = RxWindow::new(
+            now_ms,
+            idle.freq_hz,
+            idle.phy,
+            idle.until_ms,
+            RxKind::AlwaysOn,
+            idle.meta,
+        );
+        match self.state {
+            RadioPowerState::Tx {
+                ref mut resume_rx, ..
+            } => {
+                *resume_rx = Some(next_win);
+            }
+            _ => {
+                self.state = RadioPowerState::Rx(next_win);
+            }
+        }
+        self.recompute_power_state(now_ms, ctx);
+        true
+    }
+
     /// Single idle settlement gate (replaces `maybe_enter_sleep`).
     ///
     /// - For always-on nodes, transitions to `always_on_idle` RX if wire mode changed.
@@ -780,6 +902,13 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
     ) -> bool {
         self.recompute_power_state(now_ms, ctx);
         if ctx.is_always_on {
+            // Never overwrite an unexpired temporary non-AlwaysOn window (e.g. off-PHY
+            // RxPhyLease, backbone window, Discovery dwell, or PostBeaconSnoop).
+            if let Some(win) = self.rx_window() {
+                if win.kind != RxKind::AlwaysOn && now_ms < win.until_ms {
+                    return true;
+                }
+            }
             if let Some(idle) = always_on_idle {
                 let next_mode = RadioMode::RxListen {
                     freq_hz: idle.freq_hz,
@@ -873,6 +1002,18 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         self.last_eval_ms = started_at_ms;
         self.power_state = PowerState::Active;
     }
+
+    /// Seed an arbitrary valid pre-TX `RadioPowerState` directly for bounded Kani proofs.
+    #[cfg(kani)]
+    pub(crate) fn seed_state_for_proof(
+        &mut self,
+        state: RadioPowerState<TxMeta, RxMeta>,
+        now_ms: u64,
+        ctx: PowerEvalContext,
+    ) {
+        self.state = state;
+        self.recompute_power_state(now_ms, ctx);
+    }
 }
 
 #[cfg(test)]
@@ -956,7 +1097,17 @@ mod tests {
         assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
 
         let tx_id = TxId::from_sequence(1);
-        ctrl.commit_tx_started(320, tx_id, 80, (), ctx_cad);
+        assert!(ctrl
+            .commit_tx_started(
+                320,
+                tx_id,
+                80,
+                (),
+                PostTxRxPlan::PreservePrior,
+                ctx_cad,
+                &mut out,
+            )
+            .is_ok());
         assert!(ctrl.tx_active());
         assert!(ctrl.has_sleep_lock(SleepLockKind::RadioTxActive));
         assert!(ctrl.has_sleep_lock(SleepLockKind::DiscoveryDwell));

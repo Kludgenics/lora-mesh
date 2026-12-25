@@ -117,17 +117,9 @@ COHORT_MODES = (
     },
 )
 
-LEGACY_MODES = (
+BASELINE_REALISTIC_MODES = (
     {
-        "name": "legacy_default",
-        "duration_s": 3600,
-        "flags": ["--repair-observer"],
-        "is_controls_json": False,
-        "parquet_on_seed42": False,
-        "stress_case": False,
-    },
-    {
-        "name": "legacy_realistic",
+        "name": "realistic_civic",
         "duration_s": 3600,
         "flags": ["--realistic", "--repair-observer"],
         "is_controls_json": False,
@@ -137,8 +129,7 @@ LEGACY_MODES = (
 )
 
 NON_STRESS_MODES = (
-    "legacy_default",
-    "legacy_realistic",
+    "realistic_civic",
     "public_uniform",
     "scoped_uniform",
     "scoped_bursty",
@@ -353,12 +344,11 @@ def parse_run_file(path: Path, is_controls_json: bool) -> dict[str, Any]:
         }
     cfg = raw.get("config") or {}
     rec_mode = cfg.get("reconcile_mode")
-    iblt_flag = bool(cfg.get("enable_iblt_sync", False)) or (
-        rec_mode is not None and rec_mode != "negentropy"
+    prof_rec_mode = ((cfg.get("profiles") or {}).get("anchor_always_on") or {}).get(
+        "reconcile_mode"
     )
-    iblt_prof = bool(
-        ((cfg.get("profiles") or {}).get("anchor_always_on") or {}).get("enable_iblt_sync", False)
-    )
+    eff_rec = prof_rec_mode or rec_mode
+    iblt_enabled = eff_rec is not None and eff_rec != "negentropy"
     return {
         "duration_s": raw["duration_s"],
         "seed": raw.get("seed"),
@@ -372,7 +362,7 @@ def parse_run_file(path: Path, is_controls_json: bool) -> dict[str, Any]:
         "causal_absence_2h": bool(raw.get("causal_absence_2h", False)),
         "truncated_event_count": 0,
         "control_summaries": raw.get("control_summaries"),
-        "iblt_profile_enabled": iblt_flag or iblt_prof,
+        "iblt_profile_enabled": iblt_enabled,
         "protocols": by_proto,
     }
 
@@ -821,9 +811,9 @@ def evaluate_phase0_decisions(summary_stats: dict[str, Any]) -> dict[str, Any]:
                 "fail-closed unknown_bytes) and known_app_irrelevant_pct (irrelevant / (relevant + "
                 "irrelevant)) on scoped_uniform, scoped_bursty, and replay_local_180n so large "
                 "unknown_bytes shares (e.g., chunked DataBundle or AEAD headers) cannot mask real "
-                "irrelevant-app RX waste. Note that RoleTuningProfileSet::for_region already enables "
-                "unfiltered inter-anchor Iblt20 sync (enable_iblt_sync=true), so Phase 0A compares "
-                "scope-filtered Iblt20 against that existing unfiltered Iblt20 baseline."
+                "irrelevant-app RX waste. Note that RoleTuningProfileSet::for_region defaults to "
+                "reconcile_mode = rateless_iblt (with enable_scoped_sync = true), so Phase 0A compares "
+                "scope-filtered IBLT against unfiltered Iblt20."
             ),
         },
         "phase_0b_xor_index_coding": {
@@ -878,8 +868,8 @@ def render_decision_report(
     lines.append(f"- **Seeds:** `{manifest.get('seeds')}`")
     lines.append(f"- **Archive Directory:** `{campaign_dir}`")
     lines.append(
-        f"- **Default IBLT Baseline:** `RoleTuningProfileSet::for_region` sets "
-        f"`anchor_always_on.enable_iblt_sync = true` in both US915 and EU868 (`anchor_adapter.rs:140`)."
+        f"- **Default IBLT Baseline:** `RoleTuningProfileSet::for_region` defaults to "
+        f"`reconcile_mode = rateless_iblt` in both US915 and EU868."
     )
     lines.append(
         f"- **Total Wall-Clock Runtime:** `{_fmt_num(manifest.get('total_wall_s'), 1)} s` "
@@ -1092,7 +1082,7 @@ def render_decision_report(
     lines.append("  1. `AnchorBeaconed` multi-chunk `DataBundle` frames (`total_chunks > 1`, `FLAG_CHUNKED`) and `FullAead`/`ScopedAead` headers fail closed in both `SimTraceCollector::attribute_received_frame` (`unknown_bytes = 92–96%` of `total_rx_data_bytes` on cohort modes) and `RepairOpportunityObserver::decode_frame_events` (`omitted_frames_unparseable` = `144k–409k`). Raw `WastedRx%` therefore understates true irrelevant-app RX waste on cohort modes; `KnownIrr%` (`58–75%`) exposes it.")
     lines.append("  2. `SyncCursorReq` frames fail closed (no fabricated global negative feedback); `ManagedFlooding` and `MeshCore` carry no causal per-record negative feedback (`BodyReq`), so `feedback_actionable` is `0` across all 510 protocol runs.")
     lines.append("  3. `ENERGY_MODEL_LIMITATIONS_NOTE`: `HalfDuplexTx` overlaps TX time, `continuous_rx` roles already pay continuous RX current, and CAD false-wake tails / flash transients are unmodeled.")
-    lines.append("  4. Default `RoleTuningProfileSet` already enables unfiltered `Iblt20` (`enable_iblt_sync = true`).")
+    lines.append("  4. Default `RoleTuningProfileSet` already enables `reconcile_mode = rateless_iblt`.")
     lines.append("  5. `ROOFTOP_MIN_BASELINE_PCT = 68.75` (`MA-49`) remains open pending per-receiver loss analysis across seeds.")
     lines.append("  6. EU868 `AnchorBeaconed` emits `119k–383k` `phy_mismatch_drops` (`398–1,952` targeted) under default adaptive PHY (`enable_adaptive_phy = true`), whereas Austin US915 records `0`.")
     lines.append("")
@@ -1120,7 +1110,7 @@ def build_jobs(
 ) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     for tr in TERRAIN_REGIONS:
-        for mode in LEGACY_MODES + COHORT_MODES:
+        for mode in BASELINE_REALISTIC_MODES + COHORT_MODES:
             if modes_filter and mode["name"] not in modes_filter:
                 continue
             for seed in seeds:

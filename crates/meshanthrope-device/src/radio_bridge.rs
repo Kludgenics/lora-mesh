@@ -253,8 +253,7 @@ impl<const CAP: usize> OutputSink for RadioBridge<CAP> {
             NodeOutput::SetTimer { at_ms, timer_id } => {
                 self.submit_control(DriverCommand::ArmTimer { at_ms, timer_id })
             }
-            NodeOutput::AppDeliver { .. }
-            | NodeOutput::RecordDeliver { .. }
+            NodeOutput::RecordDeliver { .. }
             | NodeOutput::HistoryGap { .. }
             | NodeOutput::RecordBodyMissing { .. }
             | NodeOutput::UplinkStatus { .. } => true,

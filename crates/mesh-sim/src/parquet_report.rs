@@ -25,9 +25,9 @@ use mesh_sim_scoring::{
     RecipientDisposition, RxByteAttribution,
 };
 use meshanthrope_core::codec::{
-    decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType,
-    APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN,
-    DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
+    decode_frame, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType, APP_UPLINK_HDR_LEN,
+    BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN,
+    DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
 };
 use meshanthrope_core::records::{BodyChunk, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
 use meshanthrope_crypto::RustCryptoProvider;
@@ -40,7 +40,6 @@ use crate::scoped_scoring::ScopedAudienceIndex;
 use crate::workload::Scenario;
 
 const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
-const BUNDLE_PAD_COMPACT_V1: u8 = 0xFD;
 const FLOOD_BODY_HDR_LEN: usize = 6;
 const MC_SUBTYPE_DATA: u8 = 0x01;
 const MC_SUBTYPE_ROOM_POLL_REQ: u8 = 0x02;
@@ -295,99 +294,50 @@ pub(crate) fn parse_databundle_raw_spans(
     let mut spans = Vec::with_capacity(cnt.min(24));
     let mut pos = 7usize;
     let mut parsed = 0usize;
-    if pad == BUNDLE_PAD_RECORD_V1 as usize {
-        let mut prev_scope_id: Option<u32> = None;
-        let mut prev_ts_delta_ms: Option<u32> = None;
-        while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
-            let item_start = pos;
-            let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-            let entry_kind = raw[pos + 4];
-            pos += 5;
-            match entry_kind {
-                0 => {
-                    if pos + 9 > raw.len() {
+    if pad != BUNDLE_PAD_RECORD_V1 as usize {
+        return None;
+    }
+    let mut prev_scope_id: Option<u32> = None;
+    let mut prev_ts_delta_ms: Option<u32> = None;
+    while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
+        let item_start = pos;
+        let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        let entry_kind = raw[pos + 4];
+        pos += 5;
+        match entry_kind {
+            1..=4 => {
+                let is_compact = entry_kind >= 3;
+                let Ok((idx, used)) = (if is_compact {
+                    RecordIndex::decode_compact(
+                        &raw[pos..],
+                        prev_scope_id,
+                        prev_ts_delta_ms,
+                        &RustCryptoProvider,
+                    )
+                } else {
+                    RecordIndex::decode(&raw[pos..])
+                }) else {
+                    break;
+                };
+                pos += used;
+                prev_scope_id = Some(idx.scope_id);
+                prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                if entry_kind == 1 || entry_kind == 3 {
+                    let blen = idx.body_len as usize;
+                    if pos + blen > raw.len() {
                         break;
                     }
-                    pos += 9;
+                    pos += blen;
                 }
-                1..=4 => {
-                    let is_compact = entry_kind >= 3;
-                    let Ok((idx, used)) = (if is_compact {
-                        RecordIndex::decode_compact(
-                            &raw[pos..],
-                            prev_scope_id,
-                            prev_ts_delta_ms,
-                            &RustCryptoProvider,
-                        )
-                    } else {
-                        RecordIndex::decode(&raw[pos..])
-                    }) else {
-                        break;
-                    };
-                    pos += used;
-                    prev_scope_id = Some(idx.scope_id);
-                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
-                    if entry_kind == 1 || entry_kind == 3 {
-                        let blen = idx.body_len as usize;
-                        if pos + blen > raw.len() {
-                            break;
-                        }
-                        pos += blen;
-                    }
-                }
-                _ => break,
             }
-            spans.push((
-                u16::try_from(item_start).ok()?,
-                u16::try_from(pos).ok()?,
-                ev_id_to_idx.get(&eid).copied(),
-            ));
-            parsed += 1;
+            _ => return None,
         }
-    } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
-        let mut prev_eid = 0u32;
-        while parsed < cnt && parsed < 24 && pos < raw.len() {
-            let item_start = pos;
-            let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
-                break;
-            };
-            let p1 = pos + u1;
-            let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
-                break;
-            };
-            let p2 = p1 + u2;
-            if p2 >= raw.len() {
-                break;
-            }
-            let is_backref = (raw[p2] & 0x80) != 0;
-            let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
-            if next_pos > raw.len() {
-                break;
-            }
-            let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
-            let eid = prev_eid.wrapping_add(delta as u32);
-            prev_eid = eid;
-            pos = next_pos;
-            spans.push((
-                u16::try_from(item_start).ok()?,
-                u16::try_from(pos).ok()?,
-                ev_id_to_idx.get(&eid).copied(),
-            ));
-            parsed += 1;
-        }
-    } else {
-        let stride = 4usize.saturating_add(pad);
-        while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
-            let item_start = pos;
-            let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-            pos += stride;
-            spans.push((
-                u16::try_from(item_start).ok()?,
-                u16::try_from(pos).ok()?,
-                ev_id_to_idx.get(&eid).copied(),
-            ));
-            parsed += 1;
-        }
+        spans.push((
+            u16::try_from(item_start).ok()?,
+            u16::try_from(pos).ok()?,
+            ev_id_to_idx.get(&eid).copied(),
+        ));
+        parsed += 1;
     }
     if parsed != cnt {
         return None;

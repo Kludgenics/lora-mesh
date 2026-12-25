@@ -13,16 +13,18 @@
 
 use crate::codec::{
     decode_frame, unpack_ver_type, AppUplinkHeader, BeaconFrame, ChunkHeader, DataBundleHeader,
-    FrameHeader, HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN,
-    BEACON_STD_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED, FLAG_CHUNK_RLNC,
-    MAX_INNER_MTU, NEGENTROPY_VERSION,
+    FrameHeader, HeaderProfile, MsgType, SyncCursorReq, APP_UPLINK_HDR_LEN, BEACON_EXT_LEN,
+    BEACON_MIN_LEN, BEACON_STD_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED,
+    FLAG_CHUNK_RLNC, MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::discovery::{JoinAck, JoinReq, SignedDiscoveryAdvert, CAP_JOIN_NEEDS_MICRO_ANCHOR};
 use crate::iblt::{ScopeMask64, IBLT_WIRE_LEN, NEG_SUBTYPE_SCOPED_IBLT_20, SCOPED_IBLT_WIRE_LEN};
 use crate::rateless_iblt::{
     RatelessIbltHeader, NEG_SUBTYPE_RATELESS_IBLT, RATELESS_HDR_LEN, RATELESS_SYM_WIRE_LEN,
 };
-use crate::records::{BodyChunk, BodyReq, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use crate::records::{
+    decode_inline_record, BodyChunk, BodyReq, RecordIndex, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ,
+};
 use crate::rlnc::CodedRepairHeader;
 
 /// Wire-header flag constants (single source of truth shared with `agent/`).
@@ -159,11 +161,20 @@ pub struct DecodedLinkAck {
     pub adr_tpc_byte: Option<u8>,
 }
 
-/// Validated, single-pass decoded `DirectP2p` data frame (`0x01`).
+/// Validated, single-pass decoded `DirectP2p` indexed-record data frame (`0x01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedDirectData<'a> {
     pub event_id: u32,
-    pub tail: &'a [u8],
+    pub index: RecordIndex,
+    pub record_body: &'a [u8],
+}
+
+/// Validated, single-pass decoded `AppUplink` indexed-record frame (`0x0E`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedAppUplink<'a> {
+    pub header: AppUplinkHeader,
+    pub index: RecordIndex,
+    pub record_body: &'a [u8],
 }
 
 /// Validated, single-pass decoded `NegSyncFrame` payload.
@@ -201,14 +212,8 @@ pub enum DecodedWireFrame<'a> {
     DirectData(DecodedDirectData<'a>),
     LinkAck(DecodedLinkAck),
     BodyReq(BodyReq),
-    BodyChunk {
-        header: BodyChunk,
-        data: &'a [u8],
-    },
-    AppUplink {
-        header: AppUplinkHeader,
-        raw_body: &'a [u8],
-    },
+    BodyChunk { header: BodyChunk, data: &'a [u8] },
+    AppUplink(DecodedAppUplink<'a>),
 }
 
 impl<'a> DecodedWireFrame<'a> {
@@ -245,7 +250,7 @@ impl<'a> DecodedWireFrame<'a> {
             Self::LinkAck(_) => WireIntentTag::UplinkLinkAck,
             Self::BodyReq(_) => WireIntentTag::BodyReqFrame,
             Self::BodyChunk { .. } => WireIntentTag::BodyChunkFrame,
-            Self::AppUplink { .. } => WireIntentTag::LeafAppUplink,
+            Self::AppUplink(_) => WireIntentTag::LeafAppUplink,
         }
     }
 }
@@ -489,10 +494,16 @@ pub fn decode_decoded_frame<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecode
         MsgType::NegSyncFrame => decode_neg_sync(hdr, body),
         MsgType::DirectP2p => decode_direct_p2p(body),
         MsgType::AppUplink => match AppUplinkHeader::decode(body) {
-            Ok(header) => WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink {
-                header,
-                raw_body: body,
-            }),
+            Ok(header) => match decode_inline_record(&body[APP_UPLINK_HDR_LEN..]) {
+                Ok((index, record_body)) => {
+                    WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(DecodedAppUplink {
+                        header,
+                        index,
+                        record_body,
+                    }))
+                }
+                Err(_) => WireDecodeOutcome::Malformed,
+            },
             Err(_) => WireDecodeOutcome::Malformed,
         },
         MsgType::MailboxIndex
@@ -647,10 +658,16 @@ fn decode_direct_p2p<'a>(body: &'a [u8]) -> WireDecodeOutcome<'a> {
             return WireDecodeOutcome::Malformed;
         }
         let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-        return WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(DecodedDirectData {
-            event_id,
-            tail: &body[DIRECT_P2P_DATA_HDR_LEN..],
-        }));
+        return match decode_inline_record(&body[DIRECT_P2P_DATA_HDR_LEN..]) {
+            Ok((index, record_body)) => {
+                WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(DecodedDirectData {
+                    event_id,
+                    index,
+                    record_body,
+                }))
+            }
+            Err(_) => WireDecodeOutcome::Malformed,
+        };
     }
     if sub == SUBTYPE_BODY_REQ {
         return match BodyReq::decode(body) {
@@ -751,12 +768,31 @@ mod tests {
             WireDecodeOutcome::Malformed
         );
 
-        let mut p2p_data = [0u8; DIRECT_P2P_DATA_HDR_LEN];
+        let mut p2p_data = [0u8; DIRECT_P2P_DATA_HDR_LEN + 33];
         p2p_data[0] = DIRECT_P2P_SUBTYPE_DATA;
-        let n = encode_frame(HeaderProfile::Baseline, &hdr_p2p, &p2p_data, &mut frame).unwrap();
+        let rec_len = crate::records::encode_inline_record(
+            &RecordIndex::EMPTY,
+            &[],
+            &mut p2p_data[DIRECT_P2P_DATA_HDR_LEN..],
+        )
+        .unwrap();
+        let n = encode_frame(
+            HeaderProfile::Baseline,
+            &hdr_p2p,
+            &p2p_data[..DIRECT_P2P_DATA_HDR_LEN + rec_len],
+            &mut frame,
+        )
+        .unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::DirectP2pData
+        );
+        // Unindexed DirectP2p data (without SUBTYPE_RECORD_INLINE + RecordIndex) MUST be Malformed!
+        let mut unindexed_p2p = [0u8; DIRECT_P2P_DATA_HDR_LEN];
+        unindexed_p2p[0] = DIRECT_P2P_SUBTYPE_DATA;
+        assert_eq!(
+            decode_decoded_frame(&hdr_p2p, &unindexed_p2p),
+            WireDecodeOutcome::Malformed
         );
         assert_eq!(
             decode_decoded_frame(&hdr_p2p, &[DIRECT_P2P_SUBTYPE_DATA, 1]),

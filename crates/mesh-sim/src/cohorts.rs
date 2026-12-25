@@ -65,7 +65,6 @@ const BOARD_PUBLIC_OVERHEAD: usize = BOARD_PUBLIC_OUTER_LEN + BOARD_INNER_HEADER
 const BOARD_ENCRYPTED_OVERHEAD: usize = BOARD_ENCRYPTED_OUTER_LEN + BOARD_INNER_HEADER_LEN; // 62 B
 const GEOCHAT_MIN_TEXT_LEN: usize = GEOCHAT_MIN_WIRE_LEN - BOARD_PUBLIC_OVERHEAD; // 26 B
 const GEOCHAT_MAX_TEXT_LEN: usize = GEOCHAT_MAX_WIRE_LEN - BOARD_PUBLIC_OVERHEAD; // 116 B
-const SPAM_PAYLOAD_LEN: usize = 180;
 
 const DOMAIN_PLACEMENT: &[u8] = b"MSH-COHORT-PLACEMENT-V1";
 const DOMAIN_MOBILITY: &[u8] = b"MSH-COHORT-MOBILITY-V1";
@@ -553,27 +552,21 @@ fn preflight_event_all_adapters(
             reason: "payload must be non-empty and contain non-zero bytes",
         });
     }
-    let (is_record, index_wire_len) = match ev.record_index {
-        Some(idx) => {
-            let mut idx_buf = [0u8; 48];
-            let encoded_idx_len =
-                idx.encode(&mut idx_buf)
-                    .map_err(|_| CohortBuildError::Codec {
-                        label,
-                        reason: "RecordIndex::encode failed",
-                    })?;
-            debug_assert_eq!(encoded_idx_len, idx.wire_len());
-            (true, encoded_idx_len as u16)
-        }
-        None => (false, 0),
-    };
+    let mut idx_buf = [0u8; 48];
+    let encoded_idx_len =
+        ev.record_index
+            .encode(&mut idx_buf)
+            .map_err(|_| CohortBuildError::Codec {
+                label,
+                reason: "RecordIndex::encode failed",
+            })?;
+    debug_assert_eq!(encoded_idx_len, ev.record_index.wire_len());
     let outer_header_len = HeaderProfile::Baseline.header_len() as u16;
     validate_encoded_record_fit(RecordWireFitInput {
         outer_header_len,
-        index_wire_len,
+        index_wire_len: encoded_idx_len as u16,
         body_len: ev.payload.len() as u16,
-        is_record,
-        require_inline_single_frame: is_record,
+        require_inline_single_frame: true,
     })
     .map_err(|error| CohortBuildError::WireFit { label, error })
 }
@@ -617,7 +610,7 @@ pub fn build_codec_size_audit() -> Result<CodecSizeAudit, CohortBuildError> {
     let check = |label: &str,
                  body_len: usize,
                  index_wire_len: usize,
-                 is_record: bool,
+                 _is_record: bool,
                  require_inline: bool,
                  note: &str|
      -> CodecSizeAuditEntry {
@@ -625,7 +618,6 @@ pub fn build_codec_size_audit() -> Result<CodecSizeAudit, CohortBuildError> {
             outer_header_len: outer_hdr as u16,
             index_wire_len: index_wire_len as u16,
             body_len: body_len as u16,
-            is_record,
             require_inline_single_frame: require_inline,
         }) {
             Ok(total) => CodecSizeAuditEntry {
@@ -961,22 +953,18 @@ fn compute_inventory_digest(
         buf.extend_from_slice(&(pn.len() as u64).to_le_bytes());
         buf.extend_from_slice(pn);
         buf.push(u8::from(ev.is_pli));
-        match ev.record_index {
-            Some(r) => {
-                buf.push(1);
-                buf.extend_from_slice(&r.record_id);
-                buf.extend_from_slice(&r.origin_uid.to_le_bytes());
-                buf.extend_from_slice(&r.ts_delta_ms.to_le_bytes());
-                buf.push(r.kind);
-                buf.extend_from_slice(&r.scope_id.to_le_bytes());
-                buf.extend_from_slice(&r.key.to_le_bytes());
-                buf.extend_from_slice(&r.version.to_le_bytes());
-                buf.extend_from_slice(&r.recipient_tag.to_le_bytes());
-                buf.push(r.flags);
-                buf.extend_from_slice(&r.body_len.to_le_bytes());
-            }
-            None => buf.push(0),
-        }
+        let r = &ev.record_index;
+        buf.push(1);
+        buf.extend_from_slice(&r.record_id);
+        buf.extend_from_slice(&r.origin_uid.to_le_bytes());
+        buf.extend_from_slice(&r.ts_delta_ms.to_le_bytes());
+        buf.push(r.kind);
+        buf.extend_from_slice(&r.scope_id.to_le_bytes());
+        buf.extend_from_slice(&r.key.to_le_bytes());
+        buf.extend_from_slice(&r.version.to_le_bytes());
+        buf.extend_from_slice(&r.recipient_tag.to_le_bytes());
+        buf.push(r.flags);
+        buf.extend_from_slice(&r.body_len.to_le_bytes());
         buf.extend_from_slice(&(ev.payload.len() as u64).to_le_bytes());
         buf.extend_from_slice(&ev.payload);
     }
@@ -1037,22 +1025,18 @@ fn compute_workload_digest(
         buf.extend_from_slice(&(pn.len() as u64).to_le_bytes());
         buf.extend_from_slice(pn);
         buf.push(u8::from(ev.is_pli));
-        match ev.record_index {
-            Some(r) => {
-                buf.push(1);
-                buf.extend_from_slice(&r.record_id);
-                buf.extend_from_slice(&r.origin_uid.to_le_bytes());
-                buf.extend_from_slice(&r.ts_delta_ms.to_le_bytes());
-                buf.push(r.kind);
-                buf.extend_from_slice(&r.scope_id.to_le_bytes());
-                buf.extend_from_slice(&r.key.to_le_bytes());
-                buf.extend_from_slice(&r.version.to_le_bytes());
-                buf.extend_from_slice(&r.recipient_tag.to_le_bytes());
-                buf.push(r.flags);
-                buf.extend_from_slice(&r.body_len.to_le_bytes());
-            }
-            None => buf.push(0),
-        }
+        let r = &ev.record_index;
+        buf.push(1);
+        buf.extend_from_slice(&r.record_id);
+        buf.extend_from_slice(&r.origin_uid.to_le_bytes());
+        buf.extend_from_slice(&r.ts_delta_ms.to_le_bytes());
+        buf.push(r.kind);
+        buf.extend_from_slice(&r.scope_id.to_le_bytes());
+        buf.extend_from_slice(&r.key.to_le_bytes());
+        buf.extend_from_slice(&r.version.to_le_bytes());
+        buf.extend_from_slice(&r.recipient_tag.to_le_bytes());
+        buf.push(r.flags);
+        buf.extend_from_slice(&r.body_len.to_le_bytes());
         buf.extend_from_slice(&(ev.payload.len() as u64).to_le_bytes());
         buf.extend_from_slice(&ev.payload);
     }
@@ -1915,7 +1899,7 @@ pub fn build_cohort_scenario(
                     payload_bytes: card.len(),
                     is_pli: false,
                     payload: card.to_vec(),
-                    record_index: Some(r_idx),
+                    record_index: r_idx,
                 },
                 Some(target_scope),
                 "ContactCard",
@@ -1955,7 +1939,7 @@ pub fn build_cohort_scenario(
                         payload_bytes: card.len(),
                         is_pli: false,
                         payload: card.to_vec(),
-                        record_index: Some(r_idx),
+                        record_index: r_idx,
                     },
                     Some(SCOPE_PUBLIC),
                     "NewClientContactCard",
@@ -2047,7 +2031,7 @@ pub fn build_cohort_scenario(
                         payload_bytes: fix.len(),
                         is_pli: true,
                         payload: fix.to_vec(),
-                        record_index: Some(r_idx),
+                        record_index: r_idx,
                     },
                     Some(target_scope),
                     "PositionFix",
@@ -2194,7 +2178,7 @@ pub fn build_cohort_scenario(
                             payload_bytes: body.len(),
                             is_pli: false,
                             payload: body,
-                            record_index: Some(r_idx),
+                            record_index: r_idx,
                         },
                         Some(target_scope),
                         Some(thread_id),
@@ -2263,7 +2247,7 @@ pub fn build_cohort_scenario(
                         payload_bytes: body.len(),
                         is_pli: false,
                         payload: body,
-                        record_index: Some(r_idx),
+                        record_index: r_idx,
                     },
                     Some(target_scope),
                     "SensorAlert",
@@ -2325,7 +2309,7 @@ pub fn build_cohort_scenario(
                         payload_bytes: body.len(),
                         is_pli: false,
                         payload: body,
-                        record_index: Some(r_idx),
+                        record_index: r_idx,
                     },
                     Some(target_scope),
                     "MapSlice",
@@ -2401,7 +2385,7 @@ pub fn build_cohort_scenario(
                             payload_bytes: body.len(),
                             is_pli: false,
                             payload: body.to_vec(),
-                            record_index: Some(r_idx),
+                            record_index: r_idx,
                         },
                         Some(target_scope),
                         "TelemetryReq",
@@ -2417,7 +2401,16 @@ pub fn build_cohort_scenario(
             let mut t = spammer.join_time_ms;
             let end = duration_ms.saturating_sub((duration_ms / 10).min(5_000));
             while t < end {
-                let payload = vec![0xDE; SPAM_PAYLOAD_LEN];
+                let payload = vec![0xDE; 140];
+                let r_idx = crate::workload::synthetic_record_index(
+                    spammer.node_uid,
+                    "SPAM_FLOOD",
+                    SCOPE_PUBLIC,
+                    next_eid,
+                    t,
+                    AppPriority::P2,
+                    payload.len(),
+                );
                 push_checked_event(
                     &mut raw_events,
                     AppEvent {
@@ -2430,7 +2423,7 @@ pub fn build_cohort_scenario(
                         payload_bytes: payload.len(),
                         is_pli: false,
                         payload,
-                        record_index: None,
+                        record_index: r_idx,
                     },
                     None,
                     "SpamFlood",

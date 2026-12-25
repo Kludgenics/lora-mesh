@@ -78,7 +78,15 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             payload_bytes: 40,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xA001,
+                "TEXT_MESSAGE_APP",
+                1,
+                10,
+                500,
+                AppPriority::P1,
+                40,
+            ),
         },
         AppEvent {
             event_id: 11,
@@ -90,7 +98,15 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             payload_bytes: 40,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xA001,
+                "TEXT_MESSAGE_APP",
+                1,
+                11,
+                60_000,
+                AppPriority::P0,
+                40,
+            ),
         },
     ];
     let scenario = Scenario {
@@ -233,15 +249,16 @@ fn probe_micro_anchor_zero_beacons_and_no_chaining_to_micro_anchor() {
         );
     }
 
-    // Even if ma2 sends AppTx uplink to ma1, check Priority::P1Standard handling
+    // Even if ma2 sends RecordTx uplink to ma1, check Priority::P1Standard handling
     out2.clear();
     ma2.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 2_000,
             event_id: 99,
             priority: Priority::P1Standard,
             dst: Some(0x2001),
-            payload: b"ma2-probe",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"ma2-probe",
         },
         &mut out2,
     );
@@ -417,7 +434,15 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             payload_bytes: 32,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xC001,
+                "TEXT_MESSAGE_APP",
+                1,
+                1,
+                15_000,
+                AppPriority::P0,
+                32,
+            ),
         },
         AppEvent {
             event_id: 2,
@@ -429,7 +454,15 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             payload_bytes: 32,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xC001,
+                "TEXT_MESSAGE_APP",
+                1,
+                2,
+                45_000,
+                AppPriority::P1,
+                32,
+            ),
         },
     ];
     let scenario = Scenario {
@@ -566,12 +599,13 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         }
         out.clear();
         agent.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 2_000,
                 event_id: u32::MAX,
                 priority: Priority::P0Sos,
                 dst: None,
-                payload: &[0x77u8; 512],
+                index: meshanthrope_core::records::RecordIndex::EMPTY,
+                body: &[0x77u8; 512],
             },
             &mut out,
         );

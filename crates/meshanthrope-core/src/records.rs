@@ -668,33 +668,152 @@ impl BodyChunk {
 }
 
 /// Encode an inline record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body[..inline_len]`).
+/// Typed wire representation of a `SUBTYPE_RECORD_INLINE` payload (`Inline | IndexOnly | Tombstone`).
+///
+/// Makes illegal `(RecordIndex, body)` combinations (truncated inline bodies, trailing bytes,
+/// non-empty bodies on tombstones or index-only ads, or mismatched `RECORD_FLAG_INLINE_BODY`)
+/// unrepresentable on the wire boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireRecordPayload<'a> {
+    /// Full body is carried inline (`body.len() == index.body_len as usize`, `!is_tombstone()`, `is_inline()`).
+    Inline { index: RecordIndex, body: &'a [u8] },
+    /// Index-only advertisement for a multi-chunk body fetched via `BODY_REQ`/`BODY_CHUNK`
+    /// (`body_len > 0`, `!is_tombstone()`, `!is_inline()`).
+    IndexOnly { index: RecordIndex },
+    /// Tombstone superseding prior versions (`is_tombstone()`; may carry a signed inline body
+    /// when `body.len() == index.body_len as usize`, or be empty when `body_len == 0`).
+    Tombstone { index: RecordIndex, body: &'a [u8] },
+}
+
+impl<'a> WireRecordPayload<'a> {
+    /// Construct a validated `WireRecordPayload` from a `RecordIndex` and optional inline body slice,
+    /// normalizing `RECORD_FLAG_INLINE_BODY` only when consistent and rejecting partial/truncated,
+    /// oversized, or flag-inconsistent payloads.
+    pub fn from_parts(mut index: RecordIndex, body: &'a [u8]) -> Result<Self, RecordError> {
+        if (index.body_len as usize) > MAX_RECORD_BODY_BYTES || body.len() > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        if (!index.has_key() && (index.key != 0 || index.version != 0))
+            || (!index.has_recipient() && index.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        if index.is_tombstone() {
+            if body.len() != index.body_len as usize {
+                return Err(RecordError::InvalidChunk);
+            }
+            if body.is_empty() {
+                index.flags &= !RECORD_FLAG_INLINE_BODY;
+            } else {
+                index.flags |= RECORD_FLAG_INLINE_BODY;
+            }
+            return Ok(Self::Tombstone { index, body });
+        }
+        if body.is_empty() && index.body_len > 0 {
+            index.flags &= !RECORD_FLAG_INLINE_BODY;
+            return Ok(Self::IndexOnly { index });
+        }
+        if body.len() != index.body_len as usize {
+            return Err(RecordError::InvalidChunk);
+        }
+        index.flags |= RECORD_FLAG_INLINE_BODY;
+        Ok(Self::Inline { index, body })
+    }
+
+    pub fn index(&self) -> RecordIndex {
+        match *self {
+            Self::Inline { index, .. }
+            | Self::IndexOnly { index }
+            | Self::Tombstone { index, .. } => index,
+        }
+    }
+
+    pub fn body(&self) -> &'a [u8] {
+        match *self {
+            Self::Inline { body, .. } | Self::Tombstone { body, .. } => body,
+            Self::IndexOnly { .. } => &[],
+        }
+    }
+
+    /// Encode `SUBTYPE_RECORD_INLINE || RecordIndex || inline_body` with full preflight
+    /// validation so `out` is untouched on any `Err`.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, RecordError> {
+        let index = self.index();
+        let body = self.body();
+        if (index.body_len as usize) > MAX_RECORD_BODY_BYTES || body.len() > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        if (!index.has_key() && (index.key != 0 || index.version != 0))
+            || (!index.has_recipient() && index.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        let idx_len = index.wire_len();
+        let total = 1usize.saturating_add(idx_len).saturating_add(body.len());
+        if total > MAX_INNER_MTU || out.len() < total {
+            return Err(RecordError::BufferTooSmall);
+        }
+        // All error conditions are preflight-checked above (including `RecordIndex::encode`'s
+        // checks), so `out` is never partially mutated on Err and no extra stack buffer is needed.
+        out[0] = SUBTYPE_RECORD_INLINE;
+        let written = index.encode(&mut out[1..])?;
+        out[1 + written..1 + written + body.len()].copy_from_slice(body);
+        Ok(1 + written + body.len())
+    }
+
+    /// Strictly decode `SUBTYPE_RECORD_INLINE || RecordIndex || inline_body`, rejecting
+    /// truncated inline bodies, trailing bytes, oversized bodies, non-canonical
+    /// `RECORD_FLAG_INLINE_BODY` bits, and flag/length mismatches so `decode` and `encode`
+    /// form a strict 1-to-1 bijection.
+    pub fn decode(buf: &'a [u8]) -> Result<Self, RecordError> {
+        if buf.is_empty() || buf[0] != SUBTYPE_RECORD_INLINE {
+            return Err(RecordError::TruncatedInput);
+        }
+        let (index, used) = RecordIndex::decode(&buf[1..])?;
+        if (index.body_len as usize) > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        if (!index.has_key() && (index.key != 0 || index.version != 0))
+            || (!index.has_recipient() && index.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
+        }
+        let rem = &buf[1 + used..];
+        if index.is_tombstone() {
+            if rem.len() != index.body_len as usize || index.is_inline_body() != !rem.is_empty() {
+                return Err(RecordError::InvalidChunk);
+            }
+            return Ok(Self::Tombstone { index, body: rem });
+        }
+        if index.is_inline_body() {
+            if rem.len() != index.body_len as usize {
+                return Err(RecordError::InvalidChunk);
+            }
+            return Ok(Self::Inline { index, body: rem });
+        }
+        // Canonical IndexOnly advertisement: zero trailing bytes and non-zero logical body_len.
+        if !rem.is_empty() || index.body_len == 0 {
+            return Err(RecordError::InvalidChunk);
+        }
+        Ok(Self::IndexOnly { index })
+    }
+}
+
+/// Encode an inline or index-only record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body`)
+/// through the validated `WireRecordPayload` sum type.
 pub fn encode_inline_record(
     index: &RecordIndex,
     body: &[u8],
     out: &mut [u8],
 ) -> Result<usize, RecordError> {
-    if out.is_empty() {
-        return Err(RecordError::BufferTooSmall);
-    }
-    let idx_len = index.wire_len();
-    let total = 1usize.saturating_add(idx_len).saturating_add(body.len());
-    if total > MAX_INNER_MTU || out.len() < total {
-        return Err(RecordError::BufferTooSmall);
-    }
-    out[0] = SUBTYPE_RECORD_INLINE;
-    let written = index.encode(&mut out[1..])?;
-    out[1 + written..1 + written + body.len()].copy_from_slice(body);
-    Ok(1 + written + body.len())
+    WireRecordPayload::from_parts(*index, body)?.encode(out)
 }
 
-/// Decode an inline record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body`).
+/// Strictly decode an inline or index-only record payload (`SUBTYPE_RECORD_INLINE || RecordIndex || body`)
+/// through the validated `WireRecordPayload` sum type.
 pub fn decode_inline_record(buf: &[u8]) -> Result<(RecordIndex, &[u8]), RecordError> {
-    if buf.is_empty() || buf[0] != SUBTYPE_RECORD_INLINE {
-        return Err(RecordError::TruncatedInput);
-    }
-    let (index, used) = RecordIndex::decode(&buf[1..])?;
-    let body = &buf[1 + used..];
-    Ok((index, body))
+    let payload = WireRecordPayload::decode(buf)?;
+    Ok((payload.index(), payload.body()))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

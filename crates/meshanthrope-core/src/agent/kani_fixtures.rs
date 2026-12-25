@@ -1,8 +1,8 @@
-//! Fixed wire fixture for cursor proofs; checked against the production codec.
+//! Fixed indexed-record wire fixture for cursor proofs; checked against the production codec.
 use crate::codec::{pack_ver_type, MsgType};
 
-pub(crate) const fn databundle_48(base_seq: u32, end_seq: u32, eid: u32, bid: u16) -> [u8; 48] {
-    let mut b = [0u8; 48];
+pub(crate) const fn databundle_72(base_seq: u32, end_seq: u32, eid: u32, bid: u16) -> [u8; 72] {
+    let mut b = [0u8; 72];
     let src = 0xA000u32.to_le_bytes();
     let base = base_seq.to_le_bytes();
     let end = end_seq.to_le_bytes();
@@ -34,22 +34,28 @@ pub(crate) const fn databundle_48(base_seq: u32, end_seq: u32, eid: u32, bid: u1
     }
     b[32] = 1;
     b[33] = 0;
-    b[34] = 9; // item count and padding
+    b[34] = 0xFE; // BUNDLE_PAD_RECORD_V1
     i = 0;
     while i < 4 {
         b[35 + i] = event[i];
-        b[39 + i] = src[i];
+        b[40 + i] = event[i]; // unique 16 B record_id prefix
+        b[56 + i] = src[i]; // origin_uid = 0xA000
         i += 1;
     }
-    b[43] = 100;
-    b[47] = 1;
+    b[39] = 1; // entry_kind = 1 (canonical RecordIndex + inline body_len = 0)
+    b[60] = 100; // ts_delta_ms = 100
+    b[64] = 2; // kind = KIND_CHAT_MSG
+    b[65] = 1; // scope_id = 1
+    b[69] = 0x20; // RECORD_FLAG_INLINE_BODY
+    b[70] = 0; // body_len = 0
+    b[71] = 0;
 
     // Baseline header-binding bytes are the low eight bytes of the codec's
     // deterministic `miser` header/payload digest. The regular unit test compares the
-    // entire fixture with encode_frame so this constant never silently drifts.
-    let mut payload = [0u8; 33];
+    // entire fixture with encode_frame + RecordIndex::decode so this never drifts.
+    let mut payload = [0u8; 57];
     i = 0;
-    while i < 33 {
+    while i < 57 {
         payload[i] = b[15 + i];
         i += 1;
     }

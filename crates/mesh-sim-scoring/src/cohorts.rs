@@ -193,10 +193,9 @@ pub struct BenchmarkGeneratorFlags {
     pub has_trace: bool,
 }
 
-/// Mutually exclusive benchmark workload generator mode.
+/// Mutually exclusive benchmark workload generator mode (defaulting to `Realistic` when omitted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeneratorMode {
-    Legacy,
     Realistic,
     TraceReplay,
     Cohorts,
@@ -251,12 +250,10 @@ pub const fn validate_benchmark_generator_flags(
         Ok(GeneratorMode::Cohorts)
     } else if flags.cohorts_uniform {
         Ok(GeneratorMode::CohortsUniform)
-    } else if flags.realistic {
-        Ok(GeneratorMode::Realistic)
     } else if flags.has_trace {
         Ok(GeneratorMode::TraceReplay)
     } else {
-        Ok(GeneratorMode::Legacy)
+        Ok(GeneratorMode::Realistic)
     }
 }
 
@@ -266,7 +263,6 @@ pub struct RecordWireFitInput {
     pub outer_header_len: u16,
     pub index_wire_len: u16,
     pub body_len: u16,
-    pub is_record: bool,
     pub require_inline_single_frame: bool,
 }
 
@@ -283,35 +279,29 @@ pub enum WireFitError {
     ExceedsAnchorUplinkAdapter,
 }
 
-/// Preflight check ensuring an encoded application payload (and optional `RecordIndex`)
-/// is non-empty, respects protocol record/inline bounds, fits within `MAX_LORA_PAYLOAD_BYTES`
-/// (`237 B`) including `outer_header_len`, and fits losslessly without silent truncation
-/// across all three simulator protocol adapters (`ManagedFlooding`, `MeshCore`, `AnchorBeaconed`).
+/// Preflight check ensuring an encoded `RecordIndex` + body is non-empty, respects
+/// protocol record/inline bounds, fits within `MAX_LORA_PAYLOAD_BYTES` (`237 B`) including
+/// `outer_header_len`, and fits losslessly without silent truncation across all three
+/// simulator protocol adapters (`ManagedFlooding`, `MeshCore`, `AnchorBeaconed`).
 ///
 /// Returns the total encoded wire frame byte length on success.
 pub const fn validate_encoded_record_fit(inp: RecordWireFitInput) -> Result<u16, WireFitError> {
     if inp.body_len == 0 {
         return Err(WireFitError::EmptyBody);
     }
-    if inp.is_record {
-        if (inp.index_wire_len as usize) < RECORD_INDEX_MIN_LEN
-            || (inp.index_wire_len as usize) > RECORD_INDEX_MAX_LEN
-        {
-            return Err(WireFitError::InvalidIndexWireLen);
-        }
-        if (inp.body_len as usize) > MAX_RECORD_BODY_BYTES {
-            return Err(WireFitError::BodyExceedsRecordLimit);
-        }
-        if inp.require_inline_single_frame && (inp.body_len as usize) > INLINE_BODY_MAX_LEN {
-            return Err(WireFitError::BodyExceedsInlineLimit);
-        }
+    if (inp.index_wire_len as usize) < RECORD_INDEX_MIN_LEN
+        || (inp.index_wire_len as usize) > RECORD_INDEX_MAX_LEN
+    {
+        return Err(WireFitError::InvalidIndexWireLen);
+    }
+    if (inp.body_len as usize) > MAX_RECORD_BODY_BYTES {
+        return Err(WireFitError::BodyExceedsRecordLimit);
+    }
+    if inp.require_inline_single_frame && (inp.body_len as usize) > INLINE_BODY_MAX_LEN {
+        return Err(WireFitError::BodyExceedsInlineLimit);
     }
 
-    let encoded_bytes = if inp.is_record {
-        (inp.index_wire_len as u32) + (inp.body_len as u32)
-    } else {
-        inp.body_len as u32
-    };
+    let encoded_bytes = (inp.index_wire_len as u32) + (inp.body_len as u32);
     let total_frame = (inp.outer_header_len as u32) + encoded_bytes;
     if total_frame > (MAX_LORA_PAYLOAD_BYTES as u32) {
         return Err(WireFitError::FrameExceedsLoraMtu);
@@ -322,12 +312,9 @@ pub const fn validate_encoded_record_fit(inp: RecordWireFitInput) -> Result<u16,
     if encoded_bytes > (ADAPTER_MESHCORE_MAX_PAYLOAD as u32) {
         return Err(WireFitError::ExceedsMeshCoreAdapter);
     }
-    let anchor_inline_overhead = if inp.is_record {
-        ADAPTER_ANCHOR_UPLINK_INLINE_OVERHEAD as u32
-    } else {
-        0
-    };
-    if encoded_bytes + anchor_inline_overhead > (ADAPTER_ANCHOR_UPLINK_MAX_PAYLOAD as u32) {
+    if encoded_bytes + (ADAPTER_ANCHOR_UPLINK_INLINE_OVERHEAD as u32)
+        > (ADAPTER_ANCHOR_UPLINK_MAX_PAYLOAD as u32)
+    {
         return Err(WireFitError::ExceedsAnchorUplinkAdapter);
     }
 

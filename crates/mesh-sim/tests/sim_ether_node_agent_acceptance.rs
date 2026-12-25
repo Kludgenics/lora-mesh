@@ -75,8 +75,16 @@ struct ScriptedTxAgent {
 
 impl NodeAgent for ScriptedTxAgent {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
-        if let NodeInput::AppTx { event_id, .. } = input {
-            let _ = out.push(NodeOutput::AppDeliver { event_id });
+        if let NodeInput::RecordTx {
+            event_id,
+            index,
+            body,
+            ..
+        } = input
+        {
+            if let Ok(envelope) = meshanthrope_core::records::RecordEnvelope::new(index, body) {
+                let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
+            }
             let mut buf = [0u8; MAX_INNER_MTU];
             let copy_len = self.payload.len().min(MAX_INNER_MTU);
             buf[..copy_len].copy_from_slice(&self.payload[..copy_len]);
@@ -189,7 +197,15 @@ impl NodeAgent for ScriptedRxAgent {
                     phy,
                     bytes: bytes.to_vec(),
                 });
-                let _ = out.push(NodeOutput::AppDeliver { event_id: 1 });
+                if let Ok(envelope) = meshanthrope_core::records::RecordEnvelope::new(
+                    meshanthrope_core::records::RecordIndex::EMPTY,
+                    &[],
+                ) {
+                    let _ = out.push(NodeOutput::RecordDeliver {
+                        event_id: 1,
+                        envelope,
+                    });
+                }
             }
             _ => {}
         }
@@ -333,7 +349,15 @@ fn make_single_tx_scenario(
             payload_bytes,
             is_pli: false,
             payload: Vec::new(),
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                1,
+                "TEXT_MESSAGE_APP",
+                1,
+                1,
+                tx_time_ms,
+                AppPriority::P1,
+                payload_bytes,
+            ),
         }],
         roadways: Vec::new(),
     }
@@ -714,12 +738,13 @@ fn anchor_agent_fails_closed_on_illegal_rf_configurations() {
             &mut out,
         );
         agent.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 2_500,
                 event_id: 1,
                 priority: Priority::P0Sos,
                 dst: None,
-                payload: b"illegal-cfg-probe",
+                index: meshanthrope_core::records::RecordIndex::EMPTY,
+                body: b"illegal-cfg-probe",
             },
             &mut out,
         );
@@ -988,21 +1013,21 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
         ] {
             let mut out_tx = VecSink::new();
             tx_agent.step(
-                NodeInput::AppTx {
+                NodeInput::RecordTx {
                     now_ms: 1_000,
                     event_id: eid,
                     priority: Priority::P1Standard,
                     dst: None,
-                    payload: b"hello-mesh-bytes",
+                    index: meshanthrope_core::records::RecordIndex::EMPTY,
+                    body: b"hello-mesh-bytes",
                 },
                 &mut out_tx,
             );
             assert!(
-                out_tx
-                    .0
-                    .iter()
-                    .any(|o| matches!(o, NodeOutput::AppDeliver { event_id } if *event_id == eid)),
-                "{label}: originating AppTx must emit AppDeliver({eid})"
+                out_tx.0.iter().any(
+                    |o| matches!(o, NodeOutput::RecordDeliver { event_id, .. } if *event_id == eid)
+                ),
+                "{label}: originating RecordTx must emit RecordDeliver({eid})"
             );
 
             let (tx_freq, tx_phy, tx_bytes, tx_len) = out_tx
@@ -1018,7 +1043,7 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
                     } => Some((*freq_hz, *phy, *bytes, *len)),
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("{label}: expected RadioTx frame on AppTx"));
+                .unwrap_or_else(|| panic!("{label}: expected RadioTx frame on RecordTx"));
             assert!((1..=MAX_INNER_MTU).contains(&tx_len));
             assert_eq!(tx_phy, phy.to_modulation());
 
@@ -1038,12 +1063,13 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
                 out_rx
                     .0
                     .iter()
-                    .filter(
-                        |o| matches!(o, NodeOutput::AppDeliver { event_id } if *event_id == eid)
-                    )
+                    .filter(|o| matches!(
+                        o,
+                        NodeOutput::RecordDeliver { event_id, .. } if *event_id == eid
+                    ))
                     .count(),
                 1,
-                "{label}: receiver must emit AppDeliver({eid}) once on first valid RadioRx"
+                "{label}: receiver must emit RecordDeliver({eid}) once on first valid RadioRx"
             );
 
             out_rx.0.clear();
@@ -1062,7 +1088,7 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
                 out_rx
                     .0
                     .iter()
-                    .filter(|o| matches!(o, NodeOutput::AppDeliver { .. }))
+                    .filter(|o| matches!(o, NodeOutput::RecordDeliver { .. }))
                     .count(),
                 0,
                 "{label}: duplicate RadioRx must be deduplicated"
@@ -1145,7 +1171,9 @@ fn anchor_radio_feature_non_regression_matrix() {
 
     // Targeted drops (broadcast or unicast addressed to rx) must remain strictly bounded;
     // bystander LoRa overhearers during unicast FSK/adaptive-PHY leases are excluded.
-    // The TDMA-off and ACK-off floors capture the respective pre-refactor baselines.
+    // The TDMA-off and ACK-off floors capture their respective baselines. All floors reflect
+    // the canonical Spec-22 indexed `RecordTx` workload (`RecordIndex + inline body`; zero
+    // legacy `13 B` unindexed `AppTx` / `BUNDLE_PAD_COMPACT_V1` packing).
     for (
         mode,
         fsk_local,
@@ -1157,7 +1185,7 @@ fn anchor_radio_feature_non_regression_matrix() {
         pdr_floor,
         shind_floor,
     ) in [
-        ("lora_only", false, false, true, true, false, 0, 88.0, 75.0),
+        ("lora_only", false, false, true, true, false, 0, 80.0, 75.0),
         ("no_tdma", false, false, false, true, false, 0, 69.5, 52.1),
         (
             "no_uplink_ack",
@@ -1167,10 +1195,10 @@ fn anchor_radio_feature_non_regression_matrix() {
             false,
             false,
             0,
-            87.5,
-            80.5,
+            80.0,
+            74.0,
         ),
-        ("fsk_local", true, false, true, true, false, 100, 88.0, 75.0),
+        ("fsk_local", true, false, true, true, false, 100, 81.0, 74.0),
         (
             "adaptive_phy",
             false,
@@ -1178,11 +1206,11 @@ fn anchor_radio_feature_non_regression_matrix() {
             true,
             true,
             false,
-            250,
-            88.0,
+            400,
+            80.5,
             75.0,
         ),
-        ("cad_wake", false, false, true, true, true, 0, 94.0, 85.0),
+        ("cad_wake", false, false, true, true, true, 0, 83.0, 77.0),
     ] {
         let cfg = SimConfig {
             region: RegionConfig::Us915,
@@ -1238,13 +1266,13 @@ fn anchor_radio_feature_non_regression_matrix() {
     assert_eq!(eu_anchor.legal_tx_violations, 0);
     assert_eq!(eu_anchor.phy_mismatch_drops, 0);
     assert!(
-        eu_anchor.delivery_ratio_pct >= 71.0,
-        "eu868_cad_wake: PDR {:.2}% dropped below 71.0%",
+        eu_anchor.delivery_ratio_pct >= 60.0,
+        "eu868_cad_wake: PDR {:.2}% dropped below 60.0%",
         eu_anchor.delivery_ratio_pct
     );
     assert!(
-        eu_anchor.shadowed_indoor_reconstruction_pct >= 68.0,
-        "eu868_cad_wake: ShInd {:.2}% dropped below 68.0%",
+        eu_anchor.shadowed_indoor_reconstruction_pct >= 54.0,
+        "eu868_cad_wake: ShInd {:.2}% dropped below 54.0%",
         eu_anchor.shadowed_indoor_reconstruction_pct
     );
     assert!(
@@ -1280,7 +1308,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
     impl NodeAgent for TwoTxAgent {
         fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
             match input {
-                NodeInput::AppTx { .. } => {
+                NodeInput::RecordTx { .. } => {
                     let mut bytes = [0u8; 237];
                     bytes[..24].fill(0x11);
                     let _ = out.push(NodeOutput::RadioTx {

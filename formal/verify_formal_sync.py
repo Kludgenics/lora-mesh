@@ -226,8 +226,9 @@ EXPECTED_NODE_AGENT_INPUT_TAGS = {
     "InRxDataBundle",
     "InLeafCursorSync",
     "InCursorSyncTimeout",
-    "InAppTx",
+    "InRecordTx",
     "InUplinkAckCheck",
+    "InAppOriginRetry",
     "InSleepLockReap",
     "InDriftBeaconTick",
     "InColdBoot",
@@ -480,7 +481,7 @@ def check_app_tx_split() -> list[str]:
     if not {"proof_node_agent_step_237b_app_tx_leaf", "proof_node_agent_step_237b_app_tx_anchor"}.issubset(names):
         return ["Original app-TX Kani harness names are missing"]
     helper = re.search(r"fn kani_app_tx_case\b(.*?)\n}", source, re.DOTALL)
-    required = ("let payload: [u8; 2] = kani::any()", "let eid: u32 = kani::any()", "agent.step_app_tx(", "assert_out_237b(&out)")
+    required = ("let payload: [u8; 2] = kani::any()", "let eid: u32 = kani::any()", "agent.step_record_tx(", "assert_out_237b(&out)")
     if not helper or any(item not in helper.group(1) for item in required):
         return ["App-TX split must preserve symbolic payload, length, event ID and the output assertion"]
     return []
@@ -1164,6 +1165,7 @@ def check_wire_intent_coverage() -> list[str]:
         "DIRECT_P2P_SUBTYPE_LINK_ACK",
         "SUBTYPE_BODY_REQ",
         "SUBTYPE_BODY_CHUNK",
+        "SUBTYPE_RECORD_INLINE",
         "NEG_SUBTYPE_IBLT_20",
         "NEG_SUBTYPE_SCOPED_IBLT_20",
         "NEG_SUBTYPE_RATELESS_IBLT",
@@ -1185,6 +1187,7 @@ def check_wire_intent_coverage() -> list[str]:
         "BodyReq::decode(",
         "BodyChunk::decode_with_data(",
         "SignedDiscoveryAdvert::decode(",
+        "decode_inline_record(",
     ):
         if forbidden_redecode in rx_src:
             errs.append(f"agent/rx.rs must not re-decode `{forbidden_redecode}` (single-pass violation)")

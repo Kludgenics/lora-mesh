@@ -28,24 +28,10 @@ pub const ENERGY_MODEL_LIMITATIONS_NOTE: &str =
      rx_energy_mah_per_useful_byte uses (board active_rx_ma + 1.5 mA MCU idle) * rx_attempt_h / eligible_unique_app_bytes \
      and excludes unmodeled CAD false-wake preamble tailing and regulator/flash transient currents.";
 
-/// Returns `true` iff an event is eligible for chat deadline scoring (`5 s`, `15 s`, `30 s`).
-///
-/// Matches `classify_event`'s wire-authoritative rule: explicit `record_kind == Some(k)` checks
-/// `k == KIND_CHAT_MSG`; legacy unindexed `record_kind == None` falls back to `"TEXT_MESSAGE_APP"`
-/// or `"DM_APP"`.
+/// Returns `true` iff an indexed event is eligible for chat deadline scoring (`5 s`, `15 s`, `30 s`).
 #[inline]
-pub fn is_chat_deadline_event(
-    score_class: EventScoreClass,
-    record_kind: Option<u8>,
-    portnum: &str,
-) -> bool {
-    if score_class != EventScoreClass::ImmutableMessage {
-        return false;
-    }
-    match record_kind {
-        Some(k) => k == KIND_CHAT_MSG,
-        None => matches!(portnum, "TEXT_MESSAGE_APP" | "DM_APP"),
-    }
+pub const fn is_chat_deadline_event(score_class: EventScoreClass, record_kind: u8) -> bool {
+    matches!(score_class, EventScoreClass::ImmutableMessage) && record_kind == KIND_CHAT_MSG
 }
 
 /// Pure scalar counters for a single chat deadline window (`deadline_ms`).

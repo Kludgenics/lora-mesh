@@ -1,6 +1,11 @@
-//! Adaptive polling, OpenThread Sleepy End Device (`SED`), and Wi-Fi hysteresis cadences.
+//! Adaptive polling, radio grace-window (`RadioCadence`), OpenThread Sleepy End Device (`SED`),
+//! and Wi-Fi hysteresis cadences.
 
 use crate::sleep_controller::WifiPowerMode;
+
+pub use miser::cadence::{
+    RadioCadence, RadioCadenceConfig, RadioCadenceState, RadioEnergyController,
+};
 
 /// Exponential backoff cadence controller for idle CAD / companion polling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

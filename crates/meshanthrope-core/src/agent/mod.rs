@@ -18,8 +18,8 @@ pub mod tx_scheduler;
 pub mod uplink_attempt;
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
-    AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
-    RadioPowerState, RadioTransitionError, RxKind, RxWindow,
+    AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PostTxRxPlan, PowerEvalContext,
+    RadioController, RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
@@ -35,8 +35,9 @@ pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
 };
 pub use uplink_attempt::{
-    AckCheckDecision, BoundedUplinkBytes, DeferredAppItem, DeferredAppTable, UplinkAttemptTable,
-    UplinkFallbackPlan, UplinkPayload, UplinkPhase, UplinkRetryPlan, UplinkSlot,
+    AckCheckDecision, DeferredRecordItem, DeferredRecordTable, PendingUplinkTimer,
+    UplinkAttemptTable, UplinkFallbackPlan, UplinkPhase, UplinkRetryPlan, UplinkSlot,
+    UplinkTableFull,
 };
 /// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
 pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
@@ -85,9 +86,8 @@ use crate::reconcile::{
     NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use crate::records::{
-    decode_inline_record, encode_inline_record, BodyChunk, BodyReq, RecordEnvelope, RecordIndex,
-    ScopedRecordStore, StorePolicy, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, RECORD_FLAG_INLINE_BODY,
-    SUBTYPE_RECORD_INLINE,
+    encode_inline_record, BodyChunk, BodyReq, RecordEnvelope, RecordIndex, ScopedRecordStore,
+    StorePolicy, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, RECORD_FLAG_INLINE_BODY,
 };
 use crate::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
 use crate::rtc_margin::{
@@ -121,19 +121,17 @@ pub const FLAG_BEACON_POST_BCAST: u8 = 0x01;
 /// Advertises in `BeaconFrame.ver_flags` that this `HilltopAnchor` is backed by an
 /// SX1302/SX1303 multi-channel/multi-SF concentrator (8 simultaneous uplink channels + all SFs).
 pub const FLAG_BEACON_CONCENTRATOR: u8 = 0x02;
-pub const APP_PAYLOAD_PLI_PREFIX: &[u8; 4] = b"PLI\x01";
 
 use crate::wire_intent::{
-    decode_decoded_frame, DecodedBundle, DecodedCursorPull, DecodedDirectData, DecodedJoinAck,
-    DecodedJoinRequest, DecodedLinkAck, DecodedNegSync, DecodedWireFrame, WireDecodeOutcome,
-    DIRECT_P2P_SUBTYPE_DATA, DIRECT_P2P_SUBTYPE_LINK_ACK, FLAG_BUNDLE_AT_HEAD,
+    decode_decoded_frame, DecodedAppUplink, DecodedBundle, DecodedCursorPull, DecodedDirectData,
+    DecodedJoinAck, DecodedJoinRequest, DecodedLinkAck, DecodedNegSync, DecodedWireFrame,
+    WireDecodeOutcome, DIRECT_P2P_SUBTYPE_DATA, DIRECT_P2P_SUBTYPE_LINK_ACK, FLAG_BUNDLE_AT_HEAD,
     FLAG_BUNDLE_HANDOFF_SAFE, FLAG_BUNDLE_INTER_ANCHOR, FLAG_BUNDLE_MICRO_ANCHOR_PULL,
     FLAG_BUNDLE_SPARSE_FALLBACK, FLAG_BUNDLE_STATE_SYNC, FLAG_BUNDLE_UPLINK, FLAG_NEG_FERRY,
     FLAG_NEG_INTER_ANCHOR, FLAG_SYNC_MICRO_ANCHOR_PULL, FLAG_SYNC_SENDER_MICRO_ANCHOR,
     NEG_SUBTYPE_IBLT_20, PROTO_VER_BASELINE, PROTO_VER_SCOPED_AEAD,
 };
 const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
-const BUNDLE_PAD_COMPACT_V1: u8 = 0xFD;
 
 const DEFAULT_RECORD_ARENA_BYTES: usize = 1024;
 const MAX_SCOPE_KEYS: usize = 4;
@@ -257,6 +255,8 @@ pub const BODY_FETCH_TIMEOUT_MS: u64 = 2_200;
 pub const BODY_FETCH_RX_LISTEN_MS: u64 = 2_400;
 pub const BODY_SERVE_RX_LISTEN_MS: u64 = 4_500;
 pub const BODY_FETCH_MAX_RETRIES: u8 = 2;
+/// Single source of truth for multi-chunk `DataBundle` payload assembly / unpack arena capacity.
+pub(crate) const MAX_BUNDLE_PAYLOAD_BYTES: usize = 384;
 
 /// Authoritative `!at_head` `DataBundle` continuation `RxListen` extension (ms).
 ///
@@ -349,13 +349,16 @@ pub enum TimerId {
     AppOriginRetry {
         event_id: u32,
         attempt: u8,
+        gen: u32,
     },
     UplinkAckCheck {
         event_id: u32,
         attempt: u8,
+        gen: u32,
     },
     P2pFallbackCheck {
         event_id: u32,
+        gen: u32,
     },
     DtnDrain,
     SleepLockReap,
@@ -385,13 +388,6 @@ pub enum NodeInput<'a> {
     Timer {
         now_ms: u64,
         timer_id: TimerId,
-    },
-    AppTx {
-        now_ms: u64,
-        event_id: u32,
-        priority: Priority,
-        dst: Option<u32>,
-        payload: &'a [u8],
     },
     RecordTx {
         now_ms: u64,
@@ -450,9 +446,6 @@ pub enum NodeOutput {
         at_ms: u64,
         timer_id: TimerId,
     },
-    AppDeliver {
-        event_id: u32,
-    },
     RecordDeliver {
         event_id: u32,
         envelope: RecordEnvelope,
@@ -469,7 +462,7 @@ pub enum NodeOutput {
     RecordBodyMissing {
         index: RecordIndex,
     },
-    /// Emitted when an originated `AppTx`/`RecordTx` uplink is confirmed (`Acked`) or
+    /// Emitted when an originated `RecordTx` uplink is confirmed (`Acked`) or
     /// exhausts retries (`Failed`).
     UplinkStatus {
         event_id: u32,
@@ -636,23 +629,6 @@ pub enum InterAnchorReconcileMode {
 }
 
 impl InterAnchorReconcileMode {
-    /// Single-boundary translation from legacy boolean flags.
-    pub const fn from_legacy_flags(
-        enable_scoped_sync: bool,
-        enable_iblt_sync: bool,
-        enable_rateless_iblt: bool,
-    ) -> Self {
-        if enable_scoped_sync && enable_rateless_iblt {
-            Self::RatelessIblt
-        } else if enable_scoped_sync && enable_iblt_sync {
-            Self::ScopedIblt20
-        } else if enable_iblt_sync {
-            Self::UnfilteredIblt20
-        } else {
-            Self::Negentropy
-        }
-    }
-
     pub const fn uses_iblt(self) -> bool {
         !matches!(self, Self::Negentropy)
     }
@@ -1438,6 +1414,59 @@ enum PostBeaconState {
     Scheduled(PostBeaconPlan),
 }
 
+/// Relative post-TX RX listen intent carried on TX submissions and deferred `ctrl_queue` entries
+/// so RX window arming happens atomically inside `RadioController::commit_tx_started` only when
+/// the frame actually hits the air (zero leak on `Rejected`, zero early expiry on `QueuedCtrl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PostTxRxIntent {
+    /// Preserve any unexpired non-CAD pre-TX `RxWindow`.
+    PreservePrior,
+    /// Open or extend an `RxKind::Ordinary` listen window at actual TX time `tx_now_ms`:
+    /// `until_ms = tx_now_ms + max(min_duration_ms, toa_ms + toa_plus_ms.unwrap_or(0))`.
+    OpenWorking {
+        freq_hz: u32,
+        phy: PhyModulation,
+        min_duration_ms: u64,
+        toa_plus_ms: Option<u64>,
+    },
+}
+
+impl PostTxRxIntent {
+    pub(super) const fn fixed(freq_hz: u32, phy: PhyModulation, duration_ms: u64) -> Self {
+        Self::OpenWorking {
+            freq_hz,
+            phy,
+            min_duration_ms: duration_ms,
+            toa_plus_ms: None,
+        }
+    }
+
+    const fn target_until_ms(self, now_ms: u64, toa_ms: u64) -> Option<(u32, PhyModulation, u64)> {
+        match self {
+            Self::PreservePrior => None,
+            Self::OpenWorking {
+                freq_hz,
+                phy,
+                min_duration_ms,
+                toa_plus_ms,
+            } => {
+                let dur = match toa_plus_ms {
+                    Some(extra) => {
+                        let toa_dur = toa_ms.saturating_add(extra);
+                        if toa_dur > min_duration_ms {
+                            toa_dur
+                        } else {
+                            min_duration_ms
+                        }
+                    }
+                    None => min_duration_ms,
+                };
+                Some((freq_hz, phy, now_ms.saturating_add(dur)))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct QueuedCtrlTx {
     len: u8,
@@ -1445,6 +1474,7 @@ struct QueuedCtrlTx {
     is_discovery: bool,
     is_p2: bool,
     purpose: TxPurpose,
+    post_tx_rx: PostTxRxIntent,
     dst_uid: Option<NodeUid>,
     bytes: [u8; MAX_INNER_MTU],
 }
@@ -1457,6 +1487,7 @@ impl QueuedCtrlTx {
         is_discovery: false,
         is_p2: false,
         purpose: TxPurpose::Traffic(TxTrafficClass::ControlSync),
+        post_tx_rx: PostTxRxIntent::PreservePrior,
         dst_uid: None,
         bytes: [0u8; MAX_INNER_MTU],
     };
@@ -1651,7 +1682,6 @@ struct PendingJoinAck {
 
 struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
-    discovery_until_ms: Option<u64>,
     ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
     pending_burst: PendingBurst<ActiveBurst>,
     pending_coalesce: CoalesceWindow,
@@ -1676,7 +1706,6 @@ impl VolatileRadioState {
     const fn new_sleep_with_power(power_state: PowerState) -> Self {
         Self {
             ctrl: RadioController::new_sleep_with_power(power_state),
-            discovery_until_ms: None,
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
@@ -1708,7 +1737,6 @@ impl VolatileRadioState {
                 base_phy,
                 until_ms,
             ),
-            discovery_until_ms: None,
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
@@ -1732,6 +1760,13 @@ impl VolatileRadioState {
 
     const fn rx_until_ms(&self) -> u64 {
         self.ctrl.rx_until_ms()
+    }
+
+    const fn discovery_until_ms(&self) -> Option<u64> {
+        match self.ctrl.rx_window() {
+            Some(win) if matches!(win.kind, RxKind::Discovery) => Some(win.until_ms),
+            _ => None,
+        }
     }
 
     const fn rx_lease(&self) -> Option<RxPhyLease> {
@@ -1829,7 +1864,7 @@ pub struct AnchorBeaconedAgent<
     now_ms: u64,
     last_sync_ms: u64,
     reg: RegulatoryGate,
-    deferred_items: DeferredAppTable<8>,
+    deferred_records: DeferredRecordTable<8>,
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
     item_meta: [CompactItemMeta; W],
@@ -1959,7 +1994,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms: 0,
             last_sync_ms: 0,
             reg: RegulatoryGate::new(0, 60_000),
-            deferred_items: DeferredAppTable::new(),
+            deferred_records: DeferredRecordTable::new(),
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
@@ -2121,7 +2156,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms: 0,
             last_sync_ms: 0,
             reg: RegulatoryGate::new(init_hop_cursor, dtn_cap),
-            deferred_items: DeferredAppTable::new(),
+            deferred_records: DeferredRecordTable::new(),
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
@@ -2191,7 +2226,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.reset_with_config_inner(cfg.into_inner(), crypto);
     }
 
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(crate) fn reset_with_config_unchecked(&mut self, cfg: AnchorAgentConfig, crypto: H) {
         self.reset_with_config_inner(cfg, crypto);
     }
@@ -2231,7 +2266,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.now_ms = 0;
         self.last_sync_ms = 0;
         self.reg.reset(init_hop_cursor, dtn_cap);
-        self.deferred_items.clear();
+        self.deferred_records.clear();
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
@@ -2432,7 +2467,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             anchor.pending_batches = [(0, 0); 4];
         }
         self.reg.clear_dtn_queue();
-        self.deferred_items.clear();
+        self.deferred_records.clear();
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
@@ -2738,6 +2773,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Some(key) = self.lookup_scope_key(scope_id) else {
             return false;
         };
+        let saved_nonce = self.nonce_guard;
         let Ok(wire_nonce) = self.nonce_guard.next_wire_nonce() else {
             return false;
         };
@@ -2760,6 +2796,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &mut frame,
             &self.crypto,
         ) else {
+            self.nonce_guard = saved_nonce;
             return false;
         };
         let dst_opt = if dst_uid == u32::MAX {
@@ -2767,7 +2804,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(dst_uid)
         };
-        self.try_transmit_or_queue_ctrl(
+        let outcome = self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -2776,8 +2813,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             dst_opt,
             &frame[..len],
             out,
-        )
-        .is_sent()
+        );
+        if matches!(outcome, TxSubmitOutcome::Rejected(_)) {
+            self.nonce_guard = saved_nonce;
+        }
+        outcome.is_sent()
     }
 
     /// Enable or disable fail-closed Ed25519 signature verification on `SignedDiscoveryAdvert`.
@@ -2830,16 +2870,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         start_chunk: u8,
         out: &mut dyn OutputSink,
     ) -> bool {
-        if !self.is_always_on() {
-            let _ = self.open_rx_listen(
-                now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                now_ms.saturating_add(BODY_FETCH_RX_LISTEN_MS),
-                false,
-                out,
-            );
-        }
         let req = BodyReq {
             record_id,
             start_chunk,
@@ -2863,17 +2893,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         else {
             return false;
         };
-        self.try_transmit_or_queue_ctrl(
+        let post_tx_rx = if !self.is_always_on() {
+            PostTxRxIntent::fixed(
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                BODY_FETCH_RX_LISTEN_MS,
+            )
+        } else {
+            PostTxRxIntent::PreservePrior
+        };
+        self.try_transmit_no_queue_with_rx(
             now_ms,
             PhyLeaseToken::Base,
             false,
             false,
             TxTrafficClass::ControlSync,
+            post_tx_rx,
             Some(peer_uid),
             &frame[..flen],
             out,
         )
-        .is_sent()
+        .is_ok()
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
@@ -3324,25 +3364,32 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .sim
             .sim_duration_ms
             .max(now_ms.saturating_add(60_000));
-        if let Some(until_ms) = self
-            .radio
-            .discovery_until_ms
-            .filter(|&until_ms| now_ms < until_ms)
-        {
-            Some(AlwaysOnIdleRx {
-                freq_hz: self.cfg.discovery_freq_hz,
-                phy: self.discovery_phy(),
-                until_ms,
-                meta: None,
-            })
-        } else {
-            self.radio.discovery_until_ms = None;
-            Some(AlwaysOnIdleRx {
-                freq_hz: self.cfg.working_freq_hz,
-                phy: self.cfg.base_phy,
-                until_ms: until,
-                meta: None,
-            })
+        // `RadioController::settle_idle` preserves any unexpired non-AlwaysOn window
+        // (including `RxKind::Discovery`, off-PHY `RxPhyLease`, and backbone windows).
+        Some(AlwaysOnIdleRx {
+            freq_hz: self.cfg.working_freq_hz,
+            phy: self.cfg.base_phy,
+            until_ms: until,
+            meta: None,
+        })
+    }
+
+    fn restore_always_on_idle(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if !self.is_always_on() {
+            return;
+        }
+        let now_s = now_ms / 1_000;
+        self.warm.reap_expired(self.rtc_valid, now_s);
+        let ctx = self.power_eval_context();
+        if let Some(idle) = self.always_on_idle_rx(now_ms) {
+            if !self
+                .radio
+                .ctrl
+                .restore_always_on_idle(now_ms, ctx, idle, out)
+            {
+                self.stats.radio_output_rejected =
+                    self.stats.radio_output_rejected.saturating_add(1);
+            }
         }
     }
 
@@ -3520,12 +3567,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn emit_app_deliver_once(&mut self, event_id: u32, out: &mut dyn OutputSink) {
-        if self.seen_bitmap.insert(event_id) {
-            let _ = out.push(NodeOutput::AppDeliver { event_id });
-        }
-    }
-
     pub(super) fn emit_record_deliver(
         &mut self,
         event_id: u32,
@@ -3536,7 +3577,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !self.seen_bitmap.insert(event_id) {
             return;
         }
-        let _ = out.push(NodeOutput::AppDeliver { event_id });
         let copy_len = body.len().min(MAX_INNER_MTU);
         if let Ok(envelope) = RecordEnvelope::new(index, &body[..copy_len]) {
             let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
@@ -3854,21 +3894,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         u32::MAX
     }
 
-    /// Direct `AppTx` entry point (equivalent to `NodeAgent::step(NodeInput::AppTx { .. })`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_app_tx(
-        &mut self,
-        now_ms: u64,
-        event_id: u32,
-        priority: Priority,
-        dst: Option<u32>,
-        payload: &[u8],
-        out: &mut dyn OutputSink,
-    ) {
-        self.advance_time(now_ms);
-        self.handle_app_tx(now_ms, event_id, priority, dst, payload, 0, out);
-    }
-
     /// Direct `RadioRx` entry point (equivalent to `NodeAgent::step(NodeInput::RadioRx { .. })`).
     #[allow(clippy::too_many_arguments)]
     pub fn step_radio_rx(
@@ -3881,8 +3906,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         bytes: &[u8],
         out: &mut dyn OutputSink,
     ) {
+        self.uplinks.flush_obligations(out);
         self.advance_time(now_ms);
         self.handle_radio_rx(now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_record_tx(
+        &mut self,
+        now_ms: u64,
+        event_id: u32,
+        priority: Priority,
+        dst: Option<u32>,
+        index: RecordIndex,
+        body: &[u8],
+        out: &mut dyn OutputSink,
+    ) {
+        self.uplinks.flush_obligations(out);
+        self.advance_time(now_ms);
+        self.handle_record_tx(now_ms, event_id, priority, dst, index, body, out);
     }
 }
 
@@ -3890,20 +3932,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     for AnchorBeaconedAgent<W, H, R>
 {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
-        self.uplinks.flush_pending_statuses(out);
+        self.uplinks.flush_obligations(out);
         match input {
             NodeInput::Timer { now_ms, timer_id } => {
                 self.advance_time(now_ms);
                 self.handle_timer(now_ms, timer_id, out);
-            }
-            NodeInput::AppTx {
-                now_ms,
-                event_id,
-                priority,
-                dst,
-                payload,
-            } => {
-                self.step_app_tx(now_ms, event_id, priority, dst, payload, out);
             }
             NodeInput::RecordTx {
                 now_ms,
@@ -3913,8 +3946,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 index,
                 body,
             } => {
-                self.advance_time(now_ms);
-                self.handle_record_tx(now_ms, event_id, priority, dst, index, body, out);
+                self.step_record_tx(now_ms, event_id, priority, dst, index, body, out);
             }
             NodeInput::RadioRx {
                 now_ms,

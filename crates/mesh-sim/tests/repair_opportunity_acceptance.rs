@@ -76,7 +76,15 @@ fn make_event(
         payload_bytes,
         is_pli: false,
         payload: vec![0x42u8; payload_bytes],
-        record_index: None,
+        record_index: mesh_sim::workload::synthetic_record_index(
+            origin_idx as u32 + 1,
+            "TEXT_MESSAGE_APP",
+            1,
+            event_id,
+            tx_time_ms,
+            priority,
+            payload_bytes,
+        ),
     }
 }
 
@@ -700,9 +708,9 @@ fn anchor_feedback_and_databundle_entry_kind_regressions() {
     ri_b.body_len = 8;
 
     let mut ev_a = make_event(10, 1_000, 0, None, AppPriority::P1, 8);
-    ev_a.record_index = Some(ri_a);
+    ev_a.record_index = ri_a;
     let mut ev_b = make_event(20, 2_000, 0, None, AppPriority::P1, 8);
-    ev_b.record_index = Some(ri_b);
+    ev_b.record_index = ri_b;
 
     let scenario = Scenario {
         duration_ms: 120_000,

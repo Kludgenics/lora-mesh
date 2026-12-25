@@ -39,15 +39,11 @@ use crate::workload::{
 /// never collide with synthetic cohort scopes (`1`, `101..=104`, `200`).
 pub const REPLAY_CHANNEL_SCOPE_BASE: u32 = 10_000;
 
-/// Strictest immediate wire-frame payload cap accepted simultaneously across all simulator
-/// adapters: `AnchorBeaconedAgent` non-record `AppUplink` (`216 - APP_UPLINK_HDR_LEN = 208 B`,
-/// `meshanthrope-core::agent::tx:962`, `codec.rs:26`), tighter than `MeshCoreAgent` (`209 B`)
-/// and `ManagedFloodingAgent` (`210 B`).
-///
-/// NOTE: `AnchorBeaconedAgent`'s non-record `AppTx` (`record_index: None`) retry buffers
-/// (`store_pending_uplink` / `store_deferred_item`, `tx.rs:1124,1231`) further truncate to
-/// `64 B` on retry until callers emit `NodeInput::RecordTx`.
-pub const ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES: usize = 208;
+/// Strictest single-frame inline record body cap accepted simultaneously across all simulator
+/// adapters: `AnchorBeaconedAgent` indexed `AppUplink` (`216 - APP_UPLINK_HDR_LEN (8) -
+/// SUBTYPE_RECORD_INLINE (1) - RECORD_INDEX_MIN_LEN (32) = 175 B`), tighter than
+/// `MeshCoreAgent` (`209 - 32 = 177 B`) and `ManagedFloodingAgent` (`210 - 32 = 178 B`).
+pub const ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES: usize = 175;
 
 /// Supported canonical replay input formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,9 +73,8 @@ impl Default for ReplayConfig {
 }
 
 impl ReplayConfig {
-    /// Return a replay config enforcing the strictest current immediate-frame adapter limit
-    /// (`208 B`, `AnchorBeaconedAgent` non-record `AppUplink`). Note that non-record `AppTx`
-    /// (`record_index: None`) retry buffers in `AnchorBeaconedAgent` truncate at `64 B`.
+    /// Return a replay config enforcing the strictest single-frame inline record adapter limit
+    /// (`175 B`, `AnchorBeaconedAgent` indexed `AppUplink`).
     pub fn for_all_sim_adapters() -> Self {
         Self {
             max_payload_bytes: ALL_SIM_ADAPTERS_MAX_PAYLOAD_BYTES,
@@ -1120,6 +1115,15 @@ pub fn load_scoped_replay_scenario(
             &item.rec.portnum,
             item.rec.app_payload_bytes,
         );
+        let r_idx = crate::workload::synthetic_record_index(
+            scenario.nodes[item.origin_idx].node_uid,
+            &item.rec.portnum,
+            item.scope_id,
+            event_id,
+            rel_ms,
+            item.rec.priority,
+            item.rec.app_payload_bytes,
+        );
         scenario.events.push(AppEvent {
             event_id,
             tx_time_ms: rel_ms,
@@ -1130,7 +1134,7 @@ pub fn load_scoped_replay_scenario(
             payload_bytes: item.rec.app_payload_bytes,
             is_pli,
             payload,
-            record_index: None,
+            record_index: r_idx,
         });
 
         event_scopes.push(Some(item.scope_id));
@@ -1193,7 +1197,7 @@ pub fn load_scoped_replay_scenario(
         event_attributions,
         scopes: scope_info_map.into_values().collect(),
         raw_to_leaf,
-        membership_note: "Channel labels (InferredChannelLabel) never establish private squad membership; AudienceMetadata subscribes only observed origins for ExplicitScope/InferredChannelLabel, and Unknown attribution grants zero inferred subscriptions. Non-record AppTx (record_index: None) payloads > 64 B may truncate in AnchorBeaconedAgent retry buffers (tx.rs:1124,1231) until RecordTx is used.".to_string(),
+        membership_note: "Channel labels (InferredChannelLabel) never establish private squad membership; AudienceMetadata subscribes only observed origins for ExplicitScope/InferredChannelLabel, and Unknown attribution grants zero inferred subscriptions.".to_string(),
     };
 
     Ok((scenario, audience, report))

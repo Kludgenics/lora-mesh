@@ -22,6 +22,7 @@ use meshanthrope_core::discovery::RendezvousPhase;
 use meshanthrope_core::dtn::Priority;
 use meshanthrope_core::power::PowerState;
 use meshanthrope_core::reconcile::NodeRoleKind;
+use meshanthrope_core::records::{RecordIndex, RECORD_FLAG_INLINE_BODY};
 use meshanthrope_core::regulatory::{
     check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, subband_or_ch_for_freq,
     SimRegime,
@@ -85,13 +86,18 @@ enum QuintAgentInput {
         anchor_id: u32,
         attempt: u8,
     },
-    AppTx {
+    RecordTx {
         at_ms: u64,
         event_id: u32,
         prio: Priority,
         util_pct: u8,
     },
     UplinkAckCheck {
+        at_ms: u64,
+        event_id: u32,
+        attempt: u8,
+    },
+    AppOriginRetry {
         at_ms: u64,
         event_id: u32,
         attempt: u8,
@@ -291,9 +297,9 @@ fn decode_agent_input(inp: &Value, step_idx: usize) -> QuintAgentInput {
                 attempt: unwrap_u8(&rec["attempt"]),
             }
         }
-        "InAppTx" => {
+        "InRecordTx" => {
             let rec = val.as_object().unwrap();
-            QuintAgentInput::AppTx {
+            QuintAgentInput::RecordTx {
                 at_ms: unwrap_u64(&rec["atMs"]),
                 event_id: unwrap_u32(&rec["eventId"]),
                 prio: decode_priority(&rec["prio"]),
@@ -303,6 +309,14 @@ fn decode_agent_input(inp: &Value, step_idx: usize) -> QuintAgentInput {
         "InUplinkAckCheck" => {
             let rec = val.as_object().unwrap();
             QuintAgentInput::UplinkAckCheck {
+                at_ms: unwrap_u64(&rec["atMs"]),
+                event_id: unwrap_u32(&rec["eventId"]),
+                attempt: unwrap_u8(&rec["attempt"]),
+            }
+        }
+        "InAppOriginRetry" => {
+            let rec = val.as_object().unwrap();
+            QuintAgentInput::AppOriginRetry {
                 at_ms: unwrap_u64(&rec["atMs"]),
                 event_id: unwrap_u32(&rec["eventId"]),
                 attempt: unwrap_u8(&rec["attempt"]),
@@ -340,14 +354,29 @@ fn encode_databundle_wire(
     bundle_id: u16,
 ) -> ([u8; MAX_INNER_MTU], usize) {
     let anchor_uid = 0xA000u32.saturating_add(anchor_id);
-    let mut bpayload = [0u8; 20];
+    let mut record_id = [0u8; 16];
+    record_id[0..4].copy_from_slice(&event_id.to_le_bytes());
+    let index = RecordIndex {
+        record_id,
+        origin_uid: anchor_uid,
+        ts_delta_ms: now_ms as u32,
+        kind: 2,
+        scope_id: 1,
+        key: 0,
+        version: 0,
+        recipient_tag: 0,
+        flags: RECORD_FLAG_INLINE_BODY,
+        body_len: 0,
+    };
+    let mut bpayload = [0u8; 44];
     bpayload[0..4].copy_from_slice(&end_seq.to_le_bytes());
     bpayload[4..6].copy_from_slice(&1u16.to_le_bytes());
-    bpayload[6] = 9;
+    bpayload[6] = 0xFE; // BUNDLE_PAD_RECORD_V1
     bpayload[7..11].copy_from_slice(&event_id.to_le_bytes());
-    bpayload[11..15].copy_from_slice(&anchor_uid.to_le_bytes());
-    bpayload[15..19].copy_from_slice(&(now_ms as u32).to_le_bytes());
-    bpayload[19] = 1; // Priority::P1Standard
+    bpayload[11] = 1; // entry_kind = 1 (canonical RecordIndex + inline body_len = 0)
+    let idx_len = index
+        .encode(&mut bpayload[12..])
+        .expect("encode RecordIndex");
 
     let mut chunker = DataBundleChunker::with_item_count(
         HeaderProfile::Baseline,
@@ -356,7 +385,7 @@ fn encode_databundle_wire(
         base_seq,
         1,
         bundle_id,
-        &bpayload,
+        &bpayload[..12 + idx_len],
     )
     .expect("chunker init");
     let mut frame = [0u8; MAX_INNER_MTU];
@@ -414,6 +443,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
     let mut synth_bundle_id: u16 = 1;
     let mut outstanding_tx_id = None;
     let mut cursor_request_ids = std::collections::HashMap::<CellId, TxId>::new();
+    let mut uplink_gens = std::collections::HashMap::<u32, u32>::new();
 
     for (idx, st_val) in states.iter().enumerate() {
         let st_obj = st_val
@@ -574,20 +604,35 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                 );
                 tracked_tx_len = 0;
             }
-            QuintAgentInput::AppTx {
+            QuintAgentInput::RecordTx {
                 at_ms,
                 event_id,
                 prio,
                 util_pct,
             } => {
                 agent.set_observed_util_pct(util_pct);
+                let mut record_id = [0u8; 16];
+                record_id[0..4].copy_from_slice(&event_id.to_le_bytes());
+                let index = RecordIndex {
+                    record_id,
+                    origin_uid: 0x1001,
+                    ts_delta_ms: at_ms as u32,
+                    kind: 2,
+                    scope_id: 1,
+                    key: 0,
+                    version: 0,
+                    recipient_tag: 0,
+                    flags: RECORD_FLAG_INLINE_BODY,
+                    body_len: 0,
+                };
                 agent.step(
-                    NodeInput::AppTx {
+                    NodeInput::RecordTx {
                         now_ms: at_ms,
                         event_id,
                         priority: prio,
                         dst: None,
-                        payload: b"",
+                        index,
+                        body: b"",
                     },
                     &mut out,
                 );
@@ -600,14 +645,42 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                 event_id,
                 attempt,
             } => {
+                let gen = *uplink_gens
+                    .get(&event_id)
+                    .expect("model checks an armed uplink generation");
                 agent.step(
                     NodeInput::Timer {
                         now_ms: at_ms,
-                        timer_id: TimerId::UplinkAckCheck { event_id, attempt },
+                        timer_id: TimerId::UplinkAckCheck {
+                            event_id,
+                            attempt,
+                            gen,
+                        },
                     },
                     &mut out,
                 );
-                if attempt >= cfg.uplink_retry_limit {
+                tracked_tx_len = 0;
+            }
+            QuintAgentInput::AppOriginRetry {
+                at_ms,
+                event_id,
+                attempt,
+            } => {
+                let gen = *uplink_gens
+                    .get(&event_id)
+                    .expect("model retries an armed uplink generation");
+                agent.step(
+                    NodeInput::Timer {
+                        now_ms: at_ms,
+                        timer_id: TimerId::AppOriginRetry {
+                            event_id,
+                            attempt,
+                            gen,
+                        },
+                    },
+                    &mut out,
+                );
+                if !out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })) {
                     tracked_tx_len = 0;
                 }
             }
@@ -637,6 +710,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
             QuintAgentInput::ColdBoot { at_ms } => {
                 outstanding_tx_id = None;
                 cursor_request_ids.clear();
+                uplink_gens.clear();
                 agent.cold_boot(at_ms, &mut out);
             }
         }
@@ -702,20 +776,21 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     } = timer_id
                     {
                         cursor_request_ids.insert(*peer_cell, *request_tx);
+                    } else if let TimerId::UplinkAckCheck { event_id, gen, .. }
+                    | TimerId::AppOriginRetry { event_id, gen, .. } = timer_id
+                    {
+                        uplink_gens.insert(*event_id, *gen);
                     }
                     actual_out_tags.insert("OutSetTimer");
                 }
-                NodeOutput::AppDeliver { event_id } => {
-                    assert!(agent.is_event_delivered(*event_id));
-                    actual_out_tags.insert("OutAppDeliver");
-                }
                 NodeOutput::RecordDeliver { event_id, .. } => {
                     assert!(agent.is_event_delivered(*event_id));
-                    actual_out_tags.insert("OutAppDeliver");
+                    actual_out_tags.insert("OutRecordDeliver");
                 }
-                NodeOutput::HistoryGap { .. }
-                | NodeOutput::RecordBodyMissing { .. }
-                | NodeOutput::UplinkStatus { .. } => {}
+                NodeOutput::UplinkStatus { .. } => {
+                    actual_out_tags.insert("OutUplinkStatus");
+                }
+                NodeOutput::HistoryGap { .. } | NodeOutput::RecordBodyMissing { .. } => {}
             }
         }
 
@@ -815,7 +890,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
 
     assert_eq!(
         seen_inputs.len(),
-        12,
-        "expected all 12 AgentInput variants in node_agent.itf.json, got {seen_inputs:?}"
+        13,
+        "expected all 13 AgentInput variants in node_agent.itf.json, got {seen_inputs:?}"
     );
 }

@@ -17,7 +17,7 @@ struct PassiveSink<'a> {
 impl OutputSink for PassiveSink<'_> {
     fn push(&mut self, output: NodeOutput) -> bool {
         match output {
-            NodeOutput::AppDeliver { .. } | NodeOutput::RecordDeliver { .. } => true,
+            NodeOutput::RecordDeliver { .. } => true,
             NodeOutput::RadioTx { .. } if self.silent => false,
             _ => self.out.push(output),
         }
@@ -26,7 +26,7 @@ impl OutputSink for PassiveSink<'_> {
 
 impl NodeAgent for WorkloadPassive {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
-        if !matches!(input, NodeInput::AppTx { .. } | NodeInput::RecordTx { .. }) {
+        if !matches!(input, NodeInput::RecordTx { .. }) {
             self.agent.step(
                 input,
                 &mut PassiveSink {

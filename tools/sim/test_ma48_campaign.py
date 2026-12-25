@@ -247,7 +247,7 @@ class TestMa48CampaignStats(unittest.TestCase):
         self.assertIn("hill_eu868", md)
         self.assertIn("NEVER averaged together", md)
         self.assertIn("filtered_uncoded", md)
-        self.assertIn("enable_iblt_sync = true", md)
+        self.assertIn("reconcile_mode = rateless_iblt", md)
 
 
 if __name__ == "__main__":

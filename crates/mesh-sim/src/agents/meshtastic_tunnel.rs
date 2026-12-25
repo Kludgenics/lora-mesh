@@ -219,7 +219,7 @@ impl NodeAgent for MeshtasticTunnel {
                     });
                 }
             }
-            NodeInput::AppTx { .. } | NodeInput::RecordTx { .. } => {
+            NodeInput::RecordTx { .. } => {
                 self.publish(true, out, |agent, sink| agent.step(input, sink))
             }
             NodeInput::Timer { timer_id, .. } => {

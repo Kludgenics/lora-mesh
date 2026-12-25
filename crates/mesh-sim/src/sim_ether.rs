@@ -1475,9 +1475,7 @@ impl<'a> SimEther<'a> {
         let mut record_id_to_ev_idx = HashMap::new();
         if need_attr {
             for (idx, ev) in scenario.events.iter().enumerate() {
-                if let Some(ri) = ev.record_index {
-                    record_id_to_ev_idx.insert(ri.record_id, idx);
-                }
+                record_id_to_ev_idx.insert(ev.record_index.record_id, idx);
             }
         }
         let per_node_rx_attr = if need_attr {
@@ -1653,30 +1651,17 @@ impl<'a> SimEther<'a> {
                     let mut sink = std::mem::take(&mut self.out_buf.0);
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
-                    if let Some(index) = app.record_index {
-                        self.agents[src].step(
-                            NodeInput::RecordTx {
-                                now_ms,
-                                event_id: app.event_id,
-                                priority: app.priority.to_core(),
-                                dst: dst_uid,
-                                index,
-                                body: &payload_buf[..plen],
-                            },
-                            &mut wrapper,
-                        );
-                    } else {
-                        self.agents[src].step(
-                            NodeInput::AppTx {
-                                now_ms,
-                                event_id: app.event_id,
-                                priority: app.priority.to_core(),
-                                dst: dst_uid,
-                                payload: &payload_buf[..plen],
-                            },
-                            &mut wrapper,
-                        );
-                    }
+                    self.agents[src].step(
+                        NodeInput::RecordTx {
+                            now_ms,
+                            event_id: app.event_id,
+                            priority: app.priority.to_core(),
+                            dst: dst_uid,
+                            index: app.record_index,
+                            body: &payload_buf[..plen],
+                        },
+                        &mut wrapper,
+                    );
                     sink = wrapper.0;
                     self.process_outputs(src, now_ms, &sink);
                     sink.clear();
@@ -2331,9 +2316,6 @@ impl<'a> SimEther<'a> {
         for out in outputs {
             self.sim_devices[node_idx].on_node_output(now_ms, out);
             match *out {
-                NodeOutput::AppDeliver { event_id } => {
-                    self.record_app_delivery(node_idx, now_ms, event_id, None);
-                }
                 NodeOutput::RecordDeliver { event_id, envelope } => {
                     self.record_app_delivery(node_idx, now_ms, event_id, Some(&envelope));
                     if let Some(obs) = &mut self.observe_record_deliver {
@@ -3522,14 +3504,12 @@ impl<'a> SimEther<'a> {
                     portnum: ev.portnum.clone(),
                     payload_bytes: ev.payload_bytes as u32,
                     is_pli: ev.is_pli,
-                    record_kind: ev.record_index.map(|r| r.kind),
-                    record_scope_id: ev.record_index.map(|r| r.scope_id),
-                    record_key: ev.record_index.and_then(|r| r.has_key().then_some(r.key)),
-                    record_version: ev
-                        .record_index
-                        .and_then(|r| r.has_key().then_some(r.version)),
-                    record_is_encrypted: ev.record_index.is_some_and(|r| r.is_encrypted()),
-                    record_is_tombstone: ev.record_index.is_some_and(|r| r.is_tombstone()),
+                    record_kind: Some(ev.record_index.kind),
+                    record_scope_id: Some(ev.record_index.scope_id),
+                    record_key: ev.record_index.has_key().then_some(ev.record_index.key),
+                    record_version: ev.record_index.has_key().then_some(ev.record_index.version),
+                    record_is_encrypted: ev.record_index.is_encrypted(),
+                    record_is_tombstone: ev.record_index.is_tombstone(),
                     delivered_nodes: delivered,
                     eligible_nodes: eligible,
                     delivery_ratio_pct: ratio_pct,

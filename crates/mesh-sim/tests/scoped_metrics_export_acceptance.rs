@@ -172,7 +172,7 @@ fn make_chat_event(
         payload_bytes: len,
         is_pli: false,
         payload: vec![0x5A; len],
-        record_index: Some(r_idx),
+        record_index: r_idx,
     }
 }
 
@@ -197,7 +197,14 @@ impl NodeAgent for ScriptedFrameAgent {
                 body,
                 ..
             } => {
-                let _ = out.push(NodeOutput::AppDeliver { event_id });
+                let _ = out.push(NodeOutput::RecordDeliver {
+                    event_id,
+                    envelope: meshanthrope_core::records::RecordEnvelope::new(
+                        meshanthrope_core::records::RecordIndex::EMPTY,
+                        &[],
+                    )
+                    .unwrap(),
+                });
                 let mut raw_body = [0u8; 216];
                 let blen = body.len().min(210);
                 raw_body[0..4].copy_from_slice(&event_id.to_le_bytes());
@@ -239,7 +246,14 @@ impl NodeAgent for ScriptedFrameAgent {
                 {
                     if body.len() >= 6 {
                         let eid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                        let _ = out.push(NodeOutput::AppDeliver { event_id: eid });
+                        let _ = out.push(NodeOutput::RecordDeliver {
+                            event_id: eid,
+                            envelope: meshanthrope_core::records::RecordEnvelope::new(
+                                meshanthrope_core::records::RecordIndex::EMPTY,
+                                &[],
+                            )
+                            .unwrap(),
+                        });
                     }
                 }
             }
@@ -849,7 +863,7 @@ fn mixed_databundle_control_and_unknown_rx_attribution() {
     for (eid, ev) in [(10u32, &ev_rel), (11u32, &ev_irrel)] {
         body.extend_from_slice(&eid.to_le_bytes());
         body.push(1); // full RecordIndex + inline body
-        let mut r = ev.record_index.unwrap();
+        let mut r = ev.record_index;
         r.flags |= RECORD_FLAG_INLINE_BODY;
         let mut rbuf = [0u8; 48];
         let rlen = r.encode(&mut rbuf).unwrap();
@@ -1377,7 +1391,7 @@ fn multichunk_databundle_sim_ether_attributes_exact_bytes_and_excludes_infra_ene
     for (eid, ev) in [(10u32, &ev_rel), (11u32, &ev_irrel)] {
         raw.extend_from_slice(&eid.to_le_bytes());
         raw.push(1);
-        let mut r = ev.record_index.unwrap();
+        let mut r = ev.record_index;
         r.flags |= RECORD_FLAG_INLINE_BODY;
         let mut rbuf = [0u8; 48];
         let rlen = r.encode(&mut rbuf).unwrap();

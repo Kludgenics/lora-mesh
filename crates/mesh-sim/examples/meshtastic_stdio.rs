@@ -9,6 +9,7 @@ use mesh_sim::{
 use meshanthrope_core::{
     agent::{AgentOutputBuf, NodeAgent, NodeInput, NodeOutput, TimerId},
     dtn::Priority,
+    records::{RecordIndex, RECORD_FLAG_INLINE_BODY},
 };
 use meshtastic_forwarding::{Header, Role, HEADER_LEN};
 use serde_json::{json, Value};
@@ -63,13 +64,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match command.get("op").and_then(Value::as_str) {
                 Some("submit") => {
                     let payload = data(&command, "payload")?;
+                    let event_id = number(&command, "id")?;
+                    let mut record_id = [0u8; 16];
+                    record_id[0..4].copy_from_slice(&node_id.to_le_bytes());
+                    record_id[4..8].copy_from_slice(&event_id.to_le_bytes());
+                    let index = RecordIndex {
+                        record_id,
+                        origin_uid: node_id,
+                        ts_delta_ms: 0,
+                        kind: 2,
+                        scope_id: 1,
+                        key: 0,
+                        version: 0,
+                        recipient_tag: 0,
+                        flags: RECORD_FLAG_INLINE_BODY,
+                        body_len: payload.len().min(u16::MAX as usize) as u16,
+                    };
                     agent.step(
-                        NodeInput::AppTx {
+                        NodeInput::RecordTx {
                             now_ms: now,
-                            event_id: number(&command, "id")?,
+                            event_id,
                             priority: Priority::P1Standard,
                             dst: Some(number(&command, "to")?),
-                            payload: &payload,
+                            index,
+                            body: &payload,
                         },
                         &mut out,
                     );
@@ -158,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             while let Some(effect) = queue.pop_front() {
                 match effect {
                     NodeOutput::SetTimer { at_ms, timer_id } => timer = Some((at_ms, timer_id)),
-                    NodeOutput::AppDeliver { event_id } => {
+                    NodeOutput::RecordDeliver { event_id, .. } => {
                         effects.push(json!({"kind":"deliver","id":event_id}))
                     }
                     NodeOutput::RadioTx {

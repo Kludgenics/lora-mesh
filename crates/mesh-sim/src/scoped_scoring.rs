@@ -16,7 +16,6 @@ use mesh_sim_scoring::{
     PositionUpdate, RecipientCheckInput, RecipientDisposition, RxByteAttribution,
     SquadTtc50Summary, CHAT_DEADLINES_MS, ENERGY_MODEL_LIMITATIONS_NOTE,
 };
-use meshanthrope_apps::KIND_POSITION;
 use serde::{Deserialize, Serialize};
 
 use crate::workload::{AppEvent, NodeRole, Scenario};
@@ -145,8 +144,8 @@ impl AudienceMetadata {
     pub fn scope_for_event(&self, ev_idx: usize, ev: &AppEvent) -> u32 {
         if let Some(Some(explicit)) = self.event_scopes.get(ev_idx).copied() {
             explicit
-        } else if let Some(idx) = ev.record_index {
-            idx.scope_id
+        } else if ev.record_index.scope_id != 0 {
+            ev.record_index.scope_id
         } else {
             SCOPE_PUBLIC
         }
@@ -503,19 +502,16 @@ impl ScopedAudienceIndex {
                 tx_time_ms: ev.tx_time_ms,
                 horizon_ms: scenario.duration_ms,
                 origin_is_adversary,
-                record_kind: ev.record_index.map(|r| r.kind),
-                record_flags: ev.record_index.map_or(0, |r| r.flags),
-                fallback_is_position: ev.portnum == "POSITION_APP" || ev.is_pli,
-                fallback_is_nodeinfo: ev.portnum == "NODEINFO_APP",
+                record_kind: ev.record_index.kind,
+                record_flags: ev.record_index.flags,
             });
 
-            let position = (score_class == EventScoreClass::LatestWinsPosition).then(|| {
-                PositionUpdate::new(ev.record_index.as_ref(), ev.tx_time_ms, ev_idx as u32)
-            });
+            let position = (score_class == EventScoreClass::LatestWinsPosition)
+                .then(|| PositionUpdate::new(&ev.record_index, ev.tx_time_ms, ev_idx as u32));
             let freshness_key = position.map(|update| FreshnessKey {
                 origin_idx: ev.origin_idx,
                 scope_id,
-                kind: ev.record_index.map_or(KIND_POSITION, |idx| idx.kind),
+                kind: ev.record_index.kind,
                 logical_key: update.logical_key(),
             });
 
@@ -556,8 +552,7 @@ impl ScopedAudienceIndex {
                 is_directed: ev.dest_idx.is_some(),
                 is_chat_deadline_eligible: is_chat_deadline_event(
                     score_class,
-                    ev.record_index.map(|r| r.kind),
-                    &ev.portnum,
+                    ev.record_index.kind,
                 ),
                 payload_bytes: ev.payload_bytes as u64,
                 freshness_key,

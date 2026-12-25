@@ -1,97 +1,50 @@
-//! Single-owner uplink attempt, DirectP2p fallback, retry, and terminal-status FSM
-//! (`MA-61 Slice 3` ↔ `formal/quint/uplink_fallback.qnt`).
+//! Single-owner uplink attempt, `DirectP2p` fallback, generation-fenced timer,
+//! `OutputSink` obligation, and terminal-status FSM (`MA-61 Slice 3` ↔ `formal/quint/uplink_fallback.qnt`).
 //!
-//! Replaces the loose-boolean `PendingUplink` struct (`occupied`, `acked`, `is_direct_p2p`,
-//! raw `(payload, payload_len)`, `Option<record_id>`) with an explicit sum-type phase FSM
-//! (`UplinkPhase`), a private-field bounded byte buffer (`BoundedUplinkBytes<64>`), and
-//! option-backed fixed tables (`UplinkAttemptTable<N>`, `DeferredAppTable<N>`).
-//!
-//! Wire ACK policy note: `DIRECT_P2P_SUBTYPE_LINK_ACK` carries `(src_node, dst_node, event_id,
-//! head_seq)` without an attempt counter. To prevent stale or wrong-peer ACKs from falsely
-//! completing an attempt:
-//! - In `AwaitingDirectP2pAck { peer_uid }`, only `sender_uid == peer_uid` is accepted.
-//! - After `P2pFallbackCheck` hands off to anchor `AppUplink`, `p2p_fallback_from_peer` records
-//!   the timed-out peer so a late `LINK_ACK` from that peer cannot confirm the anchor attempt,
-//!   and `dst_uid` is permanently cleared to `None` so retries never bounce back to `DirectP2p`.
-//! - Terminal `UplinkDeliveryStatus` (`Acked` / `Failed`) is emitted at most once, committing
-//!   `status_emitted = true` only after `OutputSink::push` accepts the output.
+//! All application data enters `meshanthrope-core` exclusively as indexed `RecordTx` records
+//! stored in `ScopedRecordStore` (`record_id: [u8; 16]`). This module is the sole owner of:
+//! 1. **Admission backpressure (`UplinkTableFull`):** slots holding active attempts, unaccepted
+//!    terminal `UplinkDeliveryStatus` notifications (`status_emitted == false`), or unaccepted
+//!    `PendingUplinkTimer` obligations (`pending_timer.is_some()`) are **never** evicted.
+//! 2. **Monotonic generation tokens (`gen: u32`):** `next_gen` starts at `1`, advances on every
+//!    slot allocation and on `clear()`, and never resets to `0`, so stale `P2pFallbackCheck`,
+//!    `UplinkAckCheck`, and `AppOriginRetry` timers across reset/cancellation/reuse are ignored.
+//! 3. **Pre-TX vs. Post-TX phase separation:** `DeferredInitial` (`0` wire TX sent so far)
+//!    unconditionally rejects inbound wire `LINK_ACK`s, `AwaitingDirectP2pAck { peer_uid }`
+//!    accepts strictly `sender_uid == peer_uid`, and `AwaitingAnchorAck` / `PostTxRetry`
+//!    reject `p2p_fallback_from_peer` and enforce `dst_uid = None` permanently after fallback.
+//! 4. **Commit-after-acceptance obligations (`AGENTS.md` §5.5):** both `SetTimer` and terminal
+//!    `UplinkStatus` obligations remain stored in the slot until `OutputSink::push` returns `true`
+//!    via `flush_obligations`.
 
-use super::{NodeOutput, OutputSink, UplinkDeliveryStatus};
+use super::{NodeOutput, OutputSink, TimerId, UplinkDeliveryStatus};
 use crate::dtn::Priority;
 
-/// Private-field bounded byte buffer (`<= CAP` bytes, zeroed tail invariant).
+/// Admission error when all `N` slots hold active attempts or unaccepted output obligations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BoundedUplinkBytes<const CAP: usize> {
-    buf: [u8; CAP],
-    len: u8,
-}
+pub struct UplinkTableFull;
 
-impl<const CAP: usize> BoundedUplinkBytes<CAP> {
-    pub const EMPTY: Self = Self {
-        buf: [0u8; CAP],
-        len: 0,
-    };
-
-    /// Copy up to `CAP` bytes from `src` (tail bytes `len..CAP` are guaranteed `0`).
-    pub fn from_slice_truncated(src: &[u8]) -> Self {
-        let mut out = Self::EMPTY;
-        let max_len = if CAP > u8::MAX as usize {
-            u8::MAX as usize
-        } else {
-            CAP
-        };
-        let n = if src.len() < max_len {
-            src.len()
-        } else {
-            max_len
-        };
-        let mut i = 0;
-        while i < n {
-            out.buf[i] = src[i];
-            i += 1;
-        }
-        out.len = n as u8;
-        out
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        let n = (self.len as usize).min(CAP);
-        &self.buf[..n]
-    }
-
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-/// Payload representation carried by an active uplink attempt.
+/// Locally scheduled timer obligation retained until `OutputSink::push(NodeOutput::SetTimer)` succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UplinkPayload {
-    /// Legacy `AppTx` inline bytes (up to 64 B retained for retry/fallback).
-    Legacy {
-        is_pli: bool,
-        bytes: BoundedUplinkBytes<64>,
-    },
-    /// Schema-blind `RecordTx` handle pointing into `ScopedRecordStore`.
-    StoredRecord { record_id: [u8; 16] },
+pub enum PendingUplinkTimer {
+    P2pFallback { at_ms: u64 },
+    AckCheck { at_ms: u64, attempt: u8 },
+    OriginRetry { at_ms: u64, attempt: u8 },
 }
 
-/// Explicit lifecycle phase for an in-flight or completed uplink attempt.
+/// Explicit lifecycle phase for an in-flight or completed record uplink attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UplinkPhase {
-    /// Sent as `DirectP2p` to `peer_uid`; waiting for `LINK_ACK` or `P2pFallbackCheck`.
+    /// Deferred before any wire transmission (`PostBeaconSnoop` or busy radio before first TX).
+    /// Zero frames have left the radio, so inbound wire `LINK_ACK`s are unconditionally rejected.
+    DeferredInitial { next_attempt: u8 },
+    /// Sent on RF as `DirectP2p` to `peer_uid`; waiting for peer `LINK_ACK` or `P2pFallbackCheck`.
     AwaitingDirectP2pAck { peer_uid: u32 },
-    /// Sent as anchor `AppUplink` on `attempt`; waiting for `LINK_ACK` or `UplinkAckCheck`.
+    /// Sent on RF as anchor `AppUplink` on `attempt`; waiting for `LINK_ACK` or `UplinkAckCheck`.
     AwaitingAnchorAck { attempt: u8 },
-    /// Backoff / TDMA snoop / busy-radio retry armed for `TimerId::AppOriginRetry { next_attempt }`.
-    RetryScheduled { next_attempt: u8 },
+    /// At least one anchor `AppUplink` has been transmitted on RF; waiting for `AppOriginRetry`
+    /// while still accepting a late anchor `LINK_ACK` (`sender_uid != p2p_fallback_from_peer`).
+    PostTxRetry { next_attempt: u8 },
     /// Terminal outcome reached; `status_emitted` flips to `true` only after `OutputSink` accepts.
     Terminal {
         status: UplinkDeliveryStatus,
@@ -100,331 +53,349 @@ pub enum UplinkPhase {
     },
 }
 
-/// Single tracked uplink attempt slot.
+/// Single tracked record uplink attempt slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UplinkSlot {
     pub event_id: u32,
+    pub gen: u32,
     pub priority: Priority,
     pub dst_uid: Option<u32>,
-    pub payload: UplinkPayload,
+    pub record_id: [u8; 16],
     pub phase: UplinkPhase,
+    /// Pending `NodeOutput::SetTimer` obligation awaiting `OutputSink` acceptance.
+    pub pending_timer: Option<PendingUplinkTimer>,
     /// When `Some(peer_uid)`, this attempt already fell back from `DirectP2p` to anchor `AppUplink`,
     /// so `dst_uid` remains `None` and late `LINK_ACK`s from `peer_uid` are ignored.
     p2p_fallback_from_peer: Option<u32>,
 }
 
+impl UplinkSlot {
+    /// Returns `true` iff this slot has completed all obligations and may be reclaimed for a new attempt.
+    #[inline]
+    pub const fn is_reusable(&self) -> bool {
+        matches!(
+            self.phase,
+            UplinkPhase::Terminal {
+                status_emitted: true,
+                ..
+            }
+        ) && self.pending_timer.is_none()
+    }
+
+    #[inline]
+    pub const fn p2p_fallback_peer(&self) -> Option<u32> {
+        self.p2p_fallback_from_peer
+    }
+}
+
 /// Action returned when `TimerId::P2pFallbackCheck` fires on a live `AwaitingDirectP2pAck` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UplinkFallbackPlan {
+    pub gen: u32,
     pub priority: Priority,
-    pub payload: UplinkPayload,
+    pub record_id: [u8; 16],
 }
 
-/// Action returned when `TimerId::AppOriginRetry` matches a live `RetryScheduled` slot.
+/// Action returned when `TimerId::AppOriginRetry` matches a live `DeferredInitial` or `PostTxRetry` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UplinkRetryPlan {
+    pub gen: u32,
     pub priority: Priority,
     pub dst_uid: Option<u32>,
-    pub payload: UplinkPayload,
+    pub record_id: [u8; 16],
 }
 
 /// Decision returned when `TimerId::UplinkAckCheck` fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AckCheckDecision {
-    /// Stale, already-acked, already-failed, or mismatched-attempt timer: ignore.
+    /// Stale generation, already-acked, already-failed, non-anchor phase, or mismatched attempt: ignore.
     Ignored,
-    /// Retry budget remaining: arm `TimerId::AppOriginRetry { event_id, attempt: next_attempt }`.
-    ScheduleRetry { next_attempt: u8 },
+    /// Retry budget remaining: `PendingUplinkTimer::OriginRetry` stored on slot for `flush_obligations`.
+    ScheduleRetry { next_attempt: u8, gen: u32 },
     /// Retry limit exhausted: slot transitioned to `Terminal { Failed, status_emitted: false }`.
     TerminalFailed,
 }
 
-/// Fixed-capacity, zero-heap single owner of in-flight and recently-terminal uplink attempts.
+/// Fixed-capacity, zero-heap single owner of in-flight and recently-terminal record uplink attempts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UplinkAttemptTable<const N: usize> {
     slots: [Option<UplinkSlot>; N],
-    evict_cursor: usize,
+    next_gen: u32,
 }
 
 impl<const N: usize> UplinkAttemptTable<N> {
     pub const fn new() -> Self {
         Self {
             slots: [None; N],
-            evict_cursor: 0,
+            next_gen: 1,
         }
     }
 
-    /// Atomically clear all volatile uplink obligations on `cold_boot()` / `reset()`.
+    #[inline]
+    fn alloc_gen(&mut self) -> u32 {
+        let g = if self.next_gen == 0 { 1 } else { self.next_gen };
+        let next = g.wrapping_add(1);
+        self.next_gen = if next == 0 { 1 } else { next };
+        g
+    }
+
+    /// Atomically clear all volatile uplink slots on `cold_boot()` / `reset()` while advancing
+    /// `next_gen` monotonically so pre-reset timers remain permanently fenced.
     pub fn clear(&mut self) {
         let mut i = 0;
         while i < N {
             self.slots[i] = None;
             i += 1;
         }
-        self.evict_cursor = 0;
+        let _ = self.alloc_gen();
     }
 
-    /// Read-only lookup by `event_id`.
+    /// Current monotonic generation watermark (strictly `>= 1`).
+    #[inline]
+    pub const fn next_generation(&self) -> u32 {
+        self.next_gen
+    }
+
+    /// Read-only lookup of the newest (highest-generation or active) slot for `event_id`.
     pub fn slot_for(&self, event_id: u32) -> Option<&UplinkSlot> {
+        let mut best: Option<&UplinkSlot> = None;
         let mut i = 0;
         while i < N {
             if let Some(ref slot) = self.slots[i] {
                 if slot.event_id == event_id {
-                    return Some(slot);
+                    let take = match best {
+                        None => true,
+                        Some(prev) => prev.is_reusable() && !slot.is_reusable(),
+                    };
+                    if take {
+                        best = Some(slot);
+                    }
                 }
             }
             i += 1;
         }
-        None
+        best
     }
 
-    /// Allocate or reuse a slot index for `event_id`:
-    /// 1. Existing slot with matching `event_id`
-    /// 2. First empty (`None`) slot
-    /// 3. First `Terminal { status_emitted: true, .. }` slot
-    /// 4. First `Terminal { .. }` slot
-    /// 5. Bounded round-robin eviction cursor
-    fn select_slot_index(&mut self, event_id: u32) -> usize {
+    /// Read-only raw slot access for invariant inspection and bounded proofs.
+    #[inline]
+    pub const fn raw_slots(&self) -> &[Option<UplinkSlot>; N] {
+        &self.slots
+    }
+
+    /// Returns `true` iff at least one slot is `None` or `Terminal { status_emitted: true }`
+    /// with no pending timer obligation.
+    pub fn can_admit_new(&self) -> bool {
         let mut i = 0;
         while i < N {
-            if let Some(ref s) = self.slots[i] {
-                if s.event_id == event_id {
-                    return i;
-                }
+            match self.slots[i] {
+                None => return true,
+                Some(ref s) if s.is_reusable() => return true,
+                Some(_) => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn try_allocate_new_slot(&mut self) -> Result<(usize, u32), UplinkTableFull> {
+        let mut i = 0;
+        while i < N {
+            if self.slots[i].is_none() {
+                let gen = self.alloc_gen();
+                return Ok((i, gen));
             }
             i += 1;
         }
         let mut j = 0;
         while j < N {
-            if self.slots[j].is_none() {
-                return j;
+            if let Some(ref s) = self.slots[j] {
+                if s.is_reusable() {
+                    let gen = self.alloc_gen();
+                    return Ok((j, gen));
+                }
             }
             j += 1;
         }
-        let mut k = 0;
-        while k < N {
-            if matches!(
-                self.slots[k],
-                Some(UplinkSlot {
-                    phase: UplinkPhase::Terminal {
-                        status_emitted: true,
-                        ..
-                    },
-                    ..
-                })
-            ) {
-                return k;
-            }
-            k += 1;
+        Err(UplinkTableFull)
+    }
+
+    fn find_slot_by_gen_mut(&mut self, event_id: u32, gen: u32) -> Option<&mut UplinkSlot> {
+        if gen == 0 {
+            return None;
         }
-        let mut m = 0;
-        while m < N {
-            if matches!(
-                self.slots[m],
-                Some(UplinkSlot {
-                    phase: UplinkPhase::Terminal { .. },
-                    ..
-                })
-            ) {
-                return m;
+        let mut i = 0;
+        while i < N {
+            if let Some(ref s) = self.slots[i] {
+                if s.event_id == event_id && s.gen == gen {
+                    return self.slots[i].as_mut();
+                }
             }
-            m += 1;
+            i += 1;
         }
-        let idx = self.evict_cursor % N;
-        self.evict_cursor = (idx + 1) % N;
-        idx
+        None
     }
 
     /// Record an accepted `DirectP2p` transmission awaiting peer `LINK_ACK` or `P2pFallbackCheck`.
+    /// Stores `PendingUplinkTimer::P2pFallback` inside the slot until `flush_obligations` succeeds.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_direct_p2p_sent(
         &mut self,
         event_id: u32,
+        existing_gen: Option<u32>,
         priority: Priority,
         peer_uid: u32,
-        payload: UplinkPayload,
-    ) {
-        if N == 0 {
-            return;
+        record_id: [u8; 16],
+        fallback_at_ms: u64,
+    ) -> Result<u32, UplinkTableFull> {
+        if let Some(gen) = existing_gen {
+            if let Some(slot) = self.find_slot_by_gen_mut(event_id, gen) {
+                if slot.p2p_fallback_from_peer.is_none() {
+                    slot.priority = priority;
+                    slot.dst_uid = Some(peer_uid);
+                    slot.record_id = record_id;
+                    slot.phase = UplinkPhase::AwaitingDirectP2pAck { peer_uid };
+                    slot.pending_timer = Some(PendingUplinkTimer::P2pFallback {
+                        at_ms: fallback_at_ms,
+                    });
+                    return Ok(gen);
+                }
+            }
         }
-        let idx = self.select_slot_index(event_id);
+        let (idx, gen) = self.try_allocate_new_slot()?;
         self.slots[idx] = Some(UplinkSlot {
             event_id,
+            gen,
             priority,
             dst_uid: Some(peer_uid),
-            payload,
+            record_id,
             phase: UplinkPhase::AwaitingDirectP2pAck { peer_uid },
+            pending_timer: Some(PendingUplinkTimer::P2pFallback {
+                at_ms: fallback_at_ms,
+            }),
             p2p_fallback_from_peer: None,
         });
+        Ok(gen)
     }
 
     /// Record an accepted anchor `AppUplink` transmission awaiting `LINK_ACK` or `UplinkAckCheck`.
     /// Preserves `p2p_fallback_from_peer` and enforces `dst_uid = None` after a P2P fallback.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_anchor_sent(
         &mut self,
         event_id: u32,
+        existing_gen: Option<u32>,
         priority: Priority,
         dst_uid: Option<u32>,
         attempt: u8,
-        payload: UplinkPayload,
-    ) {
-        if N == 0 {
-            return;
+        record_id: [u8; 16],
+        ack_check_at_ms: u64,
+    ) -> Result<u32, UplinkTableFull> {
+        if let Some(gen) = existing_gen {
+            if let Some(slot) = self.find_slot_by_gen_mut(event_id, gen) {
+                let effective_dst = if slot.p2p_fallback_from_peer.is_some() {
+                    None
+                } else {
+                    dst_uid
+                };
+                slot.priority = priority;
+                slot.dst_uid = effective_dst;
+                slot.record_id = record_id;
+                slot.phase = UplinkPhase::AwaitingAnchorAck { attempt };
+                slot.pending_timer = Some(PendingUplinkTimer::AckCheck {
+                    at_ms: ack_check_at_ms,
+                    attempt,
+                });
+                return Ok(gen);
+            }
         }
-        let idx = self.select_slot_index(event_id);
-        let fallback_peer = match self.slots[idx] {
-            Some(ref s) if s.event_id == event_id => s.p2p_fallback_from_peer,
-            _ => None,
-        };
-        let effective_dst = if fallback_peer.is_some() {
-            None
-        } else {
-            dst_uid
-        };
+        let (idx, gen) = self.try_allocate_new_slot()?;
         self.slots[idx] = Some(UplinkSlot {
             event_id,
+            gen,
             priority,
-            dst_uid: effective_dst,
-            payload,
+            dst_uid,
+            record_id,
             phase: UplinkPhase::AwaitingAnchorAck { attempt },
-            p2p_fallback_from_peer: fallback_peer,
+            pending_timer: Some(PendingUplinkTimer::AckCheck {
+                at_ms: ack_check_at_ms,
+                attempt,
+            }),
+            p2p_fallback_from_peer: None,
         });
+        Ok(gen)
     }
 
-    /// Record a scheduled retry (`TimerId::AppOriginRetry { event_id, attempt: next_attempt }`)
-    /// due to TDMA snoop deferral, transient busy radio, or `UplinkAckCheck` backoff.
+    /// Schedule a pre-transmission `DeferredInitial` retry or post-transmission `PostTxRetry`.
+    /// If the slot has never transmitted on RF yet (`existing_gen == None` or currently
+    /// `DeferredInitial`), keeps `DeferredInitial` so pre-TX wire `LINK_ACK`s stay rejected.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_retry_scheduled(
         &mut self,
         event_id: u32,
+        existing_gen: Option<u32>,
         priority: Priority,
         dst_uid: Option<u32>,
         next_attempt: u8,
-        payload: UplinkPayload,
-    ) {
-        if N == 0 {
-            return;
+        record_id: [u8; 16],
+        retry_at_ms: u64,
+    ) -> Result<u32, UplinkTableFull> {
+        if let Some(gen) = existing_gen {
+            if let Some(slot) = self.find_slot_by_gen_mut(event_id, gen) {
+                let effective_dst = if slot.p2p_fallback_from_peer.is_some() {
+                    None
+                } else {
+                    dst_uid
+                };
+                let already_sent = !matches!(slot.phase, UplinkPhase::DeferredInitial { .. });
+                slot.priority = priority;
+                slot.dst_uid = effective_dst;
+                slot.record_id = record_id;
+                slot.phase = if already_sent {
+                    UplinkPhase::PostTxRetry { next_attempt }
+                } else {
+                    UplinkPhase::DeferredInitial { next_attempt }
+                };
+                slot.pending_timer = Some(PendingUplinkTimer::OriginRetry {
+                    at_ms: retry_at_ms,
+                    attempt: next_attempt,
+                });
+                return Ok(gen);
+            }
         }
-        let idx = self.select_slot_index(event_id);
-        let fallback_peer = match self.slots[idx] {
-            Some(ref s) if s.event_id == event_id => s.p2p_fallback_from_peer,
-            _ => None,
-        };
-        let effective_dst = if fallback_peer.is_some() {
-            None
-        } else {
-            dst_uid
-        };
+        let (idx, gen) = self.try_allocate_new_slot()?;
         self.slots[idx] = Some(UplinkSlot {
             event_id,
+            gen,
             priority,
-            dst_uid: effective_dst,
-            payload,
-            phase: UplinkPhase::RetryScheduled { next_attempt },
-            p2p_fallback_from_peer: fallback_peer,
+            dst_uid,
+            record_id,
+            phase: UplinkPhase::DeferredInitial { next_attempt },
+            pending_timer: Some(PendingUplinkTimer::OriginRetry {
+                at_ms: retry_at_ms,
+                attempt: next_attempt,
+            }),
+            p2p_fallback_from_peer: None,
         });
+        Ok(gen)
     }
 
-    /// Handle `TimerId::P2pFallbackCheck { event_id }`.
-    /// Fires strictly if the slot is currently `AwaitingDirectP2pAck`; clears `dst_uid = None`
-    /// and records `p2p_fallback_from_peer` so retries never bounce back to `DirectP2p`.
-    pub fn on_p2p_fallback_check(&mut self, event_id: u32) -> Option<UplinkFallbackPlan> {
+    /// Release an untracked fallback slot when `wants_uplink_ack == false` after fallback TX succeeds.
+    pub fn release_untracked_slot(&mut self, event_id: u32, gen: u32) {
         let mut i = 0;
         while i < N {
-            if let Some(ref mut slot) = self.slots[i] {
-                if slot.event_id == event_id {
-                    if let UplinkPhase::AwaitingDirectP2pAck { peer_uid } = slot.phase {
-                        slot.p2p_fallback_from_peer = Some(peer_uid);
-                        slot.dst_uid = None;
-                        slot.phase = UplinkPhase::RetryScheduled { next_attempt: 0 };
-                        return Some(UplinkFallbackPlan {
-                            priority: slot.priority,
-                            payload: slot.payload,
-                        });
-                    }
-                    return None;
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// Handle `TimerId::UplinkAckCheck { event_id, attempt }`.
-    /// Fires strictly when `phase == AwaitingAnchorAck { attempt }` (fencing stale timers).
-    pub fn on_ack_check_timeout(
-        &mut self,
-        event_id: u32,
-        attempt: u8,
-        retry_limit: u8,
-    ) -> AckCheckDecision {
-        let mut i = 0;
-        while i < N {
-            if let Some(ref mut slot) = self.slots[i] {
-                if slot.event_id == event_id {
-                    let live_attempt = match slot.phase {
-                        UplinkPhase::AwaitingAnchorAck { attempt: a } => a,
-                        UplinkPhase::RetryScheduled { next_attempt: a } => a,
-                        UplinkPhase::AwaitingDirectP2pAck { .. } | UplinkPhase::Terminal { .. } => {
-                            return AckCheckDecision::Ignored
-                        }
-                    };
-                    if live_attempt != attempt {
-                        return AckCheckDecision::Ignored;
-                    }
-                    if attempt < retry_limit {
-                        let next_attempt = attempt.saturating_add(1);
-                        slot.phase = UplinkPhase::RetryScheduled { next_attempt };
-                        return AckCheckDecision::ScheduleRetry { next_attempt };
-                    } else {
-                        slot.phase = UplinkPhase::Terminal {
-                            status: UplinkDeliveryStatus::Failed,
+            if let Some(ref s) = self.slots[i] {
+                if s.event_id == event_id
+                    && s.gen == gen
+                    && !matches!(
+                        s.phase,
+                        UplinkPhase::Terminal {
                             status_emitted: false,
-                            last_attempt: attempt,
-                        };
-                        return AckCheckDecision::TerminalFailed;
-                    }
-                }
-            }
-            i += 1;
-        }
-        AckCheckDecision::Ignored
-    }
-
-    /// Handle `TimerId::AppOriginRetry { event_id, attempt }`.
-    /// Fires strictly when `phase == RetryScheduled { next_attempt }` with `next_attempt == attempt`.
-    pub fn take_retry_if_due(&self, event_id: u32, attempt: u8) -> Option<UplinkRetryPlan> {
-        let mut i = 0;
-        while i < N {
-            if let Some(ref slot) = self.slots[i] {
-                if slot.event_id == event_id {
-                    if let UplinkPhase::RetryScheduled { next_attempt } = slot.phase {
-                        if next_attempt == attempt {
-                            return Some(UplinkRetryPlan {
-                                priority: slot.priority,
-                                dst_uid: slot.dst_uid,
-                                payload: slot.payload,
-                            });
+                            ..
                         }
-                    }
-                    return None;
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// Mark an active slot terminal `Failed` if its stored record was evicted before retry.
-    pub fn mark_evicted_record_failed(&mut self, event_id: u32) {
-        let mut i = 0;
-        while i < N {
-            if let Some(ref mut slot) = self.slots[i] {
-                if slot.event_id == event_id && !matches!(slot.phase, UplinkPhase::Terminal { .. })
+                    )
                 {
-                    slot.phase = UplinkPhase::Terminal {
-                        status: UplinkDeliveryStatus::Failed,
-                        status_emitted: false,
-                        last_attempt: 0,
-                    };
+                    self.slots[i] = None;
                     return;
                 }
             }
@@ -432,38 +403,159 @@ impl<const N: usize> UplinkAttemptTable<N> {
         }
     }
 
-    /// Handle an inbound `LINK_ACK` addressed to this node from `sender_uid` for `event_id`.
-    /// Returns `true` iff this ACK transitioned a live attempt into `Terminal { Acked }`.
+    /// Handle `TimerId::P2pFallbackCheck { event_id, gen }`.
+    /// Fires strictly if `slot.gen == gen` and `slot.phase == AwaitingDirectP2pAck`;
+    /// clears `dst_uid = None` and records `p2p_fallback_from_peer` so retries never bounce back.
+    pub fn on_p2p_fallback_check(
+        &mut self,
+        event_id: u32,
+        gen: u32,
+        fallback_retry_at_ms: u64,
+    ) -> Option<UplinkFallbackPlan> {
+        let slot = self.find_slot_by_gen_mut(event_id, gen)?;
+        if let UplinkPhase::AwaitingDirectP2pAck { peer_uid } = slot.phase {
+            slot.p2p_fallback_from_peer = Some(peer_uid);
+            slot.dst_uid = None;
+            slot.phase = UplinkPhase::PostTxRetry { next_attempt: 0 };
+            // Pre-populate a fallback retry obligation in case immediate TX is busy/rejected;
+            // overwritten atomically by `record_anchor_sent` if immediate fallback TX succeeds.
+            slot.pending_timer = Some(PendingUplinkTimer::OriginRetry {
+                at_ms: fallback_retry_at_ms,
+                attempt: 0,
+            });
+            return Some(UplinkFallbackPlan {
+                gen,
+                priority: slot.priority,
+                record_id: slot.record_id,
+            });
+        }
+        None
+    }
+
+    /// Handle `TimerId::UplinkAckCheck { event_id, attempt, gen }`.
+    /// Fires **strictly** when `slot.gen == gen` and `slot.phase == AwaitingAnchorAck { attempt }`
+    /// (never burning unsent retries in `DeferredInitial` or `PostTxRetry`).
+    pub fn on_ack_check_timeout(
+        &mut self,
+        event_id: u32,
+        attempt: u8,
+        gen: u32,
+        retry_limit: u8,
+        retry_at_ms: u64,
+    ) -> AckCheckDecision {
+        let Some(slot) = self.find_slot_by_gen_mut(event_id, gen) else {
+            return AckCheckDecision::Ignored;
+        };
+        let UplinkPhase::AwaitingAnchorAck { attempt: live } = slot.phase else {
+            return AckCheckDecision::Ignored;
+        };
+        if live != attempt {
+            return AckCheckDecision::Ignored;
+        }
+        if attempt < retry_limit {
+            let next_attempt = attempt.saturating_add(1);
+            slot.phase = UplinkPhase::PostTxRetry { next_attempt };
+            slot.pending_timer = Some(PendingUplinkTimer::OriginRetry {
+                at_ms: retry_at_ms,
+                attempt: next_attempt,
+            });
+            AckCheckDecision::ScheduleRetry { next_attempt, gen }
+        } else {
+            slot.phase = UplinkPhase::Terminal {
+                status: UplinkDeliveryStatus::Failed,
+                status_emitted: false,
+                last_attempt: attempt,
+            };
+            slot.pending_timer = None;
+            AckCheckDecision::TerminalFailed
+        }
+    }
+
+    /// Handle `TimerId::AppOriginRetry { event_id, attempt, gen }`.
+    /// Fires strictly when `slot.gen == gen` and `slot.phase` is `DeferredInitial { next_attempt }`
+    /// or `PostTxRetry { next_attempt }` with `next_attempt == attempt`.
+    pub fn take_retry_if_due(
+        &self,
+        event_id: u32,
+        attempt: u8,
+        gen: u32,
+    ) -> Option<UplinkRetryPlan> {
+        if gen == 0 {
+            return None;
+        }
+        let mut i = 0;
+        while i < N {
+            if let Some(ref slot) = self.slots[i] {
+                if slot.event_id == event_id && slot.gen == gen {
+                    match slot.phase {
+                        UplinkPhase::DeferredInitial { next_attempt }
+                        | UplinkPhase::PostTxRetry { next_attempt }
+                            if next_attempt == attempt =>
+                        {
+                            return Some(UplinkRetryPlan {
+                                gen: slot.gen,
+                                priority: slot.priority,
+                                dst_uid: slot.dst_uid,
+                                record_id: slot.record_id,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Mark an active slot terminal `Failed` (at most once) when its stored record was evicted
+    /// or all busy-radio retries were exhausted.
+    pub fn mark_attempt_failed(&mut self, event_id: u32, gen: u32, last_attempt: u8) {
+        if let Some(slot) = self.find_slot_by_gen_mut(event_id, gen) {
+            if !matches!(slot.phase, UplinkPhase::Terminal { .. }) {
+                slot.phase = UplinkPhase::Terminal {
+                    status: UplinkDeliveryStatus::Failed,
+                    status_emitted: false,
+                    last_attempt,
+                };
+                slot.pending_timer = None;
+            }
+        }
+    }
+
+    /// Handle an inbound wire `LINK_ACK` addressed to this node from `sender_uid` for `event_id`.
+    /// Returns `true` iff this ACK transitioned a live **transmitted** attempt into `Terminal { Acked }`.
     pub fn on_link_ack(&mut self, event_id: u32, sender_uid: u32) -> bool {
         let mut i = 0;
         while i < N {
             if let Some(ref mut slot) = self.slots[i] {
                 if slot.event_id == event_id {
                     match slot.phase {
+                        // Never transmitted on RF yet: reject all inbound ACKs!
+                        UplinkPhase::DeferredInitial { .. } => {}
                         UplinkPhase::AwaitingDirectP2pAck { peer_uid } => {
-                            if sender_uid != peer_uid {
-                                return false;
+                            if sender_uid == peer_uid {
+                                slot.phase = UplinkPhase::Terminal {
+                                    status: UplinkDeliveryStatus::Acked,
+                                    status_emitted: false,
+                                    last_attempt: 0,
+                                };
+                                slot.pending_timer = None;
+                                return true;
                             }
-                            slot.phase = UplinkPhase::Terminal {
-                                status: UplinkDeliveryStatus::Acked,
-                                status_emitted: false,
-                                last_attempt: 0,
-                            };
-                            return true;
                         }
-                        UplinkPhase::AwaitingAnchorAck { .. }
-                        | UplinkPhase::RetryScheduled { .. } => {
-                            if slot.p2p_fallback_from_peer == Some(sender_uid) {
-                                return false;
+                        UplinkPhase::AwaitingAnchorAck { .. } | UplinkPhase::PostTxRetry { .. } => {
+                            if slot.p2p_fallback_from_peer != Some(sender_uid) {
+                                slot.phase = UplinkPhase::Terminal {
+                                    status: UplinkDeliveryStatus::Acked,
+                                    status_emitted: false,
+                                    last_attempt: 0,
+                                };
+                                slot.pending_timer = None;
+                                return true;
                             }
-                            slot.phase = UplinkPhase::Terminal {
-                                status: UplinkDeliveryStatus::Acked,
-                                status_emitted: false,
-                                last_attempt: 0,
-                            };
-                            return true;
                         }
-                        UplinkPhase::Terminal { .. } => return false,
+                        UplinkPhase::Terminal { .. } => {}
                     }
                 }
             }
@@ -472,13 +564,45 @@ impl<const N: usize> UplinkAttemptTable<N> {
         false
     }
 
-    /// Emit pending terminal `NodeOutput::UplinkStatus` notifications, committing `status_emitted`
-    /// only after `out.push(...)` accepts the output. Preserves rejected notifications for retry
-    /// without retransmitting completed data.
-    pub fn flush_pending_statuses(&mut self, out: &mut dyn OutputSink) {
+    /// Flush both pending `NodeOutput::SetTimer` obligations and pending terminal
+    /// `NodeOutput::UplinkStatus` notifications, committing each obligation **only**
+    /// after `out.push(...)` returns `true` (`AGENTS.md` §5.5).
+    pub fn flush_obligations(&mut self, out: &mut dyn OutputSink) {
         let mut i = 0;
         while i < N {
             if let Some(ref mut slot) = self.slots[i] {
+                if let Some(pending) = slot.pending_timer {
+                    let output = match pending {
+                        PendingUplinkTimer::P2pFallback { at_ms } => NodeOutput::SetTimer {
+                            at_ms,
+                            timer_id: TimerId::P2pFallbackCheck {
+                                event_id: slot.event_id,
+                                gen: slot.gen,
+                            },
+                        },
+                        PendingUplinkTimer::AckCheck { at_ms, attempt } => NodeOutput::SetTimer {
+                            at_ms,
+                            timer_id: TimerId::UplinkAckCheck {
+                                event_id: slot.event_id,
+                                attempt,
+                                gen: slot.gen,
+                            },
+                        },
+                        PendingUplinkTimer::OriginRetry { at_ms, attempt } => {
+                            NodeOutput::SetTimer {
+                                at_ms,
+                                timer_id: TimerId::AppOriginRetry {
+                                    event_id: slot.event_id,
+                                    attempt,
+                                    gen: slot.gen,
+                                },
+                            }
+                        }
+                    };
+                    if out.push(output) {
+                        slot.pending_timer = None;
+                    }
+                }
                 if let UplinkPhase::Terminal {
                     status,
                     status_emitted: false,
@@ -501,7 +625,25 @@ impl<const N: usize> UplinkAttemptTable<N> {
         }
     }
 
-    /// Maximum active retry attempt across all non-terminal slots (for Quint ITF parity).
+    /// Returns `true` iff any slot is actively waiting on RF for a `LINK_ACK` (`AwaitingDirectP2pAck` or `AwaitingAnchorAck`).
+    pub fn has_awaiting_rx_ack(&self) -> bool {
+        let mut i = 0;
+        while i < N {
+            if let Some(ref slot) = self.slots[i] {
+                if matches!(
+                    slot.phase,
+                    UplinkPhase::AwaitingDirectP2pAck { .. }
+                        | UplinkPhase::AwaitingAnchorAck { .. }
+                ) {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Maximum active retry attempt across all slots (for Quint `node_agent` ITF parity).
     pub fn max_pending_retry_attempt(&self) -> u8 {
         let mut max_att = 0u8;
         let mut i = 0;
@@ -509,8 +651,9 @@ impl<const N: usize> UplinkAttemptTable<N> {
             if let Some(ref slot) = self.slots[i] {
                 let att = match slot.phase {
                     UplinkPhase::AwaitingDirectP2pAck { .. } => 0,
+                    UplinkPhase::DeferredInitial { next_attempt } => next_attempt,
                     UplinkPhase::AwaitingAnchorAck { attempt } => attempt,
-                    UplinkPhase::RetryScheduled { next_attempt } => next_attempt,
+                    UplinkPhase::PostTxRetry { next_attempt } => next_attempt,
                     UplinkPhase::Terminal {
                         status: UplinkDeliveryStatus::Failed,
                         last_attempt,
@@ -537,23 +680,22 @@ impl<const N: usize> Default for UplinkAttemptTable<N> {
     }
 }
 
-/// Deferred P2 DTN item waiting for `TimerId::DtnDrain`.
+/// Deferred P2 DTN record reference waiting for `TimerId::DtnDrain` (body lives in `ScopedRecordStore`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeferredAppItem {
+pub struct DeferredRecordItem {
     pub event_id: u32,
     pub priority: Priority,
     pub dst_uid: Option<u32>,
-    pub is_pli: bool,
-    pub payload: BoundedUplinkBytes<64>,
+    pub record_id: [u8; 16],
 }
 
-/// Option-backed bounded table of DTN-deferred P2 legacy `AppTx` payloads (zero `occupied: bool`).
+/// Option-backed bounded table of DTN-deferred P2 `RecordTx` handles (zero raw byte copies).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeferredAppTable<const N: usize> {
-    slots: [Option<DeferredAppItem>; N],
+pub struct DeferredRecordTable<const N: usize> {
+    slots: [Option<DeferredRecordItem>; N],
 }
 
-impl<const N: usize> DeferredAppTable<N> {
+impl<const N: usize> DeferredRecordTable<N> {
     pub const fn new() -> Self {
         Self { slots: [None; N] }
     }
@@ -566,24 +708,22 @@ impl<const N: usize> DeferredAppTable<N> {
         }
     }
 
-    /// Store a deferred item in the first empty slot (returns `false` if full).
+    /// Store a deferred record handle in the first empty slot (returns `false` if full).
     pub fn push(
         &mut self,
         event_id: u32,
         priority: Priority,
         dst_uid: Option<u32>,
-        is_pli: bool,
-        payload: &[u8],
+        record_id: [u8; 16],
     ) -> bool {
         let mut i = 0;
         while i < N {
             if self.slots[i].is_none() {
-                self.slots[i] = Some(DeferredAppItem {
+                self.slots[i] = Some(DeferredRecordItem {
                     event_id,
                     priority,
                     dst_uid,
-                    is_pli,
-                    payload: BoundedUplinkBytes::from_slice_truncated(payload),
+                    record_id,
                 });
                 return true;
             }
@@ -592,8 +732,8 @@ impl<const N: usize> DeferredAppTable<N> {
         false
     }
 
-    /// Remove and return the deferred item matching `event_id`.
-    pub fn take_by_event_id(&mut self, event_id: u32) -> Option<DeferredAppItem> {
+    /// Remove and return the deferred record handle matching `event_id`.
+    pub fn take_by_event_id(&mut self, event_id: u32) -> Option<DeferredRecordItem> {
         let mut i = 0;
         while i < N {
             if let Some(item) = self.slots[i] {
@@ -608,7 +748,7 @@ impl<const N: usize> DeferredAppTable<N> {
     }
 }
 
-impl<const N: usize> Default for DeferredAppTable<N> {
+impl<const N: usize> Default for DeferredRecordTable<N> {
     fn default() -> Self {
         Self::new()
     }
@@ -620,45 +760,190 @@ mod tests {
     use crate::agent::AgentOutputBuf;
 
     #[test]
-    fn bounded_uplink_bytes_enforces_exact_cap_and_truncates_over_cap_with_zero_tail() {
-        let exact = [0xABu8; 64];
-        let b_exact = BoundedUplinkBytes::<64>::from_slice_truncated(&exact);
-        assert_eq!(b_exact.len(), 64);
-        assert_eq!(b_exact.as_slice(), &exact[..]);
+    fn pending_status_survives_full_8_slot_table_saturation_and_rejects_9th_submission() {
+        // Reproduces Astra P0 Probe #1 directly on the production 8-slot table.
+        let mut tbl = UplinkAttemptTable::<8>::new();
+        let mut sink_ok = AgentOutputBuf::<16>::new();
+        for eid in 1..=8u32 {
+            tbl.record_anchor_sent(
+                eid,
+                None,
+                Priority::P1Standard,
+                None,
+                0,
+                [eid as u8; 16],
+                1_500,
+            )
+            .expect("admit 1..=8");
+            tbl.flush_obligations(&mut sink_ok);
+            sink_ok.clear();
+        }
+        // Acknowledge event 1, then reject its terminal status at a 0-capacity sink.
+        assert!(tbl.on_link_ack(1, 999));
+        let mut full_sink = AgentOutputBuf::<0>::new();
+        tbl.flush_obligations(&mut full_sink);
 
-        let over = [0xCDu8; 65];
-        let b_over = BoundedUplinkBytes::<64>::from_slice_truncated(&over);
-        assert_eq!(b_over.len(), 64);
-        assert_eq!(b_over.as_slice(), &[0xCDu8; 64]);
+        // Attempt to submit event 9 while all 8 slots carry live attempts or unemitted status:
+        // MUST fail closed with backpressure instead of evicting event 1!
+        assert!(!tbl.can_admit_new());
+        assert_eq!(
+            tbl.record_anchor_sent(9, None, Priority::P1Standard, None, 0, [9u8; 16], 2_000),
+            Err(UplinkTableFull)
+        );
 
-        let short = [0x11u8, 0x22, 0x33];
-        let b_short = BoundedUplinkBytes::<64>::from_slice_truncated(&short);
-        assert_eq!(b_short.len(), 3);
-        assert_eq!(b_short.as_slice(), &short);
-        assert!(b_short.buf[3..].iter().all(|&b| b == 0));
+        // Restore output acceptance -> event 1's Acked status is emitted intact!
+        tbl.flush_obligations(&mut sink_ok);
+        assert!(sink_ok.iter().any(|o| matches!(
+            o,
+            NodeOutput::UplinkStatus {
+                event_id: 1,
+                status: UplinkDeliveryStatus::Acked
+            }
+        )));
+        // Now slot 0 is reusable (`status_emitted == true`), so event 9 succeeds!
+        assert!(tbl.can_admit_new());
+        assert!(tbl
+            .record_anchor_sent(9, None, Priority::P1Standard, None, 0, [9u8; 16], 2_500)
+            .is_ok());
     }
 
     #[test]
-    fn p2p_fallback_fences_old_peer_ack_old_timeout_and_never_bounces_back() {
+    fn clear_and_same_event_id_reuse_rejects_old_generation_callbacks() {
+        // Reproduces Astra P0 Probe #2: send event 9 attempt 0 -> clear -> reuse event 9 attempt 0 -> deliver old timeout.
+        let mut tbl = UplinkAttemptTable::<8>::new();
+        let old_gen = tbl
+            .record_anchor_sent(9, None, Priority::P1Standard, None, 0, [0x11; 16], 1_500)
+            .unwrap();
+        let mut out = AgentOutputBuf::<8>::new();
+        tbl.flush_obligations(&mut out);
+        out.clear();
+
+        tbl.clear();
+        let new_gen = tbl
+            .record_anchor_sent(9, None, Priority::P1Standard, None, 0, [0x22; 16], 3_500)
+            .unwrap();
+        assert_ne!(old_gen, new_gen);
+        tbl.flush_obligations(&mut out);
+        out.clear();
+
+        // Deliver old timeout from before `clear()` -> MUST be Ignored!
+        assert_eq!(
+            tbl.on_ack_check_timeout(9, 0, old_gen, 2, 4_000),
+            AckCheckDecision::Ignored
+        );
+        assert_eq!(
+            tbl.slot_for(9).unwrap().phase,
+            UplinkPhase::AwaitingAnchorAck { attempt: 0 }
+        );
+
+        // Current generation timeout fires normally.
+        assert_eq!(
+            tbl.on_ack_check_timeout(9, 0, new_gen, 2, 4_500),
+            AckCheckDecision::ScheduleRetry {
+                next_attempt: 1,
+                gen: new_gen
+            }
+        );
+    }
+
+    #[test]
+    fn pre_transmission_deferred_initial_rejects_all_wire_acks() {
+        // Reproduces Astra P0 Probe #3: unsent deferred uplink rejects ACKs from any sender.
         let mut tbl = UplinkAttemptTable::<4>::new();
-        let payload = UplinkPayload::StoredRecord {
-            record_id: [0x55u8; 16],
-        };
-        tbl.record_direct_p2p_sent(100, Priority::P1Standard, 20, payload);
+        let gen = tbl
+            .record_retry_scheduled(55, None, Priority::P1Standard, None, 0, [0x55; 16], 1_200)
+            .unwrap();
+        assert!(!tbl.on_link_ack(55, 1));
+        assert!(!tbl.on_link_ack(55, 20));
+        assert_eq!(
+            tbl.on_ack_check_timeout(55, 0, gen, 2, 1_800),
+            AckCheckDecision::Ignored
+        );
+
+        // Even a second busy deferral before first TX stays in `DeferredInitial` and rejects ACKs!
+        let _ = tbl
+            .record_retry_scheduled(
+                55,
+                Some(gen),
+                Priority::P1Standard,
+                None,
+                1,
+                [0x55; 16],
+                1_900,
+            )
+            .unwrap();
+        assert!(!tbl.on_link_ack(55, 1));
+
+        // Once actually transmitted on anchor, transitioning to PostTxRetry DOES accept late anchor ACK.
+        let _ = tbl
+            .record_anchor_sent(
+                55,
+                Some(gen),
+                Priority::P1Standard,
+                None,
+                1,
+                [0x55; 16],
+                2_500,
+            )
+            .unwrap();
+        assert_eq!(
+            tbl.on_ack_check_timeout(55, 1, gen, 2, 3_200),
+            AckCheckDecision::ScheduleRetry {
+                next_attempt: 2,
+                gen
+            }
+        );
+        assert!(tbl.on_link_ack(55, 1));
+    }
+
+    #[test]
+    fn p2p_fallback_fences_old_peer_ack_retains_timer_obligation_and_never_bounces_back() {
+        let mut tbl = UplinkAttemptTable::<4>::new();
+        let rid = [0x55u8; 16];
+        let mut full = AgentOutputBuf::<0>::new();
+        let mut out = AgentOutputBuf::<8>::new();
+
+        // Timer rejected on initial DirectP2p -> retained in `pending_timer` until sink accepts!
+        let gen = tbl
+            .record_direct_p2p_sent(100, None, Priority::P1Standard, 20, rid, 1_450)
+            .unwrap();
+        tbl.flush_obligations(&mut full);
+        assert!(tbl.slot_for(100).unwrap().pending_timer.is_some());
+        tbl.flush_obligations(&mut out);
+        assert!(tbl.slot_for(100).unwrap().pending_timer.is_none());
+        assert!(out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                at_ms: 1_450,
+                timer_id: TimerId::P2pFallbackCheck {
+                    event_id: 100,
+                    gen: g
+                }
+            } if *g == gen
+        )));
+        out.clear();
 
         // Wrong peer ACK while awaiting peer 20 must be ignored
         assert!(!tbl.on_link_ack(100, 99));
 
         // DirectP2p times out -> fallback to anchor (clears dst_uid = None, records fallback peer 20)
         let fb = tbl
-            .on_p2p_fallback_check(100)
+            .on_p2p_fallback_check(100, gen, 1_900)
             .expect("P2pFallbackCheck must fire");
-        assert_eq!(fb.payload, payload);
-        // Duplicate P2pFallbackCheck is ignored
-        assert!(tbl.on_p2p_fallback_check(100).is_none());
+        assert_eq!(fb.record_id, rid);
+        assert!(tbl.on_p2p_fallback_check(100, gen, 1_900).is_none());
 
         // Even if caller passes Some(20), record_anchor_sent keeps dst_uid == None (no P2P bounce!)
-        tbl.record_anchor_sent(100, Priority::P1Standard, Some(20), 0, payload);
+        tbl.record_anchor_sent(
+            100,
+            Some(gen),
+            Priority::P1Standard,
+            Some(20),
+            0,
+            rid,
+            2_500,
+        )
+        .unwrap();
         let slot = tbl.slot_for(100).unwrap();
         assert_eq!(slot.dst_uid, None);
         assert_eq!(slot.phase, UplinkPhase::AwaitingAnchorAck { attempt: 0 });
@@ -667,73 +952,6 @@ mod tests {
         assert!(!tbl.on_link_ack(100, 20));
         // Anchor ACK (uid = 1) confirms the uplink exactly once
         assert!(tbl.on_link_ack(100, 1));
-        // Duplicate ACK from anchor is ignored
         assert!(!tbl.on_link_ack(100, 1));
-        // Stale UplinkAckCheck after Acked is ignored
-        assert_eq!(
-            tbl.on_ack_check_timeout(100, 0, 2),
-            AckCheckDecision::Ignored
-        );
-    }
-
-    #[test]
-    fn terminal_status_obligation_survives_output_rejection_without_retransmitting() {
-        let mut tbl = UplinkAttemptTable::<4>::new();
-        let payload = UplinkPayload::Legacy {
-            is_pli: false,
-            bytes: BoundedUplinkBytes::from_slice_truncated(b"hi"),
-        };
-        tbl.record_anchor_sent(200, Priority::P1Standard, None, 2, payload);
-        assert_eq!(
-            tbl.on_ack_check_timeout(200, 2, 2),
-            AckCheckDecision::TerminalFailed
-        );
-
-        // First flush fails because sink is full (0 capacity)
-        let mut full = AgentOutputBuf::<0>::new();
-        tbl.flush_pending_statuses(&mut full);
-        assert_eq!(
-            tbl.slot_for(200).unwrap().phase,
-            UplinkPhase::Terminal {
-                status: UplinkDeliveryStatus::Failed,
-                status_emitted: false,
-                last_attempt: 2,
-            }
-        );
-
-        // Second flush succeeds on normal sink and commits status_emitted = true
-        let mut out = AgentOutputBuf::<4>::new();
-        tbl.flush_pending_statuses(&mut out);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(
-            out.iter().next(),
-            Some(NodeOutput::UplinkStatus {
-                event_id: 200,
-                status: UplinkDeliveryStatus::Failed
-            })
-        ));
-        // Third flush emits nothing (at-most-once accepted emission)
-        out.clear();
-        tbl.flush_pending_statuses(&mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn clear_fences_stale_callbacks_across_reset_and_slot_reuse() {
-        let mut tbl = UplinkAttemptTable::<2>::new();
-        let payload = UplinkPayload::Legacy {
-            is_pli: false,
-            bytes: BoundedUplinkBytes::from_slice_truncated(b"old"),
-        };
-        tbl.record_anchor_sent(300, Priority::P1Standard, None, 0, payload);
-        tbl.clear();
-
-        // Stale timeout, retry, and ACK from before reset are all ignored
-        assert_eq!(
-            tbl.on_ack_check_timeout(300, 0, 2),
-            AckCheckDecision::Ignored
-        );
-        assert!(tbl.take_retry_if_due(300, 1).is_none());
-        assert!(!tbl.on_link_ack(300, 1));
     }
 }

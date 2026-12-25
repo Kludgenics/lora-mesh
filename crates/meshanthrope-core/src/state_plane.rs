@@ -10,7 +10,7 @@
 /// Number of content-defined buckets (`origin_uid & 0x0F`).
 pub const STATE_PLANE_BUCKETS: usize = 16;
 
-/// One bounded slot in [`LatestStateTable`] (`16 B` compact `#![no_std]` layout).
+/// One bounded slot in [`LatestStateTable`] (`32 B` compact `#![no_std]` layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatestStateSlot {
     pub occupied: bool,
@@ -20,6 +20,7 @@ pub struct LatestStateSlot {
     pub origin_uid: u32,
     pub event_id: u32,
     pub ts_delta_ms: u32,
+    pub record_id: Option<[u8; 16]>,
 }
 
 impl LatestStateSlot {
@@ -31,6 +32,7 @@ impl LatestStateSlot {
         origin_uid: 0,
         event_id: 0,
         ts_delta_ms: 0,
+        record_id: None,
     };
 }
 
@@ -138,6 +140,31 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         priority_flags: u8,
         mark_dirty: bool,
     ) -> StateUpsertOutcome {
+        self.upsert_with_record(
+            origin_uid,
+            kind_tag,
+            event_id,
+            ts_delta_ms,
+            priority_flags,
+            mark_dirty,
+            None,
+        )
+    }
+
+    /// Upsert a latest-wins state item keyed by `(origin_uid, kind_tag)` carrying its
+    /// `ScopedRecordStore` `record_id` so `FLAG_BUNDLE_STATE_SYNC` bursts transmit full
+    /// indexed records rather than metadata-only stubs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_with_record(
+        &mut self,
+        origin_uid: u32,
+        kind_tag: u8,
+        event_id: u32,
+        ts_delta_ms: u32,
+        priority_flags: u8,
+        mark_dirty: bool,
+        record_id: Option<[u8; 16]>,
+    ) -> StateUpsertOutcome {
         if CAP == 0 {
             return StateUpsertOutcome::StaleOrDuplicate;
         }
@@ -165,6 +192,7 @@ impl<const CAP: usize> LatestStateTable<CAP> {
                         origin_uid,
                         event_id,
                         ts_delta_ms,
+                        record_id,
                     };
                     if mark_dirty {
                         self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);
@@ -207,6 +235,7 @@ impl<const CAP: usize> LatestStateTable<CAP> {
             origin_uid,
             event_id,
             ts_delta_ms,
+            record_id,
         };
         if mark_dirty {
             self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);

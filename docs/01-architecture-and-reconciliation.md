@@ -27,17 +27,17 @@ Meshanthrope separates a ~200-node LoRa deployment into **6–12 always-on Tier 
 |---|---|---|
 | `0x01` | `Beacon` | `16 / 24 / 32 B` native L2 anchor beacon |
 | `0x02` | `SyncCursorReq` | `29 B` (`19 B` hdr + `cell_id 4B + last_seq 4B + mmr_tip_trunc 2B`) |
-| `0x03` | `DataBundle` | Multi-item sync burst: `9 B` bundle metadata (`cell_id 4B + base_seq 4B + count_flags 1B` packing `FLAG_CHUNKED` in bit 7 and `count` in bits `0..6`) + optional `4 B` `ChunkHeader` (`bundle_id u16 + chunk_idx u8 + total_chunks u8` when `count_flags & FLAG_CHUNKED != 0`) + packed items `<= 237 B` |
+| `0x03` | `DataBundle` | Multi-item indexed-record sync burst (`BUNDLE_PAD_RECORD_V1 = 0xFE` exclusively; legacy unindexed `0xFD` / fixed-stride bundles removed): `9 B` bundle metadata (`cell_id 4B + base_seq 4B + count_flags 1B` packing `FLAG_CHUNKED` in bit 7, `FLAG_CHUNK_RLNC` in bit 6, and `count` `0..=63` in bits `0..=5`) + optional `4 B` `ChunkHeader` + `batch_end_seq (u32) + count (u16) + 0xFE` + `RecordIndex` items (`entry_tag` `1..=4`: full `32..=42 B` or compact `10..=27 B`, inline `<= 160 B` or index-only `BODY_REQ`/`BODY_CHUNK`) `<= 237 B` |
 | `0x04` | `NegSyncFrame` | `NEGENTROPY_VERSION = 0x61`: Mode `0` Skip, Mode `1` Fingerprint (`<= 8` ranges @ `Baseline/FullAead` or `<= 7` @ `ScopedAead`), Mode `2` IdList (`<= 12` IDs @ `Baseline/FullAead` or `<= 11` @ `ScopedAead`) |
 | `0x05` | `DiscoveryAdvert` | `18 B` compact body or `90 B` `SignedDiscoveryAdvert` (`26 B` body + `64 B` Ed25519 sig) |
 | `0x06` | `MailboxIndex` | `12 B` metadata + `80 B` `RecipientBloom640` (`111–131 B <= 237 B`) |
-| `0x07` | `DirectP2p` | Compact 1-hop P2P data frame (`9 B` body: `subtype 1B + event_id 4B + ts_prio 4B` + up to `209 B` payload; `origin_uid` inherited from `FrameHeader.src_node`) + `LinkAck` / `UplinkAck` subtypes |
+| `0x07` | `DirectP2p` | Compact 1-hop P2P frame: `0x01` data (`9 B` header: `subtype 1B + event_id 4B + ts_prio 4B` + `SUBTYPE_RECORD_INLINE (0xB3)` + `RecordIndex (32..=42 B)` + inline body; unindexed P2P frames fail closed as `Malformed`), `0x02` `LinkAck` (`9 B` or `10 B` concentrator ADR/TPC), `0xB1` `BodyReq` (`20 B`), `0xB2` `BodyChunk` |
 | `0x08` / `0x09` | `JoinReq` / `JoinAck` | Unkeyed discovery onboarding with PoW + `DeviceCert` digest |
 | `0x0A` | `ConfigEpoch` | `120 B` two-phase `STAGE`/`TRIAL`/`CONFIRM` signed config frame |
 | `0x0B` | `PhyLease` | Extension 1 `41 B` `PHY_LEASE_REQ` / `PHY_LEASE_ACK` / `LEASE_DONE_ACK` |
 | `0x0C` | `OwnerControl` | Signed remote `OwnerControlCmd` / `DeviceOwnerAcl` update |
 | `0x0D` | `KemHandshake` | Extension 3 chunked `KEM_INIT` / `KEM_RESP` |
-| `0x0E` | `AppUplink` | Compact client-to-anchor uplink (`8 B` body: `event_id 4B + ts_prio 4B` + up to `210 B` payload, `214 B` broadcast; `origin_uid` inherited from `FrameHeader.src_node`, `cell_id` from `dst_node` — `27 B` unicast / `23 B` broadcast total overhead) |
+| `0x0E` | `AppUplink` | Indexed-record client-to-anchor uplink (`8 B` `AppUplinkHeader`: `event_id 4B + ts_prio 4B` + `SUBTYPE_RECORD_INLINE (0xB3)` + `RecordIndex (32..=42 B)` + up to `175 B` single-frame inline body, or index-only for `> 175 B` served via `BODY_REQ`/`BODY_CHUNK`; unindexed uplinks fail closed as `Malformed`) |
 
 ### 1.2 Two-Stage Hybrid Reconciliation (`reconcile.rs`)
 

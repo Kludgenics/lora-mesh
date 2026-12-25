@@ -136,39 +136,20 @@ pub struct EventClassInput {
     pub tx_time_ms: u64,
     pub horizon_ms: u64,
     pub origin_is_adversary: bool,
-    pub record_kind: Option<u8>,
+    pub record_kind: u8,
     pub record_flags: u8,
-    pub fallback_is_position: bool,
-    pub fallback_is_nodeinfo: bool,
 }
 
-/// Classify an event into excluded, immutable message, or latest-wins state.
-///
-/// Explicit wire `record_kind` is authoritative whenever present (`Some(k)`): only
-/// `Some(KIND_POSITION)` (or legacy unindexed `None` with `fallback_is_position && !fallback_is_nodeinfo`)
-/// is scored as `LatestWinsPosition`, preventing a non-position wire record from being
-/// misclassified by a stale `is_pli` / `portnum` fallback flag.
+/// Classify an indexed record event into excluded, immutable message, or latest-wins state.
 #[inline]
 pub const fn classify_event(inp: EventClassInput) -> EventScoreClass {
     if inp.tx_time_ms >= inp.horizon_ms || inp.origin_is_adversary {
         return EventScoreClass::Excluded;
     }
-    let is_position = match inp.record_kind {
-        Some(k) => k == KIND_POSITION,
-        None => inp.fallback_is_position && !inp.fallback_is_nodeinfo,
-    };
-    if is_position {
+    if inp.record_kind == KIND_POSITION {
         return EventScoreClass::LatestWinsPosition;
     }
-    let is_latest_wins = match inp.record_kind {
-        Some(_) => (inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0,
-        None => {
-            (inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0
-                || inp.fallback_is_nodeinfo
-                || inp.fallback_is_position
-        }
-    };
-    if is_latest_wins {
+    if (inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0 {
         EventScoreClass::LatestWinsNonPosition
     } else {
         EventScoreClass::ImmutableMessage
@@ -312,15 +293,15 @@ pub struct PositionUpdate {
 
 impl PositionUpdate {
     pub fn new(
-        index: Option<&meshanthrope_core::records::RecordIndex>,
+        index: &meshanthrope_core::records::RecordIndex,
         tx_time_ms: u64,
         ev_order: u32,
     ) -> Self {
-        let keyed = index.filter(|r| r.has_key());
+        let has_k = index.has_key();
         Self {
-            key: keyed.map(|r| r.key),
+            key: has_k.then_some(index.key),
             stamp: VersionStamp {
-                record_version: keyed.map(|r| r.version),
+                record_version: has_k.then_some(index.version),
                 tx_time_ms,
                 ev_order,
             },

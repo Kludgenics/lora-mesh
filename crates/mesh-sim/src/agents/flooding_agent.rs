@@ -1,9 +1,9 @@
 //! Clean byte-only Meshtastic Managed Flooding `NodeAgent`.
 //!
 //! - Always opens `RadioMode::RxListen` on `(working_freq_hz, base_phy)`.
-//! - `AppTx` encodes a `<= 237 B` frame (`21 B` `FrameHeader` + body) with `hops_left = 3`
-//!   and emits `AppDeliver { event_id }`.
-//! - `RadioRx` decodes the frame, deduplicates by `event_id`, emits `AppDeliver { event_id }`,
+//! - `RecordTx` encodes a `<= 237 B` frame (`19 B` broadcast `FrameHeader` + `6 B` flood header + `RecordIndex` + body) with `hops_left = 3`
+//!   and emits `RecordDeliver { event_id, envelope }`.
+//! - `RadioRx` decodes the frame, deduplicates by `event_id`, emits `RecordDeliver { event_id, envelope }`,
 //!   and schedules an SNR-weighted `TimerId::Custom` rebroadcast while `hops_left > 1`.
 
 use crate::agents::SimProtocolAgent;
@@ -40,7 +40,6 @@ struct PendingRelay {
     src_uid: u32,
     dst_uid: u32,
     prio_u8: u8,
-    is_record: bool,
     payload: Vec<u8>,
 }
 
@@ -144,7 +143,6 @@ impl ManagedFloodingAgent {
         event_id: u32,
         hops_left: u8,
         prio_u8: u8,
-        is_record: bool,
         payload: &[u8],
     ) -> Option<([u8; MAX_INNER_MTU], usize)> {
         let plen = payload.len().min(MAX_FLOOD_PAYLOAD);
@@ -160,11 +158,7 @@ impl ManagedFloodingAgent {
             src_node: src_uid,
             dst_node: dst_uid,
             epoch: 1,
-            flags_suite: if is_record {
-                0x01 | FLAG_FLOOD_RECORD
-            } else {
-                0x01
-            },
+            flags_suite: 0x01 | FLAG_FLOOD_RECORD,
             scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
@@ -185,52 +179,6 @@ impl ManagedFloodingAgent {
 impl NodeAgent for ManagedFloodingAgent {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
         match input {
-            NodeInput::AppTx {
-                now_ms,
-                event_id,
-                priority,
-                dst,
-                payload,
-            } => {
-                if now_ms < self.join_time_ms {
-                    return;
-                }
-                self.seen_events.insert(event_id);
-                self.relayed_events.insert(event_id);
-                self.received_payloads.insert(
-                    event_id,
-                    payload[..payload.len().min(MAX_FLOOD_PAYLOAD)].to_vec(),
-                );
-                let _ = out.push(NodeOutput::AppDeliver { event_id });
-
-                let prio_u8 = Self::priority_to_u8(priority);
-                let dst_uid = dst.unwrap_or(u32::MAX);
-                if let Some((frame, len)) = Self::encode_flood_frame(
-                    self.node_uid,
-                    dst_uid,
-                    event_id,
-                    3,
-                    prio_u8,
-                    false,
-                    payload,
-                ) {
-                    let class = match priority {
-                        Priority::P0Sos => TxTrafficClass::P0,
-                        Priority::P1Standard => TxTrafficClass::P1,
-                        Priority::P2Backfill => TxTrafficClass::P2,
-                    };
-                    self.emit_or_queue_tx(
-                        frame,
-                        len,
-                        TxTelemetry {
-                            class,
-                            dst_uid: dst,
-                            is_discovery: false,
-                        },
-                        out,
-                    );
-                }
-            }
             NodeInput::RecordTx {
                 now_ms,
                 event_id,
@@ -242,15 +190,14 @@ impl NodeAgent for ManagedFloodingAgent {
                 if now_ms < self.join_time_ms {
                     return;
                 }
+                let Ok(envelope) = RecordEnvelope::new(index, body) else {
+                    return;
+                };
                 self.seen_events.insert(event_id);
                 self.relayed_events.insert(event_id);
                 self.received_payloads
                     .insert(event_id, body[..body.len().min(MAX_FLOOD_PAYLOAD)].to_vec());
-                if let Ok(envelope) = RecordEnvelope::new(index, body) {
-                    let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
-                } else {
-                    let _ = out.push(NodeOutput::AppDeliver { event_id });
-                }
+                let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
 
                 let mut wire_buf = [0u8; MAX_FLOOD_PAYLOAD];
                 if let Ok(idx_len) = index.encode(&mut wire_buf) {
@@ -264,7 +211,6 @@ impl NodeAgent for ManagedFloodingAgent {
                         event_id,
                         3,
                         prio_u8,
-                        true,
                         &wire_buf[..idx_len + body_copy],
                     ) {
                         let class = match priority {
@@ -297,33 +243,27 @@ impl NodeAgent for ManagedFloodingAgent {
                 let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
                     return;
                 };
-                if hdr.src_node == self.node_uid || body.len() < FLOOD_BODY_HDR_LEN {
+                if hdr.src_node == self.node_uid
+                    || body.len() < FLOOD_BODY_HDR_LEN
+                    || (hdr.flags_suite & FLAG_FLOOD_RECORD) == 0
+                {
                     return;
                 }
                 let event_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                 let hops_left = body[4];
                 let prio_u8 = body[5];
                 let rx_payload = &body[FLOOD_BODY_HDR_LEN..];
-                let is_record = (hdr.flags_suite & FLAG_FLOOD_RECORD) != 0;
+                let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) else {
+                    return;
+                };
+                let rec_body = &rx_payload[idx_len..];
+                let Ok(envelope) = RecordEnvelope::new(index, rec_body) else {
+                    return;
+                };
 
                 if self.seen_events.insert(event_id) {
-                    if is_record {
-                        if let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) {
-                            let rec_body = &rx_payload[idx_len..];
-                            self.received_payloads.insert(event_id, rec_body.to_vec());
-                            if let Ok(envelope) = RecordEnvelope::new(index, rec_body) {
-                                let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
-                            } else {
-                                let _ = out.push(NodeOutput::AppDeliver { event_id });
-                            }
-                        } else {
-                            self.received_payloads.insert(event_id, rx_payload.to_vec());
-                            let _ = out.push(NodeOutput::AppDeliver { event_id });
-                        }
-                    } else {
-                        self.received_payloads.insert(event_id, rx_payload.to_vec());
-                        let _ = out.push(NodeOutput::AppDeliver { event_id });
-                    }
+                    self.received_payloads.insert(event_id, rec_body.to_vec());
+                    let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
                     if hops_left > 1 && self.relayed_events.insert(event_id) {
                         let snr_db = (snr_db_x4 as f32) / 4.0;
                         let snr_norm = ((20.0 - snr_db.clamp(-20.0, 20.0)) / 40.0).clamp(0.05, 1.0);
@@ -340,7 +280,6 @@ impl NodeAgent for ManagedFloodingAgent {
                                 src_uid: hdr.src_node,
                                 dst_uid: hdr.dst_node,
                                 prio_u8,
-                                is_record,
                                 payload: rx_payload.to_vec(),
                             },
                         );
@@ -370,7 +309,6 @@ impl NodeAgent for ManagedFloodingAgent {
                         relay.event_id,
                         relay.hops_left,
                         relay.prio_u8,
-                        relay.is_record,
                         &relay.payload,
                     ) {
                         self.emit_or_queue_tx(
@@ -451,15 +389,25 @@ mod tests {
         let mut b = ManagedFloodingAgent::for_node(&test_node(1, 0x20), 60_000, &cfg);
         let mut c = ManagedFloodingAgent::for_node(&test_node(2, 0x30), 60_000, &cfg);
         let payload = b"Austin board: Pennybacker traffic clear";
+        let index = crate::workload::synthetic_record_index(
+            0x10,
+            "BOARD_POST",
+            1,
+            77,
+            1_000,
+            crate::workload::AppPriority::P1,
+            payload.len(),
+        );
 
         let mut out_a = AgentOutputBuf::<8>::new();
         a.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 1_000,
                 event_id: 77,
                 priority: Priority::P1Standard,
                 dst: None,
-                payload,
+                index,
+                body: payload,
             },
             &mut out_a,
         );

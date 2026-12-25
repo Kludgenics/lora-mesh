@@ -19,7 +19,6 @@ use mesh_sim_scoring::{
     EventClassInput, EventScoreClass, RecipientCheckInput, RecipientDisposition, VersionStamp,
     CHAT_DEADLINES_MS,
 };
-use meshanthrope_apps::{KIND_NODE_INFO, KIND_POSITION};
 use meshanthrope_core::agent::{
     AgentStats, NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxId, TxTelemetry,
 };
@@ -794,7 +793,7 @@ impl NodeAgent for CausalSleepAgent {
                     self.inner.step(input, &mut sink);
                 }
             }
-            NodeInput::AppTx { now_ms, .. } | NodeInput::RecordTx { now_ms, .. } => {
+            NodeInput::RecordTx { now_ms, .. } => {
                 self.flush_deferred_and_retries(now_ms, out);
                 if self.gate.is_sleeping() {
                     return;
@@ -1024,31 +1023,26 @@ pub(crate) fn compute_catchup_report(
             tx_time_ms: ev.tx_time_ms,
             horizon_ms: scenario.duration_ms,
             origin_is_adversary,
-            record_kind: ev.record_index.map(|r| r.kind),
-            record_flags: ev.record_index.map_or(0, |r| r.flags),
-            fallback_is_position: ev.portnum == "POSITION_APP" || ev.is_pli,
-            fallback_is_nodeinfo: ev.portnum == "NODEINFO_APP",
+            record_kind: ev.record_index.kind,
+            record_flags: ev.record_index.flags,
         });
-        let is_chat =
-            is_chat_deadline_event(score_class, ev.record_index.map(|r| r.kind), &ev.portnum);
+        let is_chat = is_chat_deadline_event(score_class, ev.record_index.kind);
         chat_flags.push(is_chat);
 
         let state_info = match score_class {
             EventScoreClass::LatestWinsPosition | EventScoreClass::LatestWinsNonPosition => {
-                let keyed = ev.record_index.filter(|r| r.has_key());
-                let kind = ev.record_index.map_or(
-                    if score_class == EventScoreClass::LatestWinsPosition {
-                        KIND_POSITION
-                    } else {
-                        KIND_NODE_INFO
-                    },
-                    |r| r.kind,
+                let has_k = ev.record_index.has_key();
+                let kind = ev.record_index.kind;
+                let lkey = (
+                    ev.origin_idx,
+                    scope_id,
+                    kind,
+                    has_k.then_some(ev.record_index.key),
                 );
-                let lkey = (ev.origin_idx, scope_id, kind, keyed.map(|r| r.key));
                 let next_id = key_map.len() as u32;
                 let key_id = *key_map.entry(lkey).or_insert(next_id);
                 let stamp = VersionStamp {
-                    record_version: keyed.map(|r| r.version),
+                    record_version: has_k.then_some(ev.record_index.version),
                     tx_time_ms: ev.tx_time_ms,
                     ev_order: ev_idx as u32,
                 };

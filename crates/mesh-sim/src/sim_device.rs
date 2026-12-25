@@ -4,7 +4,7 @@
 //! (`LowMhz` vs. `HighMhz`), standalone quiet-interval maintenance wakes, and Rodie-style
 //! forced-awake `WakeScheduler` job packing uniformly across all protocols inside `mesh-sim`.
 
-use meshanthrope_core::agent::{NodeOutput, OutputSink, TxId};
+use meshanthrope_core::agent::{NodeOutput, OutputSink, RadioMode, TxId};
 use meshanthrope_core::boards::BoardTarget;
 use meshanthrope_core::power::PowerState;
 use meshanthrope_core::rtc_margin::{
@@ -20,7 +20,7 @@ use meshanthrope_device::retention::{RtcMarginRetention, RTC_MARGIN_RETENTION_WO
 use meshanthrope_device::sleep_controller::{
     BoardPowerPlan, PowerRail, RailDemand, SleepController,
 };
-use meshanthrope_device::sleep_lock::{SleepLock, SleepLockPowerExt};
+use meshanthrope_device::sleep_lock::{ActiveWindowTracker, SleepLock, SleepLockPowerExt};
 use meshanthrope_device::wake_hooks::{HookSpec, WakePhase, WakeQueue, WakeScheduler};
 
 const BAT_OCV_HOOK_ID: u8 = 1;
@@ -64,6 +64,8 @@ pub struct SimDevice {
     pub standalone_wakes: u32,
     pub rc_cal_runs: u32,
     pub wake_hook_active_us: u64,
+    pub radio_active_window: ActiveWindowTracker,
+    radio_in_rx_listen: bool,
     pub last_plan: BoardPowerPlan,
 }
 
@@ -158,6 +160,8 @@ impl SimDevice {
             standalone_wakes: 0,
             rc_cal_runs: 0,
             wake_hook_active_us: 0,
+            radio_active_window: ActiveWindowTracker::new(),
+            radio_in_rx_listen: false,
             last_plan: initial_plan,
         }
     }
@@ -209,12 +213,26 @@ impl SimDevice {
     /// and timer tracking) and syncs [`BatterySamplerPolicy`] load state.
     pub fn on_node_output(&mut self, now_ms: u64, output: &NodeOutput) {
         match *output {
-            NodeOutput::AppDeliver { .. }
-            | NodeOutput::RecordDeliver { .. }
+            NodeOutput::RecordDeliver { .. }
             | NodeOutput::HistoryGap { .. }
             | NodeOutput::RecordBodyMissing { .. }
             | NodeOutput::UplinkStatus { .. } => return,
-            _ => {}
+            NodeOutput::RadioTx { .. } => {
+                self.radio_active_window.on_enter(now_ms);
+            }
+            NodeOutput::SetRadioMode(mode) => match mode {
+                RadioMode::RxListen { .. } => {
+                    self.radio_in_rx_listen = true;
+                    self.radio_active_window.on_enter(now_ms);
+                }
+                RadioMode::Sleep | RadioMode::Cad => {
+                    self.radio_in_rx_listen = false;
+                    if !self.radio_bridge.tx_active() {
+                        self.radio_active_window.on_exit(now_ms);
+                    }
+                }
+            },
+            NodeOutput::SetTimer { .. } => {}
         }
         let _ = self.radio_bridge.push(*output);
         while let Some(cmd) = self.radio_bridge.pop_command() {
@@ -237,6 +255,9 @@ impl SimDevice {
     /// Releases an in-flight `TxId` in [`RadioBridge`] when `SimEther` rejects or finishes TX.
     pub fn on_tx_complete_or_rejected(&mut self, now_ms: u64, tx_id: TxId) {
         let _ = self.radio_bridge.complete_tx(tx_id);
+        if !self.radio_bridge.tx_active() && !self.radio_in_rx_listen {
+            self.radio_active_window.on_exit(now_ms);
+        }
         self.battery_sampler.sync_load_state(
             self.radio_bridge.tx_active(),
             self.radio_bridge.tx_load_seq(),

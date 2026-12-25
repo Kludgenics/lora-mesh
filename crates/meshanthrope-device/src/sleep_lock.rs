@@ -22,7 +22,7 @@
 
 use meshanthrope_core::power::PowerState;
 
-pub use miser::sleep_lock::{SleepGuard, SleepLevel, SleepLock};
+pub use miser::sleep_lock::{ActiveWindowTracker, SleepGuard, SleepLevel, SleepLock};
 
 /// Projects [`SleepLock`] guard counts onto `meshanthrope_core::power::PowerState`.
 pub trait SleepLockPowerExt {

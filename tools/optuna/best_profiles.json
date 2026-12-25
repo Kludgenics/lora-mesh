@@ -17,14 +17,10 @@
       "enable_sync_circuit": false,
       "circuit_p2_suppress_util_pct": 30,
       "enable_compact_bundle": true,
-      "enable_xor_fec": false,
-      "enable_iblt_sync": true,
       "immediate_flush_delay_ms": 300
     },
     "micro_anchor_proxy": {
       "upstream_sync_interval_s": 16,
-      "pull_backoff_ms": 180,
-      "max_cached_items": 256,
       "max_bundle_burst": 36,
       "micro_anchor_coalesce_delay_ms": 250,
       "micro_pull_min_interval_ms": 75000,
@@ -33,7 +29,6 @@
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
-      "slotted_rx_stride": 1,
       "cursor_backoff_base_ms": 220,
       "cursor_backoff_snr_scale_ms": 15,
       "anchor_hyst_db": 6.0,
@@ -65,14 +60,10 @@
       "enable_sync_circuit": false,
       "circuit_p2_suppress_util_pct": 30,
       "enable_compact_bundle": true,
-      "enable_xor_fec": false,
-      "enable_iblt_sync": true,
       "immediate_flush_delay_ms": 250
     },
     "micro_anchor_proxy": {
       "upstream_sync_interval_s": 12,
-      "pull_backoff_ms": 140,
-      "max_cached_items": 256,
       "max_bundle_burst": 28,
       "micro_anchor_coalesce_delay_ms": 200,
       "micro_pull_min_interval_ms": 65000,
@@ -81,7 +72,6 @@
     },
     "leaf_handheld_battery": {
       "wor_cad_interval_ms": 3500,
-      "slotted_rx_stride": 1,
       "cursor_backoff_base_ms": 200,
       "cursor_backoff_snr_scale_ms": 50,
       "anchor_hyst_db": 3.5,

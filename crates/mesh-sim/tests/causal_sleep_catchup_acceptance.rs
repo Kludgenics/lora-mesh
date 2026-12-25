@@ -195,7 +195,7 @@ fn build_absence_fixture() -> (TerrainGrid, Scenario, AudienceMetadata, UserActi
             payload_bytes: body.len(),
             is_pli: true,
             payload: body.to_vec(),
-            record_index: Some(RecordIndex {
+            record_index: RecordIndex {
                 origin_uid: 0x1000 + origin_idx as u32,
                 ts_delta_ms: 0,
                 record_id: rid,
@@ -206,7 +206,7 @@ fn build_absence_fixture() -> (TerrainGrid, Scenario, AudienceMetadata, UserActi
                 recipient_tag: 0,
                 version: ver,
                 body_len: body.len() as u16,
-            }),
+            },
         }
     };
 
@@ -225,7 +225,7 @@ fn build_absence_fixture() -> (TerrainGrid, Scenario, AudienceMetadata, UserActi
             payload_bytes: body.len(),
             is_pli: false,
             payload: body,
-            record_index: Some(RecordIndex {
+            record_index: RecordIndex {
                 origin_uid: 0x1000 + origin_idx as u32,
                 ts_delta_ms: 0,
                 record_id: rid,
@@ -236,7 +236,7 @@ fn build_absence_fixture() -> (TerrainGrid, Scenario, AudienceMetadata, UserActi
                 recipient_tag: 0,
                 version: 0,
                 body_len: 40,
-            }),
+            },
         }
     };
 
@@ -372,7 +372,15 @@ fn remote_rf_burst_and_cad_cannot_wake_power_down_or_deep_sleep() {
             payload_bytes: 24,
             is_pli: false,
             payload: vec![0xAB; 24],
-            record_index: None,
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0x1001,
+                "TEXT_MESSAGE_APP",
+                SCOPE_PUBLIC,
+                1,
+                5_000,
+                AppPriority::P1,
+                24,
+            ),
         }],
         roadways: Vec::new(),
     };
@@ -583,12 +591,13 @@ fn sink_rejection_rollback_retry_stale_timer_fencing_and_atomic_reset() {
     // Unused imports sanity check (Priority used via RecordTx edge check).
     let mut dummy_sink = RecordingSink::accepting();
     agent.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 8_300,
             event_id: 99,
             priority: Priority::P1Standard,
             dst: None,
-            payload: b"hello",
+            index: RecordIndex::EMPTY,
+            body: b"hello",
         },
         &mut dummy_sink,
     );
@@ -791,7 +800,15 @@ fn multi_mode_sim_ether_regression_zero_legal_violations() {
                 payload_bytes: 20,
                 is_pli: true,
                 payload: vec![0x50; 20],
-                record_index: None,
+                record_index: mesh_sim::workload::synthetic_record_index(
+                    0x1001,
+                    "POSITION_APP",
+                    SCOPE_PUBLIC,
+                    1,
+                    30_000,
+                    AppPriority::P1,
+                    20,
+                ),
             },
             AppEvent {
                 event_id: 2,
@@ -803,7 +820,15 @@ fn multi_mode_sim_ether_regression_zero_legal_violations() {
                 payload_bytes: 32,
                 is_pli: false,
                 payload: vec![0x43; 32],
-                record_index: None,
+                record_index: mesh_sim::workload::synthetic_record_index(
+                    0x1001,
+                    "TEXT_MESSAGE_APP",
+                    SCOPE_PUBLIC,
+                    2,
+                    60_000,
+                    AppPriority::P1,
+                    32,
+                ),
             },
             AppEvent {
                 event_id: 3,
@@ -815,7 +840,15 @@ fn multi_mode_sim_ether_regression_zero_legal_violations() {
                 payload_bytes: 32,
                 is_pli: false,
                 payload: vec![0x44; 32],
-                record_index: None,
+                record_index: mesh_sim::workload::synthetic_record_index(
+                    0x1003,
+                    "TEXT_MESSAGE_APP",
+                    SCOPE_PUBLIC,
+                    3,
+                    120_000,
+                    AppPriority::P1,
+                    32,
+                ),
             },
         ],
         roadways: Vec::new(),

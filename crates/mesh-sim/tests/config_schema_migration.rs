@@ -3,8 +3,7 @@
 
 use mesh_sim::agents::AnchorBeaconedSimAgent;
 use mesh_sim::protocols::{
-    build_sim_config_from_cli, resolve_channel_plan, resolve_chunk_parity_mode,
-    resolve_reconcile_mode, AnchorAlwaysOnProfile, BatchCandidateSpec, CliSimConfigInputs,
+    build_sim_config_from_cli, AnchorAlwaysOnProfile, BatchCandidateSpec, CliSimConfigInputs,
     LeafHandheldBatteryProfile, MicroAnchorProxyProfile, RoleTuningProfileSet, SimChannelPlan,
     SimChunkParityMode, SimCoalesceSchedule, SimConfig, SimReconcileMode,
 };
@@ -77,21 +76,15 @@ fn default_cli_inputs(region: RegionConfig, phy: PhyPreset) -> CliSimConfigInput
         reconcile_mode: None,
         chunk_parity_mode: None,
         channel_plan: None,
-        iblt_sync: false,
-        rlnc_broadcast: false,
         no_sack_rlnc: false,
         coalesce_mode: SimCoalesceSchedule::Immediate,
         ma_coalesce: false,
         eu_sf7_upshift: false,
-        eu_ma_split_ch: false,
-        eu_h17_dual_cell: false,
         lbt_cad: false,
         lbt_max_retries: 4,
         lbt_backoff_max_ms: 400,
         scoped_sync: false,
         no_scoped_sync: false,
-        rateless_iblt: false,
-        no_rateless_iblt: false,
         graph_color_beacons: false,
         profiles: RoleTuningProfileSet::for_region(region),
     }
@@ -218,22 +211,22 @@ fn best_profiles_json_fixtures_deserialize_and_distinguish_factory_defaults_from
     assert_eq!(best.eu868.anchor_always_on.beacon_interval_s, 95);
     assert_eq!(best.eu868.micro_anchor_proxy.ma_reply_cooldown_ms, 14_000);
 
-    // Legacy batch candidate JSON using promoted US915 T52 fixture (missing new enum fields)
-    let legacy_us = serde_json::json!({
+    // Canonical batch candidate JSON using promoted US915 T52 fixture
+    let canonical_us = serde_json::json!({
         "id": 52,
         "enable_scoped_sync": true,
-        "enable_rateless_iblt": true,
-        "enable_iblt_sync": true,
-        "enable_rlnc_broadcast": false,
+        "reconcile_mode": "rateless_iblt",
+        "chunk_parity_mode": "none",
+        "channel_plan": "us915_fhss",
         "enable_sack_rlnc": true,
         "coalesce_mode": "post-beacon",
         "enable_ma_coalesce": true,
         "profiles": best.us915,
     });
-    let spec_us: BatchCandidateSpec = serde_json::from_value(legacy_us).unwrap();
+    let spec_us: BatchCandidateSpec = serde_json::from_value(canonical_us).unwrap();
     let cfg_us = spec_us
         .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
-        .expect("US915 T52 legacy candidate must validate");
+        .expect("US915 T52 canonical candidate must validate");
     assert_eq!(cfg_us.reconcile_mode, SimReconcileMode::RatelessIblt);
     assert_eq!(cfg_us.chunk_parity_mode, SimChunkParityMode::None);
     assert_eq!(cfg_us.channel_plan, SimChannelPlan::Us915Fhss);
@@ -293,21 +286,24 @@ fn rejects_explicit_false_scoped_sync_conflicts_identically_in_cli_and_batch() {
         "explicit enable_scoped_sync=false + reconcile_mode=rateless_iblt must fail, got: {err_batch}"
     );
 
-    // 2. Batch: explicit "enable_scoped_sync": false + legacy "enable_rateless_iblt": true MUST fail
-    let bad_batch_legacy = serde_json::json!({
-        "id": 11,
-        "enable_scoped_sync": false,
-        "enable_rateless_iblt": true,
-        "profiles": us_prof,
-    });
-    let err_legacy = serde_json::from_value::<BatchCandidateSpec>(bad_batch_legacy)
-        .unwrap()
-        .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
-        .unwrap_err();
-    assert!(
-        err_legacy.contains("enable_rateless_iblt") && err_legacy.contains("enable_scoped_sync"),
-        "expected field-specific error, got: {err_legacy}"
-    );
+    // 2. Batch: deleted legacy boolean keys MUST be rejected by #[serde(deny_unknown_fields)]
+    for legacy_key in [
+        "enable_rateless_iblt",
+        "enable_iblt_sync",
+        "enable_rlnc_broadcast",
+        "enable_eu_ma_split_ch",
+        "enable_eu_h17_dual_cell",
+    ] {
+        let mut obj = serde_json::json!({
+            "id": 11,
+            "profiles": us_prof,
+        });
+        obj[legacy_key] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<BatchCandidateSpec>(obj).is_err(),
+            "legacy field {legacy_key} must be rejected by deny_unknown_fields"
+        );
+    }
 
     // 3. CLI: --no-scoped-sync + --reconcile-mode rateless-iblt MUST fail identically
     let mut cli_bad = default_cli_inputs(RegionConfig::Us915, PhyPreset::ShortFast);
@@ -347,9 +343,9 @@ fn rejects_explicit_false_scoped_sync_conflicts_identically_in_cli_and_batch() {
         .unwrap_err()
         .contains("lbt_max_retries"));
 
-    // 6. Top-level canonical chunk_parity_mode=none cleanly overrides legacy profile enable_xor_fec=true
+    // 6. Conflicting top-level chunk_parity_mode=none vs profile chunk_parity_mode=xor_fec MUST fail
     let mut xor_prof = us_prof;
-    xor_prof.anchor_always_on.enable_xor_fec = true;
+    xor_prof.anchor_always_on.chunk_parity_mode = Some(SimChunkParityMode::XorFec);
     let override_cand = serde_json::json!({
         "id": 13,
         "chunk_parity_mode": "none",
@@ -357,14 +353,14 @@ fn rejects_explicit_false_scoped_sync_conflicts_identically_in_cli_and_batch() {
         "enable_scoped_sync": false,
         "profiles": xor_prof,
     });
-    let cfg_override = serde_json::from_value::<BatchCandidateSpec>(override_cand)
+    let err_conflict = serde_json::from_value::<BatchCandidateSpec>(override_cand)
         .unwrap()
         .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
-        .expect(
-            "top-level canonical enum must symmetrically override legacy profile bool defaults",
-        );
-    assert_eq!(cfg_override.chunk_parity_mode, SimChunkParityMode::None);
-    assert_eq!(cfg_override.reconcile_mode, SimReconcileMode::Negentropy);
+        .unwrap_err();
+    assert!(
+        err_conflict.contains("conflicting fields"),
+        "expected conflict error, got: {err_conflict}"
+    );
 }
 
 #[test]
@@ -372,35 +368,13 @@ fn rejects_conflicting_old_new_fields_and_illegal_phy_channel_combos() {
     let us_prof = RoleTuningProfileSet::for_region(RegionConfig::Us915);
     let eu_prof = RoleTuningProfileSet::for_region(RegionConfig::Eu868);
 
-    // 1. Conflicting canonical reconcile_mode + legacy enable_rateless_iblt
-    let err = resolve_reconcile_mode(
-        Some(SimReconcileMode::Negentropy),
-        None,
-        true,
-        None,
-        Some(true),
-        true,
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("reconcile_mode") && err.contains("enable_rateless_iblt"),
-        "expected field-specific error, got: {err}"
-    );
-
-    // 2. Conflicting legacy enable_eu_ma_split_ch=true + enable_eu_h17_dual_cell=true
-    let err = resolve_channel_plan(RegionConfig::Eu868, None, Some(true), Some(true)).unwrap_err();
-    assert!(
-        err.contains("enable_eu_ma_split_ch") && err.contains("enable_eu_h17_dual_cell"),
-        "expected field-specific error, got: {err}"
-    );
-
-    // 3. Conflicting canonical chunk_parity_mode + legacy enable_rlnc_broadcast
-    let err = resolve_chunk_parity_mode(Some(SimChunkParityMode::XorFec), None, Some(true), false)
-        .unwrap_err();
-    assert!(
-        err.contains("chunk_parity_mode") && err.contains("enable_rlnc_broadcast"),
-        "expected field-specific error, got: {err}"
-    );
+    // 1. Deleted legacy profile keys MUST be rejected by #[serde(deny_unknown_fields)]
+    let bad_anchor_prof = serde_json::json!({ "enable_xor_fec": true });
+    assert!(serde_json::from_value::<AnchorAlwaysOnProfile>(bad_anchor_prof).is_err());
+    let bad_ma_prof = serde_json::json!({ "pull_backoff_ms": 500 });
+    assert!(serde_json::from_value::<MicroAnchorProxyProfile>(bad_ma_prof).is_err());
+    let bad_leaf_prof = serde_json::json!({ "slotted_rx_stride": 2 });
+    assert!(serde_json::from_value::<LeafHandheldBatteryProfile>(bad_leaf_prof).is_err());
 
     // 4. EU868 250 kHz (ShortFast) + 125 kHz split/dual channel plans MUST fail closed
     for illegal_plan in ["eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"] {
@@ -707,8 +681,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             enable_sync_circuit: _,
             circuit_p2_suppress_util_pct: _,
             enable_compact_bundle: _,
-            enable_xor_fec: _,
-            enable_iblt_sync: _,
             chunk_parity_mode: _,
             reconcile_mode: _,
             immediate_flush_delay_ms: _,
@@ -730,8 +702,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             "enable_sync_circuit",
             "circuit_p2_suppress_util_pct",
             "enable_compact_bundle",
-            "enable_xor_fec",
-            "enable_iblt_sync",
             "chunk_parity_mode",
             "reconcile_mode",
             "immediate_flush_delay_ms",
@@ -741,8 +711,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
 
         let MicroAnchorProxyProfile {
             upstream_sync_interval_s: _,
-            pull_backoff_ms: _,
-            max_cached_items: _,
             max_bundle_burst: _,
             micro_anchor_coalesce_delay_ms: _,
             micro_pull_min_interval_ms: _,
@@ -752,8 +720,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         } = micro_anchor_proxy;
         for f in [
             "upstream_sync_interval_s",
-            "pull_backoff_ms",
-            "max_cached_items",
             "max_bundle_burst",
             "micro_anchor_coalesce_delay_ms",
             "micro_pull_min_interval_ms",
@@ -766,7 +732,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
 
         let LeafHandheldBatteryProfile {
             wor_cad_interval_ms: _,
-            slotted_rx_stride: _,
             cursor_backoff_base_ms: _,
             cursor_backoff_snr_scale_ms: _,
             anchor_hyst_db: _,
@@ -782,7 +747,6 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         } = leaf_handheld_battery;
         for f in [
             "wor_cad_interval_ms",
-            "slotted_rx_stride",
             "cursor_backoff_base_ms",
             "cursor_backoff_snr_scale_ms",
             "anchor_hyst_db",
@@ -1132,34 +1096,9 @@ fn cli_and_batch_defaults_match_across_all_reconcile_modes_and_canonicalize_lega
         assert!(cli_cfg.enable_scoped_sync);
         assert_eq!(batch_cfg.reconcile_mode, mode_enum);
         assert_eq!(cli_cfg.reconcile_mode, mode_enum);
-        // Legacy profile bools are canonicalized to match resolved enum
-        assert_eq!(
-            batch_cfg.profiles.anchor_always_on.enable_iblt_sync,
-            mode_enum.uses_iblt()
-        );
-        assert_eq!(
-            cli_cfg.profiles.anchor_always_on.enable_iblt_sync,
-            mode_enum.uses_iblt()
-        );
-        assert!(!batch_cfg.profiles.anchor_always_on.enable_xor_fec);
-        assert!(!cli_cfg.profiles.anchor_always_on.enable_xor_fec);
+        assert_eq!(batch_cfg.chunk_parity_mode, SimChunkParityMode::None);
+        assert_eq!(cli_cfg.chunk_parity_mode, SimChunkParityMode::None);
     }
-
-    // 2. Legacy {"enable_rateless_iblt": false} (omitted enable_scoped_sync) matches CLI --no-rateless-iblt
-    let batch_no_rl = serde_json::from_value::<BatchCandidateSpec>(serde_json::json!({
-        "id": 2,
-        "enable_rateless_iblt": false,
-        "profiles": us_prof,
-    }))
-    .unwrap()
-    .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
-    .unwrap();
-    let mut cli_no_rl = default_cli_inputs(RegionConfig::Us915, PhyPreset::ShortFast);
-    cli_no_rl.no_rateless_iblt = true;
-    let cli_no_rl_cfg = build_sim_config_from_cli(cli_no_rl).unwrap();
-    assert!(batch_no_rl.enable_scoped_sync && cli_no_rl_cfg.enable_scoped_sync);
-    assert_eq!(batch_no_rl.reconcile_mode, SimReconcileMode::ScopedIblt20);
-    assert_eq!(cli_no_rl_cfg.reconcile_mode, SimReconcileMode::ScopedIblt20);
 }
 
 #[test]

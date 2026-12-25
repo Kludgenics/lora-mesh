@@ -13,8 +13,9 @@
 use core::mem::size_of;
 
 use crate::agent::{
-    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, AuxSleepLockKind, NodeAgent, NodeInput,
-    NodeOutput, PowerEvalContext, PowerSource, RadioController, RadioMode, RxKind, TimerId, TxId,
+    AgentOutputBuf, AlwaysOnIdleRx, AnchorAgentConfig, AnchorBeaconedAgent, AuxSleepLockKind,
+    NodeAgent, NodeInput, NodeOutput, PostTxRxPlan, PowerEvalContext, PowerSource, RadioController,
+    RadioMode, RadioPowerState, RxKind, TimerId, TxId,
 };
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -1266,7 +1267,7 @@ fn kani_timer_working_case(role: NodeRoleKind, region: SimRegime, timer_id: Time
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash, 16>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step(
         NodeInput::Timer {
@@ -1393,7 +1394,7 @@ fn kani_timer_discovery_case(role: NodeRoleKind, region: SimRegime) {
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash, 16>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step(
         NodeInput::Timer {
@@ -1447,13 +1448,26 @@ fn kani_app_tx_case(role: NodeRoleKind, region: SimRegime, priority: Priority, p
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
+    let index = crate::records::RecordIndex {
+        record_id: [0x55; 16],
+        origin_uid: 0x2001,
+        ts_delta_ms: 2_000,
+        kind: 2,
+        scope_id: 1,
+        key: 0,
+        version: 0,
+        recipient_tag: 0,
+        flags: crate::records::RECORD_FLAG_INLINE_BODY,
+        body_len: u16::from(plen),
+    };
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash, 16>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
-    agent.step_app_tx(
+    agent.step_record_tx(
         2_000,
         eid,
         priority,
         None,
+        index,
         &payload[..usize::from(plen)],
         &mut out,
     );
@@ -1463,7 +1477,7 @@ fn kani_app_tx_case(role: NodeRoleKind, region: SimRegime, priority: Priority, p
 macro_rules! kani_app_tx_proof {
     ($name:ident, $role:expr, $region:expr, $priority:expr, $plen:expr) => {
         #[kani::proof]
-        #[kani::unwind(40)]
+        #[kani::unwind(65)]
         #[kani::solver(kissat)]
         fn $name() {
             kani_app_tx_case($role, $region, $priority, $plen);
@@ -2054,12 +2068,13 @@ fn proof_node_agent_fail_closed_check_tx_legal() {
         configure_illegal!(cfg);
         let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
         agent.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 1_000,
                 event_id: 1,
                 priority: Priority::P0Sos,
                 dst: None,
-                payload: b"",
+                index: crate::records::RecordIndex::EMPTY,
+                body: b"",
             },
             &mut out,
         );
@@ -2103,12 +2118,13 @@ fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
                 &mut out,
             ),
             1 => agent.step(
-                NodeInput::AppTx {
+                NodeInput::RecordTx {
                     now_ms: step_idx,
                     event_id: 7,
                     priority: Priority::P1Standard,
                     dst: None,
-                    payload: b"",
+                    index: crate::records::RecordIndex::EMPTY,
+                    body: b"",
                 },
                 &mut out,
             ),
@@ -2163,14 +2179,14 @@ fn proof_node_agent_radio_mode_and_sleep_lock_valid() {
 /// Proof #24a: On in-order and duplicate `DataBundle` `RadioRx` deliveries,
 /// `leaf_cursor` advances monotonically and ignores duplicates without regression.
 #[kani::proof]
-#[kani::unwind(38)]
+#[kani::unwind(60)]
 #[kani::solver(kissat)]
 fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
-    const FA: [u8; 48] = crate::agent::kani_fixtures::databundle_48(0, 1, 10, 1);
-    const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
+    const FA: [u8; 72] = crate::agent::kani_fixtures::databundle_72(0, 1, 10, 1);
+    const FB: [u8; 72] = crate::agent::kani_fixtures::databundle_72(1, 2, 11, 2);
     let in_order: bool = kani::any();
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash, 16>::new_unchecked(
         AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
         KaniMockHash,
     );
@@ -2219,14 +2235,14 @@ fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
 /// Proof #24b: On out-of-order `DataBundle` `RadioRx` deliveries, `leaf_cursor` never skips
 /// over an unreceived earlier batch `(0..=1)` and advances to `2` once the gap fills.
 #[kani::proof]
-#[kani::unwind(38)]
+#[kani::unwind(60)]
 #[kani::solver(kissat)]
 fn proof_node_agent_monotonic_cursor_out_of_order_no_skip() {
-    const FA: [u8; 48] = crate::agent::kani_fixtures::databundle_48(0, 1, 10, 1);
-    const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
+    const FA: [u8; 72] = crate::agent::kani_fixtures::databundle_72(0, 1, 10, 1);
+    const FB: [u8; 72] = crate::agent::kani_fixtures::databundle_72(1, 2, 11, 2);
     let fill_gap: bool = kani::any();
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash, 16>::new_unchecked(
         AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
         KaniMockHash,
     );
@@ -2274,7 +2290,7 @@ fn proof_node_agent_monotonic_cursor_out_of_order_no_skip() {
 
 /// Proof #25a: Repeated `UplinkAckCheck` retries strictly terminate at `uplink_retry_limit`.
 #[kani::proof]
-#[kani::unwind(38)]
+#[kani::unwind(65)]
 #[kani::solver(kissat)]
 fn proof_node_agent_bounded_retries() {
     let limit: u8 = kani::any();
@@ -2285,15 +2301,32 @@ fn proof_node_agent_bounded_retries() {
     let mut out = AgentOutputBuf::<8>::new();
 
     agent.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 100,
             event_id: 42,
             priority: Priority::P1Standard,
             dst: None,
-            payload: b"",
+            index: crate::records::RecordIndex::EMPTY,
+            body: b"",
         },
         &mut out,
     );
+    let mut cur_gen = 1u32;
+    let init_slice = out.as_slice();
+    let init_len = out.len();
+    let mut k = 0usize;
+    while k < 8 {
+        if k < init_len {
+            if let Some(NodeOutput::SetTimer {
+                timer_id: TimerId::UplinkAckCheck { gen, .. },
+                ..
+            }) = &init_slice[k]
+            {
+                cur_gen = *gen;
+            }
+        }
+        k += 1;
+    }
     agent.step(
         NodeInput::TxDone {
             now_ms: 160,
@@ -2313,6 +2346,7 @@ fn proof_node_agent_bounded_retries() {
                 timer_id: TimerId::UplinkAckCheck {
                     event_id: 42,
                     attempt: cur_attempt,
+                    gen: cur_gen,
                 },
             },
             &mut out,
@@ -2325,19 +2359,40 @@ fn proof_node_agent_bounded_retries() {
             if idx < out_len {
                 if let Some(NodeOutput::SetTimer {
                     at_ms,
-                    timer_id: TimerId::AppOriginRetry { attempt, .. },
+                    timer_id: TimerId::AppOriginRetry { attempt, gen, .. },
                 }) = &slice[idx]
                 {
                     assert!(*attempt <= limit);
-                    next = Some((*at_ms, *attempt));
+                    next = Some((*at_ms, *attempt, *gen));
                 }
             }
             idx += 1;
         }
         match next {
-            Some((at, att)) => {
+            Some((at, att, g)) => {
                 cur_attempt = att;
+                cur_gen = g;
                 t = at;
+                out.clear();
+                agent.step(
+                    NodeInput::Timer {
+                        now_ms: t,
+                        timer_id: TimerId::AppOriginRetry {
+                            event_id: 42,
+                            attempt: cur_attempt,
+                            gen: cur_gen,
+                        },
+                    },
+                    &mut out,
+                );
+                agent.step(
+                    NodeInput::TxDone {
+                        now_ms: t + 60,
+                        tx_id: agent.active_tx_id().unwrap_or(TxId::from_sequence(0)),
+                    },
+                    &mut out,
+                );
+                t += 300;
             }
             None => break,
         }
@@ -2360,12 +2415,13 @@ fn proof_node_agent_p2_util_suppression() {
     kani::assume(util >= P2_UTIL_SUPPRESS_PCT && util <= 100);
     agent.set_observed_util_pct(util);
     agent.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 5_000,
             event_id: 99,
             priority: Priority::P2Backfill,
             dst: None,
-            payload: b"",
+            index: crate::records::RecordIndex::EMPTY,
+            body: b"",
         },
         &mut out,
     );
@@ -2561,7 +2617,17 @@ fn proof_radio_controller_unified_state_and_rejection_atomicity() {
 
     // 3. TX interrupting Discovery captures resume_rx, never coexists with CadWorArmed.
     let tx_id = TxId::from_sequence(7);
-    ctrl.commit_tx_started(now_ms, tx_id, toa_ms, (), ctx);
+    assert!(ctrl
+        .commit_tx_started(
+            now_ms,
+            tx_id,
+            toa_ms,
+            (),
+            PostTxRxPlan::PreservePrior,
+            ctx,
+            &mut out,
+        )
+        .is_ok());
     assert!(ctrl.tx_active());
     assert!(ctrl.has_sleep_lock(SleepLockKind::RadioTxActive));
     assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
@@ -2617,6 +2683,420 @@ fn proof_radio_controller_unified_state_and_rejection_atomicity() {
     assert!(ctrl
         .sleep_locks()
         .has_lock(SleepLockKind::PeripheralDisplayOrBle));
+}
+
+/// Proves `RadioController`'s `PostTxRxPlan` commit atomicity, `OutputSink` rejection
+/// non-mutation, `PostBeaconSnoop`/`Discovery` deadline non-extension, and unexpired window
+/// preservation across `commit_tx_started`, `complete_tx(TxDone)`, and `settle_idle` on
+/// battery-powered nodes.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_radio_controller_post_tx_plan_battery_and_rejection() {
+    let pre_sel: u8 = kani::any();
+    kani::assume(pre_sel <= 3); // 0 = Sleep, 1 = CadArmed, 2 = Discovery, 3 = PostBeaconSnoop
+    let plan_sel: u8 = kani::any();
+    kani::assume(plan_sel <= 2); // 0 = PreservePrior, 1 = OpenOrExtend(same ch), 2 = OpenOrExtend(off-PHY)
+    let now_ms: u64 = 1_000;
+    let pre_until: u64 = 1_600;
+    let plan_until: u64 = if kani::any() { 1_300 } else { 2_200 };
+    let toa_ms: u64 = 60;
+
+    let ctx = PowerEvalContext {
+        is_always_on: false,
+        uses_cad_wor: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    };
+    let base_freq: u32 = 869_525_000;
+    let disc_freq: u32 = 868_100_000;
+    let base_phy = PhyModulation::EU_DEF_FAST;
+    let lease_phy = PhyModulation::FSK_50K;
+
+    let pre_state = match pre_sel {
+        0 => RadioPowerState::Sleep,
+        1 => RadioPowerState::CadArmed {
+            expires_at_ms: now_ms + 500,
+        },
+        2 => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            disc_freq,
+            base_phy,
+            pre_until,
+            RxKind::Discovery,
+            (),
+        )),
+        _ => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            base_freq,
+            base_phy,
+            pre_until,
+            RxKind::PostBeaconSnoop,
+            (),
+        )),
+    };
+    let mut ctrl = RadioController::<(), ()>::new_sleep();
+    ctrl.seed_state_for_proof(pre_state, now_ms, ctx);
+
+    // (a) Rejected try_open_rx mutates neither state nor sleep locks.
+    let snap = ctrl;
+    let mut full = AgentOutputBuf::<0>::new();
+    assert!(ctrl
+        .try_open_rx(
+            now_ms,
+            disc_freq,
+            lease_phy,
+            now_ms + 500,
+            RxKind::Ordinary,
+            |_| (),
+            ctx,
+            &mut full,
+        )
+        .is_err());
+    assert!(ctrl == snap);
+
+    let plan = match plan_sel {
+        0 => PostTxRxPlan::PreservePrior,
+        1 => PostTxRxPlan::OpenOrExtend {
+            freq_hz: base_freq,
+            phy: base_phy,
+            until_ms: plan_until,
+            kind: RxKind::Ordinary,
+            meta: (),
+        },
+        _ => PostTxRxPlan::OpenOrExtend {
+            freq_hz: base_freq,
+            phy: lease_phy,
+            until_ms: plan_until,
+            kind: RxKind::Ordinary,
+            meta: (),
+        },
+    };
+    let prior_win = match *ctrl.state() {
+        RadioPowerState::Rx(w) if w.kind != RxKind::CadWake && w.until_ms > now_ms => Some(w),
+        _ => None,
+    };
+    let tx_id = TxId::from_sequence(9);
+    let mut ok_out = AgentOutputBuf::<2>::new();
+    assert!(ctrl
+        .commit_tx_started(now_ms, tx_id, toa_ms, (), plan, ctx, &mut ok_out)
+        .is_ok());
+    assert!(ctrl.tx_active());
+    assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+
+    let done_ms = now_ms + toa_ms;
+    assert!(ctrl.complete_tx(done_ms, tx_id, ctx).is_some());
+    assert!(!ctrl.tx_active());
+
+    if !matches!(plan, PostTxRxPlan::PreservePrior) {
+        let (exp_freq, exp_phy) = if plan_sel == 1 {
+            (base_freq, base_phy)
+        } else {
+            (base_freq, lease_phy)
+        };
+        let (exp_until, exp_kind) = match prior_win {
+            Some(pw) if pw.freq_hz == exp_freq && pw.phy == exp_phy && pw.until_ms >= now_ms => {
+                let u = if pw.until_ms > plan_until {
+                    pw.until_ms
+                } else {
+                    plan_until
+                };
+                // Ordinary MUST NOT extend PostBeaconSnoop/Discovery past its original deadline.
+                let k = if (pw.kind == RxKind::PostBeaconSnoop || pw.kind == RxKind::Discovery)
+                    && plan_until <= pw.until_ms
+                {
+                    pw.kind
+                } else {
+                    RxKind::Ordinary
+                };
+                (u, k)
+            }
+            _ => (plan_until, RxKind::Ordinary),
+        };
+        let win = match *ctrl.state() {
+            RadioPowerState::Rx(w) => w,
+            _ => panic!("applied OpenOrExtend must restore Rx window on TxDone"),
+        };
+        assert!(
+            win.freq_hz == exp_freq
+                && win.phy == exp_phy
+                && win.until_ms == exp_until
+                && win.kind == exp_kind
+        );
+    } else if let Some(pw) = prior_win {
+        let win = match *ctrl.state() {
+            RadioPowerState::Rx(w) => w,
+            _ => panic!("PreservePrior must restore prior unexpired Rx window"),
+        };
+        assert!(
+            win.freq_hz == pw.freq_hz
+                && win.phy == pw.phy
+                && win.until_ms == pw.until_ms
+                && win.kind == pw.kind
+        );
+    } else {
+        assert!(matches!(*ctrl.state(), RadioPowerState::Sleep));
+    }
+
+    let mut settle_out = AgentOutputBuf::<2>::new();
+    let active_win = match *ctrl.state() {
+        RadioPowerState::Rx(w) if done_ms < w.until_ms => Some(w),
+        _ => None,
+    };
+    if let Some(w) = active_win {
+        let before_mode = ctrl.radio_mode();
+        assert!(ctrl.settle_idle(done_ms, ctx, None, &mut settle_out));
+        let after_w = match *ctrl.state() {
+            RadioPowerState::Rx(aw) => aw,
+            _ => panic!("settle_idle dropped unexpired window"),
+        };
+        assert!(
+            after_w.freq_hz == w.freq_hz
+                && after_w.phy == w.phy
+                && after_w.until_ms == w.until_ms
+                && after_w.kind == w.kind
+        );
+        assert!(ctrl.radio_mode() == before_mode);
+        assert!(ctrl.settle_idle(w.until_ms, ctx, None, &mut settle_out));
+        assert!(matches!(*ctrl.state(), RadioPowerState::Sleep));
+    }
+
+    kani::cover!(plan_sel == 0 && pre_sel == 2);
+    kani::cover!(plan_sel == 1 && pre_sel == 3 && plan_until <= pre_until);
+    kani::cover!(plan_sel == 1 && pre_sel == 3 && plan_until > pre_until);
+    kani::cover!(pre_sel == 1 && plan_sel == 0);
+    kani::cover!(pre_sel == 0 && plan_sel == 2);
+}
+
+/// Proves that `OutputSink` rejection during `commit_tx_started` with `PostTxRxPlan::OpenOrExtend`
+/// falls back cleanly to `prior_resume_rx` (no driver/controller desync) and returns
+/// `Err(OutputRejected)`.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_radio_controller_post_tx_plan_sink_rejection_fallback() {
+    let uses_cad_wor: bool = kani::any();
+    let has_prior_rx: bool = kani::any();
+    let now_ms: u64 = 1_000;
+    let ctx = PowerEvalContext {
+        is_always_on: false,
+        uses_cad_wor,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    };
+    let prior = crate::agent::RxWindow::new(
+        now_ms,
+        868_100_000,
+        PhyModulation::EU_DEF_FAST,
+        1_600,
+        RxKind::Discovery,
+        (),
+    );
+    let mut ctrl = RadioController::<(), ()>::new_sleep();
+    if has_prior_rx {
+        ctrl.seed_state_for_proof(RadioPowerState::Rx(prior), now_ms, ctx);
+    } else if uses_cad_wor {
+        ctrl.seed_state_for_proof(
+            RadioPowerState::CadArmed {
+                expires_at_ms: 1_500,
+            },
+            now_ms,
+            ctx,
+        );
+    }
+    let tx_id = TxId::from_sequence(15);
+    let mut full = AgentOutputBuf::<0>::new();
+    let res = ctrl.commit_tx_started(
+        now_ms,
+        tx_id,
+        60,
+        (),
+        PostTxRxPlan::OpenOrExtend {
+            freq_hz: 869_525_000,
+            phy: PhyModulation::FSK_50K,
+            until_ms: 2_200,
+            kind: RxKind::Ordinary,
+            meta: (),
+        },
+        ctx,
+        &mut full,
+    );
+    assert!(matches!(
+        res,
+        Err(crate::agent::RadioTransitionError::OutputRejected)
+    ));
+    assert!(ctrl.tx_active());
+    assert!(!ctrl.has_sleep_lock(SleepLockKind::CadWorArmed));
+    assert!(ctrl.complete_tx(1_060, tx_id, ctx).is_some());
+    if has_prior_rx {
+        let w = match *ctrl.state() {
+            RadioPowerState::Rx(w) => w,
+            _ => panic!("sink rejection fallback must preserve prior Discovery window"),
+        };
+        assert!(
+            w.freq_hz == prior.freq_hz
+                && w.phy == prior.phy
+                && w.until_ms == prior.until_ms
+                && w.kind == prior.kind
+        );
+    } else {
+        assert!(matches!(*ctrl.state(), RadioPowerState::Sleep));
+    }
+    kani::cover!(has_prior_rx);
+    kani::cover!(!has_prior_rx && uses_cad_wor);
+    kani::cover!(!has_prior_rx && !uses_cad_wor);
+}
+
+/// Proves that on `is_always_on == true` nodes, `RadioController::settle_idle` and
+/// `end_rx_and_settle` NEVER overwrite an unexpired non-`AlwaysOn` `RxWindow` (e.g., off-PHY
+/// `RxPhyLease`, backbone window, or `Discovery` dwell) with `always_on_idle`, and restore
+/// `AlwaysOn` once `now_ms == w.until_ms`.
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_radio_controller_always_on_unexpired_window_preservation() {
+    let pre_sel: u8 = kani::any();
+    kani::assume(pre_sel <= 3); // 0 = AlwaysOn, 1 = Discovery, 2 = PostBeaconSnoop, 3 = Ordinary(off-PHY)
+    let plan_sel: u8 = kani::any();
+    kani::assume(plan_sel <= 2); // 0 = PreservePrior, 1 = OpenOrExtend(same ch), 2 = OpenOrExtend(off-PHY)
+    let now_ms: u64 = 1_000;
+    let pre_until: u64 = 1_600;
+    let plan_until: u64 = 2_200;
+    let toa_ms: u64 = 60;
+    let always_on_until: u64 = 60_000;
+
+    let ctx = PowerEvalContext {
+        is_always_on: true,
+        uses_cad_wor: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    };
+    let base_freq: u32 = 869_525_000;
+    let disc_freq: u32 = 868_100_000;
+    let base_phy = PhyModulation::EU_DEF_FAST;
+    let lease_phy = PhyModulation::FSK_50K;
+    let idle = AlwaysOnIdleRx {
+        freq_hz: base_freq,
+        phy: base_phy,
+        until_ms: always_on_until,
+        meta: (),
+    };
+
+    let pre_state = match pre_sel {
+        0 => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            base_freq,
+            base_phy,
+            always_on_until,
+            RxKind::AlwaysOn,
+            (),
+        )),
+        1 => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            disc_freq,
+            base_phy,
+            pre_until,
+            RxKind::Discovery,
+            (),
+        )),
+        2 => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            base_freq,
+            base_phy,
+            pre_until,
+            RxKind::PostBeaconSnoop,
+            (),
+        )),
+        _ => RadioPowerState::Rx(crate::agent::RxWindow::new(
+            now_ms,
+            base_freq,
+            lease_phy,
+            pre_until,
+            RxKind::Ordinary,
+            (),
+        )),
+    };
+    let mut ctrl = RadioController::<(), ()>::new_sleep();
+    ctrl.seed_state_for_proof(pre_state, now_ms, ctx);
+
+    let plan = match plan_sel {
+        0 => PostTxRxPlan::PreservePrior,
+        1 => PostTxRxPlan::OpenOrExtend {
+            freq_hz: base_freq,
+            phy: base_phy,
+            until_ms: plan_until,
+            kind: RxKind::Ordinary,
+            meta: (),
+        },
+        _ => PostTxRxPlan::OpenOrExtend {
+            freq_hz: base_freq,
+            phy: lease_phy,
+            until_ms: plan_until,
+            kind: RxKind::Ordinary,
+            meta: (),
+        },
+    };
+    let tx_id = TxId::from_sequence(12);
+    let mut out = AgentOutputBuf::<4>::new();
+    let _ = ctrl.commit_tx_started(now_ms, tx_id, toa_ms, (), plan, ctx, &mut out);
+    let done_ms = now_ms + toa_ms;
+    assert!(ctrl.complete_tx(done_ms, tx_id, ctx).is_some());
+
+    let active_non_always_on = match *ctrl.state() {
+        RadioPowerState::Rx(w) if w.kind != RxKind::AlwaysOn && done_ms < w.until_ms => Some(w),
+        _ => None,
+    };
+    if let Some(w) = active_non_always_on {
+        // Both settle_idle and end_rx_and_settle MUST preserve unexpired non-AlwaysOn window.
+        assert!(ctrl.settle_idle(done_ms, ctx, Some(idle), &mut out));
+        let aw1 = match *ctrl.state() {
+            RadioPowerState::Rx(aw) => aw,
+            _ => panic!("settle_idle dropped unexpired window on always-on node"),
+        };
+        assert!(
+            aw1.freq_hz == w.freq_hz
+                && aw1.phy == w.phy
+                && aw1.until_ms == w.until_ms
+                && aw1.kind == w.kind
+        );
+
+        assert!(ctrl.end_rx_and_settle(done_ms, w.kind, ctx, Some(idle), &mut out));
+        let aw2 = match *ctrl.state() {
+            RadioPowerState::Rx(aw) => aw,
+            _ => panic!("end_rx_and_settle dropped unexpired window on always-on node"),
+        };
+        assert!(
+            aw2.freq_hz == w.freq_hz
+                && aw2.phy == w.phy
+                && aw2.until_ms == w.until_ms
+                && aw2.kind == w.kind
+        );
+
+        // Once expired, settle_idle restores AlwaysOn.
+        assert!(ctrl.settle_idle(w.until_ms, ctx, Some(idle), &mut out));
+        let back = match *ctrl.state() {
+            RadioPowerState::Rx(aw) => aw,
+            _ => panic!("expired window must return to AlwaysOn"),
+        };
+        assert!(back.kind == RxKind::AlwaysOn && back.freq_hz == base_freq && back.phy == base_phy);
+
+        // Explicit restore_always_on_idle (e.g., finished off-PHY lease or backbone end)
+        // transitions immediately even before expiry.
+        ctrl.seed_state_for_proof(RadioPowerState::Rx(w), done_ms, ctx);
+        assert!(ctrl.restore_always_on_idle(done_ms, ctx, idle, &mut out));
+        let restored = match *ctrl.state() {
+            RadioPowerState::Rx(aw) => aw,
+            _ => panic!("restore_always_on_idle must restore AlwaysOn"),
+        };
+        assert!(
+            restored.kind == RxKind::AlwaysOn
+                && restored.freq_hz == base_freq
+                && restored.phy == base_phy
+        );
+    }
+
+    kani::cover!(pre_sel == 0 && plan_sel == 0);
+    kani::cover!(pre_sel == 0 && plan_sel == 2 && active_non_always_on.is_some());
+    kani::cover!(pre_sel == 1 && plan_sel == 0 && active_non_always_on.is_some());
+    kani::cover!(pre_sel == 3 && plan_sel == 0 && active_non_always_on.is_some());
+    kani::cover!(pre_sel == 2 && plan_sel == 1 && active_non_always_on.is_some());
 }
 
 /// Proof #38: Compact `AppUplinkHeader` (8 B) and `pack_ts_prio`/`unpack_ts_prio` roundtrip
@@ -3448,10 +3928,14 @@ fn proof_single_frame_bundle_mtu_and_compact_inline_fit() {
     let total_payload = 7 + 5 + compact_idx_len + body_len;
     assert!(total_payload <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX);
 
-    // 3. Up to 15 legacy 13 B items fit in 1 unchunked frame (`7 + 15 * 13 = 202 <= 209`).
-    let legacy_cnt: usize = kani::any();
-    kani::assume(legacy_cnt <= 15);
-    assert!(7 + legacy_cnt * 13 <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX);
+    // 3. Up to 13 compact 10 B RecordIndex entries (`5 B` tag/eid + `10 B` index = `15 B`)
+    //    fit in 1 unchunked frame (`7 + 13 * 15 = 202 <= 209`).
+    let compact_cnt: usize = kani::any();
+    kani::assume(compact_cnt <= 13);
+    assert!(
+        7 + compact_cnt * (5 + crate::records::RECORD_INDEX_COMPACT_MIN_LEN)
+            <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX
+    );
 }
 
 /// Proof #49: `LatestStateTable<4>` enforces strict monotonic `(ts_delta_ms, event_id)`
@@ -6188,7 +6672,7 @@ fn proof_classify_wire_intent_total_and_consistent() {
 /// proves `encode_frame` -> `decode_frame` exact roundtrip and
 /// `classify_decoded_frame` matches `UplinkLinkAck`, `DirectP2pData`, and `LeafAppUplink`.
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(65)]
 fn proof_wire_intent_encoder_p2p_and_uplink() {
     use crate::codec::{
         decode_frame, encode_frame, AppUplinkHeader, FrameHeader, HeaderProfile, MsgType,
@@ -6234,20 +6718,37 @@ fn proof_wire_intent_encoder_p2p_and_uplink() {
             flags_suite: 0x01,
             scope_id: None,
         };
-        let mut data_body = [0u8; crate::codec::DIRECT_P2P_DATA_HDR_LEN];
+        let mut data_body = [0u8; crate::codec::DIRECT_P2P_DATA_HDR_LEN + 33];
         data_body[0] = 0x01;
+        let Ok(rec_len) = crate::records::encode_inline_record(
+            &crate::records::RecordIndex::EMPTY,
+            &[],
+            &mut data_body[crate::codec::DIRECT_P2P_DATA_HDR_LEN..],
+        ) else {
+            panic!("encode_inline_record failed");
+        };
+        assert!(rec_len == 33);
         let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr_p2p, &data_body, &mut frame) else {
             panic!("DirectP2pData encode failed");
         };
-        assert!(n == 28);
-        let Ok((d_hdr, d_body)) = decode_frame(HeaderProfile::Baseline, &frame[..28]) else {
+        let expected_p2p_len = 19 + crate::codec::DIRECT_P2P_DATA_HDR_LEN + 33;
+        assert!(n == expected_p2p_len);
+        let Ok((d_hdr, d_body)) = decode_frame(HeaderProfile::Baseline, &frame[..expected_p2p_len])
+        else {
             panic!("DirectP2pData decode failed");
         };
-        assert!(d_hdr == hdr_p2p && d_body.len() == crate::codec::DIRECT_P2P_DATA_HDR_LEN);
+        assert!(d_hdr == hdr_p2p && d_body.len() == data_body.len());
         let w: usize = kani::any();
-        kani::assume(w < crate::codec::DIRECT_P2P_DATA_HDR_LEN);
+        kani::assume(w < data_body.len());
         assert!(d_body[w] == data_body[w]);
         assert!(classify_decoded_frame(&hdr_p2p, &data_body) == WireIntentTag::DirectP2pData);
+        // Unindexed DirectP2p (missing SUBTYPE_RECORD_INLINE + RecordIndex) MUST fail closed as Malformed.
+        assert!(
+            crate::wire_intent::decode_decoded_frame(
+                &hdr_p2p,
+                &data_body[..crate::codec::DIRECT_P2P_DATA_HDR_LEN]
+            ) == crate::wire_intent::WireDecodeOutcome::Malformed
+        );
         kani::cover!(true);
     } else {
         let mut frame = [0u8; crate::codec::MAX_INNER_MTU];
@@ -6260,27 +6761,44 @@ fn proof_wire_intent_encoder_p2p_and_uplink() {
             flags_suite: 0x41,
             scope_id: None,
         };
-        let mut up_body = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
+        let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
         AppUplinkHeader {
             event_id: 7,
             ts_delta_ms: 100,
             prio_flags: 1,
         }
-        .encode(&mut up_body);
+        .encode(&mut up_hdr);
+        let mut up_body = [0u8; crate::codec::APP_UPLINK_HDR_LEN + 33];
+        up_body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
+        let Ok(rec_len) = crate::records::encode_inline_record(
+            &crate::records::RecordIndex::EMPTY,
+            &[],
+            &mut up_body[crate::codec::APP_UPLINK_HDR_LEN..],
+        ) else {
+            panic!("encode_inline_record failed");
+        };
+        assert!(rec_len == 33);
         let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr_up, &up_body, &mut frame) else {
             panic!("LeafAppUplink encode failed");
         };
-        let expected_up_len = 19 + crate::codec::APP_UPLINK_HDR_LEN;
+        let expected_up_len = 19 + crate::codec::APP_UPLINK_HDR_LEN + 33;
         assert!(n == expected_up_len);
         let Ok((d_hdr, d_body)) = decode_frame(HeaderProfile::Baseline, &frame[..expected_up_len])
         else {
             panic!("LeafAppUplink decode failed");
         };
-        assert!(d_hdr == hdr_up && d_body.len() == crate::codec::APP_UPLINK_HDR_LEN);
+        assert!(d_hdr == hdr_up && d_body.len() == up_body.len());
         let w: usize = kani::any();
-        kani::assume(w < crate::codec::APP_UPLINK_HDR_LEN);
+        kani::assume(w < up_body.len());
         assert!(d_body[w] == up_body[w]);
         assert!(classify_decoded_frame(&hdr_up, &up_body) == WireIntentTag::LeafAppUplink);
+        // Unindexed AppUplink (missing SUBTYPE_RECORD_INLINE + RecordIndex) MUST fail closed as Malformed.
+        assert!(
+            crate::wire_intent::decode_decoded_frame(
+                &hdr_up,
+                &up_body[..crate::codec::APP_UPLINK_HDR_LEN]
+            ) == crate::wire_intent::WireDecodeOutcome::Malformed
+        );
         kani::cover!(true);
     }
 }
@@ -6393,34 +6911,31 @@ fn proof_anchor_config_validate_invariants() {
     kani::cover!(res == Err(ConfigValidationError::EuSf7UpshiftRequiresEu868));
 }
 
-/// Slice 3 (`MA-61`): Inductive proof directly over `UplinkAttemptTable<2>` proving:
-/// 1. `P2pFallbackCheck` permanently clears `dst_uid = None` (zero P2P bounce) and fences
-///    duplicate `P2pFallbackCheck` and late `LINK_ACK` from the timed-out DirectP2p peer.
-/// 2. `UplinkAckCheck` bounds retries strictly by `retry_limit`, rejects mismatched attempts,
-///    and reaches `Terminal { Failed }` with no silent drop.
-/// 3. `Terminal` status is final (duplicate ACKs and stale timers are ignored), `status_emitted`
-///    commits only after `OutputSink` acceptance, and `clear()` fences all stale callbacks.
+/// Slice 3 (`MA-61`): Bounded lifecycle proof directly over `UplinkAttemptTable<2>` proving:
+/// 1. `P2pFallbackCheck` permanently clears `dst_uid = None` (zero P2P bounce) and rejects
+///    late `LINK_ACK`s from the timed-out DirectP2p peer while accepting anchor `LINK_ACK`s.
+/// 2. `UplinkAckCheck` bounds retries strictly by `retry_limit`, reaches `Terminal { Failed }`
+///    with no silent drop, and `mark_attempt_failed` (on record eviction) produces at most one
+///    failure notification committed strictly after `OutputSink` acceptance.
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::solver(kissat)]
 fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
-    use crate::agent::uplink_attempt::{
-        AckCheckDecision, BoundedUplinkBytes, UplinkAttemptTable, UplinkPayload, UplinkPhase,
-    };
+    use crate::agent::uplink_attempt::{AckCheckDecision, UplinkAttemptTable, UplinkPhase};
     use crate::agent::{NodeOutput, OutputSink, UplinkDeliveryStatus};
     use crate::dtn::Priority;
 
-    struct SmallStatusSink {
-        accept: bool,
-        emitted: u8,
+    struct StatusSink {
+        accept_statuses: bool,
+        statuses_emitted: u8,
     }
-    impl OutputSink for SmallStatusSink {
+    impl OutputSink for StatusSink {
         fn push(&mut self, output: NodeOutput) -> bool {
-            if !self.accept {
-                return false;
-            }
             if matches!(output, NodeOutput::UplinkStatus { .. }) {
-                self.emitted = self.emitted.saturating_add(1);
+                if !self.accept_statuses {
+                    return false;
+                }
+                self.statuses_emitted = self.statuses_emitted.saturating_add(1);
             }
             true
         }
@@ -6433,33 +6948,36 @@ fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
     kani::assume(anchor_uid != peer_uid);
     let retry_limit: u8 = kani::any();
     kani::assume(retry_limit <= 2);
+    let p2p_succeeds: bool = kani::any();
+    let record_id: [u8; 16] = [0xAA; 16];
 
-    let payload = UplinkPayload::Legacy {
-        is_pli: false,
-        bytes: BoundedUplinkBytes::from_slice_truncated(&[0xAA, 0xBB]),
+    let Ok(g1) = tbl.record_direct_p2p_sent(
+        event_id,
+        None,
+        Priority::P1Standard,
+        peer_uid,
+        record_id,
+        900,
+    ) else {
+        panic!("p2p admit failed");
     };
-
-    // 1. DirectP2p sent -> wrong peer ACK rejected
-    tbl.record_direct_p2p_sent(event_id, Priority::P1Standard, peer_uid, payload);
     assert!(!tbl.on_link_ack(event_id, anchor_uid));
 
-    let branch: u8 = kani::any();
-    kani::assume(branch < 3);
-
-    if branch == 0 {
-        // DirectP2p ACKed by peer -> terminal Acked, duplicate ACK & fallback ignored
+    if p2p_succeeds {
         assert!(tbl.on_link_ack(event_id, peer_uid));
         assert!(!tbl.on_link_ack(event_id, peer_uid));
-        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
-        let mut full = SmallStatusSink {
-            accept: false,
-            emitted: 0,
+        assert!(tbl.on_p2p_fallback_check(event_id, g1, 1_200).is_none());
+
+        let mut reject_s = StatusSink {
+            accept_statuses: false,
+            statuses_emitted: 0,
         };
-        tbl.flush_pending_statuses(&mut full);
-        assert!(full.emitted == 0);
+        tbl.flush_obligations(&mut reject_s);
+        assert!(reject_s.statuses_emitted == 0);
         let Some(slot) = tbl.slot_for(event_id) else {
             panic!("slot missing");
         };
+        assert!(!slot.is_reusable());
         assert!(matches!(
             slot.phase,
             UplinkPhase::Terminal {
@@ -6468,52 +6986,58 @@ fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
                 ..
             }
         ));
-        let mut ok_out = SmallStatusSink {
-            accept: true,
-            emitted: 0,
+
+        let mut ok_s = StatusSink {
+            accept_statuses: true,
+            statuses_emitted: 0,
         };
-        tbl.flush_pending_statuses(&mut ok_out);
-        assert!(ok_out.emitted == 1);
+        tbl.flush_obligations(&mut ok_s);
+        assert!(ok_s.statuses_emitted == 1);
         let Some(slot_after) = tbl.slot_for(event_id) else {
             panic!("slot missing");
         };
-        assert!(matches!(
-            slot_after.phase,
-            UplinkPhase::Terminal {
-                status: UplinkDeliveryStatus::Acked,
-                status_emitted: true,
-                ..
-            }
-        ));
-        kani::cover!(true);
-    } else if branch == 1 {
-        // DirectP2p times out -> fallback to anchor clears dst_uid=None & rejects late peer ACK
-        assert!(tbl.on_p2p_fallback_check(event_id).is_some());
-        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
-        tbl.record_anchor_sent(event_id, Priority::P1Standard, Some(peer_uid), 0, payload);
+        assert!(slot_after.is_reusable());
+    } else {
+        assert!(tbl.on_p2p_fallback_check(event_id, g1, 1_200).is_some());
+        assert!(tbl.on_p2p_fallback_check(event_id, g1, 1_200).is_none());
+        let Ok(_) = tbl.record_anchor_sent(
+            event_id,
+            Some(g1),
+            Priority::P1Standard,
+            Some(peer_uid),
+            0,
+            record_id,
+            1_800,
+        ) else {
+            panic!("fallback anchor update failed");
+        };
         let Some(slot) = tbl.slot_for(event_id) else {
             panic!("slot missing");
         };
         assert!(slot.dst_uid.is_none());
         assert!(!tbl.on_link_ack(event_id, peer_uid));
 
-        // Walk retries to exhaustion -> TerminalFailed (no silent drop)
         let mut att: u8 = 0;
         while att < retry_limit {
-            let dec = tbl.on_ack_check_timeout(event_id, att, retry_limit);
+            let dec = tbl.on_ack_check_timeout(event_id, att, g1, retry_limit, 2_500);
             assert!(
                 dec == AckCheckDecision::ScheduleRetry {
-                    next_attempt: att + 1
+                    next_attempt: att + 1,
+                    gen: g1,
                 }
             );
-            assert!(tbl.take_retry_if_due(event_id, att + 1).is_some());
-            tbl.record_anchor_sent(
+            assert!(tbl.take_retry_if_due(event_id, att + 1, g1).is_some());
+            let Ok(_) = tbl.record_anchor_sent(
                 event_id,
+                Some(g1),
                 Priority::P1Standard,
                 Some(peer_uid),
                 att + 1,
-                payload,
-            );
+                record_id,
+                3_200,
+            ) else {
+                panic!("retry anchor update failed");
+            };
             let Some(s) = tbl.slot_for(event_id) else {
                 panic!("slot missing");
             };
@@ -6521,22 +7045,468 @@ fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
             att += 1;
         }
         assert!(
-            tbl.on_ack_check_timeout(event_id, retry_limit, retry_limit)
+            tbl.on_ack_check_timeout(event_id, retry_limit, g1, retry_limit, 4_000)
                 == AckCheckDecision::TerminalFailed
         );
-        assert!(
-            tbl.on_ack_check_timeout(event_id, retry_limit, retry_limit)
-                == AckCheckDecision::Ignored
-        );
-        assert!(!tbl.on_link_ack(event_id, anchor_uid));
-        kani::cover!(retry_limit == 2);
-    } else {
-        // Reset / cold_boot clears all volatile obligations and fences stale callbacks
-        tbl.clear();
-        assert!(tbl.slot_for(event_id).is_none());
-        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
-        assert!(tbl.on_ack_check_timeout(event_id, 0, retry_limit) == AckCheckDecision::Ignored);
-        assert!(!tbl.on_link_ack(event_id, peer_uid));
-        kani::cover!(true);
+        tbl.mark_attempt_failed(event_id, g1, retry_limit);
+        let mut ok_s = StatusSink {
+            accept_statuses: true,
+            statuses_emitted: 0,
+        };
+        tbl.flush_obligations(&mut ok_s);
+        assert!(ok_s.statuses_emitted == 1);
+        tbl.flush_obligations(&mut ok_s);
+        assert!(ok_s.statuses_emitted == 1);
     }
+
+    kani::cover!(p2p_succeeds);
+    kani::cover!(!p2p_succeeds && retry_limit == 0);
+    kani::cover!(!p2p_succeeds && retry_limit == 2);
+}
+
+/// Slice 3 (`MA-61`): Pre-TX `DeferredInitial` ACK rejection, rejected `SetTimer` obligation
+/// recovery, and monotonic generation isolation across `clear()` + same-`event_id` reuse.
+#[kani::proof]
+#[kani::unwind(18)]
+#[kani::solver(kissat)]
+fn proof_uplink_attempt_pre_tx_deferral_and_gen_isolation() {
+    use crate::agent::uplink_attempt::{AckCheckDecision, UplinkAttemptTable};
+    use crate::agent::{NodeOutput, OutputSink};
+    use crate::dtn::Priority;
+
+    struct TimerSink {
+        accept_timers: bool,
+        timers_emitted: u8,
+    }
+    impl OutputSink for TimerSink {
+        fn push(&mut self, output: NodeOutput) -> bool {
+            if matches!(output, NodeOutput::SetTimer { .. }) {
+                if !self.accept_timers {
+                    return false;
+                }
+                self.timers_emitted = self.timers_emitted.saturating_add(1);
+            }
+            true
+        }
+    }
+
+    let mut tbl = UplinkAttemptTable::<2>::new();
+    let event_id: u32 = kani::any();
+    let peer_uid: u32 = kani::any();
+    let arbitrary_sender: u32 = kani::any();
+    let retry_limit: u8 = kani::any();
+    kani::assume(retry_limit <= 2);
+    let record_id: [u8; 16] = [0xBB; 16];
+
+    // 1. Pre-TX DeferredInitial rejects ANY wire LINK_ACK + retains rejected SetTimer!
+    let Ok(g0) = tbl.record_retry_scheduled(
+        event_id,
+        None,
+        Priority::P1Standard,
+        Some(peer_uid),
+        0,
+        record_id,
+        1_000,
+    ) else {
+        panic!("initial admit failed");
+    };
+    let mut reject_t = TimerSink {
+        accept_timers: false,
+        timers_emitted: 0,
+    };
+    tbl.flush_obligations(&mut reject_t);
+    assert!(reject_t.timers_emitted == 0);
+    assert!(!tbl.on_link_ack(event_id, arbitrary_sender));
+    assert!(
+        tbl.on_ack_check_timeout(event_id, 0, g0, retry_limit, 2_000) == AckCheckDecision::Ignored
+    );
+    let mut ok_t = TimerSink {
+        accept_timers: true,
+        timers_emitted: 0,
+    };
+    tbl.flush_obligations(&mut ok_t);
+    assert!(ok_t.timers_emitted == 1);
+    assert!(tbl.take_retry_if_due(event_id, 0, g0).is_some());
+
+    // 2. clear() + same-event_id reuse permanently fences stale generation callbacks!
+    tbl.clear();
+    assert!(tbl.next_generation() > g0);
+    let Ok(new_gen) = tbl.record_anchor_sent(
+        event_id,
+        None,
+        Priority::P1Standard,
+        None,
+        0,
+        record_id,
+        2_000,
+    ) else {
+        panic!("reused event_id admit failed");
+    };
+    assert!(new_gen > g0);
+    let before = tbl;
+    assert!(tbl.on_p2p_fallback_check(event_id, g0, 2_500).is_none());
+    assert!(
+        tbl.on_ack_check_timeout(event_id, 0, g0, retry_limit, 2_500) == AckCheckDecision::Ignored
+    );
+    assert!(tbl.take_retry_if_due(event_id, 0, g0).is_none());
+    assert!(tbl == before);
+    assert!(
+        tbl.on_ack_check_timeout(event_id, 0, new_gen, 2, 2_500)
+            == AckCheckDecision::ScheduleRetry {
+                next_attempt: 1,
+                gen: new_gen,
+            }
+    );
+
+    kani::cover!(arbitrary_sender == peer_uid);
+    kani::cover!(arbitrary_sender != peer_uid);
+}
+
+/// Slice 3 (`MA-61`): Exhaustive table-saturation backpressure proof over `UplinkAttemptTable<2>`.
+///
+/// Proves that whenever every slot holds an active attempt OR an unaccepted terminal
+/// `UplinkDeliveryStatus` (`status_emitted == false`) OR an unaccepted `PendingUplinkTimer`,
+/// `can_admit_new() == false` and every new-attempt allocation returns `Err(UplinkTableFull)`
+/// with **strict non-mutation** (`tbl == before`) — never silently evicting a pending status or
+/// live attempt — and once `flush_obligations` drains a terminal slot, admission succeeds cleanly.
+#[kani::proof]
+#[kani::unwind(18)]
+#[kani::solver(kissat)]
+fn proof_uplink_attempt_table_backpressure_preserves_obligations() {
+    use crate::agent::uplink_attempt::{UplinkAttemptTable, UplinkTableFull};
+    use crate::agent::{NodeOutput, OutputSink};
+    use crate::dtn::Priority;
+
+    struct ConfigurableSink {
+        accept_timers: bool,
+        accept_statuses: bool,
+        statuses: u8,
+    }
+    impl OutputSink for ConfigurableSink {
+        fn push(&mut self, output: NodeOutput) -> bool {
+            match output {
+                NodeOutput::SetTimer { .. } => self.accept_timers,
+                NodeOutput::UplinkStatus { .. } => {
+                    if !self.accept_statuses {
+                        return false;
+                    }
+                    self.statuses = self.statuses.saturating_add(1);
+                    true
+                }
+                _ => true,
+            }
+        }
+    }
+
+    let mut tbl = UplinkAttemptTable::<2>::new();
+    let e1: u32 = kani::any();
+    let e2: u32 = kani::any();
+    let e3: u32 = kani::any();
+    kani::assume(e1 != e2 && e2 != e3 && e1 != e3);
+
+    // Slot 0: active OR terminal-with-rejected-status
+    let slot0_terminal_unemitted: bool = kani::any();
+    let Ok(g1) = tbl.record_anchor_sent(e1, None, Priority::P1Standard, None, 0, [1u8; 16], 500)
+    else {
+        panic!("slot 0 admit failed");
+    };
+    if slot0_terminal_unemitted {
+        assert!(tbl.on_link_ack(e1, 0xA000));
+        let mut reject_status = ConfigurableSink {
+            accept_timers: true,
+            accept_statuses: false,
+            statuses: 0,
+        };
+        tbl.flush_obligations(&mut reject_status);
+        assert!(reject_status.statuses == 0);
+    }
+
+    // Slot 1: DeferredInitial (with rejected timer) OR AwaitingDirectP2pAck
+    let slot1_deferred_timer_rejected: bool = kani::any();
+    if slot1_deferred_timer_rejected {
+        let Ok(_) =
+            tbl.record_retry_scheduled(e2, None, Priority::P1Standard, None, 0, [2u8; 16], 600)
+        else {
+            panic!("slot 1 admit failed");
+        };
+    } else {
+        let Ok(_) =
+            tbl.record_direct_p2p_sent(e2, None, Priority::P1Standard, 0x20, [2u8; 16], 600)
+        else {
+            panic!("slot 1 p2p admit failed");
+        };
+    }
+
+    // Both slots carry outstanding obligations -> admission MUST reject with zero mutation!
+    assert!(!tbl.can_admit_new());
+    let before = tbl;
+    let new_kind: u8 = kani::any();
+    kani::assume(new_kind < 3);
+    let admit_res = if new_kind == 0 {
+        tbl.record_anchor_sent(e3, None, Priority::P0Sos, None, 0, [3u8; 16], 700)
+    } else if new_kind == 1 {
+        tbl.record_direct_p2p_sent(e3, None, Priority::P1Standard, 0x30, [3u8; 16], 700)
+    } else {
+        tbl.record_retry_scheduled(e3, None, Priority::P1Standard, None, 0, [3u8; 16], 700)
+    };
+    assert!(admit_res == Err(UplinkTableFull));
+    assert!(tbl == before);
+    let _ = g1;
+
+    // When Slot 0 held an unaccepted terminal status and the sink recovers, the status
+    // survives intact, emits once, and frees Slot 0 for Event 3!
+    if slot0_terminal_unemitted {
+        let mut accept_all = ConfigurableSink {
+            accept_timers: true,
+            accept_statuses: true,
+            statuses: 0,
+        };
+        tbl.flush_obligations(&mut accept_all);
+        assert!(accept_all.statuses == 1);
+        assert!(tbl.can_admit_new());
+        assert!(tbl
+            .record_anchor_sent(e3, None, Priority::P1Standard, None, 0, [3u8; 16], 800)
+            .is_ok());
+    }
+
+    kani::cover!(slot0_terminal_unemitted && slot1_deferred_timer_rejected);
+    kani::cover!(slot0_terminal_unemitted && !slot1_deferred_timer_rejected);
+    kani::cover!(!slot0_terminal_unemitted && slot1_deferred_timer_rejected);
+    kani::cover!(!slot0_terminal_unemitted && !slot1_deferred_timer_rejected);
+}
+
+/// Bijective wire proof for `WireRecordPayload<'a>` (`Inline | IndexOnly | Tombstone`):
+/// Proves strict 1-to-1 `WireRecordPayload::Inline` `from_parts -> encode -> decode == Ok(payload)`
+/// and canonical `decode -> encode` bijection across symbolic `flags`/`key`/`version`/`recipient_tag`,
+/// and proves truncated inline bodies, trailing bytes, partial bodies, and non-canonical
+/// `RECORD_FLAG_INLINE_BODY == 0` zero-byte records fail closed.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_wire_record_payload_bijection_and_rejections() {
+    use crate::records::{
+        RecordError, RecordIndex, WireRecordPayload, RECORD_FLAG_HAS_KEY,
+        RECORD_FLAG_HAS_RECIPIENT, RECORD_FLAG_INLINE_BODY, RECORD_FLAG_TOMBSTONE,
+    };
+
+    let has_key: bool = kani::any();
+    let has_recipient: bool = kani::any();
+    let raw_extra_flags: u8 = kani::any();
+    let base_flags = (raw_extra_flags
+        & !(RECORD_FLAG_TOMBSTONE
+            | RECORD_FLAG_INLINE_BODY
+            | RECORD_FLAG_HAS_KEY
+            | RECORD_FLAG_HAS_RECIPIENT))
+        | if has_key { RECORD_FLAG_HAS_KEY } else { 0 }
+        | if has_recipient {
+            RECORD_FLAG_HAS_RECIPIENT
+        } else {
+            0
+        };
+    let key: u32 = if has_key { kani::any() } else { 0 };
+    let version: u16 = if has_key { kani::any() } else { 0 };
+    let recipient_tag: u32 = if has_recipient { kani::any() } else { 0 };
+
+    let idx = RecordIndex {
+        record_id: [0x33; 16],
+        origin_uid: kani::any(),
+        ts_delta_ms: kani::any(),
+        kind: kani::any(),
+        scope_id: kani::any(),
+        key,
+        version,
+        recipient_tag,
+        flags: base_flags,
+        body_len: 4,
+    };
+    let body: [u8; 4] = kani::any();
+    let Ok(payload) = WireRecordPayload::from_parts(idx, &body) else {
+        panic!("inline from_parts failed");
+    };
+    assert!(matches!(payload, WireRecordPayload::Inline { .. }));
+    let mut out = [0xAAu8; 64];
+    let exp_len = 1 + idx.wire_len() + 4;
+    let Ok(n) = payload.encode(&mut out) else {
+        panic!("inline encode failed");
+    };
+    assert!(n == exp_len);
+    let Ok(decoded) = WireRecordPayload::decode(&out[..n]) else {
+        panic!("inline decode failed");
+    };
+    assert!(decoded == payload);
+    let mut re_enc = [0x55u8; 64];
+    let Ok(rn) = decoded.encode(&mut re_enc) else {
+        panic!("inline re-encode failed");
+    };
+    assert!(rn == n);
+    let w: usize = kani::any();
+    kani::assume(w < n);
+    assert!(re_enc[w] == out[w]);
+    assert!(WireRecordPayload::decode(&out[..n - 1]) == Err(RecordError::InvalidChunk));
+    assert!(WireRecordPayload::decode(&out[..n + 1]) == Err(RecordError::InvalidChunk));
+    assert!(WireRecordPayload::from_parts(idx, &body[..2]) == Err(RecordError::InvalidChunk));
+    // Non-canonical zero-byte record with RECORD_FLAG_INLINE_BODY cleared MUST fail closed.
+    let mut bad_zero = idx;
+    bad_zero.body_len = 0;
+    bad_zero.flags = base_flags & !RECORD_FLAG_INLINE_BODY;
+    let mut bad_buf = [0u8; 64];
+    let Ok(bn) = (WireRecordPayload::Inline {
+        index: bad_zero,
+        body: &[],
+    })
+    .encode(&mut bad_buf) else {
+        panic!("encode bad_zero failed");
+    };
+    assert!(WireRecordPayload::decode(&bad_buf[..bn]) == Err(RecordError::InvalidChunk));
+    kani::cover!(has_key && has_recipient);
+    kani::cover!(!has_key && !has_recipient);
+}
+
+/// Proves `WireRecordPayload::IndexOnly` canonical bijection, oversized `body_len` rejection,
+/// hidden key/version rejection, and universal-witness buffer non-mutation on `encode` error.
+#[kani::proof]
+#[kani::solver(kissat)]
+#[kani::unwind(18)]
+fn proof_wire_record_payload_index_only_and_non_mutation() {
+    use crate::records::{
+        RecordError, RecordIndex, WireRecordPayload, MAX_RECORD_BODY_BYTES, RECORD_FLAG_HAS_KEY,
+        RECORD_FLAG_HAS_RECIPIENT, RECORD_FLAG_INLINE_BODY, RECORD_FLAG_TOMBSTONE,
+    };
+
+    let has_key: bool = kani::any();
+    let has_recipient: bool = kani::any();
+    let raw_extra_flags: u8 = kani::any();
+    let base_flags = (raw_extra_flags
+        & !(RECORD_FLAG_TOMBSTONE
+            | RECORD_FLAG_INLINE_BODY
+            | RECORD_FLAG_HAS_KEY
+            | RECORD_FLAG_HAS_RECIPIENT))
+        | if has_key { RECORD_FLAG_HAS_KEY } else { 0 }
+        | if has_recipient {
+            RECORD_FLAG_HAS_RECIPIENT
+        } else {
+            0
+        };
+    let idx = RecordIndex {
+        record_id: [0x33; 16],
+        origin_uid: kani::any(),
+        ts_delta_ms: kani::any(),
+        kind: kani::any(),
+        scope_id: kani::any(),
+        key: if has_key { kani::any() } else { 0 },
+        version: if has_key { kani::any() } else { 0 },
+        recipient_tag: if has_recipient { kani::any() } else { 0 },
+        flags: base_flags | RECORD_FLAG_INLINE_BODY, // from_parts must normalize this clear
+        body_len: 200,
+    };
+    let mut out = [0xAAu8; 64];
+    let Ok(payload) = WireRecordPayload::from_parts(idx, &[]) else {
+        panic!("index-only from_parts failed");
+    };
+    assert!(matches!(payload, WireRecordPayload::IndexOnly { .. }));
+    assert!(!payload.index().is_inline_body());
+    let Ok(n) = payload.encode(&mut out) else {
+        panic!("index-only encode failed");
+    };
+    assert!(n == 1 + idx.wire_len());
+    assert!(WireRecordPayload::decode(&out[..n]) == Ok(payload));
+    assert!(WireRecordPayload::decode(&out[..n + 1]) == Err(RecordError::InvalidChunk));
+
+    let before = out;
+    let wi: usize = kani::any();
+    kani::assume(wi < out.len());
+
+    // Oversized IndexOnly body_len MUST fail closed in from_parts AND leave `out` untouched on encode.
+    let mut oversized = idx;
+    oversized.flags = base_flags & !RECORD_FLAG_INLINE_BODY;
+    oversized.body_len = (MAX_RECORD_BODY_BYTES as u16) + 1;
+    assert!(WireRecordPayload::from_parts(oversized, &[]) == Err(RecordError::BodyTooLarge));
+    assert!(
+        WireRecordPayload::IndexOnly { index: oversized }.encode(&mut out)
+            == Err(RecordError::BodyTooLarge)
+    );
+    assert!(out[wi] == before[wi]);
+
+    // Hidden key/version without HAS_KEY MUST fail closed & leave `out` untouched.
+    let mut hidden = idx;
+    hidden.flags = base_flags & !(RECORD_FLAG_HAS_KEY | RECORD_FLAG_INLINE_BODY);
+    hidden.key = 1;
+    hidden.version = 0;
+    assert!(WireRecordPayload::from_parts(hidden, &[]) == Err(RecordError::InvalidChunk));
+    assert!(
+        WireRecordPayload::IndexOnly { index: hidden }.encode(&mut out)
+            == Err(RecordError::InvalidChunk)
+    );
+    assert!(out[wi] == before[wi]);
+    kani::cover!(has_key || has_recipient);
+    kani::cover!(!has_key && !has_recipient);
+}
+
+/// Proves `WireRecordPayload::Tombstone` canonical bijection across empty and signed inline
+/// tombstones, rejecting mismatched lengths, trailing bytes, and flipped `RECORD_FLAG_INLINE_BODY`.
+#[kani::proof]
+#[kani::solver(kissat)]
+#[kani::unwind(18)]
+fn proof_wire_record_payload_tombstone_bijection() {
+    use crate::records::{
+        RecordError, RecordIndex, WireRecordPayload, RECORD_FLAG_HAS_KEY,
+        RECORD_FLAG_HAS_RECIPIENT, RECORD_FLAG_INLINE_BODY, RECORD_FLAG_TOMBSTONE,
+    };
+
+    let signed: bool = kani::any();
+    let has_key: bool = kani::any();
+    let has_recipient: bool = kani::any();
+    let raw_extra_flags: u8 = kani::any();
+    let base_flags = (raw_extra_flags
+        & !(RECORD_FLAG_TOMBSTONE
+            | RECORD_FLAG_INLINE_BODY
+            | RECORD_FLAG_HAS_KEY
+            | RECORD_FLAG_HAS_RECIPIENT))
+        | RECORD_FLAG_TOMBSTONE
+        | if has_key { RECORD_FLAG_HAS_KEY } else { 0 }
+        | if has_recipient {
+            RECORD_FLAG_HAS_RECIPIENT
+        } else {
+            0
+        };
+    let sig_body: [u8; 2] = kani::any();
+    let body_slice: &[u8] = if signed { &sig_body } else { &[] };
+    let idx = RecordIndex {
+        record_id: [0x33; 16],
+        origin_uid: kani::any(),
+        ts_delta_ms: kani::any(),
+        kind: kani::any(),
+        scope_id: kani::any(),
+        key: if has_key { kani::any() } else { 0 },
+        version: if has_key { kani::any() } else { 0 },
+        recipient_tag: if has_recipient { kani::any() } else { 0 },
+        flags: base_flags,
+        body_len: if signed { 2 } else { 0 },
+    };
+    let mut out = [0xAAu8; 64];
+    let Ok(payload) = WireRecordPayload::from_parts(idx, body_slice) else {
+        panic!("tombstone from_parts failed");
+    };
+    assert!(matches!(payload, WireRecordPayload::Tombstone { .. }));
+    assert!(payload.index().is_inline_body() == signed);
+    let Ok(n) = payload.encode(&mut out) else {
+        panic!("tombstone encode failed");
+    };
+    assert!(n == 1 + idx.wire_len() + body_slice.len());
+    assert!(WireRecordPayload::decode(&out[..n]) == Ok(payload));
+    assert!(WireRecordPayload::from_parts(idx, &[1u8]) == Err(RecordError::InvalidChunk));
+    assert!(WireRecordPayload::decode(&out[..n + 1]) == Err(RecordError::InvalidChunk));
+    // Non-canonical RECORD_FLAG_INLINE_BODY bit on tombstone MUST fail closed.
+    let mut flipped = payload.index();
+    flipped.flags ^= RECORD_FLAG_INLINE_BODY;
+    let mut bad_buf = [0u8; 64];
+    let Ok(bn) = (WireRecordPayload::Tombstone {
+        index: flipped,
+        body: body_slice,
+    })
+    .encode(&mut bad_buf) else {
+        panic!("flipped tombstone encode failed");
+    };
+    assert!(WireRecordPayload::decode(&bad_buf[..bn]) == Err(RecordError::InvalidChunk));
+    kani::cover!(signed);
+    kani::cover!(!signed);
 }

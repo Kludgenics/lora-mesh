@@ -51,7 +51,7 @@ fn event_inventory_key(
         ev.portnum.clone(),
         ev.payload_bytes,
         ev.is_pli,
-        ev.record_index.map(|r| r.record_id),
+        Some(ev.record_index.record_id),
         ev.payload.clone(),
     )
 }
@@ -303,11 +303,11 @@ fn paired_uniform_and_burst_share_exact_inventory_and_obey_thread_bounds() {
         .scenario
         .events
         .iter()
-        .any(|e| e.record_index.is_some_and(|r| r.kind == KIND_POSITION)));
-    assert!(burst.scenario.events.iter().any(|e| e
-        .record_index
-        .is_some_and(|r| r.kind == KIND_MAP_SLICE_SYNTH
-            && (MAP_SLICE_MIN_WIRE_LEN..=MAP_SLICE_MAX_WIRE_LEN).contains(&e.payload_bytes))));
+        .any(|e| e.record_index.kind == KIND_POSITION));
+    assert!(burst.scenario.events.iter().any(|e| {
+        e.record_index.kind == KIND_MAP_SLICE_SYNTH
+            && (MAP_SLICE_MIN_WIRE_LEN..=MAP_SLICE_MAX_WIRE_LEN).contains(&e.payload_bytes)
+    }));
 
     let no_maps = build_cohort_scenario(
         &terrain,
@@ -318,9 +318,11 @@ fn paired_uniform_and_burst_share_exact_inventory_and_obey_thread_bounds() {
         },
     )
     .expect("no p2 maps");
-    assert!(!no_maps.scenario.events.iter().any(|e| e
-        .record_index
-        .is_some_and(|r| r.kind == KIND_MAP_SLICE_SYNTH)));
+    assert!(!no_maps
+        .scenario
+        .events
+        .iter()
+        .any(|e| e.record_index.kind == KIND_MAP_SLICE_SYNTH));
 
     // Verify thread metadata, alternating speakers, turn gaps (4-12 s), and quiet intervals (45-120 s).
     assert!(!burst.meta.threads.is_empty());

@@ -310,12 +310,13 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
     let mut out = AgentOutputBuf::<16>::new();
 
     anchor.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: near_max - 500,
             event_id: 1,
             priority: Priority::P1Standard,
             dst: None,
-            payload: b"edge-ts",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"edge-ts",
         },
         &mut out,
     );
@@ -393,12 +394,13 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
         AnchorBeaconedAgent::<8, _>::new(cfg_l.into_validated().unwrap(), RustCryptoProvider);
     leaf.set_observed_util_pct(60);
     leaf.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: near_max - 100,
             event_id: 2,
             priority: Priority::P2Backfill,
             dst: None,
-            payload: b"p2-deferred",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"p2-deferred",
         },
         &mut out,
     );
@@ -457,15 +459,16 @@ fn probe_oversized_app_tx_max_event_id_and_cold_boot_mid_tx() {
     let mut leaf = make_agent(0x1005, 5, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let mut out = AgentOutputBuf::<16>::new();
 
-    // Oversized > 237 B AppTx payload with event_id = u32::MAX at now_ms = 0
+    // Oversized > 237 B RecordTx payload with event_id = u32::MAX at now_ms = 0
     let big_payload = [0xABu8; 512];
     leaf.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 0,
             event_id: u32::MAX,
             priority: Priority::P0Sos,
             dst: None,
-            payload: &big_payload,
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: &big_payload,
         },
         &mut out,
     );

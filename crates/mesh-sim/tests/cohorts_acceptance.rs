@@ -381,9 +381,7 @@ fn real_codecs_zero_unsolicited_telemetry_destination_validity_and_short_runs() 
                 );
             }
 
-            let idx = ev
-                .record_index
-                .expect("non-spam cohort events must carry RecordIndex");
+            let idx = ev.record_index;
             assert_eq!(idx.body_len as usize, ev.payload.len());
             let scope = bundle.audience.scope_for_event(ev_idx, ev);
             assert_eq!(scope, idx.scope_id);
@@ -393,7 +391,6 @@ fn real_codecs_zero_unsolicited_telemetry_destination_validity_and_short_runs() 
                 outer_header_len: HeaderProfile::Baseline.header_len() as u16,
                 index_wire_len: idx.wire_len() as u16,
                 body_len: ev.payload.len() as u16,
-                is_record: true,
                 require_inline_single_frame: true,
             })
             .expect("emitted event must pass cross-adapter wire preflight");
@@ -508,7 +505,6 @@ fn real_codecs_zero_unsolicited_telemetry_destination_validity_and_short_runs() 
             outer_header_len: 19,
             index_wire_len: 38,
             body_len: 184,
-            is_record: true,
             require_inline_single_frame: true,
         }),
         Err(WireFitError::BodyExceedsInlineLimit)
@@ -518,7 +514,6 @@ fn real_codecs_zero_unsolicited_telemetry_destination_validity_and_short_runs() 
             outer_header_len: 19,
             index_wire_len: 38,
             body_len: 212,
-            is_record: true,
             require_inline_single_frame: false,
         }),
         Err(WireFitError::FrameExceedsLoraMtu)
@@ -563,25 +558,13 @@ fn uniform_control_shares_baseline_inventory_and_runs_head_to_head() {
         .scenario
         .events
         .iter()
-        .map(|e| {
-            (
-                e.origin_idx,
-                e.record_index.map(|r| r.kind),
-                e.payload_bytes,
-            )
-        })
+        .map(|e| (e.origin_idx, e.record_index.kind, e.payload_bytes))
         .collect();
     let mut inv_uniform: Vec<_> = uniform
         .scenario
         .events
         .iter()
-        .map(|e| {
-            (
-                e.origin_idx,
-                e.record_index.map(|r| r.kind),
-                e.payload_bytes,
-            )
-        })
+        .map(|e| (e.origin_idx, e.record_index.kind, e.payload_bytes))
         .collect();
     inv_scoped.sort_unstable();
     inv_uniform.sort_unstable();
@@ -613,7 +596,7 @@ fn cli_rejects_conflicting_generator_flags() {
             realistic: false,
             has_trace: false,
         }),
-        Ok(GeneratorMode::Legacy)
+        Ok(GeneratorMode::Realistic)
     );
     assert_eq!(
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {

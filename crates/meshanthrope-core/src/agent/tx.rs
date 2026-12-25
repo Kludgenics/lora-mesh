@@ -49,6 +49,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> Result<TxReceipt, TxRejectReason> {
+        self.try_transmit_no_queue_with_rx(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            class,
+            PostTxRxIntent::PreservePrior,
+            dst_uid,
+            frame_bytes,
+            out,
+        )
+    }
+
+    /// Attempt to transmit immediately without falling back to `ctrl_queue`, atomically
+    /// committing `post_tx_rx` inside `RadioController::commit_tx_started` upon acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_no_queue_with_rx(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        post_tx_rx: PostTxRxIntent,
+        dst_uid: Option<u32>,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> Result<TxReceipt, TxRejectReason> {
         let frame = MtuFrame::new(frame_bytes).map_err(|()| TxRejectReason::InvalidFrame)?;
         match self.transmit_mtu_frame(
             now_ms,
@@ -56,6 +84,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_discovery,
             is_p2_traffic,
             TxPurpose::Traffic(class),
+            post_tx_rx,
             dst_uid.map(NodeUid),
             frame,
             false,
@@ -83,6 +112,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
+        self.try_transmit_or_queue_ctrl_with_rx(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            class,
+            PostTxRxIntent::PreservePrior,
+            dst_uid,
+            frame_bytes,
+            out,
+        )
+    }
+
+    /// Transmit immediately or enqueue into `ctrl_queue`, carrying `post_tx_rx` so the RX
+    /// window commits atomically when the frame actually hits the air (immediate or deferred).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_or_queue_ctrl_with_rx(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        post_tx_rx: PostTxRxIntent,
+        dst_uid: Option<u32>,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
         let Ok(frame) = MtuFrame::new(frame_bytes) else {
             return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
         };
@@ -92,6 +149,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_discovery,
             is_p2_traffic,
             TxPurpose::Traffic(class),
+            post_tx_rx,
             dst_uid.map(NodeUid),
             frame,
             true,
@@ -131,6 +189,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 is_micro_anchor_pull,
             },
+            PostTxRxIntent::PreservePrior,
             Some(NodeUid(peer_uid)),
             frame,
             true,
@@ -152,11 +211,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 false,
                 false,
                 TxPurpose::Beacon { broadcast_base_seq },
+                PostTxRxIntent::PreservePrior,
                 None,
                 frame,
                 true,
                 out,
             );
+        }
+    }
+
+    fn make_open_or_extend_plan(
+        &self,
+        now_ms: u64,
+        freq_hz: u32,
+        phy: PhyModulation,
+        until_ms: u64,
+    ) -> PostTxRxPlan<Option<RxPhyLease>> {
+        let meta = self
+            .radio
+            .ctrl
+            .rx_window()
+            .and_then(|w| w.meta)
+            .filter(|l| l.phy == phy && l.freq_hz == freq_hz && l.until_ms > now_ms);
+        PostTxRxPlan::OpenOrExtend {
+            freq_hz,
+            phy,
+            until_ms,
+            kind: RxKind::Ordinary,
+            meta,
         }
     }
 
@@ -168,6 +250,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_discovery: bool,
         is_p2_traffic: bool,
         purpose: TxPurpose,
+        post_tx_rx: PostTxRxIntent,
         dst_uid: Option<NodeUid>,
         frame: MtuFrame<'_>,
         queue_if_busy: bool,
@@ -224,14 +307,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if !queue_if_busy {
                 return TxSubmitOutcome::Rejected(TxRejectReason::RadioBusy);
             }
-            return if self.enqueue_ctrl_tx(
-                frame,
+            let mut bytes = [0u8; MAX_INNER_MTU];
+            bytes[..len].copy_from_slice(frame_bytes);
+            return if self.enqueue_ctrl_tx(QueuedCtrlTx {
+                len: len as u8,
                 phy_token,
                 is_discovery,
-                is_p2_traffic,
+                is_p2: is_p2_traffic,
                 purpose,
+                post_tx_rx,
                 dst_uid,
-            ) {
+                bytes,
+            }) {
                 TxSubmitOutcome::QueuedCtrl
             } else {
                 TxSubmitOutcome::Rejected(TxRejectReason::CtrlQueueFull)
@@ -325,8 +412,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
             self.rendezvous.phase = rec.next_phase;
         }
-        let (class, post_beacon) = match purpose {
-            TxPurpose::Traffic(class) => (class, None),
+        let (class, post_beacon, post_tx_plan) = match purpose {
+            TxPurpose::Traffic(class) => {
+                let plan = match post_tx_rx.target_until_ms(now_ms, toa_ms) {
+                    Some((freq_hz, rx_phy, until_ms)) => {
+                        self.make_open_or_extend_plan(now_ms, freq_hz, rx_phy, until_ms)
+                    }
+                    None => PostTxRxPlan::PreservePrior,
+                };
+                (class, None, plan)
+            }
             TxPurpose::Beacon { broadcast_base_seq } => {
                 self.beacons_emitted = self.beacons_emitted.saturating_add(1);
                 self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
@@ -337,6 +432,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         base_seq,
                         at_ms: now_ms.saturating_add(toa_ms).saturating_add(80),
                     }),
+                    PostTxRxPlan::PreservePrior,
                 )
             }
             TxPurpose::CursorSync {
@@ -377,18 +473,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         attempt,
                     },
                 });
-                if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
-                    match wait_plan.rx_plan {
-                        LeafRxPlan::StayAwakeUntil(rx_until) => {
-                            let _ = self.open_rx_listen(
-                                now_ms,
-                                self.cfg.working_freq_hz,
-                                self.cfg.base_phy,
-                                rx_until,
-                                false,
-                                out,
-                            );
-                        }
+                let plan = if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
+                    let non_tdma_until =
+                        (is_micro_anchor_pull || !self.cfg.enable_cell_tdma).then(|| {
+                            let rx_win_ms: u64 = if is_micro_anchor_pull { 550 } else { 1_500 };
+                            now_ms.saturating_add(rx_win_ms)
+                        });
+                    let slot_until = match wait_plan.rx_plan {
+                        LeafRxPlan::StayAwakeUntil(rx_until) => Some(rx_until),
                         LeafRxPlan::SleepAndWakeAt { wake_at_ms, .. } => {
                             let _ = out.push(NodeOutput::SetTimer {
                                 at_ms: wake_at_ms,
@@ -397,11 +489,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                                     arg: wake_at_ms,
                                 },
                             });
+                            None
                         }
-                        LeafRxPlan::SleepUntilNextBeacon => {}
+                        LeafRxPlan::SleepUntilNextBeacon => None,
+                    };
+                    let eff_until = match (non_tdma_until, slot_until) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(u), None) | (None, Some(u)) => Some(u),
+                        (None, None) => None,
+                    };
+                    match eff_until {
+                        Some(until_ms) => self.make_open_or_extend_plan(
+                            now_ms,
+                            self.cfg.working_freq_hz,
+                            self.cfg.base_phy,
+                            until_ms,
+                        ),
+                        None => PostTxRxPlan::PreservePrior,
                     }
-                }
-                (TxTrafficClass::ControlSync, None)
+                } else {
+                    PostTxRxPlan::PreservePrior
+                };
+                (TxTrafficClass::ControlSync, None, plan)
             }
         };
         let then_listen = match phy_token {
@@ -429,7 +538,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
         let ctx = self.power_eval_context();
-        self.radio.ctrl.commit_tx_started(
+        match self.radio.ctrl.commit_tx_started(
             now_ms,
             tx_id,
             toa_ms,
@@ -437,8 +546,37 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 then_listen,
                 post_beacon,
             },
+            post_tx_plan,
             ctx,
-        );
+            out,
+        ) {
+            Ok(Some(eff_until)) => {
+                if let PostTxRxPlan::OpenOrExtend {
+                    freq_hz: plan_freq,
+                    phy: plan_phy,
+                    ..
+                } = post_tx_plan
+                {
+                    if should_arm_rx_reap_timer(
+                        self.is_always_on(),
+                        plan_phy,
+                        self.cfg.base_phy,
+                        plan_freq,
+                        self.cfg.working_freq_hz,
+                    ) {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: eff_until.saturating_add(1),
+                            timer_id: TimerId::SleepLockReap,
+                        });
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(RadioTransitionError::OutputRejected) => {
+                self.stats.radio_output_rejected =
+                    self.stats.radio_output_rejected.saturating_add(1);
+            }
+        }
         self.last_telemetry = Some(TxTelemetry {
             class,
             dst_uid: dst_uid.map(|uid| uid.0),
@@ -451,27 +589,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         TxSubmitOutcome::Sent(TxReceipt { tx_id, toa_ms })
     }
 
-    fn enqueue_ctrl_tx(
-        &mut self,
-        frame: MtuFrame<'_>,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2: bool,
-        purpose: TxPurpose,
-        dst_uid: Option<NodeUid>,
-    ) -> bool {
-        let frame_bytes = frame.0;
-        let mut bytes = [0u8; MAX_INNER_MTU];
-        bytes[..frame_bytes.len()].copy_from_slice(frame_bytes);
-        if self.radio.ctrl_queue.push(QueuedCtrlTx {
-            len: frame_bytes.len() as u8,
-            phy_token,
-            is_discovery,
-            is_p2,
-            purpose,
-            dst_uid,
-            bytes,
-        }) {
+    fn enqueue_ctrl_tx(&mut self, entry: QueuedCtrlTx) -> bool {
+        if self.radio.ctrl_queue.push(entry) {
             return true;
         }
         self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
@@ -492,6 +611,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 item.is_discovery,
                 item.is_p2,
                 item.purpose,
+                item.post_tx_rx,
                 item.dst_uid,
                 frame,
                 false,
@@ -679,7 +799,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        self.handle_record_tx_attempt(now_ms, event_id, priority, dst, index, body, 0, out);
+        self.handle_record_tx_attempt(now_ms, event_id, None, priority, dst, index, body, 0, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,6 +807,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &mut self,
         now_ms: u64,
         event_id: u32,
+        existing_gen: Option<u32>,
         priority: Priority,
         dst: Option<u32>,
         mut index: RecordIndex,
@@ -697,6 +818,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if now_ms < self.cfg.join_time_ms {
             return;
         }
+        let is_direct_p2p = self.is_direct_p2p_eligible(dst, now_ms);
+        let wants_uplink_ack = !self.is_infra_role()
+            && !self.cfg.sim.is_spammer
+            && self.cfg.enable_uplink_ack
+            && matches!(priority, Priority::P0Sos | Priority::P1Standard);
+        let needs_tracking = !self.cfg.sim.is_spammer && (is_direct_p2p || wants_uplink_ack);
+
+        // Admission backpressure (`AGENTS.md` §5.5 / Astra P0 #1): never mutate `record_store`,
+        // nonces, DTN reservations, or radio state if all 8 uplink slots carry live/unemitted obligations.
+        if existing_gen.is_none() && needs_tracking && !self.uplinks.can_admit_new() {
+            self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
+            return;
+        }
+
         if index.origin_uid == 0 {
             index.origin_uid = self.cfg.node_uid;
         }
@@ -717,19 +852,88 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if body.len() <= INLINE_BODY_MAX_LEN {
             index.flags |= RECORD_FLAG_INLINE_BODY;
         }
-        let policy = if index.is_latest_wins() {
-            StorePolicy::LatestWins
-        } else {
-            StorePolicy::AppendOnly
-        };
-        let _ = self.record_store.insert(index, body, policy);
+        if existing_gen.is_none() {
+            let policy = if index.is_latest_wins() {
+                StorePolicy::LatestWins
+            } else {
+                StorePolicy::AppendOnly
+            };
+            let _ = self.record_store.insert(index, body, policy);
+        }
 
+        // TDMA PostBeaconSnoop deferral for leaves listening to anchor post-beacon broadcasts.
+        if self.cfg.enable_cell_tdma
+            && self.cfg.role == NodeRoleKind::BatteryLeaf
+            && !self.cfg.sim.is_spammer
+            && self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop)
+            && now_ms < self.radio.rx_until_ms()
+        {
+            let jitter = ((self.cfg.node_idx as u64).wrapping_mul(43)
+                + (attempt as u64).wrapping_mul(97))
+                % 240;
+            let retry_at = self
+                .radio
+                .rx_until_ms()
+                .saturating_add(40)
+                .saturating_add(jitter);
+            let _ = self.uplinks.record_retry_scheduled(
+                event_id,
+                existing_gen,
+                priority,
+                dst,
+                attempt,
+                index.record_id,
+                retry_at,
+            );
+            self.uplinks.flush_obligations(out);
+            return;
+        }
+
+        // DTN AirtimeBucket admission & P2 deferral (zero raw-byte duplication; body stays in `record_store`).
         let approx_len = (body.len() + index.wire_len() + 36).min(MAX_INNER_MTU);
+        let toa_ms = phy_toa_ms_ceil(self.cfg.base_phy, approx_len);
         let Some(dtn_res) = self.admit_origin_dtn(priority, approx_len) else {
+            if !self.cfg.sim.is_spammer
+                && priority == Priority::P2Backfill
+                && existing_gen.is_none()
+                && self
+                    .reg
+                    .enqueue_dtn(priority, toa_ms as u16, event_id, now_ms)
+            {
+                let _ = self
+                    .deferred_records
+                    .push(event_id, priority, dst, index.record_id);
+                let drain_at = now_ms.saturating_add(self.cfg.p2_defer_backoff_ms);
+                if self.radio.dtn_drain_timer.try_arm_earlier(now_ms, drain_at) {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: drain_at,
+                        timer_id: TimerId::DtnDrain,
+                    });
+                }
+            } else if let Some(gen) = existing_gen {
+                // Active retry slot hit transient DTN exhaustion: re-arm or terminate so it never strands.
+                if attempt < self.cfg.uplink_retry_limit {
+                    let next_attempt = attempt.saturating_add(1);
+                    let backoff =
+                        350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
+                    let _ = self.uplinks.record_retry_scheduled(
+                        event_id,
+                        Some(gen),
+                        priority,
+                        dst,
+                        next_attempt,
+                        index.record_id,
+                        now_ms.saturating_add(backoff),
+                    );
+                } else {
+                    self.uplinks.mark_attempt_failed(event_id, gen, attempt);
+                }
+                self.uplinks.flush_obligations(out);
+            }
             return;
         };
 
-        let is_direct_p2p = self.is_direct_p2p_eligible(dst, now_ms);
+        let saved_nonce = self.nonce_guard;
         let mut frame = [0u8; MAX_INNER_MTU];
         let Some((tx_len, dst_uid_wire)) = self.encode_record_uplink_frame(
             now_ms,
@@ -741,313 +945,161 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             body,
             &mut frame,
         ) else {
+            self.nonce_guard = saved_nonce;
             dtn_res.rollback(&mut self.reg);
+            if let Some(gen) = existing_gen {
+                self.uplinks.mark_attempt_failed(event_id, gen, attempt);
+                self.uplinks.flush_obligations(out);
+            }
             return;
         };
 
-        let needs_body_serve_rx = !self.is_always_on() && body.len() > 160;
-        let wants_uplink_ack = !self.is_always_on()
-            && self.cfg.enable_uplink_ack
-            && matches!(priority, Priority::P0Sos | Priority::P1Standard);
+        let needs_body_serve_rx = !self.is_always_on() && body.len() > INLINE_BODY_MAX_LEN;
         let uplink_tok = self.select_uplink_phy_token(is_direct_p2p, event_id, attempt);
         let (rx1_freq, rx1_phy) =
             Self::uplink_rx1_freq_phy(uplink_tok, self.cfg.working_freq_hz, self.cfg.base_phy);
-        if needs_body_serve_rx {
-            self.open_rx_listen(
-                now_ms,
+        let post_tx_rx = if self.is_always_on() {
+            PostTxRxIntent::PreservePrior
+        } else if is_direct_p2p {
+            if needs_body_serve_rx {
+                PostTxRxIntent::fixed(
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    BODY_SERVE_RX_LISTEN_MS,
+                )
+            } else {
+                PostTxRxIntent::OpenWorking {
+                    freq_hz: self.cfg.working_freq_hz,
+                    phy: self.cfg.base_phy,
+                    min_duration_ms: 0,
+                    toa_plus_ms: Some(450),
+                }
+            }
+        } else if needs_body_serve_rx {
+            PostTxRxIntent::fixed(
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
-                now_ms.saturating_add(BODY_SERVE_RX_LISTEN_MS),
-                false,
-                out,
-            );
+                BODY_SERVE_RX_LISTEN_MS,
+            )
         } else if wants_uplink_ack {
-            let ack_wait_ms = self.compute_record_ack_wait_ms(uplink_tok, rx1_phy, tx_len);
-            self.open_rx_listen(
-                now_ms,
-                rx1_freq,
-                rx1_phy,
-                now_ms.saturating_add(ack_wait_ms),
-                false,
-                out,
-            );
-        }
-
-        let payload_desc = UplinkPayload::StoredRecord {
-            record_id: index.record_id,
+            PostTxRxIntent::OpenWorking {
+                freq_hz: rx1_freq,
+                phy: rx1_phy,
+                min_duration_ms: self.compute_record_ack_wait_ms(uplink_tok, rx1_phy, tx_len),
+                toa_plus_ms: Some(450),
+            }
+        } else {
+            PostTxRxIntent::PreservePrior
         };
-        let tx_result = self.try_transmit_no_queue(
+        let tx_result = self.try_transmit_no_queue_with_rx(
             now_ms,
             uplink_tok,
             false,
             priority == Priority::P2Backfill,
             Self::priority_to_tx_class(priority),
+            post_tx_rx,
             (dst_uid_wire != u32::MAX).then_some(dst_uid_wire),
             &frame[..tx_len],
             out,
         );
-        if matches!(tx_result, Err(TxRejectReason::OutputRejected)) {
-            dtn_res.rollback(&mut self.reg);
-            return;
-        }
-        if tx_result.is_err() {
-            dtn_res.rollback(&mut self.reg);
-            if attempt < self.cfg.uplink_retry_limit {
-                let next_attempt = attempt.saturating_add(1);
-                let backoff =
-                    350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
-                self.uplinks.record_retry_scheduled(
-                    event_id,
-                    priority,
-                    dst,
-                    next_attempt,
-                    payload_desc,
-                );
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(backoff),
-                    timer_id: TimerId::AppOriginRetry {
+        match tx_result {
+            Err(TxRejectReason::OutputRejected) if existing_gen.is_none() => {
+                // OutputSink rejected initial RadioTx: rollback cleanly without committing state (`AGENTS.md` §5.5).
+                self.nonce_guard = saved_nonce;
+                dtn_res.rollback(&mut self.reg);
+            }
+            Err(reason) => {
+                self.nonce_guard = saved_nonce;
+                dtn_res.rollback(&mut self.reg);
+                let retryable = !self.cfg.sim.is_spammer
+                    && (reason != TxRejectReason::RegulatoryBlocked || existing_gen.is_some());
+                if retryable && (needs_tracking || existing_gen.is_some()) {
+                    if attempt < self.cfg.uplink_retry_limit {
+                        let next_attempt = if existing_gen.is_none() {
+                            // Busy radio before first TX stays at attempt 0 (`DeferredInitial`) if desired,
+                            // or advances `attempt + 1` to bound busy-radio retries strictly by `uplink_retry_limit`.
+                            attempt.saturating_add(1)
+                        } else {
+                            attempt.saturating_add(1)
+                        };
+                        let backoff =
+                            350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
+                        let _ = self.uplinks.record_retry_scheduled(
+                            event_id,
+                            existing_gen,
+                            priority,
+                            dst,
+                            next_attempt,
+                            index.record_id,
+                            now_ms.saturating_add(backoff),
+                        );
+                        self.uplinks.flush_obligations(out);
+                    } else if let Some(gen) = existing_gen {
+                        self.uplinks.mark_attempt_failed(event_id, gen, attempt);
+                        self.uplinks.flush_obligations(out);
+                    }
+                }
+            }
+            Ok(TxReceipt {
+                toa_ms: actual_toa, ..
+            }) => {
+                dtn_res.commit();
+                self.emit_record_deliver(event_id, index, body, out);
+                if !self.is_always_on() && self.cfg.active_chat_hold_ms > 0 {
+                    self.enter_active_chat(now_ms, self.cfg.active_chat_hold_ms as u64, out);
+                }
+                if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+                    self.record_item_in_mmr_with_record(
                         event_id,
-                        attempt: next_attempt,
-                    },
-                });
-            }
-            return;
-        }
-        dtn_res.commit();
-        if let Ok(TxReceipt {
-            toa_ms: actual_toa, ..
-        }) = tx_result
-        {
-            self.emit_record_deliver(event_id, index, body, out);
-            if !self.is_always_on() && self.cfg.active_chat_hold_ms > 0 {
-                self.enter_active_chat(now_ms, self.cfg.active_chat_hold_ms as u64, out);
-            }
-            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
-                self.record_item_in_mmr_with_record(
-                    event_id,
-                    index.origin_uid,
-                    index.ts_delta_ms,
-                    priority,
-                    false,
-                    Some(index.record_id),
-                );
-            }
-            let ack_check_delay = if needs_body_serve_rx { 2_600 } else { 450 };
-            self.arm_post_tx_uplink_tracking(
-                now_ms,
-                event_id,
-                priority,
-                dst,
-                dst_uid_wire,
-                is_direct_p2p,
-                wants_uplink_ack,
-                attempt,
-                actual_toa,
-                actual_toa.saturating_add(ack_check_delay),
-                false,
-                uplink_tok,
-                payload_desc,
-                out,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_app_tx(
-        &mut self,
-        now_ms: u64,
-        event_id: u32,
-        priority: Priority,
-        dst: Option<u32>,
-        payload: &[u8],
-        attempt: u8,
-        out: &mut dyn OutputSink,
-    ) {
-        if now_ms < self.cfg.join_time_ms {
-            return;
-        }
-        let is_pli = payload.starts_with(APP_PAYLOAD_PLI_PREFIX);
-        let payload_desc = UplinkPayload::Legacy {
-            is_pli,
-            bytes: BoundedUplinkBytes::from_slice_truncated(payload),
-        };
-
-        // TDMA snoop deferral for leaves listening to PostBeaconBroadcast
-        if self.cfg.enable_cell_tdma
-            && self.cfg.role == NodeRoleKind::BatteryLeaf
-            && !self.cfg.sim.is_spammer
-            && self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop)
-            && now_ms < self.radio.rx_until_ms()
-        {
-            self.uplinks
-                .record_retry_scheduled(event_id, priority, dst, attempt, payload_desc);
-            let jitter = ((self.cfg.node_idx as u64).wrapping_mul(43)
-                + (attempt as u64).wrapping_mul(97))
-                % 240;
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: self
-                    .radio
-                    .rx_until_ms()
-                    .saturating_add(40)
-                    .saturating_add(jitter),
-                timer_id: TimerId::AppOriginRetry { event_id, attempt },
-            });
-            return;
-        }
-
-        // DTN AirtimeBucket admission & P2 deferral (always on base_phy; non-base_phy requires peer lease)
-        let approx_len = (payload.len() + 42).min(MAX_INNER_MTU);
-        let toa_ms = phy_toa_ms_ceil(self.cfg.base_phy, approx_len);
-        let Some(dtn_res) = self.admit_origin_dtn(priority, approx_len) else {
-            if !self.cfg.sim.is_spammer
-                && priority == Priority::P2Backfill
-                && self
-                    .reg
-                    .enqueue_dtn(priority, toa_ms as u16, event_id, now_ms)
-            {
-                let _ = self
-                    .deferred_items
-                    .push(event_id, priority, dst, is_pli, payload);
-                let drain_at = now_ms.saturating_add(self.cfg.p2_defer_backoff_ms);
-                if self.radio.dtn_drain_timer.try_arm_earlier(now_ms, drain_at) {
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: drain_at,
-                        timer_id: TimerId::DtnDrain,
-                    });
+                        index.origin_uid,
+                        index.ts_delta_ms,
+                        priority,
+                        false,
+                        Some(index.record_id),
+                    );
                 }
-            }
-            return;
-        };
 
-        let is_direct_p2p = self.is_direct_p2p_eligible(dst, now_ms);
-        let mut frame = [0u8; MAX_INNER_MTU];
-        let Some((tx_len, dst_uid_wire)) = self.encode_legacy_uplink_frame(
-            now_ms,
-            event_id,
-            priority,
-            dst,
-            is_direct_p2p,
-            is_pli,
-            payload,
-            &mut frame,
-        ) else {
-            dtn_res.rollback(&mut self.reg);
-            return;
-        };
-
-        let class = Self::priority_to_tx_class(priority);
-        let dst_opt = (dst_uid_wire != u32::MAX).then_some(dst_uid_wire);
-        let uplink_tok = self.select_uplink_phy_token(is_direct_p2p, event_id, attempt);
-        let wants_uplink_ack = !self.is_infra_role()
-            && !self.cfg.sim.is_spammer
-            && self.cfg.enable_uplink_ack
-            && matches!(priority, Priority::P0Sos | Priority::P1Standard);
-        let will_retry_on_busy =
-            wants_uplink_ack && !is_direct_p2p && attempt < self.cfg.uplink_retry_limit;
-        let tx_outcome = if will_retry_on_busy {
-            match self.try_transmit_no_queue(
-                now_ms,
-                uplink_tok,
-                false,
-                priority == Priority::P2Backfill,
-                class,
-                dst_opt,
-                &frame[..tx_len],
-                out,
-            ) {
-                Ok(receipt) => TxSubmitOutcome::Sent(receipt),
-                Err(reason) => TxSubmitOutcome::Rejected(reason),
-            }
-        } else {
-            self.try_transmit_or_queue_ctrl(
-                now_ms,
-                uplink_tok,
-                false,
-                priority == Priority::P2Backfill,
-                class,
-                dst_opt,
-                &frame[..tx_len],
-                out,
-            )
-        };
-        if matches!(
-            tx_outcome,
-            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
-        ) {
-            dtn_res.rollback(&mut self.reg);
-        } else {
-            dtn_res.commit();
-        }
-        if let TxSubmitOutcome::QueuedCtrl = tx_outcome {
-            self.emit_app_deliver_once(event_id, out);
-            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
-                let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
-                self.record_item_in_mmr(event_id, self.cfg.node_uid, ts_d, priority, is_pli);
-            }
-        } else if let TxSubmitOutcome::Sent(TxReceipt {
-            toa_ms: actual_toa, ..
-        }) = tx_outcome
-        {
-            self.emit_app_deliver_once(event_id, out);
-            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
-                let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
-                self.record_item_in_mmr(event_id, self.cfg.node_uid, ts_d, priority, is_pli);
-            }
-            let legacy_wait_ms = match uplink_tok {
-                PhyLeaseToken::ConcentratorUplink { phy, .. } => {
-                    let bundle_toa = phy_toa_ms_ceil(phy, MAX_INNER_MTU);
-                    let extra_bundle = if bundle_toa <= 400 {
-                        u64::from(bundle_toa)
+                // Post-TX RX listen was committed atomically inside `commit_tx_started` when
+                // `NodeOutput::RadioTx` was accepted (zero RX leak on rejected/busy TX).
+                if is_direct_p2p {
+                    let fallback_at_ms = now_ms.saturating_add(actual_toa).saturating_add(450);
+                    let _ = self.uplinks.record_direct_p2p_sent(
+                        event_id,
+                        existing_gen,
+                        priority,
+                        dst_uid_wire,
+                        index.record_id,
+                        fallback_at_ms,
+                    );
+                    self.uplinks.flush_obligations(out);
+                } else {
+                    let ack_wait_ms = if needs_body_serve_rx {
+                        actual_toa.saturating_add(2_600)
                     } else {
-                        0
+                        self.compute_record_ack_wait_ms(uplink_tok, rx1_phy, tx_len)
+                            .max(actual_toa.saturating_add(450))
                     };
-                    actual_toa
-                        .saturating_add(u64::from(phy_toa_ms_ceil(phy, 32)))
-                        .saturating_add(extra_bundle)
-                        .saturating_add(180)
-                        .max(350)
+                    if wants_uplink_ack {
+                        let _ = self.uplinks.record_anchor_sent(
+                            event_id,
+                            existing_gen,
+                            priority,
+                            dst,
+                            attempt,
+                            index.record_id,
+                            now_ms.saturating_add(ack_wait_ms),
+                        );
+                        self.uplinks.flush_obligations(out);
+                    } else if let Some(gen) = existing_gen {
+                        self.uplinks.release_untracked_slot(event_id, gen);
+                    }
                 }
-                _ => actual_toa.saturating_add(250),
-            };
-            self.arm_post_tx_uplink_tracking(
-                now_ms,
-                event_id,
-                priority,
-                dst,
-                dst_uid_wire,
-                is_direct_p2p,
-                wants_uplink_ack,
-                attempt,
-                actual_toa,
-                legacy_wait_ms,
-                true,
-                uplink_tok,
-                payload_desc,
-                out,
-            );
-        } else if will_retry_on_busy && (self.stats.legal_tx_blocked == 0 || self.radio.tx_active())
-        {
-            let next_attempt = attempt.saturating_add(1);
-            self.uplinks.record_retry_scheduled(
-                event_id,
-                priority,
-                dst,
-                next_attempt,
-                payload_desc,
-            );
-            let jitter = ((self.cfg.node_idx as u64).wrapping_mul(97)) % 900;
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(450).saturating_add(jitter),
-                timer_id: TimerId::AppOriginRetry {
-                    event_id,
-                    attempt: next_attempt,
-                },
-            });
+            }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Shared Uplink Pipeline Helpers (unified across AppTx and RecordTx)
+    // Shared Record Uplink Helpers
     // -------------------------------------------------------------------------
 
     fn priority_to_tx_class(priority: Priority) -> TxTrafficClass {
@@ -1170,7 +1222,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let hdr_off = crate::codec::DIRECT_P2P_DATA_HDR_LEN;
             let max_inline_slice = max_body_payload
                 .saturating_sub(hdr_off)
-                .saturating_sub(1 + index.wire_len());
+                .saturating_sub(1 + index.wire_len())
+                .min(INLINE_BODY_MAX_LEN);
             let inline_slice: &[u8] = if body.len() <= max_inline_slice {
                 body
             } else {
@@ -1231,7 +1284,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 self.best_healthy_anchor_uid(now_ms)
             };
-            let mut up_body = [0u8; 216];
+            let mut up_body = [0u8; MAX_INNER_MTU];
+            let max_up_body = HeaderProfile::Baseline.max_payload().min(up_body.len());
             let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
             crate::codec::AppUplinkHeader {
                 event_id,
@@ -1241,17 +1295,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .encode(&mut up_hdr);
             up_body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
             let hdr_off = crate::codec::APP_UPLINK_HDR_LEN;
-            let max_inline_slice = up_body
-                .len()
+            let max_inline_slice = max_up_body
                 .saturating_sub(hdr_off)
-                .saturating_sub(1 + index.wire_len());
+                .saturating_sub(1 + index.wire_len())
+                .min(INLINE_BODY_MAX_LEN);
             let inline_slice: &[u8] = if body.len() <= max_inline_slice {
                 body
             } else {
                 &[]
             };
             let rec_len =
-                encode_inline_record(index, inline_slice, &mut up_body[hdr_off..]).ok()?;
+                encode_inline_record(index, inline_slice, &mut up_body[hdr_off..max_up_body])
+                    .ok()?;
             let flags_suite = if !self.is_infra_role() {
                 0x01 | FLAG_BUNDLE_UPLINK
             } else {
@@ -1274,153 +1329,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             )
             .ok()?;
             Some((flen, target_uid))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_legacy_uplink_frame(
-        &self,
-        now_ms: u64,
-        event_id: u32,
-        priority: Priority,
-        dst: Option<u32>,
-        is_direct_p2p: bool,
-        is_pli: bool,
-        payload: &[u8],
-        frame: &mut [u8; MAX_INNER_MTU],
-    ) -> Option<(usize, u32)> {
-        let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
-        let mut pf = priority_to_u8(priority);
-        if is_pli {
-            pf |= ITEM_FLAG_IS_PLI;
-        }
-        let mut body = [0u8; 216];
-        if is_direct_p2p {
-            let d_uid = dst.unwrap_or(u32::MAX);
-            body[0] = DIRECT_P2P_SUBTYPE_DATA;
-            body[1..5].copy_from_slice(&event_id.to_le_bytes());
-            body[5..9].copy_from_slice(&crate::codec::pack_ts_prio(ts_d, pf).to_le_bytes());
-            let app_copy = payload
-                .len()
-                .min(216 - crate::codec::DIRECT_P2P_DATA_HDR_LEN);
-            body[crate::codec::DIRECT_P2P_DATA_HDR_LEN
-                ..crate::codec::DIRECT_P2P_DATA_HDR_LEN + app_copy]
-                .copy_from_slice(&payload[..app_copy]);
-            let hdr = FrameHeader {
-                msg_type: MsgType::DirectP2p as u8,
-                proto_ver: PROTO_VER_BASELINE,
-                src_node: self.cfg.node_uid,
-                dst_node: d_uid,
-                epoch: self.active_epoch,
-                flags_suite: 0x01,
-                scope_id: None,
-            };
-            let flen = encode_frame(
-                HeaderProfile::Baseline,
-                &hdr,
-                &body[..crate::codec::DIRECT_P2P_DATA_HDR_LEN + app_copy],
-                frame,
-            )
-            .ok()?;
-            Some((flen, d_uid))
-        } else {
-            let target_uid = if self.is_infra_role() {
-                dst.unwrap_or(u32::MAX)
-            } else {
-                self.best_healthy_anchor_uid(now_ms)
-            };
-            let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
-            crate::codec::AppUplinkHeader {
-                event_id,
-                ts_delta_ms: ts_d,
-                prio_flags: pf,
-            }
-            .encode(&mut up_hdr);
-            body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
-            let app_copy = payload.len().min(216 - crate::codec::APP_UPLINK_HDR_LEN);
-            body[crate::codec::APP_UPLINK_HDR_LEN..crate::codec::APP_UPLINK_HDR_LEN + app_copy]
-                .copy_from_slice(&payload[..app_copy]);
-            let flags_suite = if !self.is_infra_role() {
-                0x01 | FLAG_BUNDLE_UPLINK
-            } else {
-                0x01
-            };
-            let hdr = FrameHeader {
-                msg_type: MsgType::AppUplink as u8,
-                proto_ver: PROTO_VER_BASELINE,
-                src_node: self.cfg.node_uid,
-                dst_node: target_uid,
-                epoch: self.active_epoch,
-                flags_suite,
-                scope_id: None,
-            };
-            let flen = encode_frame(
-                HeaderProfile::Baseline,
-                &hdr,
-                &body[..crate::codec::APP_UPLINK_HDR_LEN + app_copy],
-                frame,
-            )
-            .ok()?;
-            Some((flen, target_uid))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn arm_post_tx_uplink_tracking(
-        &mut self,
-        now_ms: u64,
-        event_id: u32,
-        priority: Priority,
-        dst: Option<u32>,
-        dst_uid_wire: u32,
-        is_direct_p2p: bool,
-        wants_uplink_ack: bool,
-        attempt: u8,
-        actual_toa: u64,
-        ack_check_wait_ms: u64,
-        open_rx_on_anchor_ack: bool,
-        uplink_tok: PhyLeaseToken,
-        payload_desc: UplinkPayload,
-        out: &mut dyn OutputSink,
-    ) {
-        if is_direct_p2p {
-            self.uplinks
-                .record_direct_p2p_sent(event_id, priority, dst_uid_wire, payload_desc);
-            let until_ms = now_ms.saturating_add(actual_toa).saturating_add(450);
-            self.open_rx_listen(
-                now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                until_ms,
-                false,
-                out,
-            );
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: until_ms,
-                timer_id: TimerId::P2pFallbackCheck { event_id },
-            });
-        } else if wants_uplink_ack {
-            self.uplinks
-                .record_anchor_sent(event_id, priority, dst, attempt, payload_desc);
-            if open_rx_on_anchor_ack {
-                let (rx1_freq, rx1_phy) = Self::uplink_rx1_freq_phy(
-                    uplink_tok,
-                    self.cfg.working_freq_hz,
-                    self.cfg.base_phy,
-                );
-                self.open_rx_listen(
-                    now_ms,
-                    rx1_freq,
-                    rx1_phy,
-                    now_ms.saturating_add(ack_check_wait_ms),
-                    false,
-                    out,
-                );
-            }
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(ack_check_wait_ms),
-                timer_id: TimerId::UplinkAckCheck { event_id, attempt },
-            });
         }
     }
 

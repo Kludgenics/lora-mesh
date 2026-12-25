@@ -224,119 +224,102 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             TimerId::InterAnchorSync => self.on_inter_anchor_sync(now_ms, out),
             TimerId::FerrySync => self.on_ferry_sync(now_ms, out),
-            TimerId::AppOriginRetry { event_id, attempt } => {
-                if let Some(plan) = self.uplinks.take_retry_if_due(event_id, attempt) {
-                    match plan.payload {
-                        UplinkPayload::StoredRecord { record_id } => {
-                            let fetched = self.record_store.get(&record_id).map(|(idx, body)| {
-                                let mut buf = [0u8; MAX_INNER_MTU];
-                                let n = body.len().min(MAX_INNER_MTU);
-                                buf[..n].copy_from_slice(&body[..n]);
-                                (*idx, buf, n)
-                            });
-                            if let Some((idx, buf, n)) = fetched {
-                                self.handle_record_tx_attempt(
-                                    now_ms,
-                                    event_id,
-                                    plan.priority,
-                                    plan.dst_uid,
-                                    idx,
-                                    &buf[..n],
-                                    attempt,
-                                    out,
-                                );
-                            } else {
-                                // Record evicted before retry: fail loudly via terminal UplinkStatus.
-                                self.uplinks.mark_evicted_record_failed(event_id);
-                                self.uplinks.flush_pending_statuses(out);
-                            }
-                        }
-                        UplinkPayload::Legacy { bytes, .. } => {
-                            self.handle_app_tx(
-                                now_ms,
-                                event_id,
-                                plan.priority,
-                                plan.dst_uid,
-                                bytes.as_slice(),
-                                attempt,
-                                out,
-                            );
-                        }
+            TimerId::AppOriginRetry {
+                event_id,
+                attempt,
+                gen,
+            } => {
+                if let Some(plan) = self.uplinks.take_retry_if_due(event_id, attempt, gen) {
+                    let fetched = self.record_store.get(&plan.record_id).map(|(idx, body)| {
+                        let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                        let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
+                        buf[..n].copy_from_slice(&body[..n]);
+                        (*idx, buf, n)
+                    });
+                    if let Some((idx, buf, n)) = fetched {
+                        self.handle_record_tx_attempt(
+                            now_ms,
+                            event_id,
+                            Some(plan.gen),
+                            plan.priority,
+                            plan.dst_uid,
+                            idx,
+                            &buf[..n],
+                            attempt,
+                            out,
+                        );
+                    } else {
+                        // Record evicted before retry: fail loudly via terminal UplinkStatus.
+                        self.uplinks
+                            .mark_attempt_failed(event_id, plan.gen, attempt);
+                        self.uplinks.flush_obligations(out);
                     }
                 }
             }
-            TimerId::UplinkAckCheck { event_id, attempt } => {
+            TimerId::UplinkAckCheck {
+                event_id,
+                attempt,
+                gen,
+            } => {
                 if now_ms >= self.radio.rx_until_ms() {
                     self.maybe_enter_sleep(now_ms, out);
                 }
+                let backoff =
+                    350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
                 match self.uplinks.on_ack_check_timeout(
                     event_id,
                     attempt,
+                    gen,
                     self.cfg.uplink_retry_limit,
+                    now_ms.saturating_add(backoff),
                 ) {
                     AckCheckDecision::Ignored => {}
-                    AckCheckDecision::ScheduleRetry { next_attempt } => {
+                    AckCheckDecision::ScheduleRetry { .. } => {
                         if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
                             self.penalize_uplink_ewma(cid, now_ms, false);
                         }
-                        let backoff =
-                            350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(backoff),
-                            timer_id: TimerId::AppOriginRetry {
-                                event_id,
-                                attempt: next_attempt,
-                            },
-                        });
+                        self.uplinks.flush_obligations(out);
                     }
                     AckCheckDecision::TerminalFailed => {
                         if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
                             self.penalize_uplink_ewma(cid, now_ms, false);
                         }
-                        self.uplinks.flush_pending_statuses(out);
+                        self.uplinks.flush_obligations(out);
                     }
                 }
             }
-            TimerId::P2pFallbackCheck { event_id } => {
-                let Some(plan) = self.uplinks.on_p2p_fallback_check(event_id) else {
+            TimerId::P2pFallbackCheck { event_id, gen } => {
+                let fallback_retry_at = now_ms
+                    .saturating_add(350)
+                    .saturating_add((self.cfg.node_idx as u64 * 131) % 1_100);
+                let Some(plan) =
+                    self.uplinks
+                        .on_p2p_fallback_check(event_id, gen, fallback_retry_at)
+                else {
                     self.finish_rx_listen(now_ms, out);
                     return;
                 };
-                match plan.payload {
-                    UplinkPayload::StoredRecord { record_id } => {
-                        let fetched = self.record_store.get(&record_id).map(|(idx, body)| {
-                            let mut buf = [0u8; MAX_INNER_MTU];
-                            let n = body.len().min(MAX_INNER_MTU);
-                            buf[..n].copy_from_slice(&body[..n]);
-                            (*idx, buf, n)
-                        });
-                        if let Some((idx, buf, n)) = fetched {
-                            self.handle_record_tx_attempt(
-                                now_ms,
-                                event_id,
-                                plan.priority,
-                                None,
-                                idx,
-                                &buf[..n],
-                                0,
-                                out,
-                            );
-                        } else {
-                            self.uplinks.mark_evicted_record_failed(event_id);
-                            self.uplinks.flush_pending_statuses(out);
-                        }
-                    }
-                    UplinkPayload::Legacy { bytes, .. } => {
-                        self.handle_app_tx(
-                            now_ms,
-                            event_id,
-                            plan.priority,
-                            None,
-                            bytes.as_slice(),
-                            self.cfg.uplink_retry_limit,
-                            out,
-                        );
-                    }
+                let fetched = self.record_store.get(&plan.record_id).map(|(idx, body)| {
+                    let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                    let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
+                    buf[..n].copy_from_slice(&body[..n]);
+                    (*idx, buf, n)
+                });
+                if let Some((idx, buf, n)) = fetched {
+                    self.handle_record_tx_attempt(
+                        now_ms,
+                        event_id,
+                        Some(plan.gen),
+                        plan.priority,
+                        None,
+                        idx,
+                        &buf[..n],
+                        0,
+                        out,
+                    );
+                } else {
+                    self.uplinks.mark_attempt_failed(event_id, plan.gen, 0);
+                    self.uplinks.flush_obligations(out);
                 }
             }
             TimerId::DtnDrain => {
@@ -344,16 +327,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return;
                 }
                 if let Some(item) = self.reg.pop_dtn_admitted(self.util_pct) {
-                    if let Some(def) = self.deferred_items.take_by_event_id(item.event_id) {
-                        self.handle_app_tx(
-                            now_ms,
-                            def.event_id,
-                            def.priority,
-                            def.dst_uid,
-                            def.payload.as_slice(),
-                            0,
-                            out,
-                        );
+                    if let Some(def) = self.deferred_records.take_by_event_id(item.event_id) {
+                        let fetched = self.record_store.get(&def.record_id).map(|(idx, body)| {
+                            let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                            let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
+                            buf[..n].copy_from_slice(&body[..n]);
+                            (*idx, buf, n)
+                        });
+                        if let Some((idx, buf, n)) = fetched {
+                            self.handle_record_tx_attempt(
+                                now_ms,
+                                def.event_id,
+                                None,
+                                def.priority,
+                                def.dst_uid,
+                                idx,
+                                &buf[..n],
+                                0,
+                                out,
+                            );
+                        }
                     }
                 } else if !self.reg.dtn_queue_is_empty()
                     && (self.cfg.sim.sim_duration_ms == 0
@@ -421,7 +414,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
             TimerId::EndDiscoveryWindow { until_ms } => {
-                if self.radio.discovery_until_ms == Some(until_ms) && now_ms >= until_ms {
+                if self.radio.discovery_until_ms() == Some(until_ms) && now_ms >= until_ms {
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
@@ -709,10 +702,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 true,
                 out,
             ) {
-                self.radio.discovery_until_ms = Some(until_ms);
+                let end_at = self.radio.discovery_until_ms().unwrap_or(until_ms);
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: until_ms,
-                    timer_id: TimerId::EndDiscoveryWindow { until_ms },
+                    at_ms: end_at,
+                    timer_id: TimerId::EndDiscoveryWindow { until_ms: end_at },
                 });
             }
         }

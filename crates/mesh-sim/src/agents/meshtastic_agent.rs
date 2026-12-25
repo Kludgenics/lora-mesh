@@ -9,12 +9,14 @@ use mesh_forwarding_api::{
     native::{EffectKind, NativeHost, NativeWorkspace},
     Context, Event, Ingress,
 };
+use meshanthrope_apps::KIND_CHAT_MSG;
 use meshanthrope_core::{
     agent::{
         AgentStats, NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxId,
         TxTelemetry, TxTrafficClass,
     },
     codec::MAX_INNER_MTU,
+    records::{RecordEnvelope, RecordIndex, RECORD_FLAG_INLINE_BODY},
     regulatory::{legal_fhss_channels_for_phy, select_tx_channel},
     toa::PhyModulation,
 };
@@ -48,6 +50,25 @@ struct PendingInput {
     bytes: [u8; MAX_INNER_MTU],
     len: usize,
     relay_delay_ms: Option<u32>,
+}
+
+fn synth_meshtastic_index(origin_uid: u32, event_id: u32, body_len: usize) -> RecordIndex {
+    let mut record_id = [0u8; 16];
+    record_id[0..4].copy_from_slice(&origin_uid.to_le_bytes());
+    record_id[4..8].copy_from_slice(&event_id.to_le_bytes());
+    record_id[8..12].copy_from_slice(b"MSHT");
+    RecordIndex {
+        record_id,
+        origin_uid,
+        ts_delta_ms: 0,
+        kind: KIND_CHAT_MSG,
+        scope_id: 1,
+        key: 0,
+        version: 0,
+        recipient_tag: 0,
+        flags: RECORD_FLAG_INLINE_BODY,
+        body_len: body_len.min(u16::MAX as usize) as u16,
+    }
 }
 
 pub struct ExperimentalMeshtasticAgent {
@@ -343,8 +364,16 @@ impl ExperimentalMeshtasticAgent {
                                 Some(effect.bytes()[HEADER_LEN..].to_vec())
                             };
                         if let Some(bytes) = delivered_payload {
-                            if out.push(NodeOutput::AppDeliver {
+                            let idx = synth_meshtastic_index(header.origin, header.id, bytes.len());
+                            let Ok(envelope) = RecordEnvelope::new(idx, &bytes) else {
+                                self.stats.ctrl_queue_full_drops =
+                                    self.stats.ctrl_queue_full_drops.saturating_add(1);
+                                self.host.pop_effect();
+                                continue;
+                            };
+                            if out.push(NodeOutput::RecordDeliver {
                                 event_id: header.id,
+                                envelope,
                             }) {
                                 self.received_payloads.insert(header.id, bytes);
                                 true
@@ -505,7 +534,6 @@ impl NodeAgent for ExperimentalMeshtasticAgent {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
         let now_ms = match input {
             NodeInput::Timer { now_ms, .. }
-            | NodeInput::AppTx { now_ms, .. }
             | NodeInput::RecordTx { now_ms, .. }
             | NodeInput::RadioRx { now_ms, .. }
             | NodeInput::TxDone { now_ms, .. }
@@ -514,14 +542,7 @@ impl NodeAgent for ExperimentalMeshtasticAgent {
         };
         self.drain(now_ms, out);
         match input {
-            NodeInput::AppTx {
-                now_ms,
-                event_id,
-                dst,
-                payload,
-                ..
-            }
-            | NodeInput::RecordTx {
+            NodeInput::RecordTx {
                 now_ms,
                 event_id,
                 dst,
@@ -744,6 +765,21 @@ mod tests {
             Role::Client,
         )
     }
+    fn rec_tx(
+        now_ms: u64,
+        event_id: u32,
+        dst: Option<u32>,
+        payload: &'static [u8],
+    ) -> NodeInput<'static> {
+        NodeInput::RecordTx {
+            now_ms,
+            event_id,
+            priority: Priority::P1Standard,
+            dst,
+            index: synth_meshtastic_index(1, event_id, payload.len()),
+            body: payload,
+        }
+    }
     #[test]
     fn encrypted_unicast_emits_wire_ack_and_cancels_retry() {
         use crate::agents::meshtastic_channel::Psk;
@@ -751,16 +787,7 @@ mod tests {
         let mut source = agent(1).with_channel(channel.clone());
         let mut receiver = agent(2).with_channel(channel.clone());
         let mut out = AgentOutputBuf::<32>::new();
-        source.step(
-            NodeInput::AppTx {
-                now_ms: 0,
-                event_id: 42,
-                priority: Priority::P1Standard,
-                dst: Some(2),
-                payload: b"abc",
-            },
-            &mut out,
-        );
+        source.step(rec_tx(0, 42, Some(2), b"abc"), &mut out);
         let timer = out
             .iter()
             .find_map(|e| {
@@ -820,7 +847,7 @@ mod tests {
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { event_id: 42 })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { event_id: 42, .. })));
         let (due, timer) = out
             .iter()
             .filter_map(|e| {
@@ -872,7 +899,7 @@ mod tests {
         );
         assert!(!out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { .. })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { .. })));
         let mut out = AgentOutputBuf::<32>::new();
         source.step(
             NodeInput::Timer {
@@ -890,16 +917,7 @@ mod tests {
         use meshanthrope_core::regulatory::TxLegalError;
         let mut node = agent(1).with_channel(Channel::new(b"test", Psk::Aes128([7; 16])));
         let mut out = AgentOutputBuf::<32>::new();
-        node.step(
-            NodeInput::AppTx {
-                now_ms: 0,
-                event_id: 42,
-                priority: Priority::P1Standard,
-                dst: Some(2),
-                payload: b"data",
-            },
-            &mut out,
-        );
+        node.step(rec_tx(0, 42, Some(2), b"data"), &mut out);
         let timer = out
             .iter()
             .find_map(|e| {
@@ -1128,16 +1146,7 @@ mod tests {
         use meshanthrope_core::regulatory::TxLegalError;
         let mut node = agent(1);
         let mut out = AgentOutputBuf::<32>::new();
-        node.step(
-            NodeInput::AppTx {
-                now_ms: 0,
-                event_id: 42,
-                priority: Priority::P1Standard,
-                dst: Some(2),
-                payload: b"data",
-            },
-            &mut out,
-        );
+        node.step(rec_tx(0, 42, Some(2), b"data"), &mut out);
         let timer = out
             .iter()
             .find_map(|e| {
@@ -1187,16 +1196,7 @@ mod tests {
             .iter()
             .any(|e| matches!(e, NodeOutput::SetTimer { at_ms: 1000, .. })));
         let mut during_cooldown = AgentOutputBuf::<32>::new();
-        node.step(
-            NodeInput::AppTx {
-                now_ms: 500,
-                event_id: 43,
-                priority: Priority::P1Standard,
-                dst: None,
-                payload: b"later",
-            },
-            &mut during_cooldown,
-        );
+        node.step(rec_tx(500, 43, None, b"later"), &mut during_cooldown);
         assert!(!during_cooldown
             .iter()
             .any(|e| matches!(e, NodeOutput::RadioTx { .. } | NodeOutput::SetTimer { .. })));
@@ -1235,7 +1235,7 @@ mod tests {
         );
         assert!(!out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { .. })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { .. })));
         assert!(out.iter().any(|e| matches!(e, NodeOutput::SetTimer { .. })));
     }
 
@@ -1245,16 +1245,7 @@ mod tests {
         let mut node = agent(1).with_channel(Channel::new(b"test", Psk::Aes128([7; 16])));
         let mut out = AgentOutputBuf::<32>::new();
         for event_id in [42, 42, ACK_ID_FLOOR, 0] {
-            node.step(
-                NodeInput::AppTx {
-                    now_ms: 0,
-                    event_id,
-                    priority: Priority::P1Standard,
-                    dst: None,
-                    payload: b"data",
-                },
-                &mut out,
-            );
+            node.step(rec_tx(0, event_id, None, b"data"), &mut out);
         }
         assert_eq!(node.telemetry_stats().ctrl_queue_full_drops, 3);
         assert_eq!(node.used_application_ids.len(), 1);
@@ -1294,7 +1285,7 @@ mod tests {
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { event_id: 42 })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { event_id: 42, .. })));
         assert_eq!(receiver.next_ack_id, u32::MAX - 1);
         assert!(out.iter().any(|e| matches!(e, NodeOutput::SetTimer { .. })));
     }
@@ -1303,16 +1294,7 @@ mod tests {
         let mut source = agent(1);
         let mut receiver = agent(2);
         let mut out = AgentOutputBuf::<16>::new();
-        source.step(
-            NodeInput::AppTx {
-                now_ms: 0,
-                event_id: 42,
-                priority: Priority::P1Standard,
-                dst: None,
-                payload: b"abc",
-            },
-            &mut out,
-        );
+        source.step(rec_tx(0, 42, None, b"abc"), &mut out);
         let timer = out
             .iter()
             .find_map(|v| {
@@ -1356,7 +1338,7 @@ mod tests {
         );
         assert!(received
             .iter()
-            .any(|v| matches!(v, NodeOutput::AppDeliver { event_id: 42 })));
+            .any(|v| matches!(v, NodeOutput::RecordDeliver { event_id: 42, .. })));
     }
     #[test]
     fn rejected_timer_stays_in_outbox_for_retry() {
@@ -1367,16 +1349,7 @@ mod tests {
             }
         }
         let mut source = agent(1);
-        source.step(
-            NodeInput::AppTx {
-                now_ms: 0,
-                event_id: 1,
-                priority: Priority::P1Standard,
-                dst: None,
-                payload: b"x",
-            },
-            &mut Reject,
-        );
+        source.step(rec_tx(0, 1, None, b"x"), &mut Reject);
         let mut out = AgentOutputBuf::<16>::new();
         source.step(
             NodeInput::CadActivity {
@@ -1400,16 +1373,7 @@ mod tests {
         }
         let mut a = agent(2);
         for event_id in 1..=16 {
-            a.step(
-                NodeInput::AppTx {
-                    now_ms: 0,
-                    event_id,
-                    priority: Priority::P1Standard,
-                    dst: None,
-                    payload: b"x",
-                },
-                &mut Reject,
-            );
+            a.step(rec_tx(0, event_id, None, b"x"), &mut Reject);
         }
         let mut frame = [0; 17];
         Header {
@@ -1447,7 +1411,7 @@ mod tests {
         assert_eq!(a.input_len, 0);
         assert!(out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { event_id: 99 })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { event_id: 99, .. })));
     }
 
     #[test]
@@ -1456,16 +1420,7 @@ mod tests {
         let mut last_timer = None;
         for event_id in 1..=17 {
             let mut out = AgentOutputBuf::<16>::new();
-            a.step(
-                NodeInput::AppTx {
-                    now_ms: 0,
-                    event_id,
-                    priority: Priority::P1Standard,
-                    dst: None,
-                    payload: b"x",
-                },
-                &mut out,
-            );
+            a.step(rec_tx(0, event_id, None, b"x"), &mut out);
             if let Some(timer) = out
                 .iter()
                 .filter_map(|e| {
@@ -1504,7 +1459,7 @@ mod tests {
         assert_eq!(a.input_len, 0);
         assert!(out
             .iter()
-            .any(|e| matches!(e, NodeOutput::AppDeliver { event_id: 17 })));
+            .any(|e| matches!(e, NodeOutput::RecordDeliver { event_id: 17, .. })));
         assert!(out.iter().any(|e| matches!(e, NodeOutput::RadioTx { .. })));
         assert_eq!(a.telemetry_stats().ctrl_queue_full_drops, 0);
     }

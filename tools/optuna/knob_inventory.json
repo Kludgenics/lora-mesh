@@ -36,13 +36,8 @@
     { "field": "SimConfig::concentrator_anchor_pct", "reason": "standalone SX1302 hardware study flag (outside Optuna)" },
     { "field": "SimConfig::beacon_interval_s", "reason": "derived mirror of profiles.anchor_always_on.beacon_interval_s" },
     { "field": "SimConfig::profiles", "reason": "container struct whose fields are individually inventoried" },
-    { "field": "AnchorAlwaysOnProfile::enable_xor_fec", "reason": "legacy JSON compatibility mirror derived from chunk_parity_mode" },
-    { "field": "AnchorAlwaysOnProfile::enable_iblt_sync", "reason": "legacy JSON compatibility mirror derived from reconcile_mode" },
     { "field": "AnchorAlwaysOnProfile::chunk_parity_mode", "reason": "optional profile-level override of top-level chunk_parity_mode" },
-    { "field": "AnchorAlwaysOnProfile::reconcile_mode", "reason": "optional profile-level override of top-level reconcile_mode" },
-    { "field": "MicroAnchorProxyProfile::pull_backoff_ms", "reason": "legacy_json_compat_unused_at_runtime" },
-    { "field": "MicroAnchorProxyProfile::max_cached_items", "reason": "legacy_json_compat_unused_at_runtime" },
-    { "field": "LeafHandheldBatteryProfile::slotted_rx_stride", "reason": "legacy_json_compat_unused_at_runtime" }
+    { "field": "AnchorAlwaysOnProfile::reconcile_mode", "reason": "optional profile-level override of top-level reconcile_mode" }
   ],
   "knobs": [
     {

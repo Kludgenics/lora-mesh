@@ -123,9 +123,13 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
         trial.suggest_int("circuit_p2_suppress_util_pct", 15, 50, step=5) if enable_c else 30
     )
     enable_d = trial.suggest_categorical("enable_compact_bundle", [False, True])
-    enable_e = trial.suggest_categorical("enable_xor_fec", [False, True])
-    enable_f = trial.suggest_categorical("enable_iblt_sync", [False, True])
-    enable_g = trial.suggest_categorical("enable_rlnc_broadcast", [False, True])
+    chunk_parity_mode = trial.suggest_categorical(
+        "chunk_parity_mode", ["none", "xor_fec", "rlnc_broadcast"]
+    )
+    reconcile_mode = trial.suggest_categorical(
+        "reconcile_mode",
+        ["negentropy", "unfiltered_iblt20", "scoped_iblt20", "rateless_iblt"],
+    )
     enable_h = trial.suggest_categorical("enable_graph_color_beacons", [False, True])
 
     # Core scheduling & leaf knobs
@@ -150,8 +154,9 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
         "enable_adaptive_phy": enable_adaptive_phy,
         "enable_fsk_local": enable_fsk_local,
         "enable_cad_wake": enable_cad_wake,
-        "enable_iblt_sync": enable_f,
-        "enable_rlnc_broadcast": enable_g,
+        "enable_scoped_sync": True,
+        "reconcile_mode": reconcile_mode,
+        "chunk_parity_mode": chunk_parity_mode,
         "enable_graph_color_beacons": enable_h,
         "profiles": {
             "anchor_always_on": {
@@ -171,17 +176,13 @@ def sample_candidate(trial: Any, cid: int) -> dict[str, Any]:
                 "enable_sync_circuit": enable_c,
                 "circuit_p2_suppress_util_pct": circuit_p2_suppress,
                 "enable_compact_bundle": enable_d,
-                "enable_xor_fec": enable_e,
             },
             "micro_anchor_proxy": {
                 "upstream_sync_interval_s": upstream_sync_s,
-                "pull_backoff_ms": 180,
-                "max_cached_items": 256,
                 "max_bundle_burst": max_bundle_burst,
             },
             "leaf_handheld_battery": {
                 "wor_cad_interval_ms": 3500,
-                "slotted_rx_stride": 1,
                 "cursor_backoff_base_ms": cursor_backoff_base_ms,
                 "cursor_backoff_snr_scale_ms": 15,
                 "anchor_hyst_db": anchor_hyst_db,

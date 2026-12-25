@@ -67,26 +67,13 @@ fn proof_recipient_eligibility_partition_and_exclusions() {
         origin_is_adversary: inp.origin_is_adversary,
         record_kind: kani::any(),
         record_flags: kani::any(),
-        fallback_is_position: kani::any(),
-        fallback_is_nodeinfo: kani::any(),
     };
     let ev_cls = classify_event(ev_inp);
     if inp.tx_time_ms >= inp.horizon_ms || inp.origin_is_adversary {
         assert!(ev_cls == EventScoreClass::Excluded);
-    } else if let Some(kind) = ev_inp.record_kind {
-        if kind == KIND_POSITION {
-            assert!(ev_cls == EventScoreClass::LatestWinsPosition);
-        } else if (ev_inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0 {
-            assert!(ev_cls == EventScoreClass::LatestWinsNonPosition);
-        } else {
-            assert!(ev_cls == EventScoreClass::ImmutableMessage);
-        }
-    } else if ev_inp.fallback_is_position && !ev_inp.fallback_is_nodeinfo {
+    } else if ev_inp.record_kind == KIND_POSITION {
         assert!(ev_cls == EventScoreClass::LatestWinsPosition);
-    } else if (ev_inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0
-        || ev_inp.fallback_is_nodeinfo
-        || ev_inp.fallback_is_position
-    {
+    } else if (ev_inp.record_flags & RECORD_FLAG_LATEST_WINS) != 0 {
         assert!(ev_cls == EventScoreClass::LatestWinsNonPosition);
     } else {
         assert!(ev_cls == EventScoreClass::ImmutableMessage);
@@ -155,10 +142,8 @@ fn proof_delivery_idempotence_bounds_and_f64_ratios() {
                 tx_time_ms: tx_ms[e],
                 horizon_ms,
                 origin_is_adversary: adv_orig[e],
-                record_kind: if is_pos[e] { Some(KIND_POSITION) } else { None },
+                record_kind: if is_pos[e] { KIND_POSITION } else { 2 },
                 record_flags: 0,
-                fallback_is_position: is_pos[e],
-                fallback_is_nodeinfo: false,
             });
             if cls != EventScoreClass::Excluded {
                 let dest_opt = if (dests[e] as usize) < NODES {
@@ -453,7 +438,7 @@ fn proof_recipient_freshness_isolation() {
     };
     let before = PositionSample { ..sample };
     let got: bool = kani::any();
-    sample.observe_update(disp, PositionUpdate::new(None, 20, 2), got);
+    sample.observe_update(disp, PositionUpdate::new(&RecordIndex::EMPTY, 20, 2), got);
     let addressed = match input.dest_idx {
         Some(d) => d == 1,
         None => input.candidate_is_subscribed,
@@ -483,8 +468,8 @@ fn proof_wire_key_version_semantics() {
     a.version = kani::any();
     let mut b = a;
     b.version = kani::any();
-    let x = PositionUpdate::new(Some(&a), 10, 0);
-    let y = PositionUpdate::new(Some(&b), 20, 1);
+    let x = PositionUpdate::new(&a, 10, 0);
+    let y = PositionUpdate::new(&b, 20, 1);
     let keyed = a.flags & 1 != 0;
     assert!(x.logical_key() == if keyed { Some(a.key) } else { None });
     assert!(x.stamp.record_version == if keyed { Some(a.version) } else { None });
@@ -505,7 +490,7 @@ fn proof_wire_key_version_semantics() {
     b.key ^= 1;
     sample.observe_update(
         RecipientDisposition::Eligible,
-        PositionUpdate::new(Some(&b), 25, 2),
+        PositionUpdate::new(&b, 25, 2),
         true,
     );
     assert!(sample == before);
@@ -524,7 +509,7 @@ fn proof_three_update_fold_equivalence() {
     let inputs: [u8; 3] = kani::any();
     let mut items = [(
         RecipientDisposition::Excluded,
-        PositionUpdate::new(None, 0, 0),
+        PositionUpdate::new(&RecordIndex::EMPTY, 0, 0),
         false,
     ); 3];
     let mut target = 0u16;
@@ -546,7 +531,7 @@ fn proof_three_update_fold_equivalence() {
         } else {
             RecipientDisposition::Excluded
         };
-        items[i] = (disp, PositionUpdate::new(Some(&r), time as u64, id), got);
+        items[i] = (disp, PositionUpdate::new(&r, time as u64, id), got);
         if eligible {
             let rank = (if keyed { version as u16 } else { 0 }) * 64 + time as u16 * 4 + id as u16;
             target = target.max(rank);
@@ -644,7 +629,7 @@ fn proof_version_total_preorder_and_mixed_key_isolation() {
     };
     let got: bool = kani::any();
 
-    let upd = PositionUpdate::new(Some(&r_idx), tx_ms, ev_ord);
+    let upd = PositionUpdate::new(&r_idx, tx_ms, ev_ord);
     let mut sample = PositionSample::for_key(target_key);
     sample.observe_update(disp, upd, got);
 
@@ -729,12 +714,7 @@ fn proof_inductive_position_sample_and_delivery_counts_step() {
     r_idx.flags = kani::any();
     r_idx.key = kani::any();
     r_idx.version = kani::any();
-    let use_index: bool = kani::any();
-    let upd = PositionUpdate::new(
-        if use_index { Some(&r_idx) } else { None },
-        kani::any(),
-        kani::any(),
-    );
+    let upd = PositionUpdate::new(&r_idx, kani::any(), kani::any());
     let disp = match kani::any::<u8>() % 3 {
         0 => RecipientDisposition::Excluded,
         1 => RecipientDisposition::Eligible,
@@ -1330,42 +1310,43 @@ fn proof_generator_flag_conflicts_and_mtu_fit() {
     } else if flags.has_trace {
         assert!(flag_res == Ok(GeneratorMode::TraceReplay));
     } else {
-        assert!(flag_res == Ok(GeneratorMode::Legacy));
+        assert!(flag_res == Ok(GeneratorMode::Realistic));
     }
 
-    kani::cover!(flag_res == Ok(GeneratorMode::Legacy));
+    kani::cover!(
+        !flags.cohorts
+            && !flags.cohorts_uniform
+            && !flags.realistic
+            && !flags.has_trace
+            && flag_res == Ok(GeneratorMode::Realistic)
+    );
+    kani::cover!(flags.realistic && flag_res == Ok(GeneratorMode::Realistic));
     kani::cover!(flag_res == Ok(GeneratorMode::Cohorts));
     kani::cover!(flag_res == Ok(GeneratorMode::CohortsUniform));
-    kani::cover!(flag_res == Ok(GeneratorMode::Realistic));
     kani::cover!(flag_res == Ok(GeneratorMode::TraceReplay));
     kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithUniform));
     kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithRealistic));
     kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithTrace));
     kani::cover!(flag_res == Err(GeneratorFlagError::RealisticWithTrace));
 
-    // Part B: Single-frame wire-fit preflight against independent pinned literals.
+    // Part B: Single-frame indexed-record wire-fit preflight against independent pinned literals.
     let fit_inp = RecordWireFitInput {
         outer_header_len: kani::any(),
         index_wire_len: kani::any(),
         body_len: kani::any(),
-        is_record: kani::any(),
         require_inline_single_frame: kani::any(),
     };
     let fit_res = validate_encoded_record_fit(fit_inp);
-    let encoded_u32 = if fit_inp.is_record {
-        u32::from(fit_inp.index_wire_len) + u32::from(fit_inp.body_len)
-    } else {
-        u32::from(fit_inp.body_len)
-    };
+    let encoded_u32 = u32::from(fit_inp.index_wire_len) + u32::from(fit_inp.body_len);
     let total_u32 = u32::from(fit_inp.outer_header_len) + encoded_u32;
 
     if fit_inp.body_len == 0 {
         assert!(fit_res == Err(WireFitError::EmptyBody));
-    } else if fit_inp.is_record && (fit_inp.index_wire_len < 32 || fit_inp.index_wire_len > 42) {
+    } else if fit_inp.index_wire_len < 32 || fit_inp.index_wire_len > 42 {
         assert!(fit_res == Err(WireFitError::InvalidIndexWireLen));
-    } else if fit_inp.is_record && fit_inp.body_len > 512 {
+    } else if fit_inp.body_len > 512 {
         assert!(fit_res == Err(WireFitError::BodyExceedsRecordLimit));
-    } else if fit_inp.is_record && fit_inp.require_inline_single_frame && fit_inp.body_len > 160 {
+    } else if fit_inp.require_inline_single_frame && fit_inp.body_len > 160 {
         assert!(fit_res == Err(WireFitError::BodyExceedsInlineLimit));
     } else if total_u32 > 237 {
         assert!(fit_res == Err(WireFitError::FrameExceedsLoraMtu));
@@ -1373,12 +1354,12 @@ fn proof_generator_flag_conflicts_and_mtu_fit() {
         assert!(fit_res == Err(WireFitError::ExceedsFloodingAdapter));
     } else if encoded_u32 > 209 {
         assert!(fit_res == Err(WireFitError::ExceedsMeshCoreAdapter));
-    } else if encoded_u32 + u32::from(fit_inp.is_record) > 208 {
+    } else if encoded_u32 + 1 > 208 {
         assert!(fit_res == Err(WireFitError::ExceedsAnchorUplinkAdapter));
     } else {
         assert!(fit_res == Ok(total_u32 as u16));
         assert!(total_u32 <= 237);
-        assert!(encoded_u32 <= 208);
+        assert!(encoded_u32 <= 207);
     }
 
     kani::cover!(fit_res == Err(WireFitError::EmptyBody));
@@ -1390,24 +1371,23 @@ fn proof_generator_flag_conflicts_and_mtu_fit() {
     kani::cover!(fit_res == Err(WireFitError::ExceedsMeshCoreAdapter));
     kani::cover!(fit_res == Err(WireFitError::ExceedsAnchorUplinkAdapter));
     kani::cover!(
-        fit_inp.is_record
-            && fit_inp.outer_header_len == 19
+        fit_inp.outer_header_len == 19
             && fit_inp.index_wire_len == 38
             && fit_inp.body_len == 160
             && fit_res == Ok(217)
     );
     kani::cover!(
-        fit_inp.is_record
-            && fit_inp.outer_header_len == 19
+        fit_inp.outer_header_len == 19
             && fit_inp.index_wire_len == 42
             && fit_inp.body_len == 160
             && fit_res == Ok(221)
     );
     kani::cover!(
-        !fit_inp.is_record
+        !fit_inp.require_inline_single_frame
             && fit_inp.outer_header_len == 19
-            && fit_inp.body_len == 208
-            && fit_res == Ok(227)
+            && fit_inp.index_wire_len == 32
+            && fit_inp.body_len == 175
+            && fit_res == Ok(226)
     );
 }
 
@@ -1505,15 +1485,15 @@ fn proof_chat_deadline_censoring_and_bounds() {
     assert!(counts.censored_events == u64::from(ev_tx < horizon_ms && !ev_complete));
 
     // Chat classification uses wire KIND_CHAT_MSG (pinned literal 2) authoritatively.
-    let rk: Option<u8> = kani::any();
+    let rk: u8 = kani::any();
     let cls = match kani::any::<u8>() & 3 {
         0 => EventScoreClass::Excluded,
         1 => EventScoreClass::ImmutableMessage,
         2 => EventScoreClass::LatestWinsNonPosition,
         _ => EventScoreClass::LatestWinsPosition,
     };
-    let is_chat = is_chat_deadline_event(cls, rk, "POSITION_APP");
-    assert!(is_chat == (cls == EventScoreClass::ImmutableMessage && rk == Some(2)));
+    let is_chat = is_chat_deadline_event(cls, rk);
+    assert!(is_chat == (cls == EventScoreClass::ImmutableMessage && rk == 2));
 
     kani::cover!(expected_elig == 0 && pct.is_none());
     kani::cover!(saw_exact_window_edge);

@@ -180,6 +180,7 @@ impl SimCoalesceSchedule {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorAlwaysOnProfile {
     pub beacon_interval_s: u64,
     pub inter_anchor_sync_interval_s: u64,
@@ -206,12 +207,7 @@ pub struct AnchorAlwaysOnProfile {
     pub circuit_p2_suppress_util_pct: u8,
     #[serde(default)]
     pub enable_compact_bundle: bool,
-    #[serde(default)]
-    pub enable_xor_fec: bool,
-    #[serde(default)]
-    pub enable_iblt_sync: bool,
-    /// Optional canonical parity mode override (takes precedence over legacy `enable_xor_fec`,
-    /// rejecting conflicting explicit combinations at validation boundaries).
+    /// Optional canonical parity mode override (rejecting conflicting top-level/profile settings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_parity_mode: Option<SimChunkParityMode>,
     /// Optional canonical inter-anchor reconciliation mode override.
@@ -242,10 +238,9 @@ fn default_alligator_cooldown_ms() -> u64 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MicroAnchorProxyProfile {
     pub upstream_sync_interval_s: u64,
-    pub pull_backoff_ms: u64,
-    pub max_cached_items: usize,
     pub max_bundle_burst: usize,
     #[serde(default = "default_micro_anchor_coalesce_delay_ms")]
     pub micro_anchor_coalesce_delay_ms: u64,
@@ -260,9 +255,9 @@ pub struct MicroAnchorProxyProfile {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeafHandheldBatteryProfile {
     pub wor_cad_interval_ms: u64,
-    pub slotted_rx_stride: u8,
     pub cursor_backoff_base_ms: u64,
     pub cursor_backoff_snr_scale_ms: u64,
     pub anchor_hyst_db: f32,
@@ -308,10 +303,6 @@ impl RoleTuningProfileSet {
                 AnchorAgentConfig::default_eu868(0, 0, NodeRoleKind::HilltopAnchor)
             }
         };
-        let pull_backoff_ms = match region {
-            RegionConfig::Us915 => 180,
-            RegionConfig::Eu868 => 140,
-        };
         Self {
             anchor_always_on: AnchorAlwaysOnProfile {
                 beacon_interval_s: base.beacon_interval_s,
@@ -330,16 +321,12 @@ impl RoleTuningProfileSet {
                 enable_sync_circuit: base.enable_sync_circuit,
                 circuit_p2_suppress_util_pct: base.circuit_p2_suppress_util_pct,
                 enable_compact_bundle: base.enable_compact_bundle,
-                enable_xor_fec: base.chunk_parity_mode == ChunkParityMode::XorFec,
-                enable_iblt_sync: base.reconcile_mode.uses_iblt(),
                 chunk_parity_mode: None,
                 reconcile_mode: None,
                 immediate_flush_delay_ms: base.immediate_flush_delay_ms,
             },
             micro_anchor_proxy: MicroAnchorProxyProfile {
                 upstream_sync_interval_s: base.upstream_sync_interval_s,
-                pull_backoff_ms,
-                max_cached_items: 256,
                 max_bundle_burst: base.ma_bundle_burst_cap,
                 micro_anchor_coalesce_delay_ms: base.micro_anchor_coalesce_delay_ms,
                 micro_pull_min_interval_ms: base.micro_pull_min_interval_ms,
@@ -349,7 +336,6 @@ impl RoleTuningProfileSet {
             },
             leaf_handheld_battery: LeafHandheldBatteryProfile {
                 wor_cad_interval_ms: 3_500,
-                slotted_rx_stride: 1,
                 cursor_backoff_base_ms: base.cursor_backoff_base_ms,
                 cursor_backoff_snr_scale_ms: base.cursor_backoff_snr_scale_ms,
                 anchor_hyst_db: f32::from(base.anchor_hyst_db_x4) / 4.0,
@@ -619,13 +605,6 @@ impl SimConfig {
             ));
         }
         if let Some(prof_parity) = self.profiles.anchor_always_on.chunk_parity_mode {
-            if self.profiles.anchor_always_on.enable_xor_fec
-                && prof_parity != SimChunkParityMode::XorFec
-            {
-                return Err(format!(
-                    "conflicting profile fields: profiles.anchor_always_on.chunk_parity_mode={prof_parity:?} conflicts with legacy enable_xor_fec=true"
-                ));
-            }
             if prof_parity != self.chunk_parity_mode {
                 return Err(format!(
                     "conflicting fields: SimConfig.chunk_parity_mode={:?} conflicts with profiles.anchor_always_on.chunk_parity_mode={prof_parity:?}",
@@ -634,11 +613,6 @@ impl SimConfig {
             }
         }
         if let Some(prof_rec) = self.profiles.anchor_always_on.reconcile_mode {
-            if self.profiles.anchor_always_on.enable_iblt_sync && !prof_rec.uses_iblt() {
-                return Err(format!(
-                    "conflicting profile fields: profiles.anchor_always_on.reconcile_mode={prof_rec:?} conflicts with legacy enable_iblt_sync=true"
-                ));
-            }
             if prof_rec != self.reconcile_mode {
                 return Err(format!(
                     "conflicting fields: SimConfig.reconcile_mode={:?} conflicts with profiles.anchor_always_on.reconcile_mode={prof_rec:?}",
@@ -734,12 +708,10 @@ impl Default for SimConfig {
 
 /// Single-boundary JSON schema for `mesh-sim batch-eval` candidates (and Optuna trials).
 ///
-/// Accepts both the canonical algebraic enums (`reconcile_mode`, `chunk_parity_mode`,
-/// `channel_plan`) and legacy boolean flags (`enable_iblt_sync`, `enable_rateless_iblt`,
-/// `enable_rlnc_broadcast`, `enable_eu_ma_split_ch`, `enable_eu_h17_dual_cell`), translating
-/// legacy fields once at deserialization and explicitly rejecting conflicting old/new fields
-/// or illegal PHY/channel-plan combinations with field-specific diagnostics.
+/// Accepts strictly the canonical algebraic enums (`reconcile_mode`, `chunk_parity_mode`,
+/// `channel_plan`) with `#[serde(deny_unknown_fields)]` so stale or misspelled fields fail closed.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchCandidateSpec {
     #[serde(default)]
     pub id: usize,
@@ -762,13 +734,7 @@ pub struct BatchCandidateSpec {
     #[serde(default)]
     pub channel_plan: Option<SimChannelPlan>,
     #[serde(default)]
-    pub enable_iblt_sync: Option<bool>,
-    #[serde(default)]
-    pub enable_rlnc_broadcast: Option<bool>,
-    #[serde(default)]
     pub enable_scoped_sync: Option<bool>,
-    #[serde(default)]
-    pub enable_rateless_iblt: Option<bool>,
     #[serde(default = "default_true")]
     pub enable_sack_rlnc: bool,
     #[serde(default)]
@@ -777,10 +743,6 @@ pub struct BatchCandidateSpec {
     pub enable_ma_coalesce: bool,
     #[serde(default)]
     pub enable_eu_sf7_upshift: bool,
-    #[serde(default)]
-    pub enable_eu_ma_split_ch: Option<bool>,
-    #[serde(default)]
-    pub enable_eu_h17_dual_cell: Option<bool>,
     #[serde(default)]
     pub enable_lbt_cad: bool,
     #[serde(default = "default_lbt_max_retries")]
@@ -801,38 +763,19 @@ impl BatchCandidateSpec {
         region: RegionConfig,
         phy: PhyPreset,
     ) -> Result<SimConfig, String> {
-        // 1. Resolve `enable_scoped_sync` identically to CLI: omitted (`None`) defaults to `true`,
-        //    explicit `Some(false)` is preserved verbatim so contradictory modes fail closed.
         let enable_scoped_sync = self.enable_scoped_sync.unwrap_or(true);
         let reconcile_mode = resolve_reconcile_mode(
             self.reconcile_mode,
             self.profiles.anchor_always_on.reconcile_mode,
             enable_scoped_sync,
-            self.enable_iblt_sync,
-            self.enable_rateless_iblt,
-            self.profiles.anchor_always_on.enable_iblt_sync,
         )?;
-
-        // 2. Resolve `chunk_parity_mode`
         let chunk_parity_mode = resolve_chunk_parity_mode(
             self.chunk_parity_mode,
             self.profiles.anchor_always_on.chunk_parity_mode,
-            self.enable_rlnc_broadcast,
-            self.profiles.anchor_always_on.enable_xor_fec,
         )?;
-
-        // 3. Resolve `channel_plan`
-        let channel_plan = resolve_channel_plan(
-            region,
-            self.channel_plan,
-            self.enable_eu_ma_split_ch,
-            self.enable_eu_h17_dual_cell,
-        )?;
-
-        // Canonicalize legacy booleans inside `profiles.anchor_always_on` from resolved enums.
-        let mut profiles = self.profiles;
-        profiles.anchor_always_on.enable_xor_fec = chunk_parity_mode == SimChunkParityMode::XorFec;
-        profiles.anchor_always_on.enable_iblt_sync = reconcile_mode.uses_iblt();
+        let channel_plan = self
+            .channel_plan
+            .unwrap_or_else(|| SimChannelPlan::default_for_region(region));
 
         let cfg = SimConfig {
             region,
@@ -857,8 +800,8 @@ impl BatchCandidateSpec {
             enable_adaptive_phy: self.enable_adaptive_phy,
             enable_fsk_local: self.enable_fsk_local,
             enable_cad_wake: self.enable_cad_wake,
-            beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
-            profiles,
+            beacon_interval_s: self.profiles.anchor_always_on.beacon_interval_s,
+            profiles: self.profiles,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -908,27 +851,21 @@ pub struct CliSimConfigInputs {
     pub reconcile_mode: Option<SimReconcileMode>,
     pub chunk_parity_mode: Option<SimChunkParityMode>,
     pub channel_plan: Option<SimChannelPlan>,
-    pub iblt_sync: bool,
-    pub rlnc_broadcast: bool,
     pub no_sack_rlnc: bool,
     pub coalesce_mode: SimCoalesceSchedule,
     pub ma_coalesce: bool,
     pub eu_sf7_upshift: bool,
-    pub eu_ma_split_ch: bool,
-    pub eu_h17_dual_cell: bool,
     pub lbt_cad: bool,
     pub lbt_max_retries: u8,
     pub lbt_backoff_max_ms: u16,
     pub scoped_sync: bool,
     pub no_scoped_sync: bool,
-    pub rateless_iblt: bool,
-    pub no_rateless_iblt: bool,
     pub graph_color_beacons: bool,
     pub profiles: RoleTuningProfileSet,
 }
 
-/// Build and validate a `SimConfig` from CLI flags, rejecting conflicting flag pairs,
-/// conflicting legacy/canonical fields, out-of-range integers, and illegal PHY/channel combos.
+/// Build and validate a `SimConfig` from canonical CLI flags, rejecting conflicting flag pairs,
+/// out-of-range integers, and illegal PHY/channel combos.
 pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig, String> {
     let enable_fsk_local = resolve_bool_pair(
         inputs.fsk_local,
@@ -969,40 +906,19 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
         "--no-scoped-sync",
         true,
     )?;
-    if inputs.rateless_iblt && inputs.no_rateless_iblt {
-        return Err(
-            "conflicting CLI flags: --rateless-iblt and --no-rateless-iblt cannot both be set"
-                .to_string(),
-        );
-    }
-    let legacy_rateless = if inputs.rateless_iblt {
-        Some(true)
-    } else if inputs.no_rateless_iblt {
-        Some(false)
-    } else {
-        None
-    };
 
     let reconcile_mode = resolve_reconcile_mode(
         inputs.reconcile_mode,
         inputs.profiles.anchor_always_on.reconcile_mode,
         enable_scoped_sync,
-        inputs.iblt_sync.then_some(true),
-        legacy_rateless,
-        inputs.profiles.anchor_always_on.enable_iblt_sync,
     )?;
     let chunk_parity_mode = resolve_chunk_parity_mode(
         inputs.chunk_parity_mode,
         inputs.profiles.anchor_always_on.chunk_parity_mode,
-        inputs.rlnc_broadcast.then_some(true),
-        inputs.profiles.anchor_always_on.enable_xor_fec,
     )?;
-    let channel_plan = resolve_channel_plan(
-        inputs.region,
-        inputs.channel_plan,
-        inputs.eu_ma_split_ch.then_some(true),
-        inputs.eu_h17_dual_cell.then_some(true),
-    )?;
+    let channel_plan = inputs
+        .channel_plan
+        .unwrap_or_else(|| SimChannelPlan::default_for_region(inputs.region));
     if inputs.concentrator_pct > 100 {
         return Err(format!(
             "invalid field --concentrator-pct={}: must be in 0..=100",
@@ -1016,10 +932,6 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
     } else {
         0
     };
-    // Canonicalize legacy booleans inside `profiles.anchor_always_on` from resolved enums.
-    let mut profiles = inputs.profiles;
-    profiles.anchor_always_on.enable_xor_fec = chunk_parity_mode == SimChunkParityMode::XorFec;
-    profiles.anchor_always_on.enable_iblt_sync = reconcile_mode.uses_iblt();
 
     let cfg = SimConfig {
         region: inputs.region,
@@ -1044,22 +956,20 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
         lbt_backoff_max_ms: inputs.lbt_backoff_max_ms,
         enable_scoped_sync,
         enable_graph_color_beacons: inputs.graph_color_beacons,
-        beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
-        profiles,
+        beacon_interval_s: inputs.profiles.anchor_always_on.beacon_interval_s,
+        profiles: inputs.profiles,
     };
     cfg.validate()?;
     Ok(cfg)
 }
 
-/// Resolve canonical `SimReconcileMode` from optional canonical enum + optional legacy booleans,
-/// rejecting conflicting explicit combinations.
+/// Resolve canonical `SimReconcileMode` from explicit top-level or profile setting,
+/// rejecting conflicts and defaulting to `RatelessIblt` (`enable_scoped_sync=true`) or
+/// `UnfilteredIblt20` (`enable_scoped_sync=false`).
 pub fn resolve_reconcile_mode(
     canonical: Option<SimReconcileMode>,
     profile_canonical: Option<SimReconcileMode>,
     enable_scoped_sync: bool,
-    legacy_iblt_sync: Option<bool>,
-    legacy_rateless_iblt: Option<bool>,
-    profile_legacy_iblt_sync: bool,
 ) -> Result<SimReconcileMode, String> {
     if let (Some(c), Some(p)) = (canonical, profile_canonical) {
         if c != p {
@@ -1068,52 +978,20 @@ pub fn resolve_reconcile_mode(
             ));
         }
     }
-    if let Some(p) = profile_canonical {
-        if profile_legacy_iblt_sync && !p.uses_iblt() {
-            return Err(format!(
-                "conflicting profile fields: profiles.anchor_always_on.reconcile_mode={p:?} conflicts with legacy enable_iblt_sync=true"
-            ));
-        }
-    }
     if let Some(mode) = canonical.or(profile_canonical) {
-        if let Some(rl) = legacy_rateless_iblt {
-            if rl != (mode == SimReconcileMode::RatelessIblt) {
-                return Err(format!(
-                    "conflicting fields: reconcile_mode={mode:?} conflicts with legacy enable_rateless_iblt={rl}"
-                ));
-            }
-        }
-        if let Some(iblt) = legacy_iblt_sync {
-            if iblt != mode.uses_iblt() {
-                return Err(format!(
-                    "conflicting fields: reconcile_mode={mode:?} conflicts with legacy enable_iblt_sync={iblt}"
-                ));
-            }
-        }
         return Ok(mode);
     }
-    let use_rateless = legacy_rateless_iblt.unwrap_or(enable_scoped_sync);
-    let use_iblt = legacy_iblt_sync.unwrap_or(profile_legacy_iblt_sync);
-    if use_rateless && !enable_scoped_sync {
-        return Err(
-            "conflicting legacy fields: enable_rateless_iblt=true requires enable_scoped_sync=true"
-                .to_string(),
-        );
-    }
-    Ok(SimReconcileMode::from_core(
-        InterAnchorReconcileMode::from_legacy_flags(enable_scoped_sync, use_iblt, use_rateless),
-    ))
+    Ok(if enable_scoped_sync {
+        SimReconcileMode::RatelessIblt
+    } else {
+        SimReconcileMode::UnfilteredIblt20
+    })
 }
 
-/// Resolve canonical `SimChunkParityMode` from optional canonical enum + optional legacy booleans,
-/// rejecting conflicting explicit combinations.
-/// Top-level `canonical` cleanly overrides `profiles.anchor_always_on.enable_xor_fec`, while
-/// conflicts within `profiles.anchor_always_on` or between top-level fields fail closed.
+/// Resolve canonical `SimChunkParityMode` from explicit top-level or profile setting.
 pub fn resolve_chunk_parity_mode(
     canonical: Option<SimChunkParityMode>,
     profile_canonical: Option<SimChunkParityMode>,
-    legacy_rlnc_broadcast: Option<bool>,
-    profile_legacy_xor_fec: bool,
 ) -> Result<SimChunkParityMode, String> {
     if let (Some(c), Some(p)) = (canonical, profile_canonical) {
         if c != p {
@@ -1122,79 +1000,9 @@ pub fn resolve_chunk_parity_mode(
             ));
         }
     }
-    if let Some(p) = profile_canonical {
-        if profile_legacy_xor_fec && p != SimChunkParityMode::XorFec {
-            return Err(format!(
-                "conflicting profile fields: profiles.anchor_always_on.chunk_parity_mode={p:?} conflicts with legacy enable_xor_fec=true"
-            ));
-        }
-    }
-    if let Some(mode) = canonical.or(profile_canonical) {
-        if let Some(rlnc) = legacy_rlnc_broadcast {
-            if rlnc != (mode == SimChunkParityMode::RlncBroadcast) {
-                return Err(format!(
-                    "conflicting fields: chunk_parity_mode={mode:?} conflicts with legacy enable_rlnc_broadcast={rlnc}"
-                ));
-            }
-        }
-        return Ok(mode);
-    }
-    let rlnc = legacy_rlnc_broadcast.unwrap_or(false);
-    if rlnc && profile_legacy_xor_fec {
-        return Err(
-            "conflicting legacy fields: enable_rlnc_broadcast=true and profiles.anchor_always_on.enable_xor_fec=true are mutually exclusive"
-                .to_string(),
-        );
-    }
-    Ok(if rlnc {
-        SimChunkParityMode::RlncBroadcast
-    } else if profile_legacy_xor_fec {
-        SimChunkParityMode::XorFec
-    } else {
-        SimChunkParityMode::None
-    })
-}
-
-/// Resolve canonical `SimChannelPlan` from optional canonical enum + optional legacy booleans,
-/// rejecting conflicting explicit combinations.
-pub fn resolve_channel_plan(
-    region: RegionConfig,
-    canonical: Option<SimChannelPlan>,
-    legacy_eu_ma_split_ch: Option<bool>,
-    legacy_eu_h17_dual_cell: Option<bool>,
-) -> Result<SimChannelPlan, String> {
-    if let Some(plan) = canonical {
-        if let Some(split) = legacy_eu_ma_split_ch {
-            if split != (plan == SimChannelPlan::Eu868H17MaSplit125k) {
-                return Err(format!(
-                    "conflicting fields: channel_plan={plan:?} conflicts with legacy enable_eu_ma_split_ch={split}"
-                ));
-            }
-        }
-        if let Some(dual) = legacy_eu_h17_dual_cell {
-            if dual != (plan == SimChannelPlan::Eu868H17DualCell125k) {
-                return Err(format!(
-                    "conflicting fields: channel_plan={plan:?} conflicts with legacy enable_eu_h17_dual_cell={dual}"
-                ));
-            }
-        }
-        return Ok(plan);
-    }
-    let split = legacy_eu_ma_split_ch.unwrap_or(false);
-    let dual = legacy_eu_h17_dual_cell.unwrap_or(false);
-    if split && dual {
-        return Err(
-            "conflicting legacy fields: enable_eu_ma_split_ch=true and enable_eu_h17_dual_cell=true are mutually exclusive"
-                .to_string(),
-        );
-    }
-    if dual {
-        Ok(SimChannelPlan::Eu868H17DualCell125k)
-    } else if split {
-        Ok(SimChannelPlan::Eu868H17MaSplit125k)
-    } else {
-        Ok(SimChannelPlan::default_for_region(region))
-    }
+    Ok(canonical
+        .or(profile_canonical)
+        .unwrap_or(SimChunkParityMode::None))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
