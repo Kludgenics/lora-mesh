@@ -106,6 +106,48 @@ pub const fn micro_anchor_reply_freq_hz(
     }
 }
 
+/// Per-cell home frequency for opt-in EU868 `h1.7` dual-channel reuse (`869.4625` / `869.5875 MHz`,
+/// both legal `+27 dBm` ERP & `10%` duty cycle for `<= 125 kHz` BW).
+#[inline]
+pub const fn eu868_cell_home_freq_hz(
+    region: SimRegime,
+    default_freq_hz: u32,
+    cell_parity: u8,
+    enable_dual_cell: bool,
+) -> u32 {
+    if enable_dual_cell && matches!(region, SimRegime::Eu868) {
+        if (cell_parity & 1) == 0 {
+            EU868_MA_SPLIT_FREQ_A_HZ
+        } else {
+            EU868_MA_SPLIT_FREQ_B_HZ
+        }
+    } else {
+        default_freq_hz
+    }
+}
+
+/// 2-channel Jump-Stay inter-anchor sync frequency for EU868 `h1.7` dual-cell reuse.
+///
+/// On even `sync_epoch`, `Ch0` (`869.4625 MHz`) stays home and `Ch1` (`869.5875 MHz`) jumps to
+/// `Ch0` for a brief `Iblt20` + `DataBundle` exchange; on odd `sync_epoch`, `Ch1` stays home and
+/// `Ch0` jumps to `Ch1`. Guarantees 2-slot cross-channel rendezvous with zero extra hardware.
+#[inline]
+pub const fn jump_stay_sync_freq_hz(
+    home_freq_hz: u32,
+    sync_epoch: u32,
+    region: SimRegime,
+    enable_dual_cell: bool,
+) -> u32 {
+    if !enable_dual_cell || !matches!(region, SimRegime::Eu868) {
+        return home_freq_hz;
+    }
+    if (sync_epoch & 1) == 0 {
+        EU868_MA_SPLIT_FREQ_A_HZ
+    } else {
+        EU868_MA_SPLIT_FREQ_B_HZ
+    }
+}
+
 /// Returns `true` when `open_rx_listen_kind` MUST arm `TimerId::SleepLockReap` at `eff_until + 1`.
 ///
 /// Always-on nodes (`MicroAnchor`, `HilltopAnchor`, `MobileFerry`) normally stay on

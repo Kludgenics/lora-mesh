@@ -203,6 +203,9 @@ enum Commands {
         /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz` `MicroAnchor` replies (default: off).
         #[arg(long, default_value_t = false)]
         eu_ma_split_ch: bool,
+        /// Opt-in EU868 `h1.7` dual-cell frequency reuse (`869.4625` / `869.5875 MHz`) + 2-slot Jump-Stay inter-anchor sync (default: off).
+        #[arg(long, default_value_t = false)]
+        eu_h17_dual_cell: bool,
         /// Opt-in SX1262 CAD Listen-Before-Talk (LBT) before non-beacon TX (default: off).
         #[arg(long, default_value_t = false)]
         lbt_cad: bool,
@@ -339,6 +342,8 @@ struct BatchCandidate {
     enable_eu_sf7_upshift: bool,
     #[serde(default)]
     enable_eu_ma_split_ch: bool,
+    #[serde(default)]
+    enable_eu_h17_dual_cell: bool,
     #[serde(default)]
     enable_lbt_cad: bool,
     #[serde(default = "default_lbt_max_retries")]
@@ -635,6 +640,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ma_coalesce,
             eu_sf7_upshift,
             eu_ma_split_ch,
+            eu_h17_dual_cell,
             lbt_cad,
             lbt_max_retries,
             lbt_backoff_max_ms,
@@ -745,6 +751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_ma_coalesce: ma_coalesce,
                 enable_eu_sf7_upshift: eu_sf7_upshift,
                 enable_eu_ma_split_ch: eu_ma_split_ch,
+                enable_eu_h17_dual_cell: eu_h17_dual_cell,
                 enable_lbt_cad: lbt_cad,
                 lbt_max_retries: lbt_max_retries.clamp(1, 8),
                 lbt_backoff_max_ms: lbt_backoff_max_ms.clamp(80, 2_000),
@@ -1099,6 +1106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         enable_ma_coalesce: c.enable_ma_coalesce,
                         enable_eu_sf7_upshift: c.enable_eu_sf7_upshift,
                         enable_eu_ma_split_ch: c.enable_eu_ma_split_ch,
+                        enable_eu_h17_dual_cell: c.enable_eu_h17_dual_cell,
                         enable_lbt_cad: c.enable_lbt_cad,
                         lbt_max_retries: c.lbt_max_retries.clamp(1, 8),
                         lbt_backoff_max_ms: c.lbt_backoff_max_ms.clamp(80, 2_000),

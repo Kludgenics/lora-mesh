@@ -264,6 +264,7 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_eu_h17_dual_cell: false,
             enable_lbt_cad: false,
             lbt_max_retries: 4,
             lbt_backoff_max_ms: 400,

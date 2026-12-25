@@ -2134,6 +2134,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.neg.is_empty() {
             return;
         }
+        if self.cfg.enable_eu_h17_dual_cell && self.cfg.region == SimRegime::Eu868 {
+            let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
+            let sync_epoch = (now_ms / inter_ms) as u32;
+            let sync_freq =
+                jump_stay_sync_freq_hz(self.cfg.working_freq_hz, sync_epoch, self.cfg.region, true);
+            if sync_freq != self.cfg.working_freq_hz {
+                let mask = self.effective_cell_scope_mask();
+                let min_ts_ms = self.neg.eviction_watermark_ts_ms();
+                self.send_scoped_iblt_sync_frame_with_token(
+                    now_ms,
+                    u32::MAX,
+                    mask,
+                    min_ts_ms,
+                    PhyLeaseToken::ScheduledSyncHop { freq_hz: sync_freq },
+                    out,
+                );
+                self.last_inter_anchor_sync_ms = now_ms;
+                return;
+            }
+        }
 
         let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
         // Find next audible hilltop neighbor whose peer_neg_fp != full_fp
@@ -2231,6 +2251,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         min_ts_ms: u32,
         out: &mut dyn OutputSink,
     ) {
+        let tok = self.active_inter_anchor_phy_token(now_ms);
+        self.send_scoped_iblt_sync_frame_with_token(
+            now_ms, dst_uid, scope_mask, min_ts_ms, tok, out,
+        );
+    }
+
+    fn send_scoped_iblt_sync_frame_with_token(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        scope_mask: crate::iblt::ScopeMask64,
+        min_ts_ms: u32,
+        tok: PhyLeaseToken,
+        out: &mut dyn OutputSink,
+    ) {
         let frame_body = crate::iblt::ScopedIblt20Frame {
             scope_mask,
             view_seq: self.mmr.head_seq,
@@ -2252,14 +2287,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
-            let tok = self.active_inter_anchor_phy_token(now_ms);
             let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
                 tok,
                 false,
                 false,
                 TxTrafficClass::ControlSync,
-                Some(dst_uid),
+                if dst_uid == u32::MAX {
+                    None
+                } else {
+                    Some(dst_uid)
+                },
                 &frame[..len],
                 out,
             );

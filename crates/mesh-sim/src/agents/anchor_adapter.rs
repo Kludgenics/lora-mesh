@@ -90,6 +90,17 @@ impl AnchorBeaconedSimAgent {
         };
         let allow_beacons = role != NodeRoleKind::HilltopAnchor || per_node_cap > 0;
 
+        let cell_parity = match effective_rep_slot {
+            Some((slot_i, _)) => slot_i as u8,
+            None => nd.id as u8,
+        };
+        let working_freq_hz = meshanthrope_core::agent::eu868_cell_home_freq_hz(
+            cfg.region.to_sim_regime(),
+            cfg.region.default_freq_hz(),
+            cell_parity,
+            cfg.enable_eu_h17_dual_cell,
+        );
+
         let prof = &cfg.profiles;
         let agent_cfg = AnchorAgentConfig {
             node_uid: nd.node_uid,
@@ -101,7 +112,7 @@ impl AnchorBeaconedSimAgent {
             join_time_ms: nd.join_time_ms,
             region: cfg.region.to_sim_regime(),
             base_phy: cfg.phy.to_modulation(),
-            working_freq_hz: cfg.region.default_freq_hz(),
+            working_freq_hz,
             discovery_freq_hz: cfg.region.discovery_freq_hz(),
             tx_power_cb: nd.tx_power_dbm * 100,
             antenna_gain_cb: (nd.antenna_gain_dbi * 100.0).round() as i32,
@@ -164,6 +175,7 @@ impl AnchorBeaconedSimAgent {
             enable_ma_coalesce: cfg.enable_ma_coalesce,
             enable_eu_sf7_upshift: cfg.enable_eu_sf7_upshift,
             enable_eu_ma_split_ch: cfg.enable_eu_ma_split_ch,
+            enable_eu_h17_dual_cell: cfg.enable_eu_h17_dual_cell,
             immediate_flush_delay_ms: prof.anchor_always_on.immediate_flush_delay_ms,
             micro_anchor_coalesce_delay_ms: prof.micro_anchor_proxy.micro_anchor_coalesce_delay_ms,
             micro_pull_min_interval_ms: prof.micro_anchor_proxy.micro_pull_min_interval_ms,

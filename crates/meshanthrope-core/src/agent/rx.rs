@@ -770,6 +770,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let cell_id = ack.repeater_id;
         let working_freq_hz = ack.working_freq_hz;
+        if self.cfg.enable_eu_h17_dual_cell
+            && (working_freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
+                || working_freq_hz == EU868_MA_SPLIT_FREQ_B_HZ)
+        {
+            self.cfg.working_freq_hz = working_freq_hz;
+        }
         let ms_until_bcn = ack.tdma_phase_ms as u64;
         let active_epoch = ack.active_epoch.max(1);
         let is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;

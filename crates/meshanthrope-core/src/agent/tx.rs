@@ -190,6 +190,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 Some(self.cfg.base_phy)
             }
+            (PhyLeaseToken::ScheduledSyncHop { freq_hz }, false)
+                if self.cfg.role == NodeRoleKind::HilltopAnchor
+                    && self.cfg.enable_eu_h17_dual_cell
+                    && self.cfg.region == SimRegime::Eu868
+                    && self.cfg.base_phy.bw_khz() <= 125
+                    && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
+                        || freq_hz == EU868_MA_SPLIT_FREQ_B_HZ) =>
+            {
+                Some(self.cfg.base_phy)
+            }
             (PhyLeaseToken::ScheduledBackbone { phy }, false)
                 if self.cfg.enable_fast_backbone
                     && self.cfg.role == NodeRoleKind::HilltopAnchor
@@ -238,7 +248,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             match phy_token {
                 PhyLeaseToken::Peer(lease) => lease.freq_hz(),
-                PhyLeaseToken::MicroAnchorSplitChannel { freq_hz } => freq_hz,
+                PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }
+                | PhyLeaseToken::ScheduledSyncHop { freq_hz } => freq_hz,
                 _ => self.cfg.working_freq_hz,
             }
         };
@@ -405,6 +416,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 until_ms: now_ms
                     .saturating_add(toa_ms)
                     .saturating_add(lease_window_ms(reply_phy)),
+            }),
+            PhyLeaseToken::ScheduledSyncHop { freq_hz } => Some(RxPhyLease {
+                freq_hz,
+                phy: self.cfg.base_phy,
+                peer: NodeUid(u32::MAX),
+                until_ms: now_ms.saturating_add(toa_ms).saturating_add(1_600),
             }),
             _ => None,
         };

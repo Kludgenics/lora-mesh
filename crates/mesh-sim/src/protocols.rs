@@ -307,6 +307,10 @@ pub struct SimConfig {
     pub enable_eu_sf7_upshift: bool,
     #[serde(default)]
     pub enable_eu_ma_split_ch: bool,
+    /// Opt-in EU868 `h1.7` dual-cell frequency reuse (`869.4625` / `869.5875 MHz`) + 2-slot
+    /// Jump-Stay rotating inter-anchor sync on single-radio SX1262 (default: false).
+    #[serde(default)]
+    pub enable_eu_h17_dual_cell: bool,
     /// Opt-in SX1262 CAD Listen-Before-Talk (LBT) before non-beacon TX (default: false).
     #[serde(default)]
     pub enable_lbt_cad: bool,
@@ -474,6 +478,7 @@ impl SimConfig {
             enable_ma_coalesce: region == RegionConfig::Us915,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_eu_h17_dual_cell: false,
             enable_lbt_cad: false,
             lbt_max_retries: 4,
             lbt_backoff_max_ms: 400,
@@ -506,6 +511,7 @@ impl Default for SimConfig {
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_eu_h17_dual_cell: false,
             enable_lbt_cad: false,
             lbt_max_retries: 4,
             lbt_backoff_max_ms: 400,

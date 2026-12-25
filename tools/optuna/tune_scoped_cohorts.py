@@ -160,9 +160,11 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
     if region == "eu868":
         enable_eu_sf7_upshift = trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
         enable_eu_ma_split_ch = trial.suggest_categorical("enable_eu_ma_split_ch", [False, True])
+        enable_eu_h17_dual_cell = trial.suggest_categorical("enable_eu_h17_dual_cell", [False, True])
     else:
         enable_eu_sf7_upshift = False
         enable_eu_ma_split_ch = False
+        enable_eu_h17_dual_cell = False
 
     return {
         "id": trial.number,
@@ -181,6 +183,7 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
         "enable_ma_coalesce": enable_ma_coalesce,
         "enable_eu_sf7_upshift": enable_eu_sf7_upshift,
         "enable_eu_ma_split_ch": enable_eu_ma_split_ch,
+        "enable_eu_h17_dual_cell": enable_eu_h17_dual_cell,
         "enable_lbt_cad": enable_lbt_cad,
         "lbt_max_retries": lbt_max_retries,
         "lbt_backoff_max_ms": lbt_backoff_max_ms,

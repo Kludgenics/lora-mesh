@@ -22,13 +22,13 @@ pub use radio_power::{
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
-    compute_lbt_backoff_ms, is_ma_reply_in_cooldown, micro_anchor_pull_interval_ms,
-    micro_anchor_reply_freq_hz, plan_anchor_flush, plan_leaf_cursor_wait, plan_micro_anchor_flush,
-    post_beacon_sync_slot_ms, should_apply_lbt_cad, should_arm_rx_reap_timer,
-    should_suppress_micro_pull, AnchorFlushPlan, CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan,
-    SyncScheduleTuning, EU868_MA_SPLIT_FREQ_A_HZ, EU868_MA_SPLIT_FREQ_B_HZ,
-    IMMEDIATE_FLUSH_DELAY_MS, LEAF_SLOT_RX_WINDOW_MS, MICRO_ANCHOR_COALESCE_BURST_CAP,
-    MICRO_ANCHOR_COALESCE_DELAY_MS,
+    compute_lbt_backoff_ms, eu868_cell_home_freq_hz, is_ma_reply_in_cooldown,
+    jump_stay_sync_freq_hz, micro_anchor_pull_interval_ms, micro_anchor_reply_freq_hz,
+    plan_anchor_flush, plan_leaf_cursor_wait, plan_micro_anchor_flush, post_beacon_sync_slot_ms,
+    should_apply_lbt_cad, should_arm_rx_reap_timer, should_suppress_micro_pull, AnchorFlushPlan,
+    CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan, SyncScheduleTuning, EU868_MA_SPLIT_FREQ_A_HZ,
+    EU868_MA_SPLIT_FREQ_B_HZ, IMMEDIATE_FLUSH_DELAY_MS, LEAF_SLOT_RX_WINDOW_MS,
+    MICRO_ANCHOR_COALESCE_BURST_CAP, MICRO_ANCHOR_COALESCE_DELAY_MS,
 };
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
@@ -719,6 +719,9 @@ pub struct AnchorAgentConfig {
     /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz`
     /// `MicroAnchor` replies (`default: false` for Optuna tuning).
     pub enable_eu_ma_split_ch: bool,
+    /// Opt-in EU868 `h1.7` dual-cell frequency reuse (`869.4625` / `869.5875 MHz`) + 2-slot
+    /// Jump-Stay rotating inter-anchor sync on single-radio SX1262 (`default: false`).
+    pub enable_eu_h17_dual_cell: bool,
     /// Extracted Optuna knob: `Immediate` mode anchor flush delay (`50..=2_000 ms`, default `350`).
     pub immediate_flush_delay_ms: u64,
     /// Extracted Optuna knob: `MicroAnchor` coalescing delay (`50..=1_500 ms`, default `250`).
@@ -833,6 +836,7 @@ impl AnchorAgentConfig {
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_eu_h17_dual_cell: false,
             immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
             micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
             micro_pull_min_interval_ms: 0,
@@ -930,6 +934,7 @@ impl AnchorAgentConfig {
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_eu_h17_dual_cell: false,
             immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
             micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
             micro_pull_min_interval_ms: 0,
@@ -1194,6 +1199,11 @@ enum PhyLeaseToken {
     /// Coalesced broadcast reply token minted exclusively by a `MicroAnchor` on its deterministic
     /// EU868 `h1.7` split channel (`869.4625` / `869.5875 MHz`) when `enable_eu_ma_split_ch` is on.
     MicroAnchorSplitChannel {
+        freq_hz: u32,
+    },
+    /// Jump-Stay inter-anchor sync hop token minted exclusively by a `HilltopAnchor` when
+    /// `enable_eu_h17_dual_cell` is on to exchange `Iblt20` on the partner `h1.7` channel.
+    ScheduledSyncHop {
         freq_hz: u32,
     },
     ScheduledBackbone {

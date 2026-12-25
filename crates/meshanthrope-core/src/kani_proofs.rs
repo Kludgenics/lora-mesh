@@ -5239,4 +5239,26 @@ fn proof_ma_cooldown_suppression_and_lbt_cad_bounds() {
     assert!(backoff >= 40 && backoff <= eff_max);
     kani::cover!(backoff == 40);
     kani::cover!(backoff == eff_max);
+
+    // 4. EU868 h1.7 dual-cell Jump-Stay legality & 2-slot cross-channel rendezvous guarantee.
+    use crate::agent::{
+        eu868_cell_home_freq_hz, jump_stay_sync_freq_hz, EU868_MA_SPLIT_FREQ_A_HZ,
+        EU868_MA_SPLIT_FREQ_B_HZ,
+    };
+    use crate::regulatory::{subband_or_ch_for_freq, SimRegime};
+    let p_a: u8 = kani::any();
+    let p_b: u8 = kani::any();
+    let epoch: u32 = kani::any();
+    let home_a = eu868_cell_home_freq_hz(SimRegime::Eu868, 869_525_000, p_a, true);
+    let home_b = eu868_cell_home_freq_hz(SimRegime::Eu868, 869_525_000, p_b, true);
+    assert!(subband_or_ch_for_freq(SimRegime::Eu868, 125, 1, home_a) == Some(7));
+    assert!(subband_or_ch_for_freq(SimRegime::Eu868, 125, 1, home_b) == Some(7));
+    let f0 = jump_stay_sync_freq_hz(home_a, epoch, SimRegime::Eu868, true);
+    let f1 = jump_stay_sync_freq_hz(home_a, epoch.wrapping_add(1), SimRegime::Eu868, true);
+    assert!(f0 == EU868_MA_SPLIT_FREQ_A_HZ || f0 == EU868_MA_SPLIT_FREQ_B_HZ);
+    assert!(f1 == EU868_MA_SPLIT_FREQ_A_HZ || f1 == EU868_MA_SPLIT_FREQ_B_HZ);
+    // Any two cells on opposite h1.7 channels meet within 2 consecutive epochs!
+    assert!(f0 == home_b || f1 == home_b);
+    kani::cover!(home_a != home_b && f0 == home_b);
+    kani::cover!(home_a != home_b && f1 == home_b);
 }
