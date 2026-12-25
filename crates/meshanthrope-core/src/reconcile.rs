@@ -220,6 +220,24 @@ impl<const N: usize> MmrLog<N> {
         Some(self.seqs[slot])
     }
 
+    /// `O(1)` lookup of the retained `SyncItem` at logical sequence `seq` (`1..=head_seq`).
+    pub fn item_at_seq(&self, seq: u32) -> Option<SyncItem> {
+        if N == 0 || self.len == 0 || seq == 0 || seq > self.head_seq {
+            return None;
+        }
+        let back = (self.head_seq - seq) as usize;
+        if back >= self.len {
+            return None;
+        }
+        let write_idx = self.total_appends.checked_sub(1 + back as u64)?;
+        let slot = (write_idx % (N as u64)) as usize;
+        if self.seqs[slot] == seq {
+            Some(self.items[slot])
+        } else {
+            None
+        }
+    }
+
     /// Collect items strictly newer than `since_seq` into `out` in ascending logical `seq` order.
     /// Returns `Err(MmrError::HistoryEvicted)` if `since_seq` predates evicted ring entries so
     /// callers deterministically escalate to Stage-2 Negentropy.

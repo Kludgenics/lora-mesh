@@ -4217,3 +4217,262 @@ fn rateless_iblt_eviction_watermark_prevents_repush_of_evicted_history() {
     assert_eq!(rhdr.min_ts_ms, 101);
     assert_eq!(rhdr.start_sym, 0);
 }
+
+#[test]
+fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcast() {
+    use crate::iblt::ScopeMask64;
+    use crate::records::{RecordIndex, StorePolicy, RECORD_FLAG_HAS_KEY, RECORD_FLAG_INLINE_BODY};
+
+    let mut anchor_cfg = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
+    anchor_cfg.enable_scoped_sync = true;
+    anchor_cfg.enable_sack_rlnc = true;
+    anchor_cfg.enable_cell_tdma = true;
+    let mut anchor = AnchorBeaconedAgent::<32, _>::new(anchor_cfg, DeterministicTestHash);
+    let mut out_a = AgentOutputBuf::<16>::new();
+    anchor.bootstrap(0, &mut out_a);
+    complete_tx(&mut anchor, 100, &mut out_a);
+    out_a.clear();
+
+    let mut leaf1_cfg = AnchorAgentConfig::default_us915(101, 1, NodeRoleKind::BatteryLeaf);
+    leaf1_cfg.enable_scoped_sync = true;
+    leaf1_cfg.enable_sack_rlnc = true;
+    leaf1_cfg.local_scope_mask = ScopeMask64::from_scope(1);
+    let mut leaf1 = AnchorBeaconedAgent::<32, _>::new(leaf1_cfg, DeterministicTestHash);
+    let mut out_1 = AgentOutputBuf::<16>::new();
+    leaf1.bootstrap(0, &mut out_1);
+    out_1.clear();
+
+    let mut leaf2_cfg = AnchorAgentConfig::default_us915(102, 2, NodeRoleKind::BatteryLeaf);
+    leaf2_cfg.enable_scoped_sync = true;
+    leaf2_cfg.enable_sack_rlnc = true;
+    leaf2_cfg.local_scope_mask = ScopeMask64::from_scope(1);
+    let mut leaf2 = AnchorBeaconedAgent::<32, _>::new(leaf2_cfg, DeterministicTestHash);
+    let mut out_2 = AgentOutputBuf::<16>::new();
+    leaf2.bootstrap(0, &mut out_2);
+    out_2.clear();
+
+    // Anchor has 2 distinct-length large records (`96 B` and `112 B` bodies -> canonical lengths
+    // `~134 B` and `~150 B`, sum `~284 B > SINGLE_FRAME_BUNDLE_PAYLOAD_MAX = 209 B`) at seq=1 and
+    // seq=2 that physically cannot fit together in 1 uncoded DataBundle, so 1 GF(256) coded repair
+    // frame strictly replaces 2 uncoded DataBundles!
+    let body_a = [0x41u8; 96];
+    let body_b = [0x42u8; 112];
+    let items: [(u32, &[u8]); 2] = [(1001, &body_a), (1002, &body_b)];
+    for (eid, body) in items {
+        let mut idx = RecordIndex {
+            record_id: [0u8; 16],
+            origin_uid: 99,
+            kind: 1,
+            scope_id: 1,
+            key: eid,
+            version: 0,
+            ts_delta_ms: eid,
+            recipient_tag: 0,
+            body_len: body.len() as u16,
+            flags: RECORD_FLAG_INLINE_BODY | RECORD_FLAG_HAS_KEY,
+        };
+        idx.record_id = RecordIndex::compute_record_id(99, 1, 1, eid, 0, &DeterministicTestHash);
+        anchor
+            .record_store
+            .insert(idx, body, StorePolicy::AppendOnly)
+            .unwrap();
+        anchor.record_item_in_mmr_with_record(
+            eid,
+            99,
+            eid,
+            Priority::P1Standard,
+            false,
+            Some(idx.record_id),
+        );
+    }
+
+    // Seed Leaf 1 with seq=1 only (`leaf_cursor = 1, sack_bits = 0`).
+    let mut idx1 = RecordIndex {
+        record_id: [0u8; 16],
+        origin_uid: 99,
+        kind: 1,
+        scope_id: 1,
+        key: 1001,
+        version: 0,
+        ts_delta_ms: 1001,
+        recipient_tag: 0,
+        body_len: items[0].1.len() as u16,
+        flags: RECORD_FLAG_INLINE_BODY | RECORD_FLAG_HAS_KEY,
+    };
+    idx1.record_id = RecordIndex::compute_record_id(99, 1, 1, 1001, 0, &DeterministicTestHash);
+    leaf1
+        .record_store
+        .insert(idx1, items[0].1, StorePolicy::AppendOnly)
+        .unwrap();
+    leaf1.cache_leaf_item_meta(CompactItemMeta {
+        event_id: 1001,
+        origin_uid: 99,
+        ts_delta_ms: 1001,
+        priority_flags: 1,
+        occupied: true,
+        record_id: Some(idx1.record_id),
+    });
+    let a1 = leaf1
+        .upsert_tracked_anchor(anchor.cell_id.0, anchor_cfg.node_uid, false)
+        .unwrap();
+    leaf1.tracked_anchors[a1].leaf_cursor = 1;
+    leaf1.tracked_anchors[a1].sack_bits = 0;
+
+    // Seed Leaf 2 with seq=2 only (`leaf_cursor = 0, sack_bits = 0b10` -> has seq=2, needs seq=1).
+    let mut idx2 = RecordIndex {
+        record_id: [0u8; 16],
+        origin_uid: 99,
+        kind: 1,
+        scope_id: 1,
+        key: 1002,
+        version: 0,
+        ts_delta_ms: 1002,
+        recipient_tag: 0,
+        body_len: items[1].1.len() as u16,
+        flags: RECORD_FLAG_INLINE_BODY | RECORD_FLAG_HAS_KEY,
+    };
+    idx2.record_id = RecordIndex::compute_record_id(99, 1, 1, 1002, 0, &DeterministicTestHash);
+    leaf2
+        .record_store
+        .insert(idx2, items[1].1, StorePolicy::AppendOnly)
+        .unwrap();
+    leaf2.cache_leaf_item_meta(CompactItemMeta {
+        event_id: 1002,
+        origin_uid: 99,
+        ts_delta_ms: 1002,
+        priority_flags: 1,
+        occupied: true,
+        record_id: Some(idx2.record_id),
+    });
+    let a2 = leaf2
+        .upsert_tracked_anchor(anchor.cell_id.0, anchor_cfg.node_uid, false)
+        .unwrap();
+    leaf2.tracked_anchors[a2].leaf_cursor = 0;
+    leaf2.tracked_anchors[a2].sack_bits = 0b10; // seq = 0 + 1 + 1 = 2 held!
+
+    // Both leaves send SyncCursorReq into the anchor's 350 ms coalescing window.
+    let req_flags = (phy_to_code(anchor_cfg.base_phy) & 0x07) | 0x20;
+    let mut f1 = [0u8; MAX_INNER_MTU];
+    let l1 = SyncCursorReq {
+        cell_id: anchor.cell_id.0,
+        last_seq: 1,
+        mmr_tip_trunc: 0,
+    }
+    .encode_full_with_scope_mask(
+        ScopeMask64::from_scope(1),
+        101,
+        anchor_cfg.node_uid,
+        1,
+        req_flags,
+        &mut f1,
+    )
+    .unwrap();
+    let mut f2 = [0u8; MAX_INNER_MTU];
+    let l2 = SyncCursorReq {
+        cell_id: anchor.cell_id.0,
+        last_seq: 0,
+        mmr_tip_trunc: 0,
+    }
+    .encode_full_with_scope_and_sack(
+        ScopeMask64::from_scope(1),
+        0b10,
+        102,
+        anchor_cfg.node_uid,
+        1,
+        req_flags,
+        &mut f2,
+    )
+    .unwrap();
+    assert_eq!(l1, 37);
+    assert_eq!(l2, 45);
+
+    anchor.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: anchor_cfg.working_freq_hz,
+            phy: anchor_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &f1[..l1],
+        },
+        &mut out_a,
+    );
+    anchor.step(
+        NodeInput::RadioRx {
+            now_ms: 1_050,
+            freq_hz: anchor_cfg.working_freq_hz,
+            phy: anchor_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &f2[..l2],
+        },
+        &mut out_a,
+    );
+    assert_eq!(anchor.radio.pending_coalesce.len(), 2);
+    out_a.clear();
+
+    // Flush coalescing window -> anchor MUST emit 1 GF(256) Coded Repair DataBundle!
+    anchor.step(
+        NodeInput::Timer {
+            now_ms: 1_350,
+            timer_id: TimerId::FlushCoalescedSync,
+        },
+        &mut out_a,
+    );
+    assert_eq!(anchor.stats.sack_repairs_sent, 1);
+    let coded_frame = out_a
+        .iter()
+        .find_map(|o| match o {
+            NodeOutput::RadioTx { bytes, len, .. } => Some(bytes[..*len].to_vec()),
+            _ => None,
+        })
+        .expect("anchor must emit 1 GF(256) coded repair broadcast");
+
+    let (chdr, cbody) = decode_frame(HeaderProfile::Baseline, &coded_frame).unwrap();
+    assert_eq!(chdr.msg_type, MsgType::DataBundle as u8);
+    assert_eq!(chdr.dst_node, u32::MAX);
+    let bh = crate::codec::DataBundleHeader::decode(cbody).unwrap();
+    assert_eq!(bh.flags, crate::codec::FLAG_CHUNK_RLNC);
+    assert_eq!(bh.count, 2);
+
+    // Deliver the SINGLE coded broadcast to BOTH Leaf 1 and Leaf 2!
+    leaf1.step(
+        NodeInput::RadioRx {
+            now_ms: 1_450,
+            freq_hz: leaf1_cfg.working_freq_hz,
+            phy: leaf1_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &coded_frame,
+        },
+        &mut out_1,
+    );
+    leaf2.step(
+        NodeInput::RadioRx {
+            now_ms: 1_450,
+            freq_hz: leaf2_cfg.working_freq_hz,
+            phy: leaf2_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &coded_frame,
+        },
+        &mut out_2,
+    );
+
+    assert_eq!(leaf1.stats.sack_repairs_decoded, 1);
+    assert_eq!(leaf2.stats.sack_repairs_decoded, 1);
+    assert_eq!(leaf1.tracked_anchors[a1].leaf_cursor, 2);
+    assert_eq!(leaf1.tracked_anchors[a1].sack_bits, 0);
+    assert_eq!(leaf2.tracked_anchors[a2].leaf_cursor, 2);
+    assert_eq!(leaf2.tracked_anchors[a2].sack_bits, 0);
+
+    // Verify exact recovered record payloads on both leaves!
+    assert_eq!(
+        leaf1.record_store.get(&idx2.record_id).map(|(_, b)| b),
+        Some(items[1].1)
+    );
+    assert_eq!(
+        leaf2.record_store.get(&idx1.record_id).map(|(_, b)| b),
+        Some(items[0].1)
+    );
+}

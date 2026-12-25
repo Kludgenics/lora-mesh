@@ -1198,6 +1198,10 @@ impl SyncCursorReq {
     pub const BODY_LEN: usize = 10;
     /// Extended `SYNC_CURSOR_REQ` body carrying an 8-byte `ScopeMask64` trailer (`18 B`).
     pub const BODY_WITH_SCOPE_LEN: usize = 18;
+    /// Extended `SYNC_CURSOR_REQ` body carrying an 8-byte `ScopeMask64` + 8-byte SACK bitmap (`26 B`).
+    /// Bit `i` (`0..64`) of `sack_bitmap` is `1` iff the leaf already holds anchor sequence
+    /// `last_seq + 1 + i` (received out-of-order or via coded repair).
+    pub const BODY_WITH_SCOPE_AND_SACK_LEN: usize = 26;
 
     pub fn encode_body(&self, out: &mut [u8; Self::BODY_LEN]) {
         out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
@@ -1214,6 +1218,19 @@ impl SyncCursorReq {
         out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
         out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
         out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
+    }
+
+    pub fn encode_body_with_scope_and_sack(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        out: &mut [u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN],
+    ) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
+        out[18..26].copy_from_slice(&sack_bitmap.to_le_bytes());
     }
 
     pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
@@ -1248,6 +1265,35 @@ impl SyncCursorReq {
             buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
         ]));
         Ok((base, mask))
+    }
+
+    /// Decode `10 B` legacy, `18 B` scoped, or `26 B` scoped+SACK `SYNC_CURSOR_REQ` body.
+    /// Rejects any other length.
+    pub fn decode_body_extended(
+        buf: &[u8],
+    ) -> Result<(Self, crate::iblt::ScopeMask64, u64), CodecError> {
+        if buf.len() == Self::BODY_LEN {
+            return Ok((Self::decode_body(buf)?, crate::iblt::ScopeMask64::ALL, 0));
+        }
+        if buf.len() == Self::BODY_WITH_SCOPE_LEN {
+            let (base, mask) = Self::decode_body_with_scope_mask(buf)?;
+            return Ok((base, mask, 0));
+        }
+        if buf.len() != Self::BODY_WITH_SCOPE_AND_SACK_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let base = Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            last_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            mmr_tip_trunc: u16::from_le_bytes([buf[8], buf[9]]),
+        };
+        let mask = crate::iblt::ScopeMask64::from_raw(u64::from_le_bytes([
+            buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+        ]));
+        let sack = u64::from_le_bytes([
+            buf[18], buf[19], buf[20], buf[21], buf[22], buf[23], buf[24], buf[25],
+        ]);
+        Ok((base, mask, sack))
     }
 
     /// Encode full `31 B` baseline `SYNC_CURSOR_REQ` frame.
@@ -1285,6 +1331,33 @@ impl SyncCursorReq {
     ) -> Result<usize, CodecError> {
         let mut body = [0u8; Self::BODY_WITH_SCOPE_LEN];
         self.encode_body_with_scope_mask(scope_mask, &mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+
+    /// Encode full `47 B` baseline `SYNC_CURSOR_REQ` frame carrying both `ScopeMask64` and a
+    /// 64-bit SACK bitmap of out-of-order sequences received above `last_seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_with_scope_and_sack(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN];
+        self.encode_body_with_scope_and_sack(scope_mask, sack_bitmap, &mut body);
         let hdr = FrameHeader {
             msg_type: MsgType::SyncCursorReq as u8,
             proto_ver: 1,

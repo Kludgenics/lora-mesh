@@ -4783,3 +4783,195 @@ fn proof_clock_source_updated_input_and_rc_guard_bounds() {
     kani::cover!(kind == 1 && eff == RC_CALIBRATED_FLOOR_PPM);
     kani::cover!(kind == 2 && eff == RC_STOCK_FALLBACK_PPM);
 }
+
+/// Proof #67: `SyncCursorReq` `26 B` scoped+SACK wire bijection + invalid-length rejection, and
+/// `SackWindow` normalized invariant `(sack_bits & 1) == 0` + monotonic cursor advancement across
+/// arbitrary out-of-order range insertions and `HistoryGap` snaps (`< 2 s`).
+#[kani::proof]
+fn proof_sack_window_and_sync_cursor_extended_bijection() {
+    use crate::codec::{CodecError, SyncCursorReq};
+    use crate::iblt::ScopeMask64;
+    use crate::rlnc::SackWindow;
+
+    // 1. Exact 26 B scoped+SACK wire bijection.
+    let req = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mask = ScopeMask64::from_raw(kani::any());
+    let sack: u64 = kani::any();
+    let mut wire = [0u8; SyncCursorReq::BODY_WITH_SCOPE_AND_SACK_LEN];
+    req.encode_body_with_scope_and_sack(mask, sack, &mut wire);
+    let Ok((dec_req, dec_mask, dec_sack)) = SyncCursorReq::decode_body_extended(&wire) else {
+        panic!("26 B decode must succeed");
+    };
+    assert!(dec_req == req && dec_mask == mask && dec_sack == sack);
+    // Reject non-canonical lengths (`19 B`, `25 B`).
+    assert!(SyncCursorReq::decode_body_extended(&wire[..19]) == Err(CodecError::TruncatedInput));
+    assert!(SyncCursorReq::decode_body_extended(&wire[..25]) == Err(CodecError::TruncatedInput));
+
+    // 2. SackWindow invariant: `(sack_bits & 1) == 0` and monotonic cursor across out-of-order
+    //    inserts + gap fill + snap.
+    let base: u32 = kani::any();
+    kani::assume(base <= 1_000_000);
+    let mut sw = SackWindow::new(base);
+    let o1: u32 = kani::any();
+    let o2: u32 = kani::any();
+    kani::assume(o1 >= 1 && o1 <= 8);
+    kani::assume(o2 >= 1 && o2 <= 8);
+    sw.record_seq(base + o1);
+    assert!((sw.sack_bits() & 1) == 0);
+    assert!(sw.has_seq(base + o1));
+    assert!(sw.cursor() >= base);
+
+    let c_mid = sw.cursor();
+    sw.record_seq(base + o2);
+    assert!((sw.sack_bits() & 1) == 0);
+    assert!(sw.has_seq(base + o1) && sw.has_seq(base + o2));
+    assert!(sw.cursor() >= c_mid);
+
+    let snap_off: u32 = kani::any();
+    kani::assume(snap_off <= 6);
+    let c_pre_snap = sw.cursor();
+    sw.snap_cursor_to(base + snap_off);
+    assert!((sw.sack_bits() & 1) == 0);
+    assert!(sw.cursor() >= c_pre_snap);
+
+    kani::cover!(sack != 0);
+    kani::cover!(o1 == 2 && o2 == 1 && sw.cursor() == base + 2);
+    kani::cover!(snap_off > 0 && sw.cursor() > c_pre_snap);
+}
+
+/// Proof #68: `CodedRepairHeader` wire bijection + non-canonical rejection, and GF(256)
+/// `rlnc_encode_packet` -> `rlnc_recover_single_missing` exact recovery over unequal-length
+/// symbolic payloads (`< 2 s`).
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::solver(kissat)]
+fn proof_coded_repair_header_bijection_and_single_missing_recovery() {
+    use crate::rlnc::{
+        rlnc_encode_packet, rlnc_recover_single_missing, CodedRepairHeader, RLNC_MAX_K,
+        RLNC_MAX_PAYLOAD, RLNC_REPAIR_MAX_ITEM_LEN,
+    };
+
+    // 1. Symbolic CodedRepairHeader wire bijection + trailing-byte rejection.
+    let d0: u8 = kani::any();
+    let d1: u8 = kani::any();
+    kani::assume(d0 < d1);
+    let sym_hdr = CodedRepairHeader {
+        gen_id: kani::any(),
+        coded_idx: kani::any(),
+        k: 2,
+        seq_deltas: [d0, d1, 0, 0],
+        eids: [kani::any(), kani::any(), 0, 0],
+        item_lens: [2, 3, 0, 0],
+    };
+    let sym_pay: [u8; 3] = kani::any();
+    let mut wire = [0u8; 32];
+    let Some(wlen) = sym_hdr.encode(&sym_pay, &mut wire) else {
+        panic!("header encode must succeed");
+    };
+    assert!(wlen == CodedRepairHeader::hdr_len(2) + 3);
+    let Some((dec_sym, dec_sym_pay)) = CodedRepairHeader::decode(&wire[..wlen]) else {
+        panic!("header decode must succeed");
+    };
+    assert!(
+        dec_sym.gen_id == sym_hdr.gen_id
+            && dec_sym.coded_idx == sym_hdr.coded_idx
+            && dec_sym.k == sym_hdr.k
+            && dec_sym.seq_deltas[0] == d0
+            && dec_sym.seq_deltas[1] == d1
+            && dec_sym.eids[0] == sym_hdr.eids[0]
+            && dec_sym.eids[1] == sym_hdr.eids[1]
+            && dec_sym.item_lens[0] == 2
+            && dec_sym.item_lens[1] == 3
+            && dec_sym_pay.len() == 3
+            && dec_sym_pay[0] == sym_pay[0]
+            && dec_sym_pay[1] == sym_pay[1]
+            && dec_sym_pay[2] == sym_pay[2]
+    );
+    assert!(CodedRepairHeader::decode(&wire[..wlen + 1]).is_none());
+
+    // 2. GF(256) unequal-length encode -> single-missing decode for symbolic payloads and missing_idx.
+    let p0: [u8; 2] = kani::any();
+    let p1: [u8; 3] = kani::any();
+    let mut coeffs = [0u8; RLNC_MAX_K];
+    let mut coded = [0u8; RLNC_MAX_PAYLOAD];
+    let Some(max_len) = rlnc_encode_packet(42, 0, &[&p0, &p1], &mut coeffs, &mut coded) else {
+        panic!("encode must succeed");
+    };
+    assert!(max_len == 3);
+    let rhdr = CodedRepairHeader {
+        gen_id: 42,
+        coded_idx: 0,
+        k: 2,
+        seq_deltas: [d0, d1, 0, 0],
+        eids: [1001, 1002, 0, 0],
+        item_lens: [2, 3, 0, 0],
+    };
+    let missing_idx: usize = if kani::any() { 0 } else { 1 };
+    let known: [&[u8]; RLNC_MAX_K] = [&p0, &p1, &[], &[]];
+    let mut rec = [0u8; RLNC_REPAIR_MAX_ITEM_LEN];
+    let expected_len = if missing_idx == 0 { 2 } else { 3 };
+    let Some(rlen) =
+        rlnc_recover_single_missing(&rhdr, missing_idx, &coded[..max_len], &known, &mut rec)
+    else {
+        panic!("single-missing recovery must succeed");
+    };
+    assert!(rlen == expected_len);
+    if missing_idx == 0 {
+        assert!(rec[0] == p0[0] && rec[1] == p0[1]);
+    } else {
+        assert!(rec[0] == p1[0] && rec[1] == p1[1] && rec[2] == p1[2]);
+    }
+    kani::cover!(missing_idx == 0);
+    kani::cover!(missing_idx == 1);
+}
+
+/// Proof #69: `CoalesceWindow::plan_coded_repair` IDNC soundness theorem — for any symbolic
+/// 2-leaf SACK state, whenever a coded repair plan is returned, `k in 2..=RLNC_MAX_K`, at least
+/// 2 distinct leaves benefit, and every beneficiary holds `k - 1` items and misses exactly `1`
+/// (`< 2 s`).
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_coalesce_window_idnc_planner_soundness() {
+    use crate::agent::CoalesceWindow;
+    use crate::iblt::ScopeMask64;
+    use crate::rlnc::RLNC_MAX_K;
+
+    let mut win = CoalesceWindow::EMPTY;
+    let s0: u32 = kani::any();
+    let s1: u32 = kani::any();
+    let sack0_raw: u8 = kani::any();
+    let sack1_raw: u8 = kani::any();
+    kani::assume(s0 <= 3 && s1 <= 3);
+    let sack0 = (sack0_raw & 0b0000_1110) as u64;
+    let sack1 = (sack1_raw & 0b0000_1110) as u64;
+    win.record_with_scope_and_sack(s0, ScopeMask64::ALL, sack0);
+    win.record_with_scope_and_sack(s1, ScopeMask64::ALL, sack1);
+
+    let plan_opt = win.plan_coded_repair(0, 4, |_| Some(0));
+    if let Some(plan) = plan_opt {
+        let k = plan.k as usize;
+        assert!(k >= 2 && k <= RLNC_MAX_K);
+        assert!(plan.beneficiaries.count_ones() >= 2);
+        let mut leaf = 0usize;
+        while leaf < 2 {
+            if (plan.beneficiaries & (1u8 << leaf)) != 0 {
+                let mut missing = 0usize;
+                let mut j = 0usize;
+                while j < k {
+                    if !win.leaf_has_seq(leaf, plan.seqs[j]) {
+                        missing += 1;
+                    }
+                    j += 1;
+                }
+                assert!(missing == 1);
+            }
+            leaf += 1;
+        }
+    }
+    kani::cover!(plan_opt.is_some());
+    kani::cover!(plan_opt.is_none());
+}

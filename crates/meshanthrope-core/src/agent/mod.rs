@@ -33,7 +33,7 @@ pub const NEG_MODE2_MAX_DEPTH: u8 = 4;
 pub(crate) use regulatory_gate::resolve_tx_subband_or_ch;
 pub use sync::{
     coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
-    SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
+    CodedRepairPlan, COALESCE_WINDOW_CAP, SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
 };
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
@@ -573,6 +573,8 @@ pub struct AgentStats {
     pub radio_output_rejected: u64,
     pub anchor_switches: u64,
     pub cursor_timeouts: u64,
+    pub sack_repairs_sent: u64,
+    pub sack_repairs_decoded: u64,
 }
 
 impl AgentStats {
@@ -588,6 +590,8 @@ impl AgentStats {
             radio_output_rejected: 0,
             anchor_switches: 0,
             cursor_timeouts: 0,
+            sack_repairs_sent: 0,
+            sack_repairs_decoded: 0,
         }
     }
 }
@@ -682,6 +686,10 @@ pub struct AnchorAgentConfig {
     /// Opt-in GF(256) Random Linear Network Coding (RLNC) coded parity chunks on multi-chunk
     /// `DataBundle` broadcasts (`total_chunks in 2..=4`). Default: `false`.
     pub enable_rlnc_broadcast: bool,
+    /// SACK-driven GF(256) IDNC Coded Repair for anchor-to-leaf downlinks: leaves attach a
+    /// 64-bit SACK bitmap to `SyncCursorReq` when holding out-of-order holes, and anchors
+    /// emit 1 GF(256) coded repair frame whenever `>= 2` leaves hold complementary holes.
+    pub enable_sack_rlnc: bool,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     pub enable_scoped_sync: bool,
@@ -777,6 +785,7 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_sack_rlnc: true,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -851,6 +860,7 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_sack_rlnc: true,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -985,7 +995,8 @@ struct TrackedAnchor {
     last_beacon_fp: u64,
     last_known_head_seq: u32,
     leaf_cursor: u32,
-    pending_batches: [(u32, u32); 8],
+    sack_bits: u64,
+    pending_batches: [(u32, u32); 4],
     uplink_ewma_permille: u16,
     alligator_cooldown_until_ms: u64,
     pending_cursor_tx: Option<TxId>,
@@ -1009,7 +1020,8 @@ impl TrackedAnchor {
         last_beacon_fp: 0,
         last_known_head_seq: 0,
         leaf_cursor: 0,
-        pending_batches: [(0, 0); 8],
+        sack_bits: 0,
+        pending_batches: [(0, 0); 4],
         uplink_ewma_permille: 750,
         alligator_cooldown_until_ms: 0,
         pending_cursor_tx: None,
@@ -2077,7 +2089,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             anchor.pending_cursor_tx = None;
             anchor.pending_cursor_target_seq = 0;
             anchor.sync_retry_count = 0;
-            anchor.pending_batches = [(0, 0); 8];
+            anchor.sack_bits = 0;
+            anchor.pending_batches = [(0, 0); 4];
         }
         self.reg.clear_dtn_queue();
         self.deferred_items = [PendingUplink::EMPTY; 8];
@@ -2622,7 +2635,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if self.tracked_anchors[i].occupied {
                 let cur = self.tracked_anchors[i].leaf_cursor;
                 let mut b = 0;
-                while b < 8 {
+                while b < 4 {
                     let (b_start, b_end) = self.tracked_anchors[i].pending_batches[b];
                     if b_end > cur && b_start > cur {
                         count += 1;

@@ -855,7 +855,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
             self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
-        let Ok((req, req_scope_mask)) = SyncCursorReq::decode_body_with_scope_mask(body) else {
+        let Ok((req, req_scope_mask, req_sack_bitmap)) = SyncCursorReq::decode_body_extended(body)
+        else {
             return;
         };
         if CellId(req.cell_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid {
@@ -895,13 +896,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             && self.cfg.role == NodeRoleKind::HilltopAnchor
         {
             let was_empty = self.radio.pending_coalesce.is_empty();
-            if self.cfg.enable_scoped_sync {
-                self.radio
-                    .pending_coalesce
-                    .record_with_scope(req.last_seq, req_scope_mask);
+            let eff_scope = if self.cfg.enable_scoped_sync {
+                req_scope_mask
             } else {
-                self.radio.pending_coalesce.record(req.last_seq);
-            }
+                crate::iblt::ScopeMask64::ALL
+            };
+            let eff_sack = if self.cfg.enable_sack_rlnc {
+                req_sack_bitmap
+            } else {
+                0
+            };
+            self.radio.pending_coalesce.record_with_scope_and_sack(
+                req.last_seq,
+                eff_scope,
+                eff_sack,
+            );
             if was_empty {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(350),
@@ -1050,6 +1059,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 false,
                 out,
             );
+        }
+
+        // SACK-driven GF(256) IDNC Coded Repair DataBundle (`FLAG_CHUNK_RLNC` with `FLAG_CHUNKED` clear).
+        if (bh.flags & crate::codec::FLAG_CHUNKED) == 0
+            && (bh.flags & crate::codec::FLAG_CHUNK_RLNC) != 0
+        {
+            self.on_rx_coded_repair_bundle(
+                now_ms,
+                hdr,
+                &bh,
+                &body[crate::codec::DATA_BUNDLE_HDR_LEN..],
+                is_micro_pull,
+                out,
+            );
+            return;
         }
 
         // Single-frame DataBundles (unchunked or total_chunks == 1) bypass reassembler slots
@@ -1414,7 +1438,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     // Insert (bh.base_seq, batch_end_seq) into bounded pending_batches
                     let mut inserted = false;
                     let mut p = 0;
-                    while p < 8 {
+                    while p < 4 {
                         if self.tracked_anchors[a_idx].pending_batches[p] == (0, 0) {
                             self.tracked_anchors[a_idx].pending_batches[p] =
                                 (bh.base_seq, batch_end_seq);
@@ -1427,7 +1451,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         // Replace entry with largest b_start so earliest contiguous batch is never evicted
                         let mut max_p = 0usize;
                         let mut q = 1;
-                        while q < 8 {
+                        while q < 4 {
                             if self.tracked_anchors[a_idx].pending_batches[q].0
                                 > self.tracked_anchors[a_idx].pending_batches[max_p].0
                             {
@@ -1441,12 +1465,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         }
                     }
 
-                    // Advance strictly contiguously (bounded to 8 rounds)
+                    // Advance strictly contiguously (bounded to 4 rounds)
                     let mut round = 0;
-                    while round < 8 {
+                    while round < 4 {
                         let mut best_next: Option<u32> = None;
                         let mut b = 0;
-                        while b < 8 {
+                        while b < 4 {
                             let (b_start, b_end) = self.tracked_anchors[a_idx].pending_batches[b];
                             if b_end > cur && b_start <= cur {
                                 best_next = Some(best_next.map_or(b_end, |m| m.max(b_end)));
@@ -1461,7 +1485,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         round += 1;
                     }
                     let mut c = 0;
-                    while c < 8 {
+                    while c < 4 {
                         if self.tracked_anchors[a_idx].pending_batches[c].1 <= cur {
                             self.tracked_anchors[a_idx].pending_batches[c] = (0, 0);
                         }
@@ -1469,6 +1493,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                     let prev_leaf_cur = self.tracked_anchors[a_idx].leaf_cursor;
                     self.tracked_anchors[a_idx].leaf_cursor = cur;
+                    // Keep normalized 64-bit SACK bitmap synchronized with `leaf_cursor` + `pending_batches`.
+                    let mut sw = crate::rlnc::SackWindow::new(cur);
+                    let mut sb = 0usize;
+                    while sb < 4 {
+                        let (b_start, b_end) = self.tracked_anchors[a_idx].pending_batches[sb];
+                        if b_end > cur && b_start < b_end {
+                            sw.record_range(b_start, b_end);
+                        }
+                        sb += 1;
+                    }
+                    self.tracked_anchors[a_idx].leaf_cursor = sw.cursor();
+                    self.tracked_anchors[a_idx].sack_bits = sw.sack_bits();
+                    cur = sw.cursor();
                     let target_seq = self.tracked_anchors[a_idx].pending_cursor_target_seq;
                     if (is_target || is_broadcast)
                         && (at_head || (target_seq > 0 && cur >= target_seq))
@@ -1573,6 +1610,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // Deliver items & update local MMR/Negentropy on relays/ferries
         let mut u = 0;
         while u < unpacked_cnt {
+            self.cache_leaf_item_meta(unpacked[u]);
             if let Some((idx, inline, _, _)) = unpacked_records[u] {
                 if inline || idx.body_len == 0 || idx.is_tombstone() {
                     let (off, len) = inline_spans[u];
@@ -1704,6 +1742,150 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Receive a SACK-driven GF(256) IDNC Coded Repair `DataBundle` (`FLAG_CHUNK_RLNC` with
+    /// `FLAG_CHUNKED` clear). If this node already holds `k - 1` of the `k` coded items and is
+    /// missing exactly `1`, instantly recovers the missing item via `rlnc_recover_single_missing`,
+    /// delivers it, and advances `TrackedAnchor::sack_bits` + `leaf_cursor` contiguously.
+    fn on_rx_coded_repair_bundle(
+        &mut self,
+        now_ms: u64,
+        hdr: &FrameHeader,
+        bh: &crate::codec::DataBundleHeader,
+        repair_body: &[u8],
+        is_micro_pull: bool,
+        out: &mut dyn OutputSink,
+    ) {
+        if self.cfg.role == NodeRoleKind::HilltopAnchor {
+            return;
+        }
+        let Some((rhdr, coded_payload)) = crate::rlnc::CodedRepairHeader::decode(repair_body)
+        else {
+            return;
+        };
+        if rhdr.k != bh.count {
+            return;
+        }
+        let k = rhdr.k as usize;
+        let mut known_bufs =
+            [[0u8; crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN]; crate::rlnc::RLNC_MAX_K];
+        let mut known_lens = [0usize; crate::rlnc::RLNC_MAX_K];
+        let mut missing_cnt = 0usize;
+        let mut missing_idx = 0usize;
+        let mut i = 0usize;
+        while i < k {
+            match self.encode_canonical_repair_item(rhdr.eids[i], &mut known_bufs[i]) {
+                Some(len) if len == rhdr.item_lens[i] as usize => {
+                    known_lens[i] = len;
+                }
+                _ => {
+                    missing_cnt += 1;
+                    missing_idx = i;
+                }
+            }
+            i += 1;
+        }
+        if missing_cnt > 1 {
+            return;
+        }
+        if missing_cnt == 1 {
+            let mut known_slices: [&[u8]; crate::rlnc::RLNC_MAX_K] = [&[]; crate::rlnc::RLNC_MAX_K];
+            let mut j = 0usize;
+            while j < k {
+                if j != missing_idx {
+                    known_slices[j] = &known_bufs[j][..known_lens[j]];
+                }
+                j += 1;
+            }
+            let mut recovered = [0u8; crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN];
+            let Some(rec_len) = crate::rlnc::rlnc_recover_single_missing(
+                &rhdr,
+                missing_idx,
+                coded_payload,
+                &known_slices,
+                &mut recovered,
+            ) else {
+                return;
+            };
+            let Some(decoded) = Self::decode_canonical_repair_item(&recovered[..rec_len]) else {
+                return;
+            };
+            let meta = decoded.meta;
+            let rec_opt = decoded.record;
+            if meta.event_id != rhdr.eids[missing_idx] {
+                return;
+            }
+            self.cache_leaf_item_meta(meta);
+            if let Some((idx, body_slice)) = rec_opt {
+                let policy = if idx.is_latest_wins() {
+                    StorePolicy::LatestWins
+                } else {
+                    StorePolicy::AppendOnly
+                };
+                let _ = self.record_store.insert(idx, body_slice, policy);
+                self.resync_local_group_phase(idx.scope_id, now_ms);
+                self.emit_record_deliver(meta.event_id, idx, body_slice, out);
+            } else {
+                self.emit_app_deliver_once(meta.event_id, out);
+            }
+            self.stats.sack_repairs_decoded = self.stats.sack_repairs_decoded.saturating_add(1);
+        }
+
+        // Advance `TrackedAnchor` SACK window + `leaf_cursor` for all `k` sequences now held.
+        if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull) {
+            let prev_cur = self.tracked_anchors[a_idx].leaf_cursor;
+            let mut sw = crate::rlnc::SackWindow::new(prev_cur);
+            // Re-seed existing SACK bits so prior holes remain intact.
+            let old_bits = self.tracked_anchors[a_idx].sack_bits;
+            let mut bit = 0u32;
+            while bit < 64 {
+                if (old_bits & (1u64 << bit)) != 0 {
+                    sw.record_seq(prev_cur.saturating_add(1).saturating_add(bit));
+                }
+                bit += 1;
+            }
+            let mut j = 0usize;
+            while j < k {
+                let seq = bh
+                    .base_seq
+                    .saturating_add(1)
+                    .saturating_add(rhdr.seq_deltas[j] as u32);
+                sw.record_seq(seq);
+                j += 1;
+            }
+            let new_cur = sw.cursor();
+            let mut c = 0usize;
+            while c < 4 {
+                if self.tracked_anchors[a_idx].pending_batches[c].1 <= new_cur {
+                    self.tracked_anchors[a_idx].pending_batches[c] = (0, 0);
+                }
+                c += 1;
+            }
+            // Re-merge any pending_batches that now touch `new_cur`.
+            let mut sb = 0usize;
+            while sb < 4 {
+                let (b_start, b_end) = self.tracked_anchors[a_idx].pending_batches[sb];
+                if b_end > sw.cursor() && b_start < b_end {
+                    sw.record_range(b_start, b_end);
+                }
+                sb += 1;
+            }
+            let final_cur = sw.cursor();
+            self.tracked_anchors[a_idx].leaf_cursor = final_cur;
+            self.tracked_anchors[a_idx].sack_bits = sw.sack_bits();
+            let target_seq = self.tracked_anchors[a_idx].pending_cursor_target_seq;
+            if target_seq > 0
+                && final_cur >= target_seq
+                && self.tracked_anchors[a_idx]
+                    .pending_cursor_tx
+                    .take()
+                    .is_some()
+            {
+                self.tracked_anchors[a_idx].sync_retry_count = 0;
+                self.reward_uplink_ewma(bh.cell_id);
             }
         }
     }

@@ -168,6 +168,9 @@ enum Commands {
         /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
         #[arg(long, default_value_t = false)]
         rlnc_broadcast: bool,
+        /// Disable SACK-driven GF(256) IDNC Coded Repair for anchor-to-leaf downlinks (default: enabled).
+        #[arg(long, default_value_t = false)]
+        no_sack_rlnc: bool,
         /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
@@ -560,6 +563,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             concentrator_pct,
             iblt_sync,
             rlnc_broadcast,
+            no_sack_rlnc,
             scoped_sync,
             no_scoped_sync,
             rateless_iblt,
@@ -662,6 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 enable_iblt_sync: iblt_sync,
                 enable_rlnc_broadcast: rlnc_broadcast,
+                enable_sack_rlnc: !no_sack_rlnc,
                 enable_scoped_sync: scoped_sync || !no_scoped_sync,
                 enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
                     && (scoped_sync || !no_scoped_sync),
@@ -991,6 +996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         concentrator_anchor_pct: 0,
                         enable_iblt_sync: c.enable_iblt_sync,
                         enable_rlnc_broadcast: c.enable_rlnc_broadcast,
+                        enable_sack_rlnc: true,
                         enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
                         enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,

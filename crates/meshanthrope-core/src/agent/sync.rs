@@ -77,24 +77,54 @@ pub const fn compute_packed_batch_end_seq(
 ///
 /// Instead of blindly broadcasting from `min_seq` (which lets a single lagging straggler
 /// starve dozens of live leaves), `select_max_info_gain_base` chooses the starting cursor
+/// Maximum distinct leaf requests tracked in one `CoalesceWindow`.
+pub const COALESCE_WINDOW_CAP: usize = 6;
+
+/// Planned SACK-driven GF(256) IDNC Coded Repair codeword: `k` (`2..=RLNC_MAX_K`) anchor
+/// sequences whose linear combination instantly heals `beneficiaries.count_ones() >= 2`
+/// distinct leaves in the coalescing window (each beneficiary has `k - 1` of the `k` sequences
+/// and is missing exactly `1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodedRepairPlan {
+    pub base_seq: u32,
+    pub k: u8,
+    pub seqs: [u32; crate::rlnc::RLNC_MAX_K],
+    pub seq_deltas: [u8; crate::rlnc::RLNC_MAX_K],
+    /// Bitmask of leaves in `CoalesceWindow` that instantly decode 1 missing sequence.
+    pub beneficiaries: u8,
+}
+
+/// Bounded coalescing window of `SyncCursorReq` cursors + SACK bitmaps + subscribed scopes.
+///
+/// Instead of blindly broadcasting from `min_seq` (which lets a single lagging straggler
+/// starve dozens of live leaves), `select_max_info_gain_base` chooses the starting cursor
 /// maximizing total newly delivered `(leaf, item)` pairs across all requesting leaves in
-/// the window (tie-breaking toward fresher live sequences).
+/// the window (tie-breaking toward fresher live sequences), and `plan_coded_repair` finds
+/// instantly-decodable GF(256) combinations whenever leaves hold complementary SACK holes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoalesceWindow {
-    seqs: [u32; 16],
+    seqs: [u32; COALESCE_WINDOW_CAP],
+    sacks: [u64; COALESCE_WINDOW_CAP],
+    scopes: [crate::iblt::ScopeMask64; COALESCE_WINDOW_CAP],
     len: u8,
     scope_mask: crate::iblt::ScopeMask64,
 }
 
 impl CoalesceWindow {
     pub const EMPTY: Self = Self {
-        seqs: [0; 16],
+        seqs: [0; COALESCE_WINDOW_CAP],
+        sacks: [0; COALESCE_WINDOW_CAP],
+        scopes: [crate::iblt::ScopeMask64::ALL; COALESCE_WINDOW_CAP],
         len: 0,
         scope_mask: crate::iblt::ScopeMask64::EMPTY,
     };
 
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len as usize
     }
 
     pub fn clear(&mut self) {
@@ -110,24 +140,42 @@ impl CoalesceWindow {
         }
     }
 
-    /// Record a requested cursor into the bounded 16-slot window (unfiltered scope).
+    /// Record a requested cursor into the bounded window (unfiltered scope, empty SACK).
     pub fn record(&mut self, seq: u32) {
-        self.record_with_scope(seq, crate::iblt::ScopeMask64::ALL);
+        self.record_with_scope_and_sack(seq, crate::iblt::ScopeMask64::ALL, 0);
     }
 
-    /// Record a requested cursor together with the leaf's subscribed `ScopeMask64`.
+    /// Record a requested cursor together with the leaf's subscribed `ScopeMask64` (empty SACK).
+    pub fn record_with_scope(&mut self, seq: u32, scope_mask: crate::iblt::ScopeMask64) {
+        self.record_with_scope_and_sack(seq, scope_mask, 0);
+    }
+
+    /// Record a requested cursor together with `ScopeMask64` and 64-bit SACK bitmap.
     /// If full, replaces the oldest (smallest) entry when the incoming cursor is newer so
     /// live requests are never crowded out by old stragglers.
-    pub fn record_with_scope(&mut self, seq: u32, scope_mask: crate::iblt::ScopeMask64) {
+    pub fn record_with_scope_and_sack(
+        &mut self,
+        seq: u32,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+    ) {
         self.scope_mask = self.scope_mask.union(scope_mask);
-        if (self.len as usize) < self.seqs.len() {
-            self.seqs[self.len as usize] = seq;
+        let eff_scope = if scope_mask.is_empty() {
+            crate::iblt::ScopeMask64::ALL
+        } else {
+            scope_mask
+        };
+        if (self.len as usize) < COALESCE_WINDOW_CAP {
+            let idx = self.len as usize;
+            self.seqs[idx] = seq;
+            self.sacks[idx] = sack_bitmap;
+            self.scopes[idx] = eff_scope;
             self.len += 1;
             return;
         }
         let mut min_idx = 0usize;
         let mut i = 1usize;
-        while i < self.seqs.len() {
+        while i < COALESCE_WINDOW_CAP {
             if self.seqs[i] < self.seqs[min_idx] {
                 min_idx = i;
             }
@@ -135,7 +183,207 @@ impl CoalesceWindow {
         }
         if seq > self.seqs[min_idx] {
             self.seqs[min_idx] = seq;
+            self.sacks[min_idx] = sack_bitmap;
+            self.scopes[min_idx] = eff_scope;
         }
+    }
+
+    /// Returns `true` iff recorded leaf `idx` already holds anchor sequence `seq`.
+    #[inline]
+    pub const fn leaf_has_seq(&self, idx: usize, seq: u32) -> bool {
+        if idx >= self.len as usize || idx >= COALESCE_WINDOW_CAP {
+            return false;
+        }
+        let base = self.seqs[idx];
+        if seq <= base {
+            return true;
+        }
+        let delta = seq - base;
+        if delta > 64 {
+            return false;
+        }
+        (self.sacks[idx] & (1u64 << (delta - 1))) != 0
+    }
+
+    /// Aligned 64-bit mask of sequences in `(base + 1)..=(base + 64)` that leaf `idx` holds.
+    #[inline]
+    pub const fn leaf_has_mask_from(&self, idx: usize, base: u32) -> u64 {
+        if idx >= self.len as usize || idx >= COALESCE_WINDOW_CAP {
+            return 0;
+        }
+        let s = self.seqs[idx];
+        if s >= base {
+            let adv = s - base;
+            if adv >= 64 {
+                u64::MAX
+            } else {
+                let prefix = if adv == 0 { 0 } else { (1u64 << adv) - 1 };
+                prefix | (self.sacks[idx] << adv)
+            }
+        } else {
+            let lag = base - s;
+            if lag >= 64 {
+                0
+            } else {
+                self.sacks[idx] >> lag
+            }
+        }
+    }
+
+    /// Plan an instantly-decodable GF(256) Coded Repair codeword (`2 <= k <= RLNC_MAX_K`)
+    /// from the recorded `(seq, sack, scope)` leaves using `O(1)` aligned 64-bit mask
+    /// intersections (no 64-step sequence scan).
+    ///
+    /// Returns `Some(plan)` ONLY when at least 2 distinct leaves hold complementary SACK holes
+    /// such that every leaf in `plan.beneficiaries` has `k - 1` of the `k` sequences and is
+    /// missing **exactly 1** (guaranteeing 1 coded TX heals `>= 2` leaves immediately).
+    pub fn plan_coded_repair<F>(
+        &self,
+        oldest_seq: u32,
+        head_seq: u32,
+        cand_scope: F,
+    ) -> Option<CodedRepairPlan>
+    where
+        F: Fn(u32) -> Option<u32>,
+    {
+        let n = (self.len as usize).min(COALESCE_WINDOW_CAP);
+        if n < 2 || head_seq <= oldest_seq {
+            return None;
+        }
+        let mut any_sack = false;
+        let mut min_in_win = u32::MAX;
+        let mut i = 0usize;
+        while i < n {
+            if self.sacks[i] != 0 {
+                any_sack = true;
+            }
+            if self.seqs[i] >= oldest_seq && self.seqs[i] < head_seq && self.seqs[i] < min_in_win {
+                min_in_win = self.seqs[i];
+            }
+            i += 1;
+        }
+        if !any_sack || min_in_win == u32::MAX {
+            return None;
+        }
+
+        let span = head_seq - min_in_win;
+        let window_mask: u64 = if span >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << span) - 1
+        };
+        let mut has_masks = [0u64; COALESCE_WINDOW_CAP];
+        let mut idx = 0usize;
+        while idx < n {
+            has_masks[idx] = self.leaf_has_mask_from(idx, min_in_win) & window_mask;
+            idx += 1;
+        }
+
+        // O(n^2) bitwise pair search (n <= 6): leaf `a` has bit `ba` that `b` needs, and
+        // leaf `b` has bit `bb` that `a` needs -> instant 2-item IDNC codeword, then greedily
+        // check remaining leaves for a 3rd/4th complementary item.
+        let mut a = 0usize;
+        while a < n {
+            let mut b = a + 1;
+            while b < n {
+                let mut a_only = has_masks[a] & !has_masks[b];
+                let mut b_only = has_masks[b] & !has_masks[a];
+                if a_only != 0 && b_only != 0 {
+                    // Pick first eligible sequence in `a_only` (needed by `b`) and `b_only` (needed by `a`).
+                    let mut seq_a = 0u32;
+                    while a_only != 0 {
+                        let bit = a_only.trailing_zeros();
+                        a_only &= a_only - 1;
+                        let cand = min_in_win + 1 + bit;
+                        if let Some(sc) = cand_scope(cand) {
+                            if sc == 0 || self.scopes[b].contains(sc) {
+                                seq_a = cand;
+                                break;
+                            }
+                        }
+                    }
+                    let mut seq_b = 0u32;
+                    while b_only != 0 {
+                        let bit = b_only.trailing_zeros();
+                        b_only &= b_only - 1;
+                        let cand = min_in_win + 1 + bit;
+                        if let Some(sc) = cand_scope(cand) {
+                            if sc == 0 || self.scopes[a].contains(sc) {
+                                seq_b = cand;
+                                break;
+                            }
+                        }
+                    }
+                    if seq_a != 0 && seq_b != 0 {
+                        let (s0, s1) = if seq_a < seq_b {
+                            (seq_a, seq_b)
+                        } else {
+                            (seq_b, seq_a)
+                        };
+                        let bit0 = 1u64 << (s0 - min_in_win - 1);
+                        let bit1 = 1u64 << (s1 - min_in_win - 1);
+                        let mut ben = (1u8 << a) | (1u8 << b);
+                        // Also mark any other leaf in the window that has exactly 1 of {s0, s1}.
+                        let mut other = 0usize;
+                        while other < n {
+                            if other != a && other != b {
+                                let h0 = (has_masks[other] & bit0) != 0;
+                                let h1 = (has_masks[other] & bit1) != 0;
+                                if h0 ^ h1 {
+                                    ben |= 1u8 << other;
+                                }
+                            }
+                            other += 1;
+                        }
+                        let base_seq = s0.saturating_sub(1);
+                        return Some(CodedRepairPlan {
+                            base_seq,
+                            k: 2,
+                            seqs: [s0, s1, 0, 0],
+                            seq_deltas: [0, (s1 - base_seq - 1) as u8, 0, 0],
+                            beneficiaries: ben,
+                        });
+                    }
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        None
+    }
+
+    /// Advance recorded SACK windows for every leaf in `plan.beneficiaries` after broadcasting
+    /// `plan`, returning `true` iff at least one leaf in this window still needs items `< head_seq`.
+    pub fn apply_coded_repair(&mut self, plan: &CodedRepairPlan, head_seq: u32) -> bool {
+        let n = (self.len as usize).min(COALESCE_WINDOW_CAP);
+        let k = (plan.k as usize).min(crate::rlnc::RLNC_MAX_K);
+        let mut any_remaining = false;
+        let mut i = 0usize;
+        while i < n {
+            if (plan.beneficiaries & (1u8 << i)) != 0 {
+                let mut sw = crate::rlnc::SackWindow::new(self.seqs[i]);
+                let old_bits = self.sacks[i];
+                let mut bit = 0u32;
+                while bit < 64 {
+                    if (old_bits & (1u64 << bit)) != 0 {
+                        sw.record_seq(self.seqs[i].saturating_add(1).saturating_add(bit));
+                    }
+                    bit += 1;
+                }
+                let mut j = 0usize;
+                while j < k {
+                    sw.record_seq(plan.seqs[j]);
+                    j += 1;
+                }
+                self.seqs[i] = sw.cursor();
+                self.sacks[i] = sw.sack_bits();
+            }
+            if self.seqs[i] < head_seq {
+                any_remaining = true;
+            }
+            i += 1;
+        }
+        any_remaining
     }
 
     /// Expected contiguous cursor-advancing information gain (total newly delivered leaf-items
@@ -276,6 +524,11 @@ pub const fn coalesce_cursor_seq(existing_min: u32, incoming_seq: u32, oldest_se
             }
         }
     }
+}
+
+pub(super) struct DecodedRepairItem<'a> {
+    pub(super) meta: CompactItemMeta,
+    pub(super) record: Option<(RecordIndex, &'a [u8])>,
 }
 
 struct CollectedCursorReply {
@@ -429,6 +682,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let peer_uid = self.tracked_anchors[anchor_idx].peer_uid;
         let peer_cell_id = self.tracked_anchors[anchor_idx].cell_id;
         let known_seq = self.tracked_anchors[anchor_idx].leaf_cursor;
+        let sack_bitmap = self.tracked_anchors[anchor_idx].sack_bits;
         let mmr_tip_trunc = (self.tracked_anchors[anchor_idx].last_beacon_fp & 0xFFFF) as u16;
         let snr_x4 = self.tracked_anchors[anchor_idx].last_snr_db_x4;
         let seq_diff = target_seq.saturating_sub(known_seq);
@@ -479,7 +733,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             mmr_tip_trunc,
         };
         let mut req_buf = [0u8; MAX_INNER_MTU];
-        let req_len = if self.cfg.enable_scoped_sync {
+        let req_len = if self.cfg.enable_sack_rlnc && sack_bitmap != 0 {
+            let scope = if self.cfg.enable_scoped_sync {
+                self.cfg.local_scope_mask
+            } else {
+                crate::iblt::ScopeMask64::ALL
+            };
+            let Ok(l) = req.encode_full_with_scope_and_sack(
+                scope,
+                sack_bitmap,
+                self.cfg.node_uid,
+                peer_uid,
+                self.active_epoch,
+                flags_suite,
+                &mut req_buf,
+            ) else {
+                return;
+            };
+            l
+        } else if self.cfg.enable_scoped_sync {
             let Ok(l) = req.encode_full_with_scope_mask(
                 self.cfg.local_scope_mask,
                 self.cfg.node_uid,
@@ -1696,7 +1968,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn on_flush_coalesced_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let win = self.radio.pending_coalesce;
+        let mut win = self.radio.pending_coalesce;
         self.radio.pending_coalesce.clear();
         if win.is_empty() || !self.is_infra_role() {
             return;
@@ -1704,6 +1976,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let head = self.mmr.head_seq;
         let oldest_seq = head.saturating_sub(self.mmr.len() as u32);
         let burst_cap = self.cfg.bundle_burst_cap as u32;
+        // Opportunistic SACK-driven GF(256) IDNC Coded Repair: if >= 2 leaves hold
+        // complementary holes, emit 1 coded repair DataBundle that instantly heals them together,
+        // then re-arm `FlushCoalescedSync` if any leaf in the window still needs items `< head`.
+        if self.cfg.enable_sack_rlnc && !self.has_mid_chunk_burst(now_ms) {
+            if let Some(plan) =
+                win.plan_coded_repair(oldest_seq, head, |s| self.repair_candidate_scope(s))
+            {
+                if self.send_coded_repair_frame(now_ms, &plan, out) {
+                    if win.apply_coded_repair(&plan, head) {
+                        self.radio.pending_coalesce = win;
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(200),
+                            timer_id: TimerId::FlushCoalescedSync,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
         let Some(base_seq) = win.select_max_info_gain_base(oldest_seq, head, burst_cap) else {
             return;
         };
@@ -2383,6 +2674,250 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             ];
             encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_buf)
                 .ok()
+        }
+    }
+
+    /// Cache received item metadata in `self.item_meta` on leaves (which don't append to `mmr`)
+    /// so leaves can deterministically reconstruct known items during GF(256) coded repair.
+    pub(super) fn cache_leaf_item_meta(&mut self, meta: CompactItemMeta) {
+        if W == 0 || self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+            return;
+        }
+        let slot = (meta.event_id as usize) % W;
+        self.item_meta[slot] = meta;
+    }
+
+    /// Deterministically encode a single item (`event_id`) into canonical bytes for GF(256)
+    /// SACK-driven coded repair (`<= RLNC_REPAIR_MAX_ITEM_LEN`). Both anchor and leaf produce
+    /// bit-for-bit identical bytes for any item they both hold.
+    pub(super) fn encode_canonical_repair_item(
+        &self,
+        event_id: u32,
+        out: &mut [u8; crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN],
+    ) -> Option<usize> {
+        let meta = self.lookup_item_meta(event_id);
+        if !meta.occupied || meta.event_id != event_id {
+            return None;
+        }
+        if let Some(rid) = meta.record_id {
+            if let Some((idx, body)) = self.record_store.get(&rid) {
+                if body.len() > INLINE_BODY_MAX_LEN {
+                    return None;
+                }
+                let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
+                let idx_len = idx.encode(&mut tmp_idx).ok()?;
+                let total = 1 + 4 + 4 + 4 + 1 + 1 + idx_len + 1 + body.len();
+                if total > crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN {
+                    return None;
+                }
+                out[0] = 0x01;
+                out[1..5].copy_from_slice(&meta.event_id.to_le_bytes());
+                out[5..9].copy_from_slice(&meta.origin_uid.to_le_bytes());
+                out[9..13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+                out[13] = meta.priority_flags;
+                out[14] = idx_len as u8;
+                out[15..15 + idx_len].copy_from_slice(&tmp_idx[..idx_len]);
+                let blen_off = 15 + idx_len;
+                out[blen_off] = body.len() as u8;
+                out[blen_off + 1..blen_off + 1 + body.len()].copy_from_slice(body);
+                return Some(total);
+            }
+            return None;
+        }
+        // Non-record compact item (`14 B`).
+        out[0] = 0x00;
+        out[1..5].copy_from_slice(&meta.event_id.to_le_bytes());
+        out[5..9].copy_from_slice(&meta.origin_uid.to_le_bytes());
+        out[9..13].copy_from_slice(&meta.ts_delta_ms.to_le_bytes());
+        out[13] = meta.priority_flags;
+        Some(14)
+    }
+
+    /// Inverse of `encode_canonical_repair_item` (strict length check, zero trailing bytes).
+    pub(super) fn decode_canonical_repair_item(src: &[u8]) -> Option<DecodedRepairItem<'_>> {
+        if src.len() < 14 {
+            return None;
+        }
+        let kind = src[0];
+        let event_id = u32::from_le_bytes([src[1], src[2], src[3], src[4]]);
+        let origin_uid = u32::from_le_bytes([src[5], src[6], src[7], src[8]]);
+        let ts_delta_ms = u32::from_le_bytes([src[9], src[10], src[11], src[12]]);
+        let priority_flags = src[13];
+        if kind == 0x00 {
+            if src.len() != 14 {
+                return None;
+            }
+            return Some(DecodedRepairItem {
+                meta: CompactItemMeta {
+                    event_id,
+                    origin_uid,
+                    ts_delta_ms,
+                    priority_flags,
+                    occupied: true,
+                    record_id: None,
+                },
+                record: None,
+            });
+        }
+        if kind != 0x01 || src.len() < 16 {
+            return None;
+        }
+        let idx_len = src[14] as usize;
+        if idx_len == 0 || 15 + idx_len + 1 > src.len() {
+            return None;
+        }
+        let (idx, used) = RecordIndex::decode(&src[15..15 + idx_len]).ok()?;
+        if used != idx_len {
+            return None;
+        }
+        let blen_off = 15 + idx_len;
+        let blen = src[blen_off] as usize;
+        if blen_off + 1 + blen != src.len() || blen > INLINE_BODY_MAX_LEN {
+            return None;
+        }
+        let body = &src[blen_off + 1..];
+        let meta = CompactItemMeta {
+            event_id,
+            origin_uid,
+            ts_delta_ms,
+            priority_flags,
+            occupied: true,
+            record_id: Some(idx.record_id),
+        };
+        Some(DecodedRepairItem {
+            meta,
+            record: Some((idx, body)),
+        })
+    }
+
+    /// Check if anchor sequence `seq` is eligible for SACK-driven GF(256) coded repair,
+    /// returning `Some(scope_id)` (`0` for unscoped items) or `None` if ineligible/oversized.
+    pub(super) fn repair_candidate_scope(&self, seq: u32) -> Option<u32> {
+        let item = self.mmr.item_at_seq(seq)?;
+        let eid = u32::from_le_bytes([item.id[0], item.id[1], item.id[2], item.id[3]]);
+        let mut tmp = [0u8; crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN];
+        let _ = self.encode_canonical_repair_item(eid, &mut tmp)?;
+        let meta = self.lookup_item_meta(eid);
+        if let Some(rid) = meta.record_id {
+            if let Some((idx, _)) = self.record_store.get(&rid) {
+                return Some(idx.scope_id);
+            }
+        }
+        Some(0)
+    }
+
+    /// Encode and broadcast 1 SACK-driven GF(256) IDNC Coded Repair `DataBundle` frame
+    /// (`FLAG_CHUNK_RLNC` with `FLAG_CHUNKED` clear) healing `>= 2` leaves simultaneously.
+    pub(super) fn send_coded_repair_frame(
+        &mut self,
+        now_ms: u64,
+        plan: &CodedRepairPlan,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        let k = plan.k as usize;
+        if !(2..=crate::rlnc::RLNC_MAX_K).contains(&k) {
+            return false;
+        }
+        let Some(tx_idle) = self.try_mint_tx_idle_permit() else {
+            return false;
+        };
+        let mut raw_bufs = [[0u8; crate::rlnc::RLNC_REPAIR_MAX_ITEM_LEN]; crate::rlnc::RLNC_MAX_K];
+        let mut lens = [0usize; crate::rlnc::RLNC_MAX_K];
+        let mut eids = [0u32; crate::rlnc::RLNC_MAX_K];
+        let mut item_lens = [0u8; crate::rlnc::RLNC_MAX_K];
+        let mut sum_lens = 0usize;
+        let mut i = 0usize;
+        while i < k {
+            let Some(item) = self.mmr.item_at_seq(plan.seqs[i]) else {
+                return false;
+            };
+            let eid = u32::from_le_bytes([item.id[0], item.id[1], item.id[2], item.id[3]]);
+            let Some(len) = self.encode_canonical_repair_item(eid, &mut raw_bufs[i]) else {
+                return false;
+            };
+            eids[i] = eid;
+            lens[i] = len;
+            item_lens[i] = len as u8;
+            sum_lens = sum_lens.saturating_add(len);
+            i += 1;
+        }
+        // Strict airtime-savings gate: only emit a standalone coded repair frame when the `k`
+        // complementary items physically cannot fit together inside one uncoded `DataBundle`
+        // (`SINGLE_FRAME_BUNDLE_PAYLOAD_MAX = 209 B`). Otherwise a single uncoded multi-item
+        // `DataBundle` already delivers all `k` items (plus any neighbors) in 1 TX with zero
+        // follow-up flush overhead!
+        if sum_lens <= SINGLE_FRAME_BUNDLE_PAYLOAD_MAX {
+            return false;
+        }
+        let mut pkts: [&[u8]; crate::rlnc::RLNC_MAX_K] = [&[]; crate::rlnc::RLNC_MAX_K];
+        let mut p = 0usize;
+        while p < k {
+            pkts[p] = &raw_bufs[p][..lens[p]];
+            p += 1;
+        }
+        let gen_id = (self.stats.sack_repairs_sent.wrapping_add(1) & 0xFFFF) as u16;
+        let mut coeffs = [0u8; crate::rlnc::RLNC_MAX_K];
+        let mut coded_payload = [0u8; crate::rlnc::RLNC_MAX_PAYLOAD];
+        let Some(max_len) =
+            crate::rlnc::rlnc_encode_packet(gen_id, 0, &pkts[..k], &mut coeffs, &mut coded_payload)
+        else {
+            return false;
+        };
+        let rhdr = crate::rlnc::CodedRepairHeader {
+            gen_id,
+            coded_idx: 0,
+            k: k as u8,
+            seq_deltas: plan.seq_deltas,
+            eids,
+            item_lens,
+        };
+        let mut body = [0u8; MAX_INNER_MTU];
+        let bh = crate::codec::DataBundleHeader {
+            cell_id: self.cell_id.0,
+            base_seq: plan.base_seq,
+            count: k as u8,
+            flags: crate::codec::FLAG_CHUNK_RLNC,
+        };
+        let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
+        bh.encode(&mut bh_bytes);
+        body[..crate::codec::DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
+        let bh_len = crate::codec::DATA_BUNDLE_HDR_LEN;
+        let Some(r_len) = rhdr.encode(&coded_payload[..max_len], &mut body[bh_len..]) else {
+            return false;
+        };
+        let body_len = bh_len + r_len;
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: u32::MAX,
+            epoch: self.active_epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
+        else {
+            return false;
+        };
+        if self
+            .try_transmit_immediate_frame(
+                tx_idle,
+                now_ms,
+                PhyLeaseToken::Base,
+                false,
+                false,
+                TxTrafficClass::P1,
+                None,
+                &frame[..flen],
+                out,
+            )
+            .is_ok()
+        {
+            self.stats.sack_repairs_sent = self.stats.sack_repairs_sent.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 }
