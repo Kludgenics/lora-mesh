@@ -169,6 +169,8 @@ impl AnchorBeaconedSimAgent {
             micro_pull_min_interval_ms: prof.micro_anchor_proxy.micro_pull_min_interval_ms,
             leaf_slot_rx_window_ms: prof.leaf_handheld_battery.leaf_slot_rx_window_ms,
             adaptive_phy_snr_margin_qdb: prof.leaf_handheld_battery.adaptive_phy_snr_margin_qdb,
+            ma_reply_cooldown_ms: prof.micro_anchor_proxy.ma_reply_cooldown_ms,
+            ma_suppress_when_hilltop_heard: prof.micro_anchor_proxy.ma_suppress_when_hilltop_heard,
             enable_scoped_sync: cfg.enable_scoped_sync,
             enable_rateless_iblt: cfg.enable_rateless_iblt,
             local_scope_mask: if cfg.enable_scoped_sync

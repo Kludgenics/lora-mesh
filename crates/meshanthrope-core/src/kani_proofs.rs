@@ -5037,6 +5037,7 @@ fn proof_sync_schedule_anchor_leaf_alignment() {
         micro_anchor_coalesce_delay_ms: kani::any(),
         micro_pull_min_interval_ms: kani::any(),
         leaf_slot_rx_window_ms: kani::any(),
+        ma_reply_cooldown_ms: kani::any(),
     };
     let now_ms = beacon_at + offset;
     let bcn_interval_s: u64 = if matches!(region, SimRegime::Eu868) {
@@ -5168,4 +5169,74 @@ fn proof_rx_lease_freq_and_always_on_reap_invariants() {
         assert!(!must_reap);
         kani::cover!(true);
     }
+}
+
+/// Proof #72: Path-1 `MicroAnchor` reply cooldown + strict hilltop suppression + CAD-LBT backoff bounds (`< 1 s`).
+#[kani::proof]
+fn proof_ma_cooldown_suppression_and_lbt_cad_bounds() {
+    use crate::agent::{
+        compute_lbt_backoff_ms, is_ma_reply_in_cooldown, plan_micro_anchor_flush,
+        should_apply_lbt_cad, should_suppress_micro_pull, AnchorFlushPlan, SyncScheduleTuning,
+    };
+
+    // 1. Strict hilltop suppression is monotonic over legacy health check.
+    let strict: bool = kani::any();
+    let healthy: bool = kani::any();
+    let recent: bool = kani::any();
+    let sup = should_suppress_micro_pull(strict, healthy, recent);
+    if healthy {
+        assert!(sup);
+    }
+    if strict && recent {
+        assert!(sup);
+    }
+    if !healthy && !strict {
+        assert!(!sup);
+    }
+    kani::cover!(sup && !healthy);
+    kani::cover!(!sup);
+
+    // 2. MicroAnchor reply cooldown enforces at least `clamped_cd` spacing on coalesced flushes.
+    let now_ms: u64 = kani::any();
+    let last_reply_ms: u64 = kani::any();
+    let cd_ms: u64 = kani::any();
+    kani::assume(now_ms <= 10_000_000);
+    kani::assume(last_reply_ms <= now_ms);
+    let tuning = SyncScheduleTuning {
+        ma_reply_cooldown_ms: cd_ms,
+        ..SyncScheduleTuning::DEFAULT
+    };
+    let clamped_cd = tuning.clamped_ma_reply_cooldown_ms();
+    assert!(clamped_cd <= 30_000);
+    let in_cd = is_ma_reply_in_cooldown(now_ms, last_reply_ms, tuning);
+    let AnchorFlushPlan::FlushAt(flush_at) =
+        plan_micro_anchor_flush(now_ms, true, last_reply_ms, tuning)
+    else {
+        panic!("empty queue must return FlushAt");
+    };
+    if clamped_cd > 0 && last_reply_ms > 0 {
+        assert!(flush_at >= last_reply_ms + clamped_cd);
+    }
+    assert!(flush_at >= now_ms + 50);
+    kani::cover!(in_cd);
+    kani::cover!(!in_cd);
+
+    // 3. CAD-LBT never delays beacons and always computes a bounded non-zero backoff `[40, clamped_max]`.
+    let en_lbt: bool = kani::any();
+    let is_bcn: bool = kani::any();
+    assert!(should_apply_lbt_cad(en_lbt, is_bcn) == (en_lbt && !is_bcn));
+    let attempt: u8 = kani::any();
+    let max_b: u16 = kani::any();
+    let salt: u32 = kani::any();
+    let backoff = compute_lbt_backoff_ms(attempt, max_b, salt);
+    let eff_max = if max_b < 80 {
+        80u64
+    } else if max_b > 2_000 {
+        2_000u64
+    } else {
+        max_b as u64
+    };
+    assert!(backoff >= 40 && backoff <= eff_max);
+    kani::cover!(backoff == 40);
+    kani::cover!(backoff == eff_max);
 }

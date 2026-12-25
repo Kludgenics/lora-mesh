@@ -22,9 +22,10 @@ pub use radio_power::{
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
-    micro_anchor_pull_interval_ms, micro_anchor_reply_freq_hz, plan_anchor_flush,
-    plan_leaf_cursor_wait, plan_micro_anchor_flush, post_beacon_sync_slot_ms,
-    should_arm_rx_reap_timer, AnchorFlushPlan, CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan,
+    compute_lbt_backoff_ms, is_ma_reply_in_cooldown, micro_anchor_pull_interval_ms,
+    micro_anchor_reply_freq_hz, plan_anchor_flush, plan_leaf_cursor_wait, plan_micro_anchor_flush,
+    post_beacon_sync_slot_ms, should_apply_lbt_cad, should_arm_rx_reap_timer,
+    should_suppress_micro_pull, AnchorFlushPlan, CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan,
     SyncScheduleTuning, EU868_MA_SPLIT_FREQ_A_HZ, EU868_MA_SPLIT_FREQ_B_HZ,
     IMMEDIATE_FLUSH_DELAY_MS, LEAF_SLOT_RX_WINDOW_MS, MICRO_ANCHOR_COALESCE_BURST_CAP,
     MICRO_ANCHOR_COALESCE_DELAY_MS,
@@ -728,6 +729,10 @@ pub struct AnchorAgentConfig {
     pub leaf_slot_rx_window_ms: u64,
     /// Extracted Optuna knob: quarter-dB SNR margin offset applied to `select_adaptive_link_phy` upshifts (`-16..=32`, default `0`).
     pub adaptive_phy_snr_margin_qdb: i16,
+    /// Path-1 Optuna knob: minimum cooldown between consecutive `MicroAnchor` `DataBundle` replies (`0` = off, `0..=30_000 ms`).
+    pub ma_reply_cooldown_ms: u64,
+    /// Path-1 Optuna knob: suppress `MicroAnchorPull` whenever the leaf has heard a `HilltopAnchor` beacon within `3×` `beacon_interval_s` (default `false`).
+    pub ma_suppress_when_hilltop_heard: bool,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     pub enable_scoped_sync: bool,
@@ -833,6 +838,8 @@ impl AnchorAgentConfig {
             micro_pull_min_interval_ms: 0,
             leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
             adaptive_phy_snr_margin_qdb: 0,
+            ma_reply_cooldown_ms: 0,
+            ma_suppress_when_hilltop_heard: false,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -856,6 +863,7 @@ impl AnchorAgentConfig {
             micro_anchor_coalesce_delay_ms: self.micro_anchor_coalesce_delay_ms,
             micro_pull_min_interval_ms: self.micro_pull_min_interval_ms,
             leaf_slot_rx_window_ms: self.leaf_slot_rx_window_ms,
+            ma_reply_cooldown_ms: self.ma_reply_cooldown_ms,
         }
     }
 
@@ -927,6 +935,8 @@ impl AnchorAgentConfig {
             micro_pull_min_interval_ms: 0,
             leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
             adaptive_phy_snr_margin_qdb: 0,
+            ma_reply_cooldown_ms: 0,
+            ma_suppress_when_hilltop_heard: false,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -1504,6 +1514,7 @@ struct VolatileRadioState {
     last_bcast_base: u32,
     last_bcast_end: u32,
     last_bcast_ms: u64,
+    last_ma_reply_ms: u64,
     post_beacon: Option<PostBeaconState>,
     cad_cooldown: CadWakeCooldown,
 }
@@ -1523,6 +1534,7 @@ impl VolatileRadioState {
             last_bcast_base: 0,
             last_bcast_end: 0,
             last_bcast_ms: 0,
+            last_ma_reply_ms: 0,
             post_beacon: None,
             cad_cooldown: CadWakeCooldown::Ready,
         }
@@ -1549,6 +1561,7 @@ impl VolatileRadioState {
             last_bcast_base: 0,
             last_bcast_end: 0,
             last_bcast_ms: 0,
+            last_ma_reply_ms: 0,
             post_beacon: None,
             cad_cooldown: CadWakeCooldown::Ready,
         }

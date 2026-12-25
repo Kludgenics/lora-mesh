@@ -919,7 +919,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
             let tuning = self.cfg.sync_schedule_tuning();
             let flush_plan = if self.cfg.role == NodeRoleKind::MicroAnchor {
-                plan_micro_anchor_flush(now_ms, was_empty, tuning)
+                plan_micro_anchor_flush(now_ms, was_empty, self.radio.last_ma_reply_ms, tuning)
             } else {
                 plan_anchor_flush(
                     self.cfg.coalesce_schedule,
@@ -981,12 +981,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.has_mid_chunk_burst(now_ms) {
             return;
         }
+        if self.cfg.role == NodeRoleKind::MicroAnchor
+            && is_ma_reply_in_cooldown(
+                now_ms,
+                self.radio.last_ma_reply_ms,
+                self.cfg.sync_schedule_tuning(),
+            )
+        {
+            return;
+        }
         let reply_scope = if self.cfg.enable_scoped_sync {
             req_scope_mask
         } else {
             crate::iblt::ScopeMask64::ALL
         };
-        let _ = self.start_bundle_burst(
+        if self.start_bundle_burst(
             now_ms,
             req.last_seq,
             head,
@@ -996,7 +1005,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_micro_pull,
             reply_scope,
             out,
-        );
+        ) && self.cfg.role == NodeRoleKind::MicroAnchor
+        {
+            self.radio.last_ma_reply_ms = now_ms;
+        }
     }
 
     fn refresh_rx_lease(&mut self, now_ms: u64, phy: PhyModulation, out: &mut dyn OutputSink) {

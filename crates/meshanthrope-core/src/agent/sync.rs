@@ -2098,6 +2098,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.radio.last_bcast_base = base_seq;
             self.radio.last_bcast_end = head;
             self.radio.last_bcast_ms = now_ms;
+            if is_ma {
+                self.radio.last_ma_reply_ms = now_ms;
+            }
         }
     }
 

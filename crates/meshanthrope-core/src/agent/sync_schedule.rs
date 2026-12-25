@@ -24,6 +24,8 @@ pub struct SyncScheduleTuning {
     pub micro_pull_min_interval_ms: u64,
     /// Leaf RX listen window at a synchronized `PostBeaconSlot` wake (`400..=3_000 ms`).
     pub leaf_slot_rx_window_ms: u64,
+    /// Minimum cooldown between consecutive `MicroAnchor` `DataBundle` replies (`0` = off, clamped `0..=30_000 ms`).
+    pub ma_reply_cooldown_ms: u64,
 }
 
 impl SyncScheduleTuning {
@@ -32,7 +34,17 @@ impl SyncScheduleTuning {
         micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
         micro_pull_min_interval_ms: 0,
         leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
+        ma_reply_cooldown_ms: 0,
     };
+
+    #[inline]
+    pub const fn clamped_ma_reply_cooldown_ms(self) -> u64 {
+        if self.ma_reply_cooldown_ms > 30_000 {
+            30_000
+        } else {
+            self.ma_reply_cooldown_ms
+        }
+    }
 
     #[inline]
     pub const fn clamped_immediate_flush_delay_ms(self) -> u64 {
@@ -255,21 +267,83 @@ pub const fn post_beacon_sync_slot_ms(
     beacon_at_ms.saturating_add(base_off + POST_BEACON_COLLECT_MS)
 }
 
+/// Pure Path-1 `MicroAnchorPull` suppression gate.
+///
+/// Suppresses `MicroAnchor` pulls when the leaf already has a healthy hilltop anchor, OR (when
+/// `strict_hilltop_gate == true`) whenever the leaf has heard a hilltop beacon within `3×`
+/// `beacon_interval_s` regardless of temporary `uplink_ewma` dips under congestion.
+#[inline]
+pub const fn should_suppress_micro_pull(
+    strict_hilltop_gate: bool,
+    has_healthy_hilltop: bool,
+    has_recent_hilltop_beacon: bool,
+) -> bool {
+    has_healthy_hilltop || (strict_hilltop_gate && has_recent_hilltop_beacon)
+}
+
+/// Returns `true` when a `MicroAnchor` is still within `ma_reply_cooldown_ms` of its previous
+/// `DataBundle` reply (preventing rooftop reply storms on single-channel EU868).
+#[inline]
+pub const fn is_ma_reply_in_cooldown(
+    now_ms: u64,
+    last_reply_ms: u64,
+    tuning: SyncScheduleTuning,
+) -> bool {
+    let cd = tuning.clamped_ma_reply_cooldown_ms();
+    cd > 0 && last_reply_ms > 0 && now_ms.saturating_sub(last_reply_ms) < cd
+}
+
 /// Decide when a `MicroAnchor` should flush `pending_coalesce` upon receiving a `base_phy`
-/// `SyncCursorReq` when `enable_ma_coalesce == true`.
+/// `SyncCursorReq` when `enable_ma_coalesce == true`, respecting `ma_reply_cooldown_ms`.
 #[inline]
 pub const fn plan_micro_anchor_flush(
     now_ms: u64,
     queue_was_empty: bool,
+    last_reply_ms: u64,
     tuning: SyncScheduleTuning,
 ) -> AnchorFlushPlan {
-    if queue_was_empty {
-        AnchorFlushPlan::FlushAt(
-            now_ms.saturating_add(tuning.clamped_micro_anchor_coalesce_delay_ms()),
-        )
-    } else {
-        AnchorFlushPlan::AlreadyScheduled
+    if !queue_was_empty {
+        return AnchorFlushPlan::AlreadyScheduled;
     }
+    let min_at = now_ms.saturating_add(tuning.clamped_micro_anchor_coalesce_delay_ms());
+    let cd = tuning.clamped_ma_reply_cooldown_ms();
+    let cd_at = if cd > 0 && last_reply_ms > 0 {
+        last_reply_ms.saturating_add(cd)
+    } else {
+        0
+    };
+    let at_ms = if cd_at > min_at { cd_at } else { min_at };
+    AnchorFlushPlan::FlushAt(at_ms)
+}
+
+/// Pure CAD Listen-Before-Talk (LBT) applicability gate: applies to non-beacon TX when enabled,
+/// keeping TDMA beacons locked to their crystal-scheduled slot.
+#[inline]
+pub const fn should_apply_lbt_cad(enable_lbt_cad: bool, is_beacon: bool) -> bool {
+    enable_lbt_cad && !is_beacon
+}
+
+/// Pure integer CAD-LBT CSMA/CA backoff delay in milliseconds (`40..=clamped_max`).
+///
+/// Uses a deterministic splitmix-style hash of `(attempt, salt)` so concurrent contenders spread
+/// uniformly across `[40, max_backoff_ms]` without floating-point or heap allocation.
+#[inline]
+pub const fn compute_lbt_backoff_ms(attempt: u8, max_backoff_ms: u16, seed_salt: u32) -> u64 {
+    let clamped_max: u64 = if max_backoff_ms < 80 {
+        80
+    } else if max_backoff_ms > 2_000 {
+        2_000
+    } else {
+        max_backoff_ms as u64
+    };
+    let min_ms: u64 = 40;
+    let span = clamped_max - min_ms + 1;
+    let mixed = seed_salt
+        .wrapping_add((attempt as u32).wrapping_mul(0x9E37_79B9))
+        .wrapping_mul(0x85EB_CA6B);
+    let hashed = (mixed ^ (mixed >> 13)).wrapping_mul(0xC2B2_AE35);
+    let jitter = ((hashed ^ (hashed >> 16)) as u64) % span;
+    min_ms + jitter
 }
 
 /// Compute the periodic `MicroAnchorPull` interval in milliseconds.

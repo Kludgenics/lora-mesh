@@ -54,6 +54,8 @@ def base_profile(region: str) -> dict[str, Any]:
                 "max_bundle_burst": 24,
                 "micro_anchor_coalesce_delay_ms": 250,
                 "micro_pull_min_interval_ms": 0,
+                "ma_reply_cooldown_ms": 0,
+                "ma_suppress_when_hilltop_heard": False,
             },
             "leaf_handheld_battery": {
                 "wor_cad_interval_ms": 3500,
@@ -100,6 +102,8 @@ def base_profile(region: str) -> dict[str, Any]:
             "max_bundle_burst": 24,
             "micro_anchor_coalesce_delay_ms": 250,
             "micro_pull_min_interval_ms": 0,
+            "ma_reply_cooldown_ms": 0,
+            "ma_suppress_when_hilltop_heard": False,
         },
         "leaf_handheld_battery": {
             "wor_cad_interval_ms": 3500,
@@ -134,6 +138,8 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
     m["max_bundle_burst"] = trial.suggest_int("ma_max_bundle_burst", 12, 48, step=4)
     m["micro_anchor_coalesce_delay_ms"] = trial.suggest_int("ma_coalesce_delay_ms", 100, 900, step=50)
     m["micro_pull_min_interval_ms"] = trial.suggest_int("ma_pull_min_interval_ms", 15000, 110000, step=5000)
+    m["ma_reply_cooldown_ms"] = trial.suggest_int("ma_reply_cooldown_ms", 0, 20000, step=1000)
+    m["ma_suppress_when_hilltop_heard"] = trial.suggest_categorical("ma_suppress_when_hilltop_heard", [False, True])
 
     l["cursor_backoff_base_ms"] = trial.suggest_int("cursor_backoff_base_ms", 40, 280, step=20)
     l["uplink_retry_limit"] = trial.suggest_int("uplink_retry_limit", 1, 3)
@@ -147,6 +153,9 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
     enable_fsk_local = trial.suggest_categorical("enable_fsk_local", [False, True])
     enable_sack_rlnc = trial.suggest_categorical("enable_sack_rlnc", [False, True])
     enable_graph_color_beacons = trial.suggest_categorical("enable_graph_color_beacons", [False, True])
+    enable_lbt_cad = trial.suggest_categorical("enable_lbt_cad", [False, True])
+    lbt_max_retries = trial.suggest_int("lbt_max_retries", 2, 8, step=2)
+    lbt_backoff_max_ms = trial.suggest_int("lbt_backoff_max_ms", 150, 1200, step=150)
 
     if region == "eu868":
         enable_eu_sf7_upshift = trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
@@ -172,6 +181,9 @@ def sample_candidate(trial: optuna.Trial, region: str) -> dict[str, Any]:
         "enable_ma_coalesce": enable_ma_coalesce,
         "enable_eu_sf7_upshift": enable_eu_sf7_upshift,
         "enable_eu_ma_split_ch": enable_eu_ma_split_ch,
+        "enable_lbt_cad": enable_lbt_cad,
+        "lbt_max_retries": lbt_max_retries,
+        "lbt_backoff_max_ms": lbt_backoff_max_ms,
         "enable_graph_color_beacons": enable_graph_color_beacons,
         "profiles": prof,
     }

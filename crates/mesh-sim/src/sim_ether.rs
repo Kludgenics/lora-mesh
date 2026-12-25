@@ -403,6 +403,15 @@ enum EtherEventKind {
         freq_hz: u32,
         phy: meshanthrope_core::toa::PhyModulation,
     },
+    LbtRetryTx {
+        node_idx: usize,
+        agent_tx_id: meshanthrope_core::agent::TxId,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+        bytes: [u8; MAX_INNER_MTU],
+        len: usize,
+        attempt: u8,
+    },
 }
 
 impl PartialEq for EtherEvent {
@@ -1716,6 +1725,26 @@ impl<'a> SimEther<'a> {
                     sink.clear();
                     self.out_buf.0 = sink;
                 }
+                EtherEventKind::LbtRetryTx {
+                    node_idx,
+                    agent_tx_id,
+                    freq_hz,
+                    phy,
+                    bytes,
+                    len,
+                    attempt,
+                } => {
+                    self.submit_radio_tx(
+                        node_idx,
+                        now_ms,
+                        agent_tx_id,
+                        freq_hz,
+                        phy,
+                        bytes,
+                        len,
+                        attempt,
+                    );
+                }
                 EtherEventKind::AirEnd {
                     tx,
                     agent_tx_id,
@@ -2378,348 +2407,15 @@ impl<'a> SimEther<'a> {
                     bytes,
                     len,
                 } => {
-                    let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
-                    if len == 0 || len > MAX_INNER_MTU {
-                        self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
-                        self.legal_tx_violations += 1;
-                        self.report_radio_admission(
-                            node_idx,
-                            now_ms,
-                            agent_tx_id,
-                            crate::agents::RadioAdmission::InvalidFrame,
-                        );
-                        continue;
-                    }
-                    if start_ms >= self.scenario.duration_ms {
-                        self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
-                        self.report_radio_admission(
-                            node_idx,
-                            now_ms,
-                            agent_tx_id,
-                            crate::agents::RadioAdmission::BeyondSimulation,
-                        );
-                        continue;
-                    }
-                    let nd = &self.scenario.nodes[node_idx];
-                    let phy_preset = PhyPreset::from_modulation(phy);
-                    let util_pct = self.calc_util_pct(start_ms);
-                    let eff_power_dbm = if matches!(self.cfg.region, RegionConfig::Eu868)
-                        && !(869_400_000..=869_650_000).contains(&freq_hz)
-                    {
-                        (16 - nd.antenna_gain_dbi.ceil() as i32).clamp(0, nd.tx_power_dbm)
-                    } else {
-                        nd.tx_power_dbm
-                    };
-
-                    let grant = match self.radios[node_idx].authorize_tx_at_freq(
-                        start_ms,
-                        self.cfg.region,
-                        freq_hz,
-                        phy_preset,
-                        len,
-                        eff_power_dbm,
-                        nd.antenna_gain_dbi,
-                        util_pct,
-                        false,
-                    ) {
-                        Ok(g) => g,
-                        Err(error) => {
-                            self.legal_tx_violations += 1;
-                            if let Some(t) = self.trace.as_deref_mut() {
-                                t.per_node_tx_denied[node_idx] += 1;
-                                t.next_tx_seq += 1;
-                                let (
-                                    msg_type,
-                                    proto_ver,
-                                    cursor_base_seq,
-                                    cursor_end_seq,
-                                    bundle_flags,
-                                ) = SimTraceCollector::decode_wire_frame_meta(
-                                    self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
-                                    &bytes[..len],
-                                );
-                                t.tx_frames.push(TxFrameRow {
-                                    protocol: format!("{:?}", self.proto),
-                                    tx_seq: t.next_tx_seq,
-                                    agent_tx_id: agent_tx_id.raw(),
-                                    src_idx: node_idx as u32,
-                                    src_uid: nd.node_uid,
-                                    src_label: nd.label.clone(),
-                                    src_role: format!("{:?}", nd.role),
-                                    dst_idx: None,
-                                    start_ms,
-                                    end_ms: start_ms,
-                                    toa_ms: 0,
-                                    freq_hz,
-                                    phy: format!("{:?}", phy_preset),
-                                    frame_bytes: len as u16,
-                                    tx_power_dbm: eff_power_dbm as i8,
-                                    admitted: false,
-                                    denial_reason: Some(format!("{error:?}")),
-                                    msg_type: msg_type.to_string(),
-                                    proto_ver,
-                                    is_beacon: msg_type == "Beacon",
-                                    cursor_base_seq,
-                                    cursor_end_seq,
-                                    bundle_flags,
-                                    audible_neighbors: 0,
-                                    rx_delivered_count: 0,
-                                    rx_collision_count: 0,
-                                    rx_per_loss_count: 0,
-                                    rx_phy_mismatch_count: 0,
-                                    rx_half_duplex_count: 0,
-                                    rx_asleep_count: 0,
-                                });
-                            }
-                            self.sim_devices[node_idx]
-                                .on_tx_complete_or_rejected(now_ms, agent_tx_id);
-                            self.report_radio_admission(
-                                node_idx,
-                                now_ms,
-                                agent_tx_id,
-                                crate::agents::RadioAdmission::Rejected(error),
-                            );
-                            continue;
-                        }
-                    };
-
-                    let toa_ms = (grant.toa_us / 1000).max(1);
-                    let end_ms = start_ms + toa_ms;
-                    let is_infra = self.is_infra_node[node_idx];
-                    if self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
-                        && !is_infra
-                        && matches!(
-                            self.radios[node_idx].power_state,
-                            PowerState::DeepSleep | PowerState::PowerDown
-                        )
-                    {
-                        let mut c = self.radios[node_idx].cold;
-                        self.radios[node_idx].wake_from_sleep(&mut c, start_ms, false);
-                        self.radios[node_idx].cold = c;
-                    }
-                    self.radios[node_idx].acquire_lock(
-                        SleepLockKind::RadioTxActive,
-                        start_ms,
-                        (toa_ms as u32 + 2).min(SleepLockKind::RadioTxActive.max_ttl_ms()),
-                        is_infra,
-                    );
-                    self.node_timing[node_idx].commit_tx(start_ms, end_ms);
-                    self.radios[node_idx].tx_busy_until_ms = end_ms;
-                    self.radios[node_idx].total_tx_ms += toa_ms;
-                    self.total_tx_count += 1;
-                    self.next_tx_id += 1;
-                    let air_tx_id = self.next_tx_id;
-                    if !self.per_node_rx_attr.is_empty() {
-                        let deferred_chunk = self.node_protocols[node_idx]
-                            == ProtocolKind::AnchorBeaconed
-                            && self
-                                .tx_chunk_tracker
-                                .record_tx(air_tx_id, node_idx, &bytes[..len]);
-                        if !deferred_chunk {
-                            let tx_attr = SimTraceCollector::attribute_received_frame(
-                                self.node_protocols[node_idx],
-                                node_idx,
-                                node_idx,
-                                &bytes[..len],
-                                self.scenario,
-                                &self.ev_id_to_idx,
-                                &self.record_id_to_ev_idx,
-                                None,
-                            );
-                            if tx_attr.carries_relayed_item {
-                                self.per_node_rx_attr[node_idx].forwarding_relays = self
-                                    .per_node_rx_attr[node_idx]
-                                    .forwarding_relays
-                                    .saturating_add(1);
-                            }
-                        }
-                    }
-                    if let Some(observe) = &mut self.observe_tx {
-                        observe(node_idx, &bytes[..len]);
-                    }
-                    if let Some(obs) = self.repair_observer.as_deref_mut() {
-                        if !self.is_spammer_node[node_idx] {
-                            let probe_tx = AirTransmission {
-                                tx_id: 0,
-                                src_idx: node_idx,
-                                dst_idx: None,
-                                start_ms,
-                                end_ms,
-                                freq_hz: grant.freq_hz,
-                                phy: phy_preset,
-                                payload_bytes: len,
-                            };
-                            let mut audible_awake = Vec::new();
-                            for &rx in &self.rf.audible[node_idx] {
-                                if self.scenario.nodes[rx].join_time_ms <= start_ms {
-                                    let is_conc =
-                                        self.cfg.is_hilltop_concentrator(self.scenario, rx);
-                                    let listening = is_conc
-                                        || self.node_timing[rx]
-                                            .is_listening_for(&probe_tx, self.cfg.region);
-                                    let hd_busy =
-                                        self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
-                                    if listening && !hd_busy {
-                                        audible_awake.push(rx);
-                                    }
-                                }
-                            }
-                            obs.observe_tx_frame(
-                                node_idx,
-                                start_ms,
-                                phy_preset.to_modulation(),
-                                grant.freq_hz,
-                                &bytes[..len],
-                                audible_awake,
-                            );
-                        }
-                    }
-
-                    let telem = self.agents[node_idx].last_tx_telemetry();
-                    let is_discovery = telem.is_some_and(|t| t.is_discovery);
-                    if !(is_discovery && matches!(self.cfg.region, RegionConfig::Eu868)) {
-                        let ti = ((start_ms / 1000) as usize).min(self.tick_airtime_ms.len() - 1);
-                        self.tick_airtime_ms[ti] += toa_ms;
-                    }
-
-                    let flash_dst = telem
-                        .and_then(|t| t.dst_uid)
-                        .and_then(|uid| self.uid_to_idx.get(&uid).copied());
-                    let flash_kind: &'static str = match telem.map(|t| t.class) {
-                        Some(TxTrafficClass::Beacon) => {
-                            self.beacon_airtime_ms += toa_ms;
-                            self.airtime_ctrl_ms += toa_ms;
-                            "beacon"
-                        }
-                        Some(TxTrafficClass::Discovery) | Some(TxTrafficClass::ControlSync) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "sync"
-                        }
-                        Some(TxTrafficClass::P0) => {
-                            self.airtime_p0_ms += toa_ms;
-                            "p0"
-                        }
-                        Some(TxTrafficClass::P1) => {
-                            self.airtime_p1_ms += toa_ms;
-                            "p1"
-                        }
-                        Some(TxTrafficClass::P2) => {
-                            self.airtime_p2_ms += toa_ms;
-                            "p2"
-                        }
-                        Some(TxTrafficClass::Flood) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "flood"
-                        }
-                        Some(TxTrafficClass::Ferry) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "ferry"
-                        }
-                        None => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "sync"
-                        }
-                    };
-                    let flash_radius_m = match (nd.role, flash_kind) {
-                        (NodeRole::RepeaterHilltop, _) => 2200.0,
-                        (_, "ferry") => 1500.0,
-                        (_, "flood") => 800.0,
-                        _ => 950.0,
-                    };
-
-                    let tx_mod = phy_preset.to_modulation();
-                    for &rx in &self.rf.audible[node_idx] {
-                        if self.scenario.nodes[rx].join_time_ms <= start_ms
-                            && self.node_timing[rx].can_cad_wake(start_ms)
-                        {
-                            self.next_seq += 1;
-                            self.heap.push(EtherEvent {
-                                time_ms: start_ms,
-                                seq: self.next_seq,
-                                kind: EtherEventKind::CadActivity {
-                                    node_idx: rx,
-                                    freq_hz: grant.freq_hz,
-                                    phy: tx_mod,
-                                },
-                            });
-                        }
-                    }
-                    let tx = AirTransmission {
-                        tx_id: air_tx_id,
-                        src_idx: node_idx,
-                        dst_idx: flash_dst,
-                        start_ms,
-                        end_ms,
-                        freq_hz: grant.freq_hz,
-                        phy: phy_preset,
-                        payload_bytes: len,
-                    };
-                    self.active_air.push(tx.clone());
-                    let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
-                        t.per_node_tx_count[node_idx] += 1;
-                        t.next_tx_seq += 1;
-                        let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
-                            SimTraceCollector::decode_wire_frame_meta(
-                                self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
-                                &bytes[..len],
-                            );
-                        let row_idx = t.tx_frames.len();
-                        t.tx_frames.push(TxFrameRow {
-                            protocol: format!("{:?}", self.proto),
-                            tx_seq: t.next_tx_seq,
-                            agent_tx_id: agent_tx_id.raw(),
-                            src_idx: node_idx as u32,
-                            src_uid: nd.node_uid,
-                            src_label: nd.label.clone(),
-                            src_role: format!("{:?}", nd.role),
-                            dst_idx: flash_dst.map(|d| d as u32),
-                            start_ms,
-                            end_ms,
-                            toa_ms,
-                            freq_hz,
-                            phy: format!("{:?}", phy_preset),
-                            frame_bytes: len as u16,
-                            tx_power_dbm: eff_power_dbm as i8,
-                            admitted: true,
-                            denial_reason: None,
-                            msg_type: msg_type.to_string(),
-                            proto_ver,
-                            is_beacon: flash_kind == "beacon",
-                            cursor_base_seq,
-                            cursor_end_seq,
-                            bundle_flags,
-                            audible_neighbors: 0,
-                            rx_delivered_count: 0,
-                            rx_collision_count: 0,
-                            rx_per_loss_count: 0,
-                            rx_phy_mismatch_count: 0,
-                            rx_half_duplex_count: 0,
-                            rx_asleep_count: 0,
-                        });
-                        Some(row_idx)
-                    } else {
-                        None
-                    };
-
-                    self.next_seq += 1;
-                    self.heap.push(EtherEvent {
-                        time_ms: end_ms,
-                        seq: self.next_seq,
-                        kind: EtherEventKind::AirEnd {
-                            tx,
-                            agent_tx_id,
-                            bytes: bytes[..len].to_vec(),
-                            flash_kind,
-                            flash_dst,
-                            flash_radius_m,
-                            trace_tx_row_idx,
-                        },
-                    });
-                    self.report_radio_admission(
+                    self.submit_radio_tx(
                         node_idx,
                         now_ms,
                         agent_tx_id,
-                        crate::agents::RadioAdmission::Accepted,
+                        freq_hz,
+                        phy,
+                        bytes,
+                        len,
+                        0,
                     );
                 }
                 NodeOutput::HistoryGap { .. }
@@ -2727,6 +2423,425 @@ impl<'a> SimEther<'a> {
                 | NodeOutput::UplinkStatus { .. } => {}
             }
         }
+    }
+
+    fn is_channel_busy_at(
+        &self,
+        node_idx: usize,
+        freq_hz: u32,
+        phy: PhyPreset,
+        now_ms: u64,
+    ) -> bool {
+        let n_nodes = self.scenario.nodes.len();
+        let cad_floor = (phy.noise_floor_dbm(6.0) + phy.demod_snr_db()) as f32;
+        for other in &self.active_air {
+            if other.src_idx != node_idx
+                && other.freq_hz == freq_hz
+                && other.start_ms <= now_ms
+                && now_ms < other.end_ms
+            {
+                let rssi = self.rf.rssi[other.src_idx * n_nodes + node_idx];
+                if rssi >= cad_floor {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_radio_tx(
+        &mut self,
+        node_idx: usize,
+        now_ms: u64,
+        agent_tx_id: meshanthrope_core::agent::TxId,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+        bytes: [u8; MAX_INNER_MTU],
+        len: usize,
+        lbt_attempt: u8,
+    ) {
+        let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
+        if len == 0 || len > MAX_INNER_MTU {
+            self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+            self.legal_tx_violations += 1;
+            self.report_radio_admission(
+                node_idx,
+                now_ms,
+                agent_tx_id,
+                crate::agents::RadioAdmission::InvalidFrame,
+            );
+            return;
+        }
+        if start_ms >= self.scenario.duration_ms {
+            self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+            self.report_radio_admission(
+                node_idx,
+                now_ms,
+                agent_tx_id,
+                crate::agents::RadioAdmission::BeyondSimulation,
+            );
+            return;
+        }
+        let phy_preset = PhyPreset::from_modulation(phy);
+        let is_beacon = self.agents[node_idx]
+            .last_tx_telemetry()
+            .is_some_and(|t| t.class == TxTrafficClass::Beacon);
+        if meshanthrope_core::agent::should_apply_lbt_cad(
+            self.cfg.enable_lbt_cad,
+            is_beacon || self.is_infra_node[node_idx],
+        ) {
+            self.radios[node_idx].total_cad_wakes += 1;
+            let max_retries = self.cfg.lbt_max_retries.clamp(1, 8);
+            if lbt_attempt < max_retries
+                && self.is_channel_busy_at(node_idx, freq_hz, phy_preset, start_ms)
+            {
+                let salt = (agent_tx_id.raw() as u32).wrapping_mul(0x9E37_79B9)
+                    ^ (node_idx as u32)
+                    ^ (start_ms as u32);
+                let backoff_ms = meshanthrope_core::agent::compute_lbt_backoff_ms(
+                    lbt_attempt,
+                    self.cfg.lbt_backoff_max_ms,
+                    salt,
+                );
+                let retry_at = start_ms.saturating_add(backoff_ms);
+                if retry_at < self.scenario.duration_ms {
+                    // During CSMA/LBT backoff the radio is NOT transmitting (it remains able to
+                    // receive on-air frames). Shift any pre-opened post-TX ACK RX window forward
+                    // by `backoff_ms`, matching firmware that starts its RX1 timer at `TxDone`.
+                    if let RadioMode::RxListen { until_ms, .. } =
+                        &mut self.node_timing[node_idx].mode
+                    {
+                        *until_ms = until_ms.saturating_add(backoff_ms);
+                    }
+                    self.next_seq += 1;
+                    self.heap.push(EtherEvent {
+                        time_ms: retry_at,
+                        seq: self.next_seq,
+                        kind: EtherEventKind::LbtRetryTx {
+                            node_idx,
+                            agent_tx_id,
+                            freq_hz,
+                            phy,
+                            bytes,
+                            len,
+                            attempt: lbt_attempt + 1,
+                        },
+                    });
+                    return;
+                }
+            }
+        }
+        let nd = &self.scenario.nodes[node_idx];
+        let util_pct = self.calc_util_pct(start_ms);
+        let eff_power_dbm = if matches!(self.cfg.region, RegionConfig::Eu868)
+            && !(869_400_000..=869_650_000).contains(&freq_hz)
+        {
+            (16 - nd.antenna_gain_dbi.ceil() as i32).clamp(0, nd.tx_power_dbm)
+        } else {
+            nd.tx_power_dbm
+        };
+
+        let grant = match self.radios[node_idx].authorize_tx_at_freq(
+            start_ms,
+            self.cfg.region,
+            freq_hz,
+            phy_preset,
+            len,
+            eff_power_dbm,
+            nd.antenna_gain_dbi,
+            util_pct,
+            false,
+        ) {
+            Ok(g) => g,
+            Err(error) => {
+                self.legal_tx_violations += 1;
+                if let Some(t) = self.trace.as_deref_mut() {
+                    t.per_node_tx_denied[node_idx] += 1;
+                    t.next_tx_seq += 1;
+                    let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
+                        SimTraceCollector::decode_wire_frame_meta(
+                            self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
+                            &bytes[..len],
+                        );
+                    t.tx_frames.push(TxFrameRow {
+                        protocol: format!("{:?}", self.proto),
+                        tx_seq: t.next_tx_seq,
+                        agent_tx_id: agent_tx_id.raw(),
+                        src_idx: node_idx as u32,
+                        src_uid: nd.node_uid,
+                        src_label: nd.label.clone(),
+                        src_role: format!("{:?}", nd.role),
+                        dst_idx: None,
+                        start_ms,
+                        end_ms: start_ms,
+                        toa_ms: 0,
+                        freq_hz,
+                        phy: format!("{:?}", phy_preset),
+                        frame_bytes: len as u16,
+                        tx_power_dbm: eff_power_dbm as i8,
+                        admitted: false,
+                        denial_reason: Some(format!("{error:?}")),
+                        msg_type: msg_type.to_string(),
+                        proto_ver,
+                        is_beacon: msg_type == "Beacon",
+                        cursor_base_seq,
+                        cursor_end_seq,
+                        bundle_flags,
+                        audible_neighbors: 0,
+                        rx_delivered_count: 0,
+                        rx_collision_count: 0,
+                        rx_per_loss_count: 0,
+                        rx_phy_mismatch_count: 0,
+                        rx_half_duplex_count: 0,
+                        rx_asleep_count: 0,
+                    });
+                }
+                self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+                self.report_radio_admission(
+                    node_idx,
+                    now_ms,
+                    agent_tx_id,
+                    crate::agents::RadioAdmission::Rejected(error),
+                );
+                return;
+            }
+        };
+
+        let toa_ms = (grant.toa_us / 1000).max(1);
+        let end_ms = start_ms + toa_ms;
+        let is_infra = self.is_infra_node[node_idx];
+        if self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
+            && !is_infra
+            && matches!(
+                self.radios[node_idx].power_state,
+                PowerState::DeepSleep | PowerState::PowerDown
+            )
+        {
+            let mut c = self.radios[node_idx].cold;
+            self.radios[node_idx].wake_from_sleep(&mut c, start_ms, false);
+            self.radios[node_idx].cold = c;
+        }
+        self.radios[node_idx].acquire_lock(
+            SleepLockKind::RadioTxActive,
+            start_ms,
+            (toa_ms as u32 + 2).min(SleepLockKind::RadioTxActive.max_ttl_ms()),
+            is_infra,
+        );
+        self.node_timing[node_idx].commit_tx(start_ms, end_ms);
+        self.radios[node_idx].tx_busy_until_ms = end_ms;
+        self.radios[node_idx].total_tx_ms += toa_ms;
+        self.total_tx_count += 1;
+        self.next_tx_id += 1;
+        let air_tx_id = self.next_tx_id;
+        if !self.per_node_rx_attr.is_empty() {
+            let deferred_chunk = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
+                && self
+                    .tx_chunk_tracker
+                    .record_tx(air_tx_id, node_idx, &bytes[..len]);
+            if !deferred_chunk {
+                let tx_attr = SimTraceCollector::attribute_received_frame(
+                    self.node_protocols[node_idx],
+                    node_idx,
+                    node_idx,
+                    &bytes[..len],
+                    self.scenario,
+                    &self.ev_id_to_idx,
+                    &self.record_id_to_ev_idx,
+                    None,
+                );
+                if tx_attr.carries_relayed_item {
+                    self.per_node_rx_attr[node_idx].forwarding_relays = self.per_node_rx_attr
+                        [node_idx]
+                        .forwarding_relays
+                        .saturating_add(1);
+                }
+            }
+        }
+        if let Some(observe) = &mut self.observe_tx {
+            observe(node_idx, &bytes[..len]);
+        }
+        if let Some(obs) = self.repair_observer.as_deref_mut() {
+            if !self.is_spammer_node[node_idx] {
+                let probe_tx = AirTransmission {
+                    tx_id: 0,
+                    src_idx: node_idx,
+                    dst_idx: None,
+                    start_ms,
+                    end_ms,
+                    freq_hz: grant.freq_hz,
+                    phy: phy_preset,
+                    payload_bytes: len,
+                };
+                let mut audible_awake = Vec::new();
+                for &rx in &self.rf.audible[node_idx] {
+                    if self.scenario.nodes[rx].join_time_ms <= start_ms {
+                        let is_conc = self.cfg.is_hilltop_concentrator(self.scenario, rx);
+                        let listening = is_conc
+                            || self.node_timing[rx].is_listening_for(&probe_tx, self.cfg.region);
+                        let hd_busy = self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
+                        if listening && !hd_busy {
+                            audible_awake.push(rx);
+                        }
+                    }
+                }
+                obs.observe_tx_frame(
+                    node_idx,
+                    start_ms,
+                    phy_preset.to_modulation(),
+                    grant.freq_hz,
+                    &bytes[..len],
+                    audible_awake,
+                );
+            }
+        }
+
+        let telem = self.agents[node_idx].last_tx_telemetry();
+        let is_discovery = telem.is_some_and(|t| t.is_discovery);
+        if !(is_discovery && matches!(self.cfg.region, RegionConfig::Eu868)) {
+            let ti = ((start_ms / 1000) as usize).min(self.tick_airtime_ms.len() - 1);
+            self.tick_airtime_ms[ti] += toa_ms;
+        }
+
+        let flash_dst = telem
+            .and_then(|t| t.dst_uid)
+            .and_then(|uid| self.uid_to_idx.get(&uid).copied());
+        let flash_kind: &'static str = match telem.map(|t| t.class) {
+            Some(TxTrafficClass::Beacon) => {
+                self.beacon_airtime_ms += toa_ms;
+                self.airtime_ctrl_ms += toa_ms;
+                "beacon"
+            }
+            Some(TxTrafficClass::Discovery) | Some(TxTrafficClass::ControlSync) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "sync"
+            }
+            Some(TxTrafficClass::P0) => {
+                self.airtime_p0_ms += toa_ms;
+                "p0"
+            }
+            Some(TxTrafficClass::P1) => {
+                self.airtime_p1_ms += toa_ms;
+                "p1"
+            }
+            Some(TxTrafficClass::P2) => {
+                self.airtime_p2_ms += toa_ms;
+                "p2"
+            }
+            Some(TxTrafficClass::Flood) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "flood"
+            }
+            Some(TxTrafficClass::Ferry) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "ferry"
+            }
+            None => {
+                self.airtime_ctrl_ms += toa_ms;
+                "sync"
+            }
+        };
+        let flash_radius_m = match (nd.role, flash_kind) {
+            (NodeRole::RepeaterHilltop, _) => 2200.0,
+            (_, "ferry") => 1500.0,
+            (_, "flood") => 800.0,
+            _ => 950.0,
+        };
+
+        let tx_mod = phy_preset.to_modulation();
+        for &rx in &self.rf.audible[node_idx] {
+            if self.scenario.nodes[rx].join_time_ms <= start_ms
+                && self.node_timing[rx].can_cad_wake(start_ms)
+            {
+                self.next_seq += 1;
+                self.heap.push(EtherEvent {
+                    time_ms: start_ms,
+                    seq: self.next_seq,
+                    kind: EtherEventKind::CadActivity {
+                        node_idx: rx,
+                        freq_hz: grant.freq_hz,
+                        phy: tx_mod,
+                    },
+                });
+            }
+        }
+        let tx = AirTransmission {
+            tx_id: air_tx_id,
+            src_idx: node_idx,
+            dst_idx: flash_dst,
+            start_ms,
+            end_ms,
+            freq_hz: grant.freq_hz,
+            phy: phy_preset,
+            payload_bytes: len,
+        };
+        self.active_air.push(tx.clone());
+        let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
+            t.per_node_tx_count[node_idx] += 1;
+            t.next_tx_seq += 1;
+            let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
+                SimTraceCollector::decode_wire_frame_meta(
+                    self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
+                    &bytes[..len],
+                );
+            let row_idx = t.tx_frames.len();
+            t.tx_frames.push(TxFrameRow {
+                protocol: format!("{:?}", self.proto),
+                tx_seq: t.next_tx_seq,
+                agent_tx_id: agent_tx_id.raw(),
+                src_idx: node_idx as u32,
+                src_uid: nd.node_uid,
+                src_label: nd.label.clone(),
+                src_role: format!("{:?}", nd.role),
+                dst_idx: flash_dst.map(|d| d as u32),
+                start_ms,
+                end_ms,
+                toa_ms,
+                freq_hz,
+                phy: format!("{:?}", phy_preset),
+                frame_bytes: len as u16,
+                tx_power_dbm: eff_power_dbm as i8,
+                admitted: true,
+                denial_reason: None,
+                msg_type: msg_type.to_string(),
+                proto_ver,
+                is_beacon: flash_kind == "beacon",
+                cursor_base_seq,
+                cursor_end_seq,
+                bundle_flags,
+                audible_neighbors: 0,
+                rx_delivered_count: 0,
+                rx_collision_count: 0,
+                rx_per_loss_count: 0,
+                rx_phy_mismatch_count: 0,
+                rx_half_duplex_count: 0,
+                rx_asleep_count: 0,
+            });
+            Some(row_idx)
+        } else {
+            None
+        };
+
+        self.next_seq += 1;
+        self.heap.push(EtherEvent {
+            time_ms: end_ms,
+            seq: self.next_seq,
+            kind: EtherEventKind::AirEnd {
+                tx,
+                agent_tx_id,
+                bytes: bytes[..len].to_vec(),
+                flash_kind,
+                flash_dst,
+                flash_radius_m,
+                trace_tx_row_idx,
+            },
+        });
+        self.report_radio_admission(
+            node_idx,
+            now_ms,
+            agent_tx_id,
+            crate::agents::RadioAdmission::Accepted,
+        );
     }
 
     fn check_new_client_catchup(&mut self, now_ms: u64) {

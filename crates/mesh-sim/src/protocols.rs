@@ -107,6 +107,10 @@ pub struct MicroAnchorProxyProfile {
     pub micro_anchor_coalesce_delay_ms: u64,
     #[serde(default)]
     pub micro_pull_min_interval_ms: u64,
+    #[serde(default)]
+    pub ma_reply_cooldown_ms: u64,
+    #[serde(default)]
+    pub ma_suppress_when_hilltop_heard: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +181,8 @@ impl RoleTuningProfileSet {
                     max_bundle_burst: 28,
                     micro_anchor_coalesce_delay_ms: 300,
                     micro_pull_min_interval_ms: 15_000,
+                    ma_reply_cooldown_ms: 0,
+                    ma_suppress_when_hilltop_heard: false,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_500,
@@ -223,6 +229,8 @@ impl RoleTuningProfileSet {
                     max_bundle_burst: 44,
                     micro_anchor_coalesce_delay_ms: 500,
                     micro_pull_min_interval_ms: 105_000,
+                    ma_reply_cooldown_ms: 0,
+                    ma_suppress_when_hilltop_heard: false,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_500,
@@ -250,6 +258,14 @@ fn default_tdma_overlap() -> u8 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_lbt_max_retries() -> u8 {
+    4
+}
+
+fn default_lbt_backoff_max_ms() -> u16 {
+    400
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +307,13 @@ pub struct SimConfig {
     pub enable_eu_sf7_upshift: bool,
     #[serde(default)]
     pub enable_eu_ma_split_ch: bool,
+    /// Opt-in SX1262 CAD Listen-Before-Talk (LBT) before non-beacon TX (default: false).
+    #[serde(default)]
+    pub enable_lbt_cad: bool,
+    #[serde(default = "default_lbt_max_retries")]
+    pub lbt_max_retries: u8,
+    #[serde(default = "default_lbt_backoff_max_ms")]
+    pub lbt_backoff_max_ms: u16,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     #[serde(default)]
@@ -451,6 +474,9 @@ impl SimConfig {
             enable_ma_coalesce: region == RegionConfig::Us915,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_lbt_cad: false,
+            lbt_max_retries: 4,
+            lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
             enable_rateless_iblt: false,
             enable_graph_color_beacons: false,
@@ -480,6 +506,9 @@ impl Default for SimConfig {
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
             enable_eu_ma_split_ch: false,
+            enable_lbt_cad: false,
+            lbt_max_retries: 4,
+            lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
             enable_rateless_iblt: true,
             enable_graph_color_beacons: false,

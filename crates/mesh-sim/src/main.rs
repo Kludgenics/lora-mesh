@@ -203,6 +203,15 @@ enum Commands {
         /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz` `MicroAnchor` replies (default: off).
         #[arg(long, default_value_t = false)]
         eu_ma_split_ch: bool,
+        /// Opt-in SX1262 CAD Listen-Before-Talk (LBT) before non-beacon TX (default: off).
+        #[arg(long, default_value_t = false)]
+        lbt_cad: bool,
+        /// Max CAD-LBT backoffs before transmitting (`1..=8`, default `4`).
+        #[arg(long, default_value_t = 4)]
+        lbt_max_retries: u8,
+        /// Max CAD-LBT random backoff window in ms (`80..=2000`, default `400`).
+        #[arg(long, default_value_t = 400)]
+        lbt_backoff_max_ms: u16,
         /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
@@ -289,6 +298,12 @@ fn default_true() -> bool {
 fn default_tdma_overlap() -> u8 {
     2
 }
+fn default_lbt_max_retries() -> u8 {
+    4
+}
+fn default_lbt_backoff_max_ms() -> u16 {
+    400
+}
 
 #[derive(Deserialize)]
 struct BatchCandidate {
@@ -324,6 +339,12 @@ struct BatchCandidate {
     enable_eu_sf7_upshift: bool,
     #[serde(default)]
     enable_eu_ma_split_ch: bool,
+    #[serde(default)]
+    enable_lbt_cad: bool,
+    #[serde(default = "default_lbt_max_retries")]
+    lbt_max_retries: u8,
+    #[serde(default = "default_lbt_backoff_max_ms")]
+    lbt_backoff_max_ms: u16,
     #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
@@ -614,6 +635,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ma_coalesce,
             eu_sf7_upshift,
             eu_ma_split_ch,
+            lbt_cad,
+            lbt_max_retries,
+            lbt_backoff_max_ms,
             scoped_sync,
             no_scoped_sync,
             rateless_iblt,
@@ -721,6 +745,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_ma_coalesce: ma_coalesce,
                 enable_eu_sf7_upshift: eu_sf7_upshift,
                 enable_eu_ma_split_ch: eu_ma_split_ch,
+                enable_lbt_cad: lbt_cad,
+                lbt_max_retries: lbt_max_retries.clamp(1, 8),
+                lbt_backoff_max_ms: lbt_backoff_max_ms.clamp(80, 2_000),
                 enable_scoped_sync: scoped_sync || !no_scoped_sync,
                 enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
                     && (scoped_sync || !no_scoped_sync),
@@ -1072,6 +1099,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         enable_ma_coalesce: c.enable_ma_coalesce,
                         enable_eu_sf7_upshift: c.enable_eu_sf7_upshift,
                         enable_eu_ma_split_ch: c.enable_eu_ma_split_ch,
+                        enable_lbt_cad: c.enable_lbt_cad,
+                        lbt_max_retries: c.lbt_max_retries.clamp(1, 8),
+                        lbt_backoff_max_ms: c.lbt_backoff_max_ms.clamp(80, 2_000),
                         enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
                         enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,

@@ -204,7 +204,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         )
                     })
                 });
-                if has_healthy_hilltop {
+                let has_recent_hilltop_beacon =
+                    self.leaf_sync.best_anchor_cell_id().is_some_and(|cid| {
+                        self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
+                            self.tracked_anchors[idx].last_heard_ms > 0
+                                && now_ms.saturating_sub(self.tracked_anchors[idx].last_heard_ms)
+                                    <= bcn_interval_ms.saturating_mul(3)
+                        })
+                    });
+                if should_suppress_micro_pull(
+                    self.cfg.ma_suppress_when_hilltop_heard,
+                    has_healthy_hilltop,
+                    has_recent_hilltop_beacon,
+                ) {
                     return;
                 }
                 if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
