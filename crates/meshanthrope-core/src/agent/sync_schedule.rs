@@ -9,6 +9,13 @@ use crate::regulatory::SimRegime;
 
 /// Legacy immediate coalescing delay (`350 ms` after first `SyncCursorReq`).
 pub const IMMEDIATE_FLUSH_DELAY_MS: u64 = 350;
+/// Short `MicroAnchor` coalescing delay (`250 ms`, fits inside leaf's `550 ms` pull RX window).
+pub const MICRO_ANCHOR_COALESCE_DELAY_MS: u64 = 250;
+/// Bounded per-flush item cap for coalesced `MicroAnchor` broadcast bursts.
+pub const MICRO_ANCHOR_COALESCE_BURST_CAP: usize = 20;
+/// Minimum periodic `MicroAnchorPull` cadence (US915 `25 s` default; EU868 `55 s` when `enable_ma_coalesce` is on).
+pub const MICRO_PULL_MIN_INTERVAL_US915_MS: u64 = 25_000;
+pub const MICRO_PULL_MIN_INTERVAL_EU868_MS: u64 = 55_000;
 /// Legacy immediate leaf RX listen & timeout window (`1,800 ms`).
 pub const IMMEDIATE_LEAF_TIMEOUT_MS: u64 = 1_800;
 /// Non-TDMA / `MicroAnchor` leaf RX listen & timeout window (`1,200 ms`).
@@ -116,6 +123,44 @@ pub const fn post_beacon_sync_slot_ms(
         POST_BEACON_NO_BCAST_OFFSET_MS
     };
     beacon_at_ms.saturating_add(base_off + POST_BEACON_COLLECT_MS)
+}
+
+/// Decide when a `MicroAnchor` should flush `pending_coalesce` upon receiving a `base_phy`
+/// `SyncCursorReq` when `enable_ma_coalesce == true`.
+#[inline]
+pub const fn plan_micro_anchor_flush(now_ms: u64, queue_was_empty: bool) -> AnchorFlushPlan {
+    if queue_was_empty {
+        AnchorFlushPlan::FlushAt(now_ms.saturating_add(MICRO_ANCHOR_COALESCE_DELAY_MS))
+    } else {
+        AnchorFlushPlan::AlreadyScheduled
+    }
+}
+
+/// Compute the periodic `MicroAnchorPull` interval in milliseconds.
+#[inline]
+pub const fn micro_anchor_pull_interval_ms(
+    upstream_sync_interval_s: u64,
+    region: SimRegime,
+    enable_ma_coalesce: bool,
+) -> u64 {
+    let clamped_s = if upstream_sync_interval_s < 5 {
+        5
+    } else if upstream_sync_interval_s > 60 {
+        60
+    } else {
+        upstream_sync_interval_s
+    };
+    let min_ms = if enable_ma_coalesce && matches!(region, SimRegime::Eu868) {
+        MICRO_PULL_MIN_INTERVAL_EU868_MS
+    } else {
+        MICRO_PULL_MIN_INTERVAL_US915_MS
+    };
+    let raw_ms = clamped_s * 1_000;
+    if raw_ms < min_ms {
+        min_ms
+    } else {
+        raw_ms
+    }
 }
 
 /// Decide when a `HilltopAnchor` should flush `pending_coalesce` upon receiving a `SyncCursorReq`.

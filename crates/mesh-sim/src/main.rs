@@ -59,6 +59,7 @@ impl CliCoalesceSchedule {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Run the experimental Meshtastic backend using a public simulation-only PSK.
     ExperimentalMeshtastic {
@@ -193,6 +194,12 @@ enum Commands {
         /// Opt-in coalescing schedule (`immediate|post-beacon|next-beacon`, default: `immediate`).
         #[arg(long, value_enum, default_value_t = CliCoalesceSchedule::Immediate)]
         coalesce_mode: CliCoalesceSchedule,
+        /// Opt-in `MicroAnchor` `250 ms` broadcast coalescing + `55 s` EU868 pull cadence (default: off).
+        #[arg(long, default_value_t = false)]
+        ma_coalesce: bool,
+        /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) upshift on high-SNR `MicroAnchor` leased pulls (default: off).
+        #[arg(long, default_value_t = false)]
+        eu_sf7_upshift: bool,
         /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
@@ -304,6 +311,10 @@ struct BatchCandidate {
     enable_sack_rlnc: bool,
     #[serde(default)]
     coalesce_mode: CliCoalesceSchedule,
+    #[serde(default)]
+    enable_ma_coalesce: bool,
+    #[serde(default)]
+    enable_eu_sf7_upshift: bool,
     #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
@@ -591,6 +602,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rlnc_broadcast,
             no_sack_rlnc,
             coalesce_mode,
+            ma_coalesce,
+            eu_sf7_upshift,
             scoped_sync,
             no_scoped_sync,
             rateless_iblt,
@@ -695,6 +708,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_rlnc_broadcast: rlnc_broadcast,
                 enable_sack_rlnc: !no_sack_rlnc,
                 coalesce_schedule: coalesce_mode.to_core(),
+                enable_ma_coalesce: ma_coalesce,
+                enable_eu_sf7_upshift: eu_sf7_upshift,
                 enable_scoped_sync: scoped_sync || !no_scoped_sync,
                 enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
                     && (scoped_sync || !no_scoped_sync),
@@ -1026,6 +1041,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         enable_rlnc_broadcast: c.enable_rlnc_broadcast,
                         enable_sack_rlnc: c.enable_sack_rlnc,
                         coalesce_schedule: c.coalesce_mode.to_core(),
+                        enable_ma_coalesce: c.enable_ma_coalesce,
+                        enable_eu_sf7_upshift: c.enable_eu_sf7_upshift,
                         enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
                         enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,

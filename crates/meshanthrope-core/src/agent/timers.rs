@@ -164,8 +164,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return;
                 }
                 if periodic {
-                    let ma_ms =
-                        (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(25_000);
+                    let ma_ms = micro_anchor_pull_interval_ms(
+                        self.cfg.upstream_sync_interval_s,
+                        self.cfg.region,
+                        self.cfg.enable_ma_coalesce,
+                    );
                     let at_ms = now_ms.saturating_add(ma_ms);
                     if (self.cfg.sim_duration_ms == 0 || at_ms < self.cfg.sim_duration_ms)
                         && out.push(NodeOutput::SetTimer {

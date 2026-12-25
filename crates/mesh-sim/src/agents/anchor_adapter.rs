@@ -161,6 +161,8 @@ impl AnchorBeaconedSimAgent {
             enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
             enable_sack_rlnc: cfg.enable_sack_rlnc,
             coalesce_schedule: cfg.coalesce_schedule,
+            enable_ma_coalesce: cfg.enable_ma_coalesce,
+            enable_eu_sf7_upshift: cfg.enable_eu_sf7_upshift,
             enable_scoped_sync: cfg.enable_scoped_sync,
             enable_rateless_iblt: cfg.enable_rateless_iblt,
             local_scope_mask: if cfg.enable_scoped_sync

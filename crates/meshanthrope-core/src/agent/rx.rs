@@ -889,12 +889,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         }
 
-        // 350 ms coalesced broadcast window on HilltopAnchor (keep MicroAnchor immediate
-        // because MicroAnchorPull leaves open a tight 550 ms RX window).
+        // Coalesced broadcast window on HilltopAnchor (per `coalesce_schedule`) and optional
+        // short `MicroAnchor` broadcast coalescing (when `enable_ma_coalesce == true`).
         if self.cfg.enable_cell_tdma
-            && !is_micro_pull
             && requested_phy == self.cfg.base_phy
-            && self.cfg.role == NodeRoleKind::HilltopAnchor
+            && ((self.cfg.role == NodeRoleKind::HilltopAnchor && !is_micro_pull)
+                || (self.cfg.role == NodeRoleKind::MicroAnchor && self.cfg.enable_ma_coalesce))
         {
             let was_empty = self.radio.pending_coalesce.is_empty();
             let eff_scope = if self.cfg.enable_scoped_sync {
@@ -912,14 +912,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 eff_scope,
                 eff_sack,
             );
-            if let AnchorFlushPlan::FlushAt(at_ms) = plan_anchor_flush(
-                self.cfg.coalesce_schedule,
-                now_ms,
-                self.last_beacon_emitted_ms,
-                self.last_beacon_had_post_bcast,
-                self.cfg.region,
-                was_empty,
-            ) {
+            let flush_plan = if self.cfg.role == NodeRoleKind::MicroAnchor {
+                plan_micro_anchor_flush(now_ms, was_empty)
+            } else {
+                plan_anchor_flush(
+                    self.cfg.coalesce_schedule,
+                    now_ms,
+                    self.last_beacon_emitted_ms,
+                    self.last_beacon_had_post_bcast,
+                    self.cfg.region,
+                    was_empty,
+                )
+            };
+            if let AnchorFlushPlan::FlushAt(at_ms) = flush_plan {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms,
                     timer_id: TimerId::FlushCoalescedSync,

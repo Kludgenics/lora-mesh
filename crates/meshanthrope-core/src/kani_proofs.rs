@@ -3975,12 +3975,23 @@ fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
     };
     let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
     cfg.enable_fsk_local = fsk_enabled;
-    let picked = select_adaptive_link_phy(region, base, adaptive, cfg.fsk_local_permit(), snr_x4);
+    let enable_eu_sf7: bool = kani::any();
+    let picked = select_adaptive_link_phy(
+        region,
+        base,
+        adaptive,
+        enable_eu_sf7,
+        cfg.fsk_local_permit(),
+        snr_x4,
+    );
     if !fsk_enabled {
         assert!(!matches!(picked, PhyModulation::Fsk { .. }));
     }
-    if region == SimRegime::Eu868 && !fsk_enabled {
+    if region == SimRegime::Eu868 && !fsk_enabled && !enable_eu_sf7 {
         assert!(picked == base);
+    }
+    if region == SimRegime::Eu868 && adaptive && enable_eu_sf7 && !fsk_enabled && snr_x4 >= 0 {
+        assert!(picked == PhyModulation::SHORT_FAST);
     }
 
     // Mid-chunk broadcast CursorReply folding preserves widest range and largest cap.

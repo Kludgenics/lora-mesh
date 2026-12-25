@@ -2046,14 +2046,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         // Broadcast (`u32::MAX`) so every leaf coalesced into this window clears
         // `pending_cursor_tx` and rewards `uplink_ewma` (and saves 4 wire bytes).
+        let is_ma = self.cfg.role == NodeRoleKind::MicroAnchor;
+        let flush_burst_cap = if is_ma {
+            self.cfg
+                .ma_bundle_burst_cap
+                .min(MICRO_ANCHOR_COALESCE_BURST_CAP)
+        } else {
+            self.cfg.bundle_burst_cap
+        };
         if self.start_bundle_burst(
             now_ms,
             base_seq,
             head,
-            self.cfg.bundle_burst_cap,
+            flush_burst_cap,
             u32::MAX,
             PhyLeaseToken::Base,
-            false,
+            is_ma,
             win.scope_mask(),
             out,
         ) {

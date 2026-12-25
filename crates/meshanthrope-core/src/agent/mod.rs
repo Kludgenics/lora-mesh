@@ -22,8 +22,9 @@ pub use radio_power::{
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
-    plan_anchor_flush, plan_leaf_cursor_wait, post_beacon_sync_slot_ms, AnchorFlushPlan,
-    CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan, LEAF_SLOT_RX_WINDOW_MS,
+    micro_anchor_pull_interval_ms, plan_anchor_flush, plan_leaf_cursor_wait,
+    plan_micro_anchor_flush, post_beacon_sync_slot_ms, AnchorFlushPlan, CoalesceSchedule,
+    LeafCursorWaitPlan, LeafRxPlan, LEAF_SLOT_RX_WINDOW_MS, MICRO_ANCHOR_COALESCE_BURST_CAP,
 };
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
@@ -190,6 +191,7 @@ pub(crate) fn select_adaptive_link_phy(
     region: SimRegime,
     base_phy: PhyModulation,
     enable_adaptive_phy: bool,
+    enable_eu_sf7_upshift: bool,
     fsk_permit: Option<FskLocalPermit>,
     snr_db_x4: i16,
 ) -> PhyModulation {
@@ -215,6 +217,8 @@ pub(crate) fn select_adaptive_link_phy(
         SimRegime::Eu868 => {
             if fsk_permit.is_some() && snr_db_x4 >= 48 {
                 PhyModulation::FSK_50K
+            } else if enable_eu_sf7_upshift && snr_db_x4 >= 0 {
+                PhyModulation::SHORT_FAST
             } else {
                 base_phy
             }
@@ -699,6 +703,12 @@ pub struct AnchorAgentConfig {
     /// Opt-in coalescing schedule for `SyncCursorReq` -> broadcast `DataBundle` replies
     /// (default: `CoalesceSchedule::Immediate`, featured off for Optuna tuning).
     pub coalesce_schedule: CoalesceSchedule,
+    /// Opt-in `MicroAnchor` `250 ms` broadcast coalescing + `55 s` EU868 pull cadence
+    /// (default: `false`, featured off for Optuna tuning).
+    pub enable_ma_coalesce: bool,
+    /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) adaptive PHY upshift on high-SNR (`>= 0 dB`)
+    /// `MicroAnchor` leased pulls (legal in `h1.7`/`h1.4`; default: `false` for Optuna tuning).
+    pub enable_eu_sf7_upshift: bool,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     pub enable_scoped_sync: bool,
@@ -796,6 +806,8 @@ impl AnchorAgentConfig {
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
             coalesce_schedule: CoalesceSchedule::Immediate,
+            enable_ma_coalesce: false,
+            enable_eu_sf7_upshift: false,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -872,6 +884,8 @@ impl AnchorAgentConfig {
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
             coalesce_schedule: CoalesceSchedule::Immediate,
+            enable_ma_coalesce: false,
+            enable_eu_sf7_upshift: false,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -3383,6 +3397,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cfg.region,
             self.cfg.base_phy,
             self.cfg.enable_adaptive_phy,
+            self.cfg.enable_eu_sf7_upshift,
             self.cfg.fsk_local_permit(),
             snr_db_x4,
         )
