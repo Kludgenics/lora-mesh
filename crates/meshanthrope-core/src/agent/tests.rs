@@ -3677,3 +3677,105 @@ fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
         );
     }
 }
+
+#[test]
+fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue() {
+    let mut cfg = AnchorAgentConfig::default_us915(0xA000, 0, NodeRoleKind::HilltopAnchor);
+    cfg.enable_xor_fec = false;
+    cfg.enable_rlnc_broadcast = false;
+    let mut anchor =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Seed two 120 B inline records so the bundle spans 2 chunks.
+    let p1 = [0x11u8; 120];
+    let p2 = [0x22u8; 120];
+    let idx1 = RecordIndex {
+        record_id: [0u8; 16],
+        origin_uid: 0xA000,
+        ts_delta_ms: 100,
+        kind: 2,
+        scope_id: 1,
+        key: 1,
+        version: 1,
+        recipient_tag: 0,
+        flags: crate::records::RECORD_FLAG_HAS_KEY,
+        body_len: p1.len() as u16,
+    };
+    let idx2 = RecordIndex {
+        key: 2,
+        ts_delta_ms: 200,
+        ..idx1
+    };
+    anchor.step(
+        NodeInput::RecordTx {
+            now_ms: 100,
+            event_id: 801,
+            index: idx1,
+            body: &p1,
+            priority: Priority::P1Standard,
+            dst: None,
+        },
+        &mut out,
+    );
+    complete_tx(&mut anchor, 160, &mut out);
+    out.clear();
+    anchor.step(
+        NodeInput::RecordTx {
+            now_ms: 200,
+            event_id: 802,
+            index: idx2,
+            body: &p2,
+            priority: Priority::P1Standard,
+            dst: None,
+        },
+        &mut out,
+    );
+    // Keep the radio busy (`tx_active == true`) while starting a 2-chunk DataBundle burst.
+    assert!(anchor.active_tx_id().is_some());
+    out.clear();
+    assert!(!anchor.start_bundle_burst(
+        210,
+        0,
+        2,
+        4,
+        u32::MAX,
+        PhyLeaseToken::Base,
+        false,
+        &mut out
+    ));
+    assert!(
+        !anchor.radio.ctrl_queue.iter().any(|q| q.occupied),
+        "DataBundle chunk 0 must never leak into ctrl_queue while radio is TX-active"
+    );
+
+    // Completing the active TX must pump chunk 0 ONCE and chunk 1 ONCE (zero duplicate chunk 0s).
+    let mut chunk_indices = [u8::MAX; 4];
+    let mut n_chunks = 0usize;
+    let mut t = 260u64;
+    for _ in 0..6 {
+        out.clear();
+        complete_tx(&mut anchor, t, &mut out);
+        if let Some((bytes, len)) = out.iter().find_map(|o| match *o {
+            NodeOutput::RadioTx { bytes, len, .. } => Some((bytes, len)),
+            _ => None,
+        }) {
+            if let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, &bytes[..len]) {
+                if MsgType::from_u8(hdr.msg_type) == Some(MsgType::DataBundle) {
+                    let ch = crate::codec::ChunkHeader::decode(
+                        &body[crate::codec::DATA_BUNDLE_HDR_LEN..],
+                    )
+                    .unwrap();
+                    chunk_indices[n_chunks] = ch.chunk_idx;
+                    n_chunks += 1;
+                }
+            }
+        }
+        if anchor.active_tx_id().is_none() {
+            break;
+        }
+        t += 200;
+    }
+    assert_eq!(n_chunks, 2, "must emit exactly chunk 0 and chunk 1");
+    assert_eq!(&chunk_indices[..2], &[0, 1]);
+}

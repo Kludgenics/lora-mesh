@@ -972,6 +972,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn pump_burst_frame(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
+        if self.radio.tx_active() {
+            return false;
+        }
         let Some(burst) = self.radio.pending_burst else {
             return false;
         };
