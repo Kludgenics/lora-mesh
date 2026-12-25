@@ -676,6 +676,17 @@ pub struct AnchorAgentConfig {
     /// Opt-in GF(256) Random Linear Network Coding (RLNC) coded parity chunks on multi-chunk
     /// `DataBundle` broadcasts (`total_chunks in 2..=4`). Default: `false`.
     pub enable_rlnc_broadcast: bool,
+    /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
+    /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
+    pub enable_scoped_sync: bool,
+    /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`, `8`-symbol `89 B` initial
+    /// batch + `12`-symbol streaming continuation fenced by `view_seq`) when `enable_scoped_sync`
+    /// is enabled. Default: `false`.
+    pub enable_rateless_iblt: bool,
+    /// Subscribed `ScopeMask64` for this node (leaves propagate this in `SyncCursorReq` when
+    /// `enable_scoped_sync == true`; anchors default to `ScopeMask64::ALL` and learn cell demand
+    /// dynamically over RF).
+    pub local_scope_mask: crate::iblt::ScopeMask64,
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
@@ -760,6 +771,9 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_scoped_sync: false,
+            enable_rateless_iblt: false,
+            local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
             skip_join_pow: false,
         }
@@ -831,6 +845,9 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_scoped_sync: false,
+            enable_rateless_iblt: false,
+            local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
             skip_join_pow: false,
         }
@@ -1212,6 +1229,7 @@ enum BurstProgress {
         cur_base_seq: u32,
         target_end_seq: u32,
         remaining_cap: u16,
+        scope_mask: crate::iblt::ScopeMask64,
     },
     NegentropyPush {
         eids: [u32; 24],
@@ -1500,6 +1518,40 @@ impl Centibel {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SharedScratch {
+    Body([u8; MAX_INNER_MTU]),
+    Rateless(crate::rateless_iblt::RatelessPeelSession),
+}
+
+impl SharedScratch {
+    const EMPTY: Self = Self::Body([0u8; MAX_INNER_MTU]);
+
+    fn body_mut(&mut self) -> &mut [u8; MAX_INNER_MTU] {
+        if !matches!(self, Self::Body(_)) {
+            *self = Self::Body([0u8; MAX_INNER_MTU]);
+        }
+        match self {
+            Self::Body(b) => b,
+            Self::Rateless(_) => unreachable!(),
+        }
+    }
+
+    fn clear_body(&mut self) {
+        *self = Self::Body([0u8; MAX_INNER_MTU]);
+    }
+
+    fn rateless_mut(&mut self) -> &mut crate::rateless_iblt::RatelessPeelSession {
+        if !matches!(self, Self::Rateless(_)) {
+            *self = Self::Rateless(crate::rateless_iblt::RatelessPeelSession::EMPTY);
+        }
+        match self {
+            Self::Rateless(r) => r,
+            Self::Body(_) => unreachable!(),
+        }
+    }
+}
+
 pub struct AnchorBeaconedAgent<
     const W: usize,
     H: CryptoHash + CryptoVerifier + AeadCipher,
@@ -1520,7 +1572,7 @@ pub struct AnchorBeaconedAgent<
     state_rr_bucket: u8,
     record_store: ScopedRecordStore<W, R>,
     pending_body_fetches: [PendingBodyFetch; MAX_PENDING_BODY_FETCHES],
-    active_body_buf: [u8; MAX_INNER_MTU],
+    scratch: SharedScratch,
     active_chat_until_ms: Option<u64>,
     local_groups: [LocalGroupSchedule; MAX_LOCAL_GROUPS],
     rtc_estimator: RtcMarginEstimator,
@@ -1566,6 +1618,7 @@ pub struct AnchorBeaconedAgent<
     concentrator_adr_tier: u8,
     concentrator_adr_backoff_2db: u8,
     last_ma_sync_sched_ms: u64,
+    cell_scope_mask: crate::iblt::ScopeMask64,
     last_telemetry: Option<TxTelemetry>,
     stats: AgentStats,
 }
@@ -1647,7 +1700,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            active_body_buf: [0u8; MAX_INNER_MTU],
+            scratch: SharedScratch::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
@@ -1696,6 +1749,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
+            cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1744,7 +1798,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            active_body_buf: [0u8; MAX_INNER_MTU],
+            scratch: SharedScratch::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
@@ -1793,6 +1847,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
+            cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1837,6 +1892,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
         self.backbone_window_until_ms = 0;
         self.mmr = MmrLog::new(cell_id);
@@ -1844,7 +1900,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.item_meta = [CompactItemMeta::EMPTY; W];
         self.record_store.clear();
         self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.scratch = SharedScratch::EMPTY;
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
@@ -1885,6 +1941,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
         self.last_ma_sync_sched_ms = 0;
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.last_telemetry = None;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
@@ -2021,6 +2078,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
         self.backbone_window_until_ms = 0;
         let mut r = 0;
@@ -2034,7 +2092,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
         self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.scratch = SharedScratch::EMPTY;
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();

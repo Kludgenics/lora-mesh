@@ -4474,3 +4474,256 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
     assert!(fsm.scheduled_micro_pull().is_none());
     kani::cover!(true);
 }
+
+/// Proof #64: `ScopeMask64` containment/union, `SyncCursorReq` optional `18 B` scope-mask
+/// bijection, and `ScopedIblt20Frame` (`0x64`, `193 B`) exact byte bijection + fail-closed
+/// preflight non-mutation.
+#[kani::proof]
+fn proof_scoped_iblt20_and_sync_cursor_mask_bijection() {
+    use crate::codec::{CodecError, SyncCursorReq};
+    use crate::iblt::{
+        Iblt20, IbltCell, ScopeMask64, ScopedIblt20Frame, IBLT_CELLS, NEG_SUBTYPE_SCOPED_IBLT_20,
+        SCOPED_IBLT_WIRE_LEN,
+    };
+
+    // 1. ScopeMask64 containment, union, and cohort collision-freedom (1, 101..=104, 200).
+    let s1: u32 = kani::any();
+    let s2: u32 = kani::any();
+    let mut m = ScopeMask64::EMPTY;
+    m.insert(s1);
+    assert!(m.contains(s1));
+    let u = m.union(ScopeMask64::from_scope(s2));
+    assert!(u.contains(s1));
+    assert!(u.contains(s2));
+    assert!(ScopeMask64::ALL.contains(s1));
+    let cohorts: [u32; 6] = [1, 101, 102, 103, 104, 200];
+    let mut ci = 0usize;
+    while ci < 6 {
+        let mut cj = ci + 1;
+        while cj < 6 {
+            assert!(ScopeMask64::bit_for(cohorts[ci]) != ScopeMask64::bit_for(cohorts[cj]));
+            cj += 1;
+        }
+        ci += 1;
+    }
+
+    // 2. SyncCursorReq 10 B legacy <-> ScopeMask64::ALL and 18 B scoped exact bijection.
+    let req = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mut b10 = [0u8; SyncCursorReq::BODY_LEN];
+    req.encode_body(&mut b10);
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b10) == Ok((req, ScopeMask64::ALL)));
+
+    let mask = ScopeMask64::from_raw(kani::any());
+    let mut b18 = [0u8; SyncCursorReq::BODY_WITH_SCOPE_LEN];
+    req.encode_body_with_scope_mask(mask, &mut b18);
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b18) == Ok((req, mask)));
+    // Independent pinned wire-offset oracle for the 8 B LE scope_mask trailer.
+    assert!(
+        u64::from_le_bytes([
+            b18[10], b18[11], b18[12], b18[13], b18[14], b18[15], b18[16], b18[17]
+        ]) == mask.raw()
+    );
+    // Reject non-canonical lengths (11 B and 19 B).
+    let b11 = [0u8; 11];
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b11) == Err(CodecError::TruncatedInput));
+    let b19 = [0u8; 19];
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b19) == Err(CodecError::TruncatedInput));
+
+    // 3. ScopedIblt20Frame (0x64, 193 B) bijection + wrong-subtype + short-buffer non-mutation.
+    let mut sketch = Iblt20::new();
+    let idx: usize = kani::any();
+    kani::assume(idx < IBLT_CELLS);
+    sketch.cells[idx] = IbltCell {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let frame = ScopedIblt20Frame {
+        scope_mask: mask,
+        view_seq: kani::any(),
+        sketch,
+    };
+    let mut wire = [0u8; SCOPED_IBLT_WIRE_LEN];
+    assert!(frame.encode(&mut wire) == Some(193));
+    assert!(wire[0] == 0x64);
+    assert!(ScopedIblt20Frame::decode(&wire) == Some(frame));
+
+    // Wrong subtype rejected.
+    let mut bad = wire;
+    bad[0] = NEG_SUBTYPE_SCOPED_IBLT_20 ^ 1;
+    assert!(ScopedIblt20Frame::decode(&bad).is_none());
+
+    // Short buffer preflight leaves destination untouched.
+    let mut short = [0xAAu8; SCOPED_IBLT_WIRE_LEN - 1];
+    assert!(frame.encode(&mut short).is_none());
+    let w: usize = kani::any();
+    kani::assume(w < short.len());
+    assert!(short[w] == 0xAA);
+
+    kani::cover!(mask.is_empty());
+    kani::cover!(!mask.is_empty() && !mask.is_all());
+}
+
+/// Proof #65: Rateless IBLT (`0x65`) canonical wire bijection (symbol batches + `17 B` `MORE_REQ`),
+/// strictly monotonic integer `RatelessKeyMapper`, and `RatelessPeelSession` `view_seq` / peer /
+/// continuity fail-closed fencing with zero state mutation on rejection.
+#[kani::proof]
+#[kani::unwind(26)]
+fn proof_rateless_iblt_wire_bijection_and_view_seq_fence() {
+    use crate::iblt::ScopeMask64;
+    use crate::rateless_iblt::{
+        RatelessIbltHeader, RatelessIngestError, RatelessKeyMapper, RatelessPeelSession,
+        RatelessSymbol, NEG_SUBTYPE_RATELESS_IBLT, RATELESS_FLAG_MORE_REQ, RATELESS_HDR_LEN,
+        RATELESS_MAX_PER_FRAME, RATELESS_MAX_SYMS, RATELESS_SYM_WIRE_LEN,
+    };
+
+    // 1. RatelessKeyMapper always starts at 0 and advances strictly monotonically below limit.
+    let sym_key: u32 = kani::any();
+    let mut mapper = RatelessKeyMapper::new(sym_key);
+    let first = mapper.next_below(RATELESS_MAX_SYMS as u16);
+    assert!(first == Some(0));
+    let mut prev = 0u16;
+    let mut steps = 0usize;
+    while steps < 4 {
+        if let Some(nxt) = mapper.next_below(RATELESS_MAX_SYMS as u16) {
+            assert!(nxt > prev);
+            assert!((nxt as usize) < RATELESS_MAX_SYMS);
+            prev = nxt;
+        } else {
+            break;
+        }
+        steps += 1;
+    }
+
+    // 2. Canonical wire bijection for 2-symbol batch (`17 + 18 = 35 B`) and `17 B` MORE_REQ.
+    let mask = ScopeMask64::from_raw(kani::any());
+    let view_seq: u32 = kani::any();
+    let s0 = RatelessSymbol {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let s1 = RatelessSymbol {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let hdr_init = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 0,
+        sym_count: 2,
+        flags: 0,
+    };
+    let mut wire = [0u8; RATELESS_HDR_LEN + 2 * RATELESS_SYM_WIRE_LEN];
+    assert!(hdr_init.encode_frame(&[s0, s1], &mut wire) == Some(35));
+    assert!(wire[0] == 0x65);
+    let mut dec_syms = [RatelessSymbol::ZERO; RATELESS_MAX_PER_FRAME];
+    assert!(RatelessIbltHeader::decode_frame(&wire, &mut dec_syms) == Some(hdr_init));
+    assert!(dec_syms[0] == s0 && dec_syms[1] == s1);
+
+    // Reject trailing byte and invalid flags.
+    let mut wire_plus1 = [0u8; RATELESS_HDR_LEN + 2 * RATELESS_SYM_WIRE_LEN + 1];
+    wire_plus1[..wire.len()].copy_from_slice(&wire);
+    assert!(RatelessIbltHeader::decode_frame(&wire_plus1, &mut dec_syms).is_none());
+    let mut bad_flag = wire;
+    bad_flag[16] = 0x02;
+    assert!(RatelessIbltHeader::decode_frame(&bad_flag, &mut dec_syms).is_none());
+
+    // 17 B MORE_REQ roundtrip + reject MORE_REQ with non-zero sym_count.
+    let hdr_more = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 2,
+        sym_count: 0,
+        flags: RATELESS_FLAG_MORE_REQ,
+    };
+    let mut more_wire = [0u8; RATELESS_HDR_LEN];
+    assert!(hdr_more.encode_frame(&[], &mut more_wire) == Some(17));
+    assert!(more_wire[0] == NEG_SUBTYPE_RATELESS_IBLT);
+    assert!(RatelessIbltHeader::decode_frame(&more_wire, &mut dec_syms) == Some(hdr_more));
+    let bad_more = RatelessIbltHeader {
+        sym_count: 1,
+        ..hdr_more
+    };
+    assert!(bad_more.encode_frame(&[s0], &mut wire).is_none());
+
+    // 3. RatelessPeelSession view_seq / peer / continuity fencing + non-mutation on rejection.
+    let mut sess = RatelessPeelSession::EMPTY;
+    let peer: u32 = kani::any();
+    assert!(sess.ingest_batch(peer, &hdr_init, &[s0, s1]) == Ok(2));
+    let snap = sess;
+    let w_sym: usize = kani::any();
+    kani::assume(w_sym < RATELESS_MAX_SYMS);
+
+    // 3a. Mismatched view_seq fails closed without mutating session.
+    let other_view: u32 = kani::any();
+    kani::assume(other_view != view_seq);
+    let hdr_stale_view = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq: other_view,
+        start_sym: 2,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(peer, &hdr_stale_view, &[s0])
+            == Err(RatelessIngestError::ViewSeqMismatch)
+    );
+    assert!(
+        sess.is_active() == snap.is_active()
+            && sess.peer_uid() == snap.peer_uid()
+            && sess.scope_mask() == snap.scope_mask()
+            && sess.view_seq() == snap.view_seq()
+            && sess.received_syms() == snap.received_syms()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3b. Non-contiguous start_sym fails closed without mutating session.
+    let hdr_gap = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 3,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(peer, &hdr_gap, &[s0]) == Err(RatelessIngestError::UnexpectedStartSym)
+    );
+    assert!(
+        sess.received_syms() == snap.received_syms()
+            && sess.view_seq() == snap.view_seq()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3c. Mismatched peer fails closed without mutating session.
+    let other_peer: u32 = kani::any();
+    kani::assume(other_peer != peer);
+    let hdr_cont = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 2,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(other_peer, &hdr_cont, &[s0])
+            == Err(RatelessIngestError::PeerOrScopeMismatch)
+    );
+    assert!(
+        sess.received_syms() == snap.received_syms()
+            && sess.peer_uid() == snap.peer_uid()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3d. Matching contiguous continuation advances received_syms cleanly.
+    assert!(sess.ingest_batch(peer, &hdr_cont, &[s1]) == Ok(3));
+    assert!(sess.remote_symbol(2) == s1);
+
+    kani::cover!(sess.received_syms() == 3);
+    kani::cover!(prev > 0);
+}

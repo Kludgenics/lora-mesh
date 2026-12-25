@@ -1196,11 +1196,24 @@ pub struct SyncCursorReq {
 
 impl SyncCursorReq {
     pub const BODY_LEN: usize = 10;
+    /// Extended `SYNC_CURSOR_REQ` body carrying an 8-byte `ScopeMask64` trailer (`18 B`).
+    pub const BODY_WITH_SCOPE_LEN: usize = 18;
 
     pub fn encode_body(&self, out: &mut [u8; Self::BODY_LEN]) {
         out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
         out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
         out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+    }
+
+    pub fn encode_body_with_scope_mask(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        out: &mut [u8; Self::BODY_WITH_SCOPE_LEN],
+    ) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
     }
 
     pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
@@ -1214,6 +1227,29 @@ impl SyncCursorReq {
         })
     }
 
+    /// Decode either the canonical `10 B` body (returning `ScopeMask64::ALL`) or the
+    /// extended `18 B` scope-filtered body (returning the explicit `ScopeMask64`).
+    /// Rejects any other length.
+    pub fn decode_body_with_scope_mask(
+        buf: &[u8],
+    ) -> Result<(Self, crate::iblt::ScopeMask64), CodecError> {
+        if buf.len() == Self::BODY_LEN {
+            return Ok((Self::decode_body(buf)?, crate::iblt::ScopeMask64::ALL));
+        }
+        if buf.len() != Self::BODY_WITH_SCOPE_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let base = Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            last_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            mmr_tip_trunc: u16::from_le_bytes([buf[8], buf[9]]),
+        };
+        let mask = crate::iblt::ScopeMask64::from_raw(u64::from_le_bytes([
+            buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+        ]));
+        Ok((base, mask))
+    }
+
     /// Encode full `31 B` baseline `SYNC_CURSOR_REQ` frame.
     pub fn encode_full(
         &self,
@@ -1225,6 +1261,30 @@ impl SyncCursorReq {
     ) -> Result<usize, CodecError> {
         let mut body = [0u8; Self::BODY_LEN];
         self.encode_body(&mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+
+    /// Encode full `39 B` baseline `SYNC_CURSOR_REQ` frame carrying an explicit `ScopeMask64`.
+    pub fn encode_full_with_scope_mask(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_WITH_SCOPE_LEN];
+        self.encode_body_with_scope_mask(scope_mask, &mut body);
         let hdr = FrameHeader {
             msg_type: MsgType::SyncCursorReq as u8,
             proto_ver: 1,

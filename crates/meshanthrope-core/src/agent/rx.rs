@@ -855,13 +855,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
             self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
-        let Ok(req) = SyncCursorReq::decode_body(body) else {
+        let Ok((req, req_scope_mask)) = SyncCursorReq::decode_body_with_scope_mask(body) else {
             return;
         };
         if CellId(req.cell_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid {
             return;
         }
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+        if self.cfg.enable_scoped_sync && !req_scope_mask.is_empty() && !req_scope_mask.is_all() {
+            self.cell_scope_mask = self.cell_scope_mask.union(req_scope_mask);
+        }
 
         let is_micro_pull = (hdr.flags_suite & FLAG_SYNC_MICRO_ANCHOR_PULL) != 0;
         let sender_is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;
@@ -892,7 +895,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             && self.cfg.role == NodeRoleKind::HilltopAnchor
         {
             let was_empty = self.radio.pending_coalesce.is_empty();
-            self.radio.pending_coalesce.record(req.last_seq);
+            if self.cfg.enable_scoped_sync {
+                self.radio
+                    .pending_coalesce
+                    .record_with_scope(req.last_seq, req_scope_mask);
+            } else {
+                self.radio.pending_coalesce.record(req.last_seq);
+            }
             if was_empty {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(350),
@@ -930,6 +939,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.has_mid_chunk_burst(now_ms) {
             return;
         }
+        let reply_scope = if self.cfg.enable_scoped_sync {
+            req_scope_mask
+        } else {
+            crate::iblt::ScopeMask64::ALL
+        };
         let _ = self.start_bundle_burst(
             now_ms,
             req.last_seq,
@@ -938,6 +952,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             hdr.src_node,
             phy_token,
             is_micro_pull,
+            reply_scope,
             out,
         );
     }
@@ -1708,6 +1723,219 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let is_inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
+        // Phase 0A Arm A: Scope-filtered 1-RTT 20-cell IBLT (`0x64`, 193 B body).
+        if body.len() == crate::iblt::SCOPED_IBLT_WIRE_LEN
+            && body[0] == crate::iblt::NEG_SUBTYPE_SCOPED_IBLT_20
+        {
+            self.record_neighbor(hdr.src_node, is_inter_anchor, snr_db_x4, now_ms);
+            let Some(remote) = crate::iblt::ScopedIblt20Frame::decode(body) else {
+                return;
+            };
+            let local_iblt = self.build_scoped_iblt20(remote.scope_mask);
+            let diff = local_iblt.subtract(&remote.sketch);
+            let peeled = diff.peel();
+            if peeled.complete {
+                if peeled.only_a_len > 0 {
+                    if !self.has_mid_chunk_burst(now_ms) {
+                        let mut eids = [0u32; 24];
+                        let take = peeled.only_a_len.min(24);
+                        let mut i = 0;
+                        while i < take {
+                            eids[i] = peeled.only_a[i];
+                            i += 1;
+                        }
+                        let push_tok = if is_inter_anchor {
+                            self.active_inter_anchor_phy_token(now_ms)
+                        } else {
+                            PhyLeaseToken::Base
+                        };
+                        self.begin_burst(
+                            hdr.src_node,
+                            push_tok,
+                            is_inter_anchor,
+                            false,
+                            BurstProgress::NegentropyPush {
+                                eids,
+                                count: take as u8,
+                                pos: 0,
+                            },
+                        );
+                        let _ = self.pump_burst_frame(now_ms, out);
+                    }
+                } else if peeled.only_b_len > 0 {
+                    self.send_scoped_iblt_sync_frame(now_ms, hdr.src_node, remote.scope_mask, out);
+                } else {
+                    let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
+                    let mut i = 0;
+                    while i < MAX_NEIGHBORS {
+                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
+                            self.neighbors[i].peer_neg_fp = full_fp;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            } else {
+                let lo_ts = self.neg.oldest_ts_delta_ms();
+                let hi_ts = ((now_ms as u32).saturating_add(10))
+                    .max(lo_ts.saturating_add(1))
+                    .min(MAX_EPOCH_TS_DELTA_MS);
+                let zero_fp = [0u8; 16];
+                self.send_neg_sync_frame(
+                    now_ms,
+                    lo_ts,
+                    hi_ts,
+                    &zero_fp,
+                    0,
+                    hdr.src_node,
+                    is_inter_anchor,
+                    false,
+                    false,
+                    out,
+                );
+            }
+            return;
+        }
+        // Phase 0A Arm B: Scope-filtered, view_seq-fenced Rateless IBLT (`0x65`).
+        if body.len() >= crate::rateless_iblt::RATELESS_HDR_LEN
+            && body[0] == crate::rateless_iblt::NEG_SUBTYPE_RATELESS_IBLT
+        {
+            self.record_neighbor(hdr.src_node, is_inter_anchor, snr_db_x4, now_ms);
+            let mut dec_syms = [crate::rateless_iblt::RatelessSymbol::ZERO;
+                crate::rateless_iblt::RATELESS_MAX_PER_FRAME];
+            let Some(rhdr) =
+                crate::rateless_iblt::RatelessIbltHeader::decode_frame(body, &mut dec_syms)
+            else {
+                return;
+            };
+            if rhdr.is_more_req() {
+                if rhdr.view_seq == self.mmr.head_seq
+                    && (rhdr.start_sym as usize) < crate::rateless_iblt::RATELESS_MAX_SYMS
+                {
+                    self.send_rateless_iblt_batch(
+                        now_ms,
+                        hdr.src_node,
+                        rhdr.scope_mask,
+                        rhdr.start_sym,
+                        crate::rateless_iblt::RATELESS_STEP_SYMS,
+                        out,
+                    );
+                } else {
+                    // Snapshot moved (`view_seq` changed): restart cleanly from symbol 0.
+                    self.send_rateless_iblt_batch(
+                        now_ms,
+                        hdr.src_node,
+                        rhdr.scope_mask,
+                        0,
+                        crate::rateless_iblt::RATELESS_INIT_SYMS,
+                        out,
+                    );
+                }
+                return;
+            }
+            let Ok(total_syms) =
+                self.scratch
+                    .rateless_mut()
+                    .ingest_batch(hdr.src_node, &rhdr, &dec_syms)
+            else {
+                return;
+            };
+            let n = total_syms as usize;
+            let mut local_syms = [crate::rateless_iblt::RatelessSymbol::ZERO;
+                crate::rateless_iblt::RATELESS_MAX_SYMS];
+            self.fill_scoped_rateless_symbols(rhdr.scope_mask, 0, &mut local_syms[..n]);
+            let mut diff = [crate::rateless_iblt::RatelessSymbol::ZERO;
+                crate::rateless_iblt::RATELESS_MAX_SYMS];
+            {
+                let rx_sess = self.scratch.rateless_mut();
+                let mut si = 0;
+                while si < n {
+                    diff[si] = local_syms[si].sub(rx_sess.remote_symbol(si));
+                    si += 1;
+                }
+            }
+            let peeled = crate::rateless_iblt::peel_rateless_diff(&diff[..n]);
+            if peeled.complete {
+                self.scratch.rateless_mut().reset();
+                if peeled.only_a_len > 0 {
+                    if !self.has_mid_chunk_burst(now_ms) {
+                        let mut eids = [0u32; 24];
+                        let take = peeled.only_a_len.min(24);
+                        let mut i = 0;
+                        while i < take {
+                            eids[i] = peeled.only_a[i];
+                            i += 1;
+                        }
+                        let push_tok = if is_inter_anchor {
+                            self.active_inter_anchor_phy_token(now_ms)
+                        } else {
+                            PhyLeaseToken::Base
+                        };
+                        self.begin_burst(
+                            hdr.src_node,
+                            push_tok,
+                            is_inter_anchor,
+                            false,
+                            BurstProgress::NegentropyPush {
+                                eids,
+                                count: take as u8,
+                                pos: 0,
+                            },
+                        );
+                        let _ = self.pump_burst_frame(now_ms, out);
+                    }
+                } else if peeled.only_b_len > 0 {
+                    self.send_rateless_iblt_batch(
+                        now_ms,
+                        hdr.src_node,
+                        rhdr.scope_mask,
+                        0,
+                        crate::rateless_iblt::RATELESS_INIT_SYMS,
+                        out,
+                    );
+                } else {
+                    let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
+                    let mut i = 0;
+                    while i < MAX_NEIGHBORS {
+                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
+                            self.neighbors[i].peer_neg_fp = full_fp;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            } else if n < crate::rateless_iblt::RATELESS_MAX_SYMS {
+                self.send_rateless_more_req(
+                    now_ms,
+                    hdr.src_node,
+                    rhdr.scope_mask,
+                    rhdr.view_seq,
+                    total_syms,
+                    out,
+                );
+            } else {
+                // Saturated all symbols: reset session and fall back cleanly to Negentropy Mode 1.
+                self.scratch.rateless_mut().reset();
+                let lo_ts = self.neg.oldest_ts_delta_ms();
+                let hi_ts = ((now_ms as u32).saturating_add(10))
+                    .max(lo_ts.saturating_add(1))
+                    .min(MAX_EPOCH_TS_DELTA_MS);
+                let zero_fp = [0u8; 16];
+                self.send_neg_sync_frame(
+                    now_ms,
+                    lo_ts,
+                    hi_ts,
+                    &zero_fp,
+                    0,
+                    hdr.src_node,
+                    is_inter_anchor,
+                    false,
+                    false,
+                    out,
+                );
+            }
+            return;
+        }
         // 1-RTT 20-cell IBLT set reconciliation (`NEG_SUBTYPE_IBLT_20 = 0x63`, 185 B body).
         if body.len() >= 5 + crate::iblt::IBLT_WIRE_LEN && body[0] == NEG_SUBTYPE_IBLT_20 {
             self.record_neighbor(hdr.src_node, is_inter_anchor, snr_db_x4, now_ms);
@@ -2354,6 +2582,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         hdr.src_node,
                         rx1_token,
                         false,
+                        crate::iblt::ScopeMask64::ALL,
                         out,
                     );
                 }
@@ -2468,7 +2697,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if self.request_record_body(now_ms, peer_uid, record_id, 0, out) {
                     self.pending_body_fetches[j].in_flight = true;
                     self.pending_body_fetches[j].requested_at_ms = now_ms;
-                    self.active_body_buf = [0u8; MAX_INNER_MTU];
+                    self.scratch.clear_body();
                     let _ = out.push(NodeOutput::SetTimer {
                         at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
                         timer_id: TimerId::Custom {
@@ -2555,7 +2784,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let offset = (chunk.chunk_idx as usize).saturating_mul(192);
         let copy_len = chunk_data.len().min(MAX_INNER_MTU.saturating_sub(offset));
         if copy_len > 0 && offset + copy_len <= MAX_INNER_MTU {
-            self.active_body_buf[offset..offset + copy_len]
+            self.scratch.body_mut()[offset..offset + copy_len]
                 .copy_from_slice(&chunk_data[..copy_len]);
         }
         self.pending_body_fetches[slot_idx].received_mask |= 1u8 << chunk.chunk_idx;
@@ -2572,7 +2801,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let done = self.pending_body_fetches[slot_idx];
             self.pending_body_fetches[slot_idx] = PendingBodyFetch::EMPTY;
             let total_len = (done.total_len as usize).min(MAX_INNER_MTU);
-            let body_copy = self.active_body_buf;
+            let body_copy = *self.scratch.body_mut();
             let policy = if done.index.is_latest_wins() {
                 StorePolicy::LatestWins
             } else {

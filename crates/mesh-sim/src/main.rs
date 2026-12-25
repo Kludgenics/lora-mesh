@@ -168,6 +168,15 @@ enum Commands {
         /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
         #[arg(long, default_value_t = false)]
         rlnc_broadcast: bool,
+        /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`).
+        #[arg(long, default_value_t = false)]
+        scoped_sync: bool,
+        /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`) on top of `--scoped-sync`.
+        #[arg(long, default_value_t = false)]
+        rateless_iblt: bool,
+        /// Rapid-iteration mode: run only `AnchorBeaconed` (skip `ManagedFlooding` and `MeshCore`).
+        #[arg(long, default_value_t = false)]
+        only_anchor: bool,
         /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slots.
         #[arg(long, default_value_t = false)]
         graph_color_beacons: bool,
@@ -256,6 +265,10 @@ struct BatchCandidate {
     enable_iblt_sync: bool,
     #[serde(default)]
     enable_rlnc_broadcast: bool,
+    #[serde(default)]
+    enable_scoped_sync: bool,
+    #[serde(default)]
+    enable_rateless_iblt: bool,
     #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
@@ -541,6 +554,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             concentrator_pct,
             iblt_sync,
             rlnc_broadcast,
+            scoped_sync,
+            rateless_iblt,
+            only_anchor,
             graph_color_beacons,
             terrain,
         } => {
@@ -638,6 +654,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 enable_iblt_sync: iblt_sync,
                 enable_rlnc_broadcast: rlnc_broadcast,
+                enable_scoped_sync: scoped_sync || rateless_iblt,
+                enable_rateless_iblt: rateless_iblt,
                 enable_graph_color_beacons: graph_color_beacons,
                 beacon_interval_s,
                 profiles,
@@ -759,6 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     repair_observer_cfg: repair_cfg.as_ref(),
                     schedule: absence_schedule.as_ref(),
                     compare_awake_control: causal_absence_2h,
+                    only_anchor,
                 },
             );
             result.seed = Some(seed);
@@ -958,6 +977,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         concentrator_anchor_pct: 0,
                         enable_iblt_sync: c.enable_iblt_sync,
                         enable_rlnc_broadcast: c.enable_rlnc_broadcast,
+                        enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
+                        enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,
                         enable_uplink_ack: c.enable_uplink_ack,
                         enable_adaptive_phy: c.enable_adaptive_phy,

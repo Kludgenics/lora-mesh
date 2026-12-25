@@ -36,6 +36,22 @@ impl AnchorBeaconedSimAgent {
         cfg: &SimConfig,
         rep_slot: Option<(usize, usize)>,
     ) -> Self {
+        Self::for_node_with_scope_mask(
+            nd,
+            scenario,
+            cfg,
+            rep_slot,
+            meshanthrope_core::iblt::ScopeMask64::ALL,
+        )
+    }
+
+    pub fn for_node_with_scope_mask(
+        nd: &SimNode,
+        scenario: &Scenario,
+        cfg: &SimConfig,
+        rep_slot: Option<(usize, usize)>,
+        local_scope_mask: meshanthrope_core::iblt::ScopeMask64,
+    ) -> Self {
         let role = match nd.role {
             NodeRole::RepeaterHilltop => NodeRoleKind::HilltopAnchor,
             NodeRole::RooftopNode if nd.is_micro_anchor => NodeRoleKind::MicroAnchor,
@@ -139,6 +155,17 @@ impl AnchorBeaconedSimAgent {
             enable_xor_fec: prof.anchor_always_on.enable_xor_fec,
             enable_iblt_sync: cfg.enable_iblt_sync || prof.anchor_always_on.enable_iblt_sync,
             enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
+            enable_scoped_sync: cfg.enable_scoped_sync,
+            enable_rateless_iblt: cfg.enable_rateless_iblt,
+            local_scope_mask: if cfg.enable_scoped_sync
+                && !matches!(
+                    role,
+                    NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor
+                ) {
+                local_scope_mask
+            } else {
+                meshanthrope_core::iblt::ScopeMask64::ALL
+            },
             is_concentrator: cfg.is_hilltop_concentrator(scenario, nd.id),
             skip_join_pow: true,
         };

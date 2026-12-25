@@ -977,6 +977,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
                 cur_base_seq: 0,
                 target_end_seq: 1,
                 remaining_cap: 1,
+                scope_mask: crate::iblt::ScopeMask64::ALL,
             },
         );
         leaf.radio
@@ -1613,6 +1614,7 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
                 cur_base_seq: 0,
                 target_end_seq: 1,
                 remaining_cap: 1,
+                scope_mask: crate::iblt::ScopeMask64::ALL,
             },
         )
         .expect("idle burst slot must accept initial burst");
@@ -1629,6 +1631,7 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
                 cur_base_seq: 0,
                 target_end_seq: 1,
                 remaining_cap: 1,
+                scope_mask: crate::iblt::ScopeMask64::ALL,
             },
         )
         .expect("reset burst slot must accept replacement burst");
@@ -2049,6 +2052,7 @@ fn record_tx_inline_and_body_req_chunk_end_to_end_via_anchor() {
         300,
         PhyLeaseToken::Base,
         false,
+        crate::iblt::ScopeMask64::ALL,
         &mut out_a,
     ));
     let bundle_tx = out_a.iter().find_map(|o| match o {
@@ -2446,6 +2450,7 @@ fn leaf_stays_awake_for_body_chunk_and_anchor_waits_to_advertise_until_body_arri
         20,
         PhyLeaseToken::Base,
         false,
+        crate::iblt::ScopeMask64::ALL,
         &mut out,
     );
     assert!(started);
@@ -3755,6 +3760,7 @@ fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue(
         u32::MAX,
         PhyLeaseToken::Base,
         false,
+        crate::iblt::ScopeMask64::ALL,
         &mut out
     ));
     assert!(
@@ -3894,5 +3900,229 @@ fn busy_radio_uplinks_and_cursor_sync_never_duplicate_into_ctrl_queue() {
             } if *peer_cell == CellId::from_wire(9)
         )),
         "deferred ctrl_queue emission of SyncCursorReq MUST arm CursorSyncTimeout via TxPurpose::CursorSync"
+    );
+}
+
+#[test]
+fn scoped_sync_filters_anchor_cursor_reply_and_advances_past_out_of_scope_seqs() {
+    use crate::iblt::ScopeMask64;
+    use crate::records::{RecordIndex, StorePolicy, RECORD_FLAG_INLINE_BODY};
+
+    let mut cfg = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
+    cfg.enable_scoped_sync = true;
+    cfg.enable_cell_tdma = false;
+    let mut anchor = AnchorBeaconedAgent::<32, _>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+    anchor.bootstrap(0, &mut out);
+    out.clear();
+
+    // Anchor stores two records: event 101 in scope 101 (Squad 1), event 102 in scope 102 (Squad 2).
+    let mut idx1 = RecordIndex {
+        record_id: [1u8; 16],
+        origin_uid: 50,
+        kind: 1,
+        scope_id: 101,
+        key: 0,
+        version: 0,
+        ts_delta_ms: 100,
+        recipient_tag: 0,
+        body_len: 4,
+        flags: RECORD_FLAG_INLINE_BODY,
+    };
+    idx1.record_id = RecordIndex::compute_record_id(50, 1, 101, 0, 0, &DeterministicTestHash);
+    anchor
+        .record_store
+        .insert(idx1, b"sq1!", StorePolicy::AppendOnly)
+        .unwrap();
+    anchor.record_item_in_mmr_with_record(
+        101,
+        50,
+        100,
+        Priority::P1Standard,
+        false,
+        Some(idx1.record_id),
+    );
+
+    let mut idx2 = RecordIndex {
+        record_id: [2u8; 16],
+        origin_uid: 51,
+        kind: 1,
+        scope_id: 102,
+        key: 0,
+        version: 0,
+        ts_delta_ms: 200,
+        recipient_tag: 0,
+        body_len: 4,
+        flags: RECORD_FLAG_INLINE_BODY,
+    };
+    idx2.record_id = RecordIndex::compute_record_id(51, 1, 102, 0, 0, &DeterministicTestHash);
+    anchor
+        .record_store
+        .insert(idx2, b"sq2!", StorePolicy::AppendOnly)
+        .unwrap();
+    anchor.record_item_in_mmr_with_record(
+        102,
+        51,
+        200,
+        Priority::P1Standard,
+        false,
+        Some(idx2.record_id),
+    );
+
+    // Squad 1 leaf sends scoped SyncCursorReq (`18 B` body carrying ScopeMask64::from_scope(101)).
+    let req = SyncCursorReq {
+        cell_id: anchor.cell_id.0,
+        last_seq: 0,
+        mmr_tip_trunc: 0,
+    };
+    let mut req_frame = [0u8; MAX_INNER_MTU];
+    let req_len = req
+        .encode_full_with_scope_mask(
+            ScopeMask64::from_scope(101),
+            200,
+            10,
+            1,
+            0x20,
+            &mut req_frame,
+        )
+        .unwrap();
+    anchor.step(
+        NodeInput::RadioRx {
+            now_ms: 500,
+            freq_hz: cfg.working_freq_hz,
+            phy: cfg.base_phy,
+            rssi_dbm: -80,
+            snr_db_x4: 40,
+            bytes: &req_frame[..req_len],
+        },
+        &mut out,
+    );
+
+    // Anchor must learn scope 101 in `cell_scope_mask` and emit a DataBundle carrying ONLY 1 item (scope 101).
+    assert!(anchor.cell_scope_mask.contains(101));
+    assert!(!anchor.cell_scope_mask.contains(102));
+    let bundle = out.iter().find_map(|o| match o {
+        NodeOutput::RadioTx { bytes, len, .. } => {
+            let (hdr, body) = decode_frame(HeaderProfile::Baseline, &bytes[..*len]).ok()?;
+            (hdr.msg_type == MsgType::DataBundle as u8).then_some(body.to_vec())
+        }
+        _ => None,
+    });
+    let body = bundle.expect("anchor must emit scoped DataBundle reply");
+    let bh = crate::codec::DataBundleHeader::decode(&body).unwrap();
+    assert_eq!(bh.count, 1, "out-of-scope Squad 2 record must be omitted");
+    // Cursor end_seq must advance to 2 (past the skipped Squad 2 record) so the leaf never stalls!
+    let payload_off = if (bh.flags & crate::codec::FLAG_CHUNKED) != 0 {
+        crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN
+    } else {
+        crate::codec::DATA_BUNDLE_HDR_LEN
+    };
+    let end_seq = u32::from_le_bytes([
+        body[payload_off],
+        body[payload_off + 1],
+        body[payload_off + 2],
+        body[payload_off + 3],
+    ]);
+    assert_eq!(
+        end_seq, 2,
+        "batch_end_seq must advance past skipped out-of-scope seq"
+    );
+}
+
+#[test]
+fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
+    use crate::iblt::ScopeMask64;
+    use crate::records::{RecordIndex, StorePolicy, RECORD_FLAG_INLINE_BODY};
+
+    let mut cfg_a = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
+    cfg_a.enable_scoped_sync = true;
+    cfg_a.enable_rateless_iblt = true;
+    cfg_a.enable_iblt_sync = true;
+    let mut cfg_b = AnchorAgentConfig::default_us915(20, 1, NodeRoleKind::HilltopAnchor);
+    cfg_b.enable_scoped_sync = true;
+    cfg_b.enable_rateless_iblt = true;
+    cfg_b.enable_iblt_sync = true;
+
+    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
+    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
+    let mut out_a = AgentOutputBuf::<16>::new();
+    let mut out_b = AgentOutputBuf::<16>::new();
+    anchor_a.bootstrap(0, &mut out_a);
+    anchor_b.bootstrap(0, &mut out_b);
+    out_a.clear();
+    out_b.clear();
+
+    // Anchor A has Squad 101 event 501 + Squad 102 event 502; Anchor B wants only Squad 101.
+    for (eid, scope) in [(501u32, 101u32), (502u32, 102u32)] {
+        let mut idx = RecordIndex {
+            record_id: [0u8; 16],
+            origin_uid: 99,
+            kind: 1,
+            scope_id: scope,
+            key: 0,
+            version: 0,
+            ts_delta_ms: 100,
+            recipient_tag: 0,
+            body_len: 4,
+            flags: RECORD_FLAG_INLINE_BODY,
+        };
+        idx.record_id = RecordIndex::compute_record_id(99, 1, scope, 0, 0, &DeterministicTestHash);
+        anchor_a
+            .record_store
+            .insert(idx, b"test", StorePolicy::AppendOnly)
+            .unwrap();
+        anchor_a.record_item_in_mmr_with_record(
+            eid,
+            99,
+            100,
+            Priority::P1Standard,
+            false,
+            Some(idx.record_id),
+        );
+    }
+
+    // Anchor B sends initial 8-symbol Rateless IBLT (89 B body) for scope 101 to Anchor A.
+    anchor_b.send_rateless_iblt_batch(
+        1_000,
+        10,
+        ScopeMask64::from_scope(101),
+        0,
+        crate::rateless_iblt::RATELESS_INIT_SYMS,
+        &mut out_b,
+    );
+    let frame = out_b.iter().find_map(|o| match o {
+        NodeOutput::RadioTx { bytes, len, .. } => Some(bytes[..*len].to_vec()),
+        _ => None,
+    });
+    let frame = frame.expect("anchor_b must emit 0x65 Rateless IBLT batch");
+    let (hdr, body) = decode_frame(HeaderProfile::Baseline, &frame).unwrap();
+    assert_eq!(hdr.msg_type, MsgType::NegSyncFrame as u8);
+    assert_eq!(body[0], crate::rateless_iblt::NEG_SUBTYPE_RATELESS_IBLT);
+    assert_eq!(body.len(), 17 + 8 * 9);
+
+    // Anchor A receives 0x65, peels diff={501} (ignoring out-of-scope 502), and pushes DataBundle!
+    anchor_a.step(
+        NodeInput::RadioRx {
+            now_ms: 1_100,
+            freq_hz: cfg_a.working_freq_hz,
+            phy: cfg_a.base_phy,
+            rssi_dbm: -75,
+            snr_db_x4: 48,
+            bytes: &frame,
+        },
+        &mut out_a,
+    );
+    let pushed = out_a.iter().find_map(|o| match o {
+        NodeOutput::RadioTx { bytes, len, .. } => {
+            let (h, b) = decode_frame(HeaderProfile::Baseline, &bytes[..*len]).ok()?;
+            (h.msg_type == MsgType::DataBundle as u8).then_some(b.to_vec())
+        }
+        _ => None,
+    });
+    let pbody = pushed.expect("anchor_a must peel Rateless IBLT and push missing Squad 101 item");
+    let pbh = crate::codec::DataBundleHeader::decode(&pbody).unwrap();
+    assert_eq!(
+        pbh.count, 1,
+        "only the in-scope Squad 101 item should be pushed"
     );
 }
