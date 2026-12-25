@@ -2705,11 +2705,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let event_id = decoded.event_id;
         let head_seq = decoded.head_seq;
         if is_target {
-            if self.mark_uplink_acked(event_id) {
-                let _ = out.push(NodeOutput::UplinkStatus {
-                    event_id,
-                    status: UplinkDeliveryStatus::Acked,
-                });
+            if self.uplinks.on_link_ack(event_id, hdr.src_node) {
+                self.uplinks.flush_pending_statuses(out);
             }
             if now_ms >= self.radio.rx_until_ms() {
                 self.maybe_enter_sleep(now_ms, out);

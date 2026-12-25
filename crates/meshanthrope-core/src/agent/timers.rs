@@ -225,12 +225,86 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TimerId::InterAnchorSync => self.on_inter_anchor_sync(now_ms, out),
             TimerId::FerrySync => self.on_ferry_sync(now_ms, out),
             TimerId::AppOriginRetry { event_id, attempt } => {
-                if let Some(up) = self.take_pending_uplink(event_id) {
-                    if up.acked {
-                        return;
+                if let Some(plan) = self.uplinks.take_retry_if_due(event_id, attempt) {
+                    match plan.payload {
+                        UplinkPayload::StoredRecord { record_id } => {
+                            let fetched = self.record_store.get(&record_id).map(|(idx, body)| {
+                                let mut buf = [0u8; MAX_INNER_MTU];
+                                let n = body.len().min(MAX_INNER_MTU);
+                                buf[..n].copy_from_slice(&body[..n]);
+                                (*idx, buf, n)
+                            });
+                            if let Some((idx, buf, n)) = fetched {
+                                self.handle_record_tx_attempt(
+                                    now_ms,
+                                    event_id,
+                                    plan.priority,
+                                    plan.dst_uid,
+                                    idx,
+                                    &buf[..n],
+                                    attempt,
+                                    out,
+                                );
+                            } else {
+                                // Record evicted before retry: fail loudly via terminal UplinkStatus.
+                                self.uplinks.mark_evicted_record_failed(event_id);
+                                self.uplinks.flush_pending_statuses(out);
+                            }
+                        }
+                        UplinkPayload::Legacy { bytes, .. } => {
+                            self.handle_app_tx(
+                                now_ms,
+                                event_id,
+                                plan.priority,
+                                plan.dst_uid,
+                                bytes.as_slice(),
+                                attempt,
+                                out,
+                            );
+                        }
                     }
-                    if let Some(rid) = up.record_id {
-                        let fetched = self.record_store.get(&rid).map(|(idx, body)| {
+                }
+            }
+            TimerId::UplinkAckCheck { event_id, attempt } => {
+                if now_ms >= self.radio.rx_until_ms() {
+                    self.maybe_enter_sleep(now_ms, out);
+                }
+                match self.uplinks.on_ack_check_timeout(
+                    event_id,
+                    attempt,
+                    self.cfg.uplink_retry_limit,
+                ) {
+                    AckCheckDecision::Ignored => {}
+                    AckCheckDecision::ScheduleRetry { next_attempt } => {
+                        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
+                            self.penalize_uplink_ewma(cid, now_ms, false);
+                        }
+                        let backoff =
+                            350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(backoff),
+                            timer_id: TimerId::AppOriginRetry {
+                                event_id,
+                                attempt: next_attempt,
+                            },
+                        });
+                    }
+                    AckCheckDecision::TerminalFailed => {
+                        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
+                            self.penalize_uplink_ewma(cid, now_ms, false);
+                        }
+                        self.uplinks.flush_pending_statuses(out);
+                    }
+                }
+            }
+            TimerId::P2pFallbackCheck { event_id } => {
+                let Some(plan) = self.uplinks.on_p2p_fallback_check(event_id) else {
+                    self.finish_rx_listen(now_ms, out);
+                    return;
+                };
+                match plan.payload {
+                    UplinkPayload::StoredRecord { record_id } => {
+                        let fetched = self.record_store.get(&record_id).map(|(idx, body)| {
                             let mut buf = [0u8; MAX_INNER_MTU];
                             let n = body.len().min(MAX_INNER_MTU);
                             buf[..n].copy_from_slice(&body[..n]);
@@ -240,150 +314,43 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             self.handle_record_tx_attempt(
                                 now_ms,
                                 event_id,
-                                up.priority,
-                                up.dst_uid,
+                                plan.priority,
+                                None,
                                 idx,
                                 &buf[..n],
-                                attempt,
+                                0,
                                 out,
                             );
+                        } else {
+                            self.uplinks.mark_evicted_record_failed(event_id);
+                            self.uplinks.flush_pending_statuses(out);
                         }
-                        return;
                     }
-                    let mut p = [0u8; 64];
-                    let plen = (up.payload_len as usize).min(64);
-                    p[..plen].copy_from_slice(&up.payload[..plen]);
-                    self.handle_app_tx(
-                        now_ms,
-                        event_id,
-                        up.priority,
-                        up.dst_uid,
-                        &p[..plen],
-                        attempt,
-                        out,
-                    );
-                }
-            }
-            TimerId::UplinkAckCheck { event_id, attempt } => {
-                if now_ms >= self.radio.rx_until_ms() {
-                    self.maybe_enter_sleep(now_ms, out);
-                }
-                let Some(up) = self.take_pending_uplink(event_id) else {
-                    return;
-                };
-                if up.acked {
-                    return;
-                }
-                if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
-                    self.penalize_uplink_ewma(cid, now_ms, false);
-                }
-                if attempt < self.cfg.uplink_retry_limit {
-                    let next_attempt = attempt.saturating_add(1);
-                    let backoff =
-                        350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
-                    if let Some(rid) = up.record_id {
-                        self.store_pending_record_uplink(
-                            event_id,
-                            up.priority,
-                            up.dst_uid,
-                            next_attempt,
-                            rid,
-                        );
-                    } else {
-                        self.store_pending_uplink(
-                            event_id,
-                            up.priority,
-                            up.dst_uid,
-                            false,
-                            next_attempt,
-                            up.is_pli,
-                            &up.payload[..(up.payload_len as usize).min(64)],
-                        );
-                    }
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: now_ms.saturating_add(backoff),
-                        timer_id: TimerId::AppOriginRetry {
-                            event_id,
-                            attempt: next_attempt,
-                        },
-                    });
-                } else {
-                    let _ = out.push(NodeOutput::UplinkStatus {
-                        event_id,
-                        status: UplinkDeliveryStatus::Failed,
-                    });
-                }
-            }
-            TimerId::P2pFallbackCheck { event_id } => {
-                let Some(up) = self.take_pending_uplink(event_id) else {
-                    self.finish_rx_listen(now_ms, out);
-                    return;
-                };
-                if up.acked {
-                    self.finish_rx_listen(now_ms, out);
-                    return;
-                }
-                // 1-attempt fallback to anchor (send without DirectP2p)
-                self.mark_uplink_acked(event_id); // prevent further P2P retries
-                if let Some(rid) = up.record_id {
-                    let fetched = self.record_store.get(&rid).map(|(idx, body)| {
-                        let mut buf = [0u8; MAX_INNER_MTU];
-                        let n = body.len().min(MAX_INNER_MTU);
-                        buf[..n].copy_from_slice(&body[..n]);
-                        (*idx, buf, n)
-                    });
-                    if let Some((idx, buf, n)) = fetched {
-                        self.handle_record_tx_attempt(
+                    UplinkPayload::Legacy { bytes, .. } => {
+                        self.handle_app_tx(
                             now_ms,
                             event_id,
-                            up.priority,
+                            plan.priority,
                             None,
-                            idx,
-                            &buf[..n],
-                            0,
+                            bytes.as_slice(),
+                            self.cfg.uplink_retry_limit,
                             out,
                         );
                     }
-                    return;
                 }
-                let plen = (up.payload_len as usize).min(64);
-                let mut p = [0u8; 64];
-                p[..plen].copy_from_slice(&up.payload[..plen]);
-                self.handle_app_tx(
-                    now_ms,
-                    event_id,
-                    up.priority,
-                    None,
-                    &p[..plen],
-                    self.cfg.uplink_retry_limit,
-                    out,
-                );
             }
             TimerId::DtnDrain => {
                 if !self.radio.dtn_drain_timer.try_fire_or_unarmed(now_ms) {
                     return;
                 }
                 if let Some(item) = self.reg.pop_dtn_admitted(self.util_pct) {
-                    let mut found: Option<PendingUplink> = None;
-                    let mut i = 0;
-                    while i < self.deferred_items.len() {
-                        if self.deferred_items[i].occupied
-                            && self.deferred_items[i].event_id == item.event_id
-                        {
-                            found = Some(self.deferred_items[i]);
-                            self.deferred_items[i].occupied = false;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if let Some(def) = found {
-                        let plen = (def.payload_len as usize).min(64);
+                    if let Some(def) = self.deferred_items.take_by_event_id(item.event_id) {
                         self.handle_app_tx(
                             now_ms,
                             def.event_id,
                             def.priority,
                             def.dst_uid,
-                            &def.payload[..plen],
+                            def.payload.as_slice(),
                             0,
                             out,
                         );

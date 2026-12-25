@@ -2998,7 +2998,30 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
         &mut out,
     );
     complete_tx(&mut leaf, 1_100, &mut out);
-    // Exhaust final retry check -> emits UplinkStatus::Failed.
+    // Attempt 0 times out -> schedules retry attempt 1 -> attempt 1 times out -> UplinkStatus::Failed.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 2_000,
+            timer_id: TimerId::UplinkAckCheck {
+                event_id: 77,
+                attempt: 0,
+            },
+        },
+        &mut out,
+    );
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: 3_500,
+            timer_id: TimerId::AppOriginRetry {
+                event_id: 77,
+                attempt: 1,
+            },
+        },
+        &mut out,
+    );
+    complete_tx(&mut leaf, 3_600, &mut out);
     out.clear();
     leaf.step(
         NodeInput::Timer {

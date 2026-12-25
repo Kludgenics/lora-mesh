@@ -15,6 +15,7 @@ pub mod radio_power;
 pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
+pub mod uplink_attempt;
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
@@ -32,6 +33,10 @@ pub use sync_schedule::{
 };
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
+};
+pub use uplink_attempt::{
+    AckCheckDecision, BoundedUplinkBytes, DeferredAppItem, DeferredAppTable, UplinkAttemptTable,
+    UplinkFallbackPlan, UplinkPayload, UplinkPhase, UplinkRetryPlan, UplinkSlot,
 };
 /// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
 pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
@@ -1288,37 +1293,6 @@ impl NeighborEntry {
     };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingUplink {
-    occupied: bool,
-    event_id: u32,
-    priority: Priority,
-    dst_uid: Option<u32>,
-    is_direct_p2p: bool,
-    acked: bool,
-    attempt: u8,
-    is_pli: bool,
-    payload_len: u8,
-    payload: [u8; 64],
-    record_id: Option<[u8; 16]>,
-}
-
-impl PendingUplink {
-    const EMPTY: Self = Self {
-        occupied: false,
-        event_id: 0,
-        priority: Priority::P1Standard,
-        dst_uid: None,
-        is_direct_p2p: false,
-        acked: false,
-        attempt: 0,
-        is_pli: false,
-        payload_len: 0,
-        payload: [0u8; 64],
-        record_id: None,
-    };
-}
-
 struct ReasmSlot {
     occupied: bool,
     bundle_id: u16,
@@ -1855,7 +1829,7 @@ pub struct AnchorBeaconedAgent<
     now_ms: u64,
     last_sync_ms: u64,
     reg: RegulatoryGate,
-    deferred_items: [PendingUplink; 8],
+    deferred_items: DeferredAppTable<8>,
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
     item_meta: [CompactItemMeta; W],
@@ -1897,7 +1871,7 @@ pub struct AnchorBeaconedAgent<
     micro_upstream_cell_id: Option<u32>,
     micro_policy: Option<MicroAnchorProxyPolicy>,
     neighbors: [NeighborEntry; MAX_NEIGHBORS],
-    pending_uplinks: [PendingUplink; 8],
+    uplinks: UplinkAttemptTable<8>,
     reassemblers: [ReasmSlot; MAX_ACTIVE_REASSEMBLERS],
     bcast_hist: [u32; 4],
     beacons_emitted: u32,
@@ -1985,7 +1959,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms: 0,
             last_sync_ms: 0,
             reg: RegulatoryGate::new(0, 60_000),
-            deferred_items: [PendingUplink::EMPTY; 8],
+            deferred_items: DeferredAppTable::new(),
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
@@ -2030,7 +2004,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
-            pending_uplinks: [PendingUplink::EMPTY; 8],
+            uplinks: UplinkAttemptTable::new(),
             reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
             beacons_emitted: 0,
@@ -2147,7 +2121,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms: 0,
             last_sync_ms: 0,
             reg: RegulatoryGate::new(init_hop_cursor, dtn_cap),
-            deferred_items: [PendingUplink::EMPTY; 8],
+            deferred_items: DeferredAppTable::new(),
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
             item_meta: [CompactItemMeta::EMPTY; W],
@@ -2192,7 +2166,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
-            pending_uplinks: [PendingUplink::EMPTY; 8],
+            uplinks: UplinkAttemptTable::new(),
             reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
             beacons_emitted: 0,
@@ -2257,7 +2231,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.now_ms = 0;
         self.last_sync_ms = 0;
         self.reg.reset(init_hop_cursor, dtn_cap);
-        self.deferred_items = [PendingUplink::EMPTY; 8];
+        self.deferred_items.clear();
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
@@ -2298,7 +2272,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.micro_upstream_cell_id = None;
         self.micro_policy = None;
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
-        self.pending_uplinks = [PendingUplink::EMPTY; 8];
+        self.uplinks.clear();
         self.reassemblers = [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS];
         self.bcast_hist = [0u32; 4];
         self.beacons_emitted = 0;
@@ -2446,7 +2420,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.leaf_sync.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
-        self.pending_uplinks = [PendingUplink::EMPTY; 8];
+        self.uplinks.clear();
         self.last_telemetry = None;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
@@ -2458,7 +2432,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             anchor.pending_batches = [(0, 0); 4];
         }
         self.reg.clear_dtn_queue();
-        self.deferred_items = [PendingUplink::EMPTY; 8];
+        self.deferred_items.clear();
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
@@ -3079,17 +3053,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn pending_retry_count(&self) -> u8 {
-        let mut max_att = 0u8;
-        let mut i = 0;
-        while i < self.pending_uplinks.len() {
-            if self.pending_uplinks[i].occupied
-                && !self.pending_uplinks[i].acked
-                && self.pending_uplinks[i].attempt > max_att
-            {
-                max_att = self.pending_uplinks[i].attempt;
-            }
-            i += 1;
-        }
+        let mut max_att = self.uplinks.max_pending_retry_attempt();
         let mut j = 0;
         while j < MAX_TRACKED_ANCHORS {
             if self.tracked_anchors[j].occupied
@@ -3926,6 +3890,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     for AnchorBeaconedAgent<W, H, R>
 {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
+        self.uplinks.flush_pending_statuses(out);
         match input {
             NodeInput::Timer { now_ms, timer_id } => {
                 self.advance_time(now_ms);

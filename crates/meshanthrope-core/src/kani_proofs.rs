@@ -6392,3 +6392,151 @@ fn proof_anchor_config_validate_invariants() {
     kani::cover!(res == Err(ConfigValidationError::ScopedReconcileRequiresScopedSync));
     kani::cover!(res == Err(ConfigValidationError::EuSf7UpshiftRequiresEu868));
 }
+
+/// Slice 3 (`MA-61`): Inductive proof directly over `UplinkAttemptTable<2>` proving:
+/// 1. `P2pFallbackCheck` permanently clears `dst_uid = None` (zero P2P bounce) and fences
+///    duplicate `P2pFallbackCheck` and late `LINK_ACK` from the timed-out DirectP2p peer.
+/// 2. `UplinkAckCheck` bounds retries strictly by `retry_limit`, rejects mismatched attempts,
+///    and reaches `Terminal { Failed }` with no silent drop.
+/// 3. `Terminal` status is final (duplicate ACKs and stale timers are ignored), `status_emitted`
+///    commits only after `OutputSink` acceptance, and `clear()` fences all stale callbacks.
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::solver(kissat)]
+fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
+    use crate::agent::uplink_attempt::{
+        AckCheckDecision, BoundedUplinkBytes, UplinkAttemptTable, UplinkPayload, UplinkPhase,
+    };
+    use crate::agent::{NodeOutput, OutputSink, UplinkDeliveryStatus};
+    use crate::dtn::Priority;
+
+    struct SmallStatusSink {
+        accept: bool,
+        emitted: u8,
+    }
+    impl OutputSink for SmallStatusSink {
+        fn push(&mut self, output: NodeOutput) -> bool {
+            if !self.accept {
+                return false;
+            }
+            if matches!(output, NodeOutput::UplinkStatus { .. }) {
+                self.emitted = self.emitted.saturating_add(1);
+            }
+            true
+        }
+    }
+
+    let mut tbl = UplinkAttemptTable::<2>::new();
+    let event_id: u32 = kani::any();
+    let peer_uid: u32 = kani::any();
+    let anchor_uid: u32 = kani::any();
+    kani::assume(anchor_uid != peer_uid);
+    let retry_limit: u8 = kani::any();
+    kani::assume(retry_limit <= 2);
+
+    let payload = UplinkPayload::Legacy {
+        is_pli: false,
+        bytes: BoundedUplinkBytes::from_slice_truncated(&[0xAA, 0xBB]),
+    };
+
+    // 1. DirectP2p sent -> wrong peer ACK rejected
+    tbl.record_direct_p2p_sent(event_id, Priority::P1Standard, peer_uid, payload);
+    assert!(!tbl.on_link_ack(event_id, anchor_uid));
+
+    let branch: u8 = kani::any();
+    kani::assume(branch < 3);
+
+    if branch == 0 {
+        // DirectP2p ACKed by peer -> terminal Acked, duplicate ACK & fallback ignored
+        assert!(tbl.on_link_ack(event_id, peer_uid));
+        assert!(!tbl.on_link_ack(event_id, peer_uid));
+        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
+        let mut full = SmallStatusSink {
+            accept: false,
+            emitted: 0,
+        };
+        tbl.flush_pending_statuses(&mut full);
+        assert!(full.emitted == 0);
+        let Some(slot) = tbl.slot_for(event_id) else {
+            panic!("slot missing");
+        };
+        assert!(matches!(
+            slot.phase,
+            UplinkPhase::Terminal {
+                status: UplinkDeliveryStatus::Acked,
+                status_emitted: false,
+                ..
+            }
+        ));
+        let mut ok_out = SmallStatusSink {
+            accept: true,
+            emitted: 0,
+        };
+        tbl.flush_pending_statuses(&mut ok_out);
+        assert!(ok_out.emitted == 1);
+        let Some(slot_after) = tbl.slot_for(event_id) else {
+            panic!("slot missing");
+        };
+        assert!(matches!(
+            slot_after.phase,
+            UplinkPhase::Terminal {
+                status: UplinkDeliveryStatus::Acked,
+                status_emitted: true,
+                ..
+            }
+        ));
+        kani::cover!(true);
+    } else if branch == 1 {
+        // DirectP2p times out -> fallback to anchor clears dst_uid=None & rejects late peer ACK
+        assert!(tbl.on_p2p_fallback_check(event_id).is_some());
+        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
+        tbl.record_anchor_sent(event_id, Priority::P1Standard, Some(peer_uid), 0, payload);
+        let Some(slot) = tbl.slot_for(event_id) else {
+            panic!("slot missing");
+        };
+        assert!(slot.dst_uid.is_none());
+        assert!(!tbl.on_link_ack(event_id, peer_uid));
+
+        // Walk retries to exhaustion -> TerminalFailed (no silent drop)
+        let mut att: u8 = 0;
+        while att < retry_limit {
+            let dec = tbl.on_ack_check_timeout(event_id, att, retry_limit);
+            assert!(
+                dec == AckCheckDecision::ScheduleRetry {
+                    next_attempt: att + 1
+                }
+            );
+            assert!(tbl.take_retry_if_due(event_id, att + 1).is_some());
+            tbl.record_anchor_sent(
+                event_id,
+                Priority::P1Standard,
+                Some(peer_uid),
+                att + 1,
+                payload,
+            );
+            let Some(s) = tbl.slot_for(event_id) else {
+                panic!("slot missing");
+            };
+            assert!(s.dst_uid.is_none());
+            att += 1;
+        }
+        assert!(
+            tbl.on_ack_check_timeout(event_id, retry_limit, retry_limit)
+                == AckCheckDecision::TerminalFailed
+        );
+        assert!(
+            tbl.on_ack_check_timeout(event_id, retry_limit, retry_limit)
+                == AckCheckDecision::Ignored
+        );
+        assert!(!tbl.on_link_ack(event_id, anchor_uid));
+        kani::cover!(retry_limit == 2);
+    } else {
+        // Reset / cold_boot clears all volatile obligations and fences stale callbacks
+        tbl.clear();
+        assert!(tbl.slot_for(event_id).is_none());
+        assert!(tbl.on_p2p_fallback_check(event_id).is_none());
+        assert!(tbl.on_ack_check_timeout(event_id, 0, retry_limit) == AckCheckDecision::Ignored);
+        assert!(!tbl.on_link_ack(event_id, peer_uid));
+        kani::cover!(true);
+    }
+}
