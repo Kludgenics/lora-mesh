@@ -22,9 +22,12 @@ pub use radio_power::{
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
-    micro_anchor_pull_interval_ms, plan_anchor_flush, plan_leaf_cursor_wait,
-    plan_micro_anchor_flush, post_beacon_sync_slot_ms, AnchorFlushPlan, CoalesceSchedule,
-    LeafCursorWaitPlan, LeafRxPlan, LEAF_SLOT_RX_WINDOW_MS, MICRO_ANCHOR_COALESCE_BURST_CAP,
+    micro_anchor_pull_interval_ms, micro_anchor_reply_freq_hz, plan_anchor_flush,
+    plan_leaf_cursor_wait, plan_micro_anchor_flush, post_beacon_sync_slot_ms,
+    should_arm_rx_reap_timer, AnchorFlushPlan, CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan,
+    SyncScheduleTuning, EU868_MA_SPLIT_FREQ_A_HZ, EU868_MA_SPLIT_FREQ_B_HZ,
+    IMMEDIATE_FLUSH_DELAY_MS, LEAF_SLOT_RX_WINDOW_MS, MICRO_ANCHOR_COALESCE_BURST_CAP,
+    MICRO_ANCHOR_COALESCE_DELAY_MS,
 };
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
@@ -194,9 +197,12 @@ pub(crate) fn select_adaptive_link_phy(
     enable_eu_sf7_upshift: bool,
     fsk_permit: Option<FskLocalPermit>,
     snr_db_x4: i16,
+    snr_margin_qdb: i16,
 ) -> PhyModulation {
+    let margin = snr_margin_qdb.clamp(-16, 32);
+    let fsk_thresh = 48i16.saturating_add(margin);
     if !enable_adaptive_phy {
-        return if fsk_permit.is_some() && snr_db_x4 >= 48 {
+        return if fsk_permit.is_some() && snr_db_x4 >= fsk_thresh {
             PhyModulation::FSK_50K
         } else {
             base_phy
@@ -204,9 +210,9 @@ pub(crate) fn select_adaptive_link_phy(
     }
     match region {
         SimRegime::Us915 => {
-            if fsk_permit.is_some() && snr_db_x4 >= 48 {
+            if fsk_permit.is_some() && snr_db_x4 >= fsk_thresh {
                 PhyModulation::FSK_50K
-            } else if snr_db_x4 >= 4 {
+            } else if snr_db_x4 >= 4i16.saturating_add(margin) {
                 PhyModulation::SHORT_TURBO
             } else if snr_db_x4 >= -22 {
                 PhyModulation::SHORT_FAST
@@ -215,9 +221,9 @@ pub(crate) fn select_adaptive_link_phy(
             }
         }
         SimRegime::Eu868 => {
-            if fsk_permit.is_some() && snr_db_x4 >= 48 {
+            if fsk_permit.is_some() && snr_db_x4 >= fsk_thresh {
                 PhyModulation::FSK_50K
-            } else if enable_eu_sf7_upshift && snr_db_x4 >= 0 {
+            } else if enable_eu_sf7_upshift && snr_db_x4 >= margin {
                 PhyModulation::SHORT_FAST
             } else {
                 base_phy
@@ -709,6 +715,19 @@ pub struct AnchorAgentConfig {
     /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) adaptive PHY upshift on high-SNR (`>= 0 dB`)
     /// `MicroAnchor` leased pulls (legal in `h1.7`/`h1.4`; default: `false` for Optuna tuning).
     pub enable_eu_sf7_upshift: bool,
+    /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz`
+    /// `MicroAnchor` replies (`default: false` for Optuna tuning).
+    pub enable_eu_ma_split_ch: bool,
+    /// Extracted Optuna knob: `Immediate` mode anchor flush delay (`50..=2_000 ms`, default `350`).
+    pub immediate_flush_delay_ms: u64,
+    /// Extracted Optuna knob: `MicroAnchor` coalescing delay (`50..=1_500 ms`, default `250`).
+    pub micro_anchor_coalesce_delay_ms: u64,
+    /// Extracted Optuna knob: minimum periodic `MicroAnchorPull` cadence in ms (`0` = regional default).
+    pub micro_pull_min_interval_ms: u64,
+    /// Extracted Optuna knob: leaf `PostBeaconSlot` RX listen window (`400..=3_000 ms`, default `1_500`).
+    pub leaf_slot_rx_window_ms: u64,
+    /// Extracted Optuna knob: quarter-dB SNR margin offset applied to `select_adaptive_link_phy` upshifts (`-16..=32`, default `0`).
+    pub adaptive_phy_snr_margin_qdb: i16,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     pub enable_scoped_sync: bool,
@@ -808,6 +827,12 @@ impl AnchorAgentConfig {
             coalesce_schedule: CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
+            enable_eu_ma_split_ch: false,
+            immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
+            micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
+            micro_pull_min_interval_ms: 0,
+            leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
+            adaptive_phy_snr_margin_qdb: 0,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -821,6 +846,16 @@ impl AnchorAgentConfig {
             Some(FskLocalPermit(()))
         } else {
             None
+        }
+    }
+
+    #[inline]
+    pub const fn sync_schedule_tuning(&self) -> SyncScheduleTuning {
+        SyncScheduleTuning {
+            immediate_flush_delay_ms: self.immediate_flush_delay_ms,
+            micro_anchor_coalesce_delay_ms: self.micro_anchor_coalesce_delay_ms,
+            micro_pull_min_interval_ms: self.micro_pull_min_interval_ms,
+            leaf_slot_rx_window_ms: self.leaf_slot_rx_window_ms,
         }
     }
 
@@ -886,6 +921,12 @@ impl AnchorAgentConfig {
             coalesce_schedule: CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
+            enable_eu_ma_split_ch: false,
+            immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
+            micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
+            micro_pull_min_interval_ms: 0,
+            leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
+            adaptive_phy_snr_margin_qdb: 0,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -1137,8 +1178,14 @@ enum PhyLeaseToken {
     Pull {
         peer: NodeUid,
         reply_phy: PhyModulation,
+        reply_freq_hz: u32,
     },
     Peer(rx::PeerTxLease),
+    /// Coalesced broadcast reply token minted exclusively by a `MicroAnchor` on its deterministic
+    /// EU868 `h1.7` split channel (`869.4625` / `869.5875 MHz`) when `enable_eu_ma_split_ch` is on.
+    MicroAnchorSplitChannel {
+        freq_hz: u32,
+    },
     ScheduledBackbone {
         phy: PhyModulation,
     },
@@ -1360,7 +1407,7 @@ const fn code_to_phy(code: u8, fallback: PhyModulation) -> PhyModulation {
 fn lease_window_ms(phy: PhyModulation) -> u64 {
     u64::from(phy_toa_ms_ceil(phy, MAX_INNER_MTU).max(20))
         .saturating_mul(2)
-        .saturating_add(250)
+        .saturating_add(350)
 }
 
 const fn demod_snr_x4(phy: PhyModulation) -> i16 {
@@ -1419,6 +1466,7 @@ fn default_cold_state(node_uid: u32, hw: BoardTarget) -> ColdState {
 
 #[derive(Clone, Copy)]
 struct RxPhyLease {
+    freq_hz: u32,
     phy: PhyModulation,
     peer: NodeUid,
     until_ms: u64,
@@ -2983,7 +3031,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             |prior_lease| {
                 prior_lease
                     .flatten()
-                    .filter(|l| l.phy == phy && l.until_ms > now_ms)
+                    .filter(|l| l.phy == phy && l.freq_hz == freq_hz && l.until_ms > now_ms)
             },
             ctx,
             out,
@@ -2992,7 +3040,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return false;
         };
 
-        if !self.is_always_on() {
+        if should_arm_rx_reap_timer(
+            self.is_always_on(),
+            phy,
+            self.cfg.base_phy,
+            freq_hz,
+            self.cfg.working_freq_hz,
+        ) {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: eff_until.saturating_add(1),
                 timer_id: TimerId::SleepLockReap,
@@ -3400,6 +3454,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cfg.enable_eu_sf7_upshift,
             self.cfg.fsk_local_permit(),
             snr_db_x4,
+            self.cfg.adaptive_phy_snr_margin_qdb,
         )
     }
 
@@ -3621,7 +3676,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 {
                     if self.open_rx_listen(
                         now_ms,
-                        self.cfg.working_freq_hz,
+                        lease.freq_hz,
                         lease.phy,
                         lease.until_ms,
                         false,

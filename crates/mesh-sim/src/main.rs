@@ -200,6 +200,9 @@ enum Commands {
         /// Opt-in EU868 `SF7 / 250 kHz` (`SHORT_FAST`) upshift on high-SNR `MicroAnchor` leased pulls (default: off).
         #[arg(long, default_value_t = false)]
         eu_sf7_upshift: bool,
+        /// Opt-in EU868 `h1.7` dual-channel split (`869.4625` / `869.5875 MHz`) for `125 kHz` `MicroAnchor` replies (default: off).
+        #[arg(long, default_value_t = false)]
+        eu_ma_split_ch: bool,
         /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
@@ -236,6 +239,10 @@ enum Commands {
         trace: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         realistic: bool,
+        #[arg(long, default_value_t = false)]
+        cohorts: bool,
+        #[arg(long, default_value_t = false)]
+        cohorts_burst: bool,
         #[arg(long, default_value_t = false)]
         inject_spammer: bool,
         #[arg(long, default_value = "austin")]
@@ -303,11 +310,11 @@ struct BatchCandidate {
     enable_iblt_sync: bool,
     #[serde(default)]
     enable_rlnc_broadcast: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     enable_scoped_sync: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     enable_rateless_iblt: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     enable_sack_rlnc: bool,
     #[serde(default)]
     coalesce_mode: CliCoalesceSchedule,
@@ -315,6 +322,8 @@ struct BatchCandidate {
     enable_ma_coalesce: bool,
     #[serde(default)]
     enable_eu_sf7_upshift: bool,
+    #[serde(default)]
+    enable_eu_ma_split_ch: bool,
     #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
@@ -604,6 +613,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             coalesce_mode,
             ma_coalesce,
             eu_sf7_upshift,
+            eu_ma_split_ch,
             scoped_sync,
             no_scoped_sync,
             rateless_iblt,
@@ -710,6 +720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 coalesce_schedule: coalesce_mode.to_core(),
                 enable_ma_coalesce: ma_coalesce,
                 enable_eu_sf7_upshift: eu_sf7_upshift,
+                enable_eu_ma_split_ch: eu_ma_split_ch,
                 enable_scoped_sync: scoped_sync || !no_scoped_sync,
                 enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
                     && (scoped_sync || !no_scoped_sync),
@@ -982,6 +993,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seed,
             trace,
             realistic,
+            cohorts,
+            cohorts_burst,
             inject_spammer,
             terrain,
             fetch_dem,
@@ -1013,10 +1026,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_spammer,
                 custom_repeaters: None,
             };
-            let scenario = if realistic && trace.is_none() {
-                build_realistic_scenario(&terrain_grid, &opts)
+            let (scenario, audience) = if (cohorts || cohorts_burst) && trace.is_none() {
+                let bundle = build_cohort_scenario(
+                    &terrain_grid,
+                    &CohortScenarioOptions {
+                        num_nodes: opts.num_nodes,
+                        num_anchors: opts.num_repeaters,
+                        duration_s: opts.duration_s,
+                        seed: opts.seed,
+                        inject_new_client: opts.inject_new_client,
+                        inject_spammer: opts.inject_spammer,
+                        burst_threads: cohorts_burst,
+                        ..CohortScenarioOptions::default()
+                    },
+                )?;
+                (bundle.scenario, Some(bundle.audience))
+            } else if realistic && trace.is_none() {
+                (build_realistic_scenario(&terrain_grid, &opts), None)
             } else {
-                build_scenario(&terrain_grid, &opts, trace.as_deref())
+                (build_scenario(&terrain_grid, &opts, trace.as_deref()), None)
             };
             let base_cfg = SimConfig {
                 region: region_cfg,
@@ -1043,6 +1071,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         coalesce_schedule: c.coalesce_mode.to_core(),
                         enable_ma_coalesce: c.enable_ma_coalesce,
                         enable_eu_sf7_upshift: c.enable_eu_sf7_upshift,
+                        enable_eu_ma_split_ch: c.enable_eu_ma_split_ch,
                         enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
                         enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,
@@ -1054,12 +1083,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         profiles: c.profiles.clone(),
                     })
                     .collect();
-                let summaries = run_anchor_batch_precomputed(&terrain_grid, &scenario, &pre, &cfgs);
-                let out_rows: Vec<serde_json::Value> = cands
-                    .iter()
-                    .zip(summaries)
-                    .map(|(c, s)| serde_json::json!({ "id": c.id, "summary": s }))
-                    .collect();
+                let out_rows: Vec<serde_json::Value> = if let Some(aud) = audience.as_ref() {
+                    let results = mesh_sim::protocols::run_anchor_batch_precomputed_with_audience(
+                        &terrain_grid,
+                        &scenario,
+                        &pre,
+                        &cfgs,
+                        Some(aud),
+                    );
+                    cands
+                        .iter()
+                        .zip(results)
+                        .map(|(c, r)| {
+                            serde_json::json!({
+                                "id": c.id,
+                                "summary": r.summary,
+                                "scoped_score": r.scoped_score,
+                            })
+                        })
+                        .collect()
+                } else {
+                    let summaries =
+                        run_anchor_batch_precomputed(&terrain_grid, &scenario, &pre, &cfgs);
+                    cands
+                        .iter()
+                        .zip(summaries)
+                        .map(|(c, s)| serde_json::json!({ "id": c.id, "summary": s }))
+                        .collect()
+                };
                 Ok(serde_json::to_string(&out_rows)?)
             };
 

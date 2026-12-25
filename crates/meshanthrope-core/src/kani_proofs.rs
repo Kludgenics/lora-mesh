@@ -3976,6 +3976,14 @@ fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
     let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
     cfg.enable_fsk_local = fsk_enabled;
     let enable_eu_sf7: bool = kani::any();
+    let snr_margin_qdb: i16 = kani::any();
+    let clamped_margin = if snr_margin_qdb < -16 {
+        -16
+    } else if snr_margin_qdb > 32 {
+        32
+    } else {
+        snr_margin_qdb
+    };
     let picked = select_adaptive_link_phy(
         region,
         base,
@@ -3983,6 +3991,7 @@ fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
         enable_eu_sf7,
         cfg.fsk_local_permit(),
         snr_x4,
+        snr_margin_qdb,
     );
     if !fsk_enabled {
         assert!(!matches!(picked, PhyModulation::Fsk { .. }));
@@ -3990,7 +3999,12 @@ fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
     if region == SimRegime::Eu868 && !fsk_enabled && !enable_eu_sf7 {
         assert!(picked == base);
     }
-    if region == SimRegime::Eu868 && adaptive && enable_eu_sf7 && !fsk_enabled && snr_x4 >= 0 {
+    if region == SimRegime::Eu868
+        && adaptive
+        && enable_eu_sf7
+        && !fsk_enabled
+        && snr_x4 >= clamped_margin
+    {
         assert!(picked == PhyModulation::SHORT_FAST);
     }
 
@@ -4995,6 +5009,7 @@ fn proof_coalesce_window_idnc_planner_soundness() {
 fn proof_sync_schedule_anchor_leaf_alignment() {
     use crate::agent::{
         plan_anchor_flush, plan_leaf_cursor_wait, AnchorFlushPlan, CoalesceSchedule, LeafRxPlan,
+        SyncScheduleTuning,
     };
     use crate::regulatory::SimRegime;
 
@@ -5017,6 +5032,12 @@ fn proof_sync_schedule_anchor_leaf_alignment() {
     kani::assume(beacon_at <= 10_000_000);
     kani::assume(offset <= 6_000);
     kani::assume(toa_ms >= 20 && toa_ms <= 200);
+    let tuning = SyncScheduleTuning {
+        immediate_flush_delay_ms: kani::any(),
+        micro_anchor_coalesce_delay_ms: kani::any(),
+        micro_pull_min_interval_ms: kani::any(),
+        leaf_slot_rx_window_ms: kani::any(),
+    };
     let now_ms = beacon_at + offset;
     let bcn_interval_s: u64 = if matches!(region, SimRegime::Eu868) {
         85
@@ -5025,7 +5046,7 @@ fn proof_sync_schedule_anchor_leaf_alignment() {
     };
     let next_bcn = beacon_at + bcn_interval_s * 1_000;
 
-    let anchor = plan_anchor_flush(schedule, now_ms, beacon_at, had_pb, region, true);
+    let anchor = plan_anchor_flush(schedule, now_ms, beacon_at, had_pb, region, true, tuning);
     let leaf = plan_leaf_cursor_wait(
         schedule,
         true,
@@ -5036,6 +5057,7 @@ fn proof_sync_schedule_anchor_leaf_alignment() {
         next_bcn,
         bcn_interval_s,
         region,
+        tuning,
     );
 
     match schedule {
@@ -5080,5 +5102,70 @@ fn proof_sync_schedule_anchor_leaf_alignment() {
             assert!(leaf.timeout_at_ms > next_bcn);
             kani::cover!(true);
         }
+    }
+}
+
+/// Proof #71: `micro_anchor_reply_freq_hz` legality inside EU868 `h1.7` and `should_arm_rx_reap_timer`
+/// non-stranding invariant for always-on nodes opening off-PHY or off-frequency `RxPhyLease`s (`< 1 s`).
+#[kani::proof]
+fn proof_rx_lease_freq_and_always_on_reap_invariants() {
+    use crate::agent::{
+        micro_anchor_reply_freq_hz, should_arm_rx_reap_timer, EU868_MA_SPLIT_FREQ_A_HZ,
+        EU868_MA_SPLIT_FREQ_B_HZ,
+    };
+    use crate::regulatory::{subband_or_ch_for_freq, SimRegime};
+    use crate::toa::PhyModulation;
+
+    let region = match kani::any::<u8>() % 3 {
+        0 => SimRegime::Eu868,
+        1 => SimRegime::Us915,
+        _ => SimRegime::Unknown,
+    };
+    let working_freq_hz: u32 = if matches!(region, SimRegime::Eu868) {
+        869_525_000
+    } else {
+        906_875_000
+    };
+    let phy = match kani::any::<u8>() % 4 {
+        0 => PhyModulation::EU_DEF_FAST,
+        1 => PhyModulation::SHORT_FAST,
+        2 => PhyModulation::FSK_50K,
+        _ => PhyModulation::SHORT_TURBO,
+    };
+    let base_phy = if matches!(region, SimRegime::Eu868) {
+        PhyModulation::EU_DEF_FAST
+    } else {
+        PhyModulation::SHORT_FAST
+    };
+    let uid: u32 = kani::any();
+    let split_en: bool = kani::any();
+    let reply_freq = micro_anchor_reply_freq_hz(region, working_freq_hz, phy, uid, split_en);
+
+    if split_en && matches!(region, SimRegime::Eu868) && phy.bw_khz() <= 125 {
+        assert!(reply_freq == EU868_MA_SPLIT_FREQ_A_HZ || reply_freq == EU868_MA_SPLIT_FREQ_B_HZ);
+        // Independent regulatory check: split frequency MUST stay inside EU868 h1.7 (subband 7).
+        assert!(
+            subband_or_ch_for_freq(SimRegime::Eu868, u32::from(phy.bw_khz()), 1, reply_freq)
+                == Some(7)
+        );
+        kani::cover!(reply_freq == EU868_MA_SPLIT_FREQ_A_HZ);
+        kani::cover!(reply_freq == EU868_MA_SPLIT_FREQ_B_HZ);
+    } else {
+        assert!(reply_freq == working_freq_hz);
+        kani::cover!(true);
+    }
+
+    // Always-on nodes MUST arm SleepLockReap whenever opening an off-PHY or off-frequency RX window.
+    let is_always_on: bool = kani::any();
+    let must_reap =
+        should_arm_rx_reap_timer(is_always_on, phy, base_phy, reply_freq, working_freq_hz);
+    if !is_always_on {
+        assert!(must_reap);
+    } else if phy != base_phy || reply_freq != working_freq_hz {
+        assert!(must_reap);
+        kani::cover!(true);
+    } else {
+        assert!(!must_reap);
+        kani::cover!(true);
     }
 }

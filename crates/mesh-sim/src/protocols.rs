@@ -81,6 +81,20 @@ pub struct AnchorAlwaysOnProfile {
     pub enable_xor_fec: bool,
     #[serde(default)]
     pub enable_iblt_sync: bool,
+    #[serde(default = "default_immediate_flush_delay_ms")]
+    pub immediate_flush_delay_ms: u64,
+}
+
+fn default_immediate_flush_delay_ms() -> u64 {
+    meshanthrope_core::agent::IMMEDIATE_FLUSH_DELAY_MS
+}
+
+fn default_micro_anchor_coalesce_delay_ms() -> u64 {
+    meshanthrope_core::agent::MICRO_ANCHOR_COALESCE_DELAY_MS
+}
+
+fn default_leaf_slot_rx_window_ms() -> u64 {
+    meshanthrope_core::agent::LEAF_SLOT_RX_WINDOW_MS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +103,10 @@ pub struct MicroAnchorProxyProfile {
     pub pull_backoff_ms: u64,
     pub max_cached_items: usize,
     pub max_bundle_burst: usize,
+    #[serde(default = "default_micro_anchor_coalesce_delay_ms")]
+    pub micro_anchor_coalesce_delay_ms: u64,
+    #[serde(default)]
+    pub micro_pull_min_interval_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +125,10 @@ pub struct LeafHandheldBatteryProfile {
     pub cad_wake_cooldown_ms: u64,
     #[serde(default)]
     pub active_chat_hold_ms: u32,
+    #[serde(default = "default_leaf_slot_rx_window_ms")]
+    pub leaf_slot_rx_window_ms: u64,
+    #[serde(default)]
+    pub adaptive_phy_snr_margin_qdb: i16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,12 +168,16 @@ impl RoleTuningProfileSet {
                     enable_compact_bundle: true,
                     enable_xor_fec: false,
                     enable_iblt_sync: true,
+                    immediate_flush_delay_ms: meshanthrope_core::agent::IMMEDIATE_FLUSH_DELAY_MS,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 16,
                     pull_backoff_ms: 180,
                     max_cached_items: 256,
                     max_bundle_burst: 24,
+                    micro_anchor_coalesce_delay_ms:
+                        meshanthrope_core::agent::MICRO_ANCHOR_COALESCE_DELAY_MS,
+                    micro_pull_min_interval_ms: 0,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_500,
@@ -165,6 +191,8 @@ impl RoleTuningProfileSet {
                     cad_wake_window_ms: 120,
                     cad_wake_cooldown_ms: 1_500,
                     active_chat_hold_ms: 5_000,
+                    leaf_slot_rx_window_ms: meshanthrope_core::agent::LEAF_SLOT_RX_WINDOW_MS,
+                    adaptive_phy_snr_margin_qdb: 0,
                 },
             },
             RegionConfig::Eu868 => Self {
@@ -187,12 +215,16 @@ impl RoleTuningProfileSet {
                     enable_compact_bundle: true,
                     enable_xor_fec: false,
                     enable_iblt_sync: true,
+                    immediate_flush_delay_ms: meshanthrope_core::agent::IMMEDIATE_FLUSH_DELAY_MS,
                 },
                 micro_anchor_proxy: MicroAnchorProxyProfile {
                     upstream_sync_interval_s: 12,
                     pull_backoff_ms: 140,
                     max_cached_items: 256,
                     max_bundle_burst: 24,
+                    micro_anchor_coalesce_delay_ms:
+                        meshanthrope_core::agent::MICRO_ANCHOR_COALESCE_DELAY_MS,
+                    micro_pull_min_interval_ms: 0,
                 },
                 leaf_handheld_battery: LeafHandheldBatteryProfile {
                     wor_cad_interval_ms: 3_500,
@@ -206,6 +238,8 @@ impl RoleTuningProfileSet {
                     cad_wake_window_ms: 200,
                     cad_wake_cooldown_ms: 4_000,
                     active_chat_hold_ms: 0,
+                    leaf_slot_rx_window_ms: meshanthrope_core::agent::LEAF_SLOT_RX_WINDOW_MS,
+                    adaptive_phy_snr_margin_qdb: 0,
                 },
             },
         }
@@ -257,6 +291,8 @@ pub struct SimConfig {
     pub coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule,
     pub enable_ma_coalesce: bool,
     pub enable_eu_sf7_upshift: bool,
+    #[serde(default)]
+    pub enable_eu_ma_split_ch: bool,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     #[serde(default)]
@@ -413,6 +449,7 @@ impl SimConfig {
             coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
+            enable_eu_ma_split_ch: false,
             enable_scoped_sync: true,
             enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
@@ -441,6 +478,7 @@ impl Default for SimConfig {
             coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
             enable_ma_coalesce: false,
             enable_eu_sf7_upshift: false,
+            enable_eu_ma_split_ch: false,
             enable_scoped_sync: true,
             enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
@@ -1561,6 +1599,38 @@ pub fn run_anchor_batch_precomputed(
                 agents,
                 vec![ProtocolKind::AnchorBeaconed; scenario.nodes.len()],
             )
+        })
+        .collect()
+}
+
+/// Evaluate a batch of `AnchorBeaconed` candidate configs in parallel with optional scoped audience
+/// scoring (for `BatchEval --cohorts` / `--cohorts-burst`).
+pub fn run_anchor_batch_precomputed_with_audience(
+    terrain: &TerrainGrid,
+    scenario: &Scenario,
+    pre: &PrecomputedScenario,
+    cfgs: &[SimConfig],
+    audience: Option<&AudienceMetadata>,
+) -> Vec<ProtocolRunResult> {
+    cfgs.par_iter()
+        .map(|cfg| {
+            let agents = build_agents_for_protocol(ProtocolKind::AnchorBeaconed, scenario, cfg);
+            let mut res = SimEther::run_with_audience(
+                ProtocolKind::AnchorBeaconed,
+                terrain,
+                scenario,
+                cfg,
+                pre.base_rssi.clone(),
+                pre.base_snr.clone(),
+                pre.mobile_indices.clone(),
+                Arc::clone(&pre.mobile_patches),
+                agents,
+                vec![ProtocolKind::AnchorBeaconed; scenario.nodes.len()],
+                audience,
+                &[],
+            );
+            res.ticks.clear();
+            res
         })
         .collect()
 }

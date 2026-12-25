@@ -6,6 +6,136 @@
 //! drift apart.
 
 use crate::regulatory::SimRegime;
+use crate::toa::PhyModulation;
+
+/// Two non-overlapping `125 kHz` EU868 `h1.7` (`869.400..=869.650 MHz`, `+27 dBm` ERP, `10%` DC)
+/// channels used for optional `MicroAnchor` split-channel replies (`enable_eu_ma_split_ch`).
+pub const EU868_MA_SPLIT_FREQ_A_HZ: u32 = 869_462_500;
+pub const EU868_MA_SPLIT_FREQ_B_HZ: u32 = 869_587_500;
+
+/// Tunable coalescing & leaf RX-window parameters extracted for Optuna sweeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncScheduleTuning {
+    /// Delay before an anchor flushes `pending_coalesce` in `CoalesceSchedule::Immediate` (`50..=2_000 ms`).
+    pub immediate_flush_delay_ms: u64,
+    /// Delay before a `MicroAnchor` flushes `pending_coalesce` when `enable_ma_coalesce` is on (`50..=1_500 ms`).
+    pub micro_anchor_coalesce_delay_ms: u64,
+    /// Minimum periodic `MicroAnchorPull` cadence in ms (`0` = regional default: `25_000 ms` US915 / `55_000 ms` EU868 when `enable_ma_coalesce`).
+    pub micro_pull_min_interval_ms: u64,
+    /// Leaf RX listen window at a synchronized `PostBeaconSlot` wake (`400..=3_000 ms`).
+    pub leaf_slot_rx_window_ms: u64,
+}
+
+impl SyncScheduleTuning {
+    pub const DEFAULT: Self = Self {
+        immediate_flush_delay_ms: IMMEDIATE_FLUSH_DELAY_MS,
+        micro_anchor_coalesce_delay_ms: MICRO_ANCHOR_COALESCE_DELAY_MS,
+        micro_pull_min_interval_ms: 0,
+        leaf_slot_rx_window_ms: LEAF_SLOT_RX_WINDOW_MS,
+    };
+
+    #[inline]
+    pub const fn clamped_immediate_flush_delay_ms(self) -> u64 {
+        if self.immediate_flush_delay_ms < 50 {
+            50
+        } else if self.immediate_flush_delay_ms > 2_000 {
+            2_000
+        } else {
+            self.immediate_flush_delay_ms
+        }
+    }
+
+    #[inline]
+    pub const fn clamped_micro_anchor_coalesce_delay_ms(self) -> u64 {
+        if self.micro_anchor_coalesce_delay_ms < 50 {
+            50
+        } else if self.micro_anchor_coalesce_delay_ms > 1_500 {
+            1_500
+        } else {
+            self.micro_anchor_coalesce_delay_ms
+        }
+    }
+
+    #[inline]
+    pub const fn clamped_leaf_slot_rx_window_ms(self) -> u64 {
+        if self.leaf_slot_rx_window_ms < 400 {
+            400
+        } else if self.leaf_slot_rx_window_ms > 3_000 {
+            3_000
+        } else {
+            self.leaf_slot_rx_window_ms
+        }
+    }
+}
+
+/// Deterministic `MicroAnchor` reply frequency for EU868 `h1.7` dual-channel split.
+///
+/// Both the pulling leaf (minting `PhyLeaseToken::Pull`) and the `MicroAnchor` (minting
+/// `PeerTxLease` or `MicroAnchorSplitChannel`) call this exact function with the `MicroAnchor`'s
+/// `node_uid`, so both ends agree on `freq_hz` with zero wire-format changes.
+/// `250 kHz` PHYs (e.g. `SHORT_FAST`) remain on `working_freq_hz` (`869.525 MHz`) because a
+/// `250 kHz` channel occupies the full `h1.7` band (`869.400..=869.650 MHz`).
+#[inline]
+pub const fn micro_anchor_reply_freq_hz(
+    region: SimRegime,
+    working_freq_hz: u32,
+    reply_phy: PhyModulation,
+    micro_anchor_uid: u32,
+    enable_eu_ma_split_ch: bool,
+) -> u32 {
+    if enable_eu_ma_split_ch && matches!(region, SimRegime::Eu868) && reply_phy.bw_khz() <= 125 {
+        if (micro_anchor_uid & 1) == 0 {
+            EU868_MA_SPLIT_FREQ_A_HZ
+        } else {
+            EU868_MA_SPLIT_FREQ_B_HZ
+        }
+    } else {
+        working_freq_hz
+    }
+}
+
+/// Returns `true` when `open_rx_listen_kind` MUST arm `TimerId::SleepLockReap` at `eff_until + 1`.
+///
+/// Always-on nodes (`MicroAnchor`, `HilltopAnchor`, `MobileFerry`) normally stay on
+/// `(working_freq_hz, base_phy)`, so whenever they open a temporary off-PHY or off-frequency
+/// `RxListen` (such as a `ShortFast` `RxPhyLease` or discovery window), they MUST arm
+/// `SleepLockReap` so `settle_idle` restores `(working_freq_hz, base_phy)` upon lease expiry
+/// instead of stranding the node off-PHY until its next TX.
+#[inline]
+pub const fn should_arm_rx_reap_timer(
+    is_always_on: bool,
+    phy: PhyModulation,
+    base_phy: PhyModulation,
+    freq_hz: u32,
+    working_freq_hz: u32,
+) -> bool {
+    if !is_always_on || freq_hz != working_freq_hz {
+        return true;
+    }
+    match (phy, base_phy) {
+        (
+            PhyModulation::Lora {
+                sf: a_sf,
+                bw: a_bw,
+                cr_reg: a_cr,
+                preamble_syms: a_pre,
+            },
+            PhyModulation::Lora {
+                sf: b_sf,
+                bw: b_bw,
+                cr_reg: b_cr,
+                preamble_syms: b_pre,
+            },
+        ) => {
+            !(a_sf as u8 == b_sf as u8
+                && a_bw as u16 == b_bw as u16
+                && a_cr == b_cr
+                && a_pre == b_pre)
+        }
+        (PhyModulation::Fsk { bitrate_bps: a }, PhyModulation::Fsk { bitrate_bps: b }) => a != b,
+        _ => true,
+    }
+}
 
 /// Legacy immediate coalescing delay (`350 ms` after first `SyncCursorReq`).
 pub const IMMEDIATE_FLUSH_DELAY_MS: u64 = 350;
@@ -128,9 +258,15 @@ pub const fn post_beacon_sync_slot_ms(
 /// Decide when a `MicroAnchor` should flush `pending_coalesce` upon receiving a `base_phy`
 /// `SyncCursorReq` when `enable_ma_coalesce == true`.
 #[inline]
-pub const fn plan_micro_anchor_flush(now_ms: u64, queue_was_empty: bool) -> AnchorFlushPlan {
+pub const fn plan_micro_anchor_flush(
+    now_ms: u64,
+    queue_was_empty: bool,
+    tuning: SyncScheduleTuning,
+) -> AnchorFlushPlan {
     if queue_was_empty {
-        AnchorFlushPlan::FlushAt(now_ms.saturating_add(MICRO_ANCHOR_COALESCE_DELAY_MS))
+        AnchorFlushPlan::FlushAt(
+            now_ms.saturating_add(tuning.clamped_micro_anchor_coalesce_delay_ms()),
+        )
     } else {
         AnchorFlushPlan::AlreadyScheduled
     }
@@ -142,6 +278,7 @@ pub const fn micro_anchor_pull_interval_ms(
     upstream_sync_interval_s: u64,
     region: SimRegime,
     enable_ma_coalesce: bool,
+    tuning: SyncScheduleTuning,
 ) -> u64 {
     let clamped_s = if upstream_sync_interval_s < 5 {
         5
@@ -150,7 +287,15 @@ pub const fn micro_anchor_pull_interval_ms(
     } else {
         upstream_sync_interval_s
     };
-    let min_ms = if enable_ma_coalesce && matches!(region, SimRegime::Eu868) {
+    let min_ms = if tuning.micro_pull_min_interval_ms > 0 {
+        if tuning.micro_pull_min_interval_ms < 5_000 {
+            5_000
+        } else if tuning.micro_pull_min_interval_ms > 120_000 {
+            120_000
+        } else {
+            tuning.micro_pull_min_interval_ms
+        }
+    } else if enable_ma_coalesce && matches!(region, SimRegime::Eu868) {
         MICRO_PULL_MIN_INTERVAL_EU868_MS
     } else {
         MICRO_PULL_MIN_INTERVAL_US915_MS
@@ -171,11 +316,14 @@ pub const fn plan_anchor_flush(
     last_beacon_had_post_bcast: bool,
     region: SimRegime,
     queue_was_empty: bool,
+    tuning: SyncScheduleTuning,
 ) -> AnchorFlushPlan {
     match schedule {
         CoalesceSchedule::Immediate => {
             if queue_was_empty {
-                AnchorFlushPlan::FlushAt(now_ms.saturating_add(IMMEDIATE_FLUSH_DELAY_MS))
+                AnchorFlushPlan::FlushAt(
+                    now_ms.saturating_add(tuning.clamped_immediate_flush_delay_ms()),
+                )
             } else {
                 AnchorFlushPlan::AlreadyScheduled
             }
@@ -217,7 +365,19 @@ pub const fn plan_leaf_cursor_wait(
     next_beacon_at_ms: u64,
     beacon_interval_s: u64,
     region: SimRegime,
+    tuning: SyncScheduleTuning,
 ) -> LeafCursorWaitPlan {
+    let slot_rx_win = tuning.clamped_leaf_slot_rx_window_ms();
+    let imm_timeout = {
+        let base = tuning
+            .clamped_immediate_flush_delay_ms()
+            .saturating_add(1_450);
+        if base > IMMEDIATE_LEAF_TIMEOUT_MS {
+            base
+        } else {
+            IMMEDIATE_LEAF_TIMEOUT_MS
+        }
+    };
     if !use_cell_tdma {
         let timeout_at_ms = now_ms.saturating_add(DIRECT_PULL_TIMEOUT_MS);
         return LeafCursorWaitPlan {
@@ -231,12 +391,10 @@ pub const fn plan_leaf_cursor_wait(
     }
     match schedule {
         CoalesceSchedule::Immediate => {
-            let timeout_at_ms = now_ms.saturating_add(IMMEDIATE_LEAF_TIMEOUT_MS);
+            let timeout_at_ms = now_ms.saturating_add(imm_timeout);
             LeafCursorWaitPlan {
                 rx_plan: LeafRxPlan::StayAwakeUntil(
-                    now_ms
-                        .saturating_add(toa_ms)
-                        .saturating_add(IMMEDIATE_LEAF_TIMEOUT_MS),
+                    now_ms.saturating_add(toa_ms).saturating_add(imm_timeout),
                 ),
                 timeout_at_ms,
             }
@@ -248,22 +406,25 @@ pub const fn plan_leaf_cursor_wait(
                 .saturating_add(toa_ms)
                 .saturating_add(LEAF_SLOT_MIN_SLEEP_MS);
             let max_wait_at = now_ms.saturating_add(LEAF_SLOT_MAX_WAIT_MS);
+            let grace = if slot_rx_win > LEAF_SLOT_TIMEOUT_GRACE_MS {
+                slot_rx_win
+            } else {
+                LEAF_SLOT_TIMEOUT_GRACE_MS
+            };
             if slot > min_sleep_at && slot <= max_wait_at {
                 let wake_at_ms = slot.saturating_sub(LEAF_SLOT_PRE_WAKE_MS);
                 LeafCursorWaitPlan {
                     rx_plan: LeafRxPlan::SleepAndWakeAt {
                         wake_at_ms,
-                        rx_until_ms: wake_at_ms.saturating_add(LEAF_SLOT_RX_WINDOW_MS),
+                        rx_until_ms: wake_at_ms.saturating_add(slot_rx_win),
                     },
-                    timeout_at_ms: slot.saturating_add(LEAF_SLOT_TIMEOUT_GRACE_MS),
+                    timeout_at_ms: slot.saturating_add(grace),
                 }
             } else {
-                let timeout_at_ms = now_ms.saturating_add(IMMEDIATE_LEAF_TIMEOUT_MS);
+                let timeout_at_ms = now_ms.saturating_add(imm_timeout);
                 LeafCursorWaitPlan {
                     rx_plan: LeafRxPlan::StayAwakeUntil(
-                        now_ms
-                            .saturating_add(toa_ms)
-                            .saturating_add(LEAF_SLOT_RX_WINDOW_MS),
+                        now_ms.saturating_add(toa_ms).saturating_add(slot_rx_win),
                     ),
                     timeout_at_ms,
                 }

@@ -168,6 +168,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         self.cfg.upstream_sync_interval_s,
                         self.cfg.region,
                         self.cfg.enable_ma_coalesce,
+                        self.cfg.sync_schedule_tuning(),
                     );
                     let at_ms = now_ms.saturating_add(ma_ms);
                     if (self.cfg.sim_duration_ms == 0 || at_ms < self.cfg.sim_duration_ms)
@@ -480,11 +481,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if !self.is_always_on()
                     && self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
                 {
+                    let rx_win = self
+                        .cfg
+                        .sync_schedule_tuning()
+                        .clamped_leaf_slot_rx_window_ms();
                     self.open_rx_listen(
                         now_ms,
                         self.cfg.working_freq_hz,
                         self.cfg.base_phy,
-                        now_ms.saturating_add(LEAF_SLOT_RX_WINDOW_MS),
+                        now_ms.saturating_add(rx_win),
                         false,
                         out,
                     );

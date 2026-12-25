@@ -4,12 +4,17 @@ use super::*;
 /// See design note 11, Cursor-pull PHY selection.
 #[derive(Clone, Copy)]
 pub(super) struct PeerTxLease {
+    freq_hz: u32,
     phy: PhyModulation,
     peer: NodeUid,
     until_ms: u64,
 }
 
 impl PeerTxLease {
+    pub(super) fn freq_hz(self) -> u32 {
+        self.freq_hz
+    }
+
     pub(super) fn is_live(self, now_ms: u64) -> bool {
         now_ms < self.until_ms
     }
@@ -126,7 +131,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.on_rx_sync_cursor_req(now_ms, snr_db_x4, &hdr, body, out);
             }
             Some(MsgType::DataBundle) => {
-                self.on_rx_data_bundle(now_ms, phy, snr_db_x4, &hdr, body, out);
+                self.on_rx_data_bundle(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
             }
             Some(MsgType::NegSyncFrame) if allow_neg_sync => {
                 self.on_rx_neg_sync(now_ms, snr_db_x4, &hdr, body, out);
@@ -912,8 +917,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 eff_scope,
                 eff_sack,
             );
+            let tuning = self.cfg.sync_schedule_tuning();
             let flush_plan = if self.cfg.role == NodeRoleKind::MicroAnchor {
-                plan_micro_anchor_flush(now_ms, was_empty)
+                plan_micro_anchor_flush(now_ms, was_empty, tuning)
             } else {
                 plan_anchor_flush(
                     self.cfg.coalesce_schedule,
@@ -922,6 +928,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.last_beacon_had_post_bcast,
                     self.cfg.region,
                     was_empty,
+                    tuning,
                 )
             };
             if let AnchorFlushPlan::FlushAt(at_ms) = flush_plan {
@@ -942,22 +949,35 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if head <= req.last_seq {
             return;
         }
-        let phy_token = if requested_phy == self.cfg.base_phy {
-            PhyLeaseToken::Base
-        } else if hdr.dst_node == self.cfg.node_uid
-            && hdr.src_node != 0
-            && hdr.src_node != u32::MAX
+        let split_ma_ch = self.cfg.enable_eu_ma_split_ch
             && is_micro_pull
-        {
-            PhyLeaseToken::Peer(PeerTxLease {
-                phy: requested_phy,
-                peer: NodeUid(hdr.src_node),
-                until_ms: now_ms.saturating_add(lease_window_ms(requested_phy)),
-            })
-        } else {
-            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
-            return;
-        };
+            && !sender_is_ma
+            && self.cfg.role == NodeRoleKind::MicroAnchor;
+        let reply_freq_hz = micro_anchor_reply_freq_hz(
+            self.cfg.region,
+            self.cfg.working_freq_hz,
+            requested_phy,
+            self.cfg.node_uid,
+            split_ma_ch,
+        );
+        let phy_token =
+            if requested_phy == self.cfg.base_phy && reply_freq_hz == self.cfg.working_freq_hz {
+                PhyLeaseToken::Base
+            } else if hdr.dst_node == self.cfg.node_uid
+                && hdr.src_node != 0
+                && hdr.src_node != u32::MAX
+                && is_micro_pull
+            {
+                PhyLeaseToken::Peer(PeerTxLease {
+                    freq_hz: reply_freq_hz,
+                    phy: requested_phy,
+                    peer: NodeUid(hdr.src_node),
+                    until_ms: now_ms.saturating_add(lease_window_ms(requested_phy)),
+                })
+            } else {
+                self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
+                return;
+            };
         if self.has_mid_chunk_burst(now_ms) {
             return;
         }
@@ -986,21 +1006,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         lease.until_ms = lease
             .until_ms
             .max(now_ms.saturating_add(lease_window_ms(phy)));
-        if self.open_rx_listen(
-            now_ms,
-            self.cfg.working_freq_hz,
-            phy,
-            lease.until_ms,
-            false,
-            out,
-        ) {
+        if self.open_rx_listen(now_ms, lease.freq_hz, phy, lease.until_ms, false, out) {
             self.radio.set_rx_lease(Some(lease));
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_rx_data_bundle(
         &mut self,
         now_ms: u64,
+        freq_hz: u32,
         phy: PhyModulation,
         snr_db_x4: i16,
         hdr: &FrameHeader,
@@ -1047,11 +1062,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         }
 
-        let leased_response = is_target
+        let leased_response = (is_target || (is_broadcast && is_micro_pull))
             && !is_uplink
             && !is_inter_anchor
             && self.radio.rx_lease().is_some_and(|lease| {
-                lease.peer == NodeUid(hdr.src_node) && lease.phy == phy && lease.until_ms > now_ms
+                lease.peer == NodeUid(hdr.src_node)
+                    && lease.phy == phy
+                    && lease.freq_hz == freq_hz
+                    && lease.until_ms > now_ms
             });
         if self.cfg.enable_cell_tdma
             && phy == self.cfg.base_phy
@@ -1615,6 +1633,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     false,
                     out,
                 );
+            } else if self.is_always_on() {
+                self.maybe_enter_sleep(now_ms, out);
             } else if is_leaf && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary) {
                 self.finish_rx_listen(now_ms, out);
             }

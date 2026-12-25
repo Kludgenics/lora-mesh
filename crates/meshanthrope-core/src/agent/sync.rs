@@ -794,20 +794,32 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 )
             };
 
-        let phy_token = if requested_phy == self.cfg.base_phy {
-            if !self.is_infra_role() && !is_micro_anchor_pull {
-                self.negotiated_concentrator_uplink_token(
-                    (now_ms as u32).wrapping_add(self.cfg.node_uid),
-                )
+        let split_ma_ch = self.cfg.enable_eu_ma_split_ch
+            && is_micro_anchor_pull
+            && self.cfg.role != NodeRoleKind::MicroAnchor;
+        let reply_freq_hz = micro_anchor_reply_freq_hz(
+            self.cfg.region,
+            self.cfg.working_freq_hz,
+            requested_phy,
+            peer_uid,
+            split_ma_ch,
+        );
+        let phy_token =
+            if requested_phy == self.cfg.base_phy && reply_freq_hz == self.cfg.working_freq_hz {
+                if !self.is_infra_role() && !is_micro_anchor_pull {
+                    self.negotiated_concentrator_uplink_token(
+                        (now_ms as u32).wrapping_add(self.cfg.node_uid),
+                    )
+                } else {
+                    PhyLeaseToken::Base
+                }
             } else {
-                PhyLeaseToken::Base
-            }
-        } else {
-            PhyLeaseToken::Pull {
-                peer: NodeUid(peer_uid),
-                reply_phy: requested_phy,
-            }
-        };
+                PhyLeaseToken::Pull {
+                    peer: NodeUid(peer_uid),
+                    reply_phy: requested_phy,
+                    reply_freq_hz,
+                }
+            };
         let sent = if rx_ready {
             self.try_transmit_or_queue_cursor_sync(
                 now_ms,
@@ -2054,13 +2066,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             self.cfg.bundle_burst_cap
         };
+        let flush_token = if is_ma && self.cfg.enable_eu_ma_split_ch {
+            let split_freq = micro_anchor_reply_freq_hz(
+                self.cfg.region,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                self.cfg.node_uid,
+                true,
+            );
+            if split_freq != self.cfg.working_freq_hz {
+                PhyLeaseToken::MicroAnchorSplitChannel {
+                    freq_hz: split_freq,
+                }
+            } else {
+                PhyLeaseToken::Base
+            }
+        } else {
+            PhyLeaseToken::Base
+        };
         if self.start_bundle_burst(
             now_ms,
             base_seq,
             head,
             flush_burst_cap,
             u32::MAX,
-            PhyLeaseToken::Base,
+            flush_token,
             is_ma,
             win.scope_mask(),
             out,

@@ -163,6 +163,12 @@ impl AnchorBeaconedSimAgent {
             coalesce_schedule: cfg.coalesce_schedule,
             enable_ma_coalesce: cfg.enable_ma_coalesce,
             enable_eu_sf7_upshift: cfg.enable_eu_sf7_upshift,
+            enable_eu_ma_split_ch: cfg.enable_eu_ma_split_ch,
+            immediate_flush_delay_ms: prof.anchor_always_on.immediate_flush_delay_ms,
+            micro_anchor_coalesce_delay_ms: prof.micro_anchor_proxy.micro_anchor_coalesce_delay_ms,
+            micro_pull_min_interval_ms: prof.micro_anchor_proxy.micro_pull_min_interval_ms,
+            leaf_slot_rx_window_ms: prof.leaf_handheld_battery.leaf_slot_rx_window_ms,
+            adaptive_phy_snr_margin_qdb: prof.leaf_handheld_battery.adaptive_phy_snr_margin_qdb,
             enable_scoped_sync: cfg.enable_scoped_sync,
             enable_rateless_iblt: cfg.enable_rateless_iblt,
             local_scope_mask: if cfg.enable_scoped_sync

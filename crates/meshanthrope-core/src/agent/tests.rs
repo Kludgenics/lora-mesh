@@ -961,6 +961,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
             AnchorTxMeta {
                 post_beacon: None,
                 then_listen: Some(RxPhyLease {
+                    freq_hz: cfg.working_freq_hz,
                     phy: PhyModulation::FSK_50K,
                     peer: NodeUid(20),
                     until_ms: 3_090,
@@ -1052,6 +1053,7 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
         AnchorTxMeta {
             post_beacon: None,
             then_listen: Some(RxPhyLease {
+                freq_hz,
                 phy,
                 peer: NodeUid(20),
                 until_ms: 1_400,
@@ -4475,4 +4477,108 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
         leaf2.record_store.get(&idx1.record_id).map(|(_, b)| b),
         Some(items[0].1)
     );
+}
+
+#[test]
+fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
+    // 1. Always-on MicroAnchor opening a ShortFast RxPhyLease MUST arm SleepLockReap and return
+    //    to (working_freq_hz, EU_DEF_FAST) when the lease expires (never stranded off-PHY).
+    let mut ma = make_agent(20, 2, NodeRoleKind::MicroAnchor, SimRegime::Eu868);
+    ma.cfg.enable_eu_sf7_upshift = true;
+    let mut out = AgentOutputBuf::<16>::new();
+    ma.bootstrap(0, &mut out);
+    out.clear();
+
+    let ctx = ma.power_eval_context();
+    ma.radio.ctrl.commit_tx_started(
+        1_000,
+        TxId::from_sequence(5),
+        80,
+        AnchorTxMeta {
+            post_beacon: None,
+            then_listen: Some(RxPhyLease {
+                freq_hz: ma.cfg.working_freq_hz,
+                phy: PhyModulation::SHORT_FAST,
+                peer: NodeUid(1),
+                until_ms: 1_540,
+            }),
+        },
+        ctx,
+    );
+    complete_tx(&mut ma, 1_080, &mut out);
+    assert!(
+        out.iter().any(|ev| matches!(
+            ev,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::SleepLockReap,
+                at_ms: 1_541,
+            }
+        )),
+        "always-on node opening off-PHY RxPhyLease must arm SleepLockReap"
+    );
+    assert!(matches!(
+        ma.radio_mode(),
+        RadioMode::RxListen {
+            phy: PhyModulation::SHORT_FAST,
+            ..
+        }
+    ));
+
+    out.clear();
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 1_541,
+            timer_id: TimerId::SleepLockReap,
+        },
+        &mut out,
+    );
+    assert!(
+        matches!(
+            ma.radio_mode(),
+            RadioMode::RxListen {
+                freq_hz,
+                phy: PhyModulation::EU_DEF_FAST,
+                ..
+            } if freq_hz == ma.cfg.working_freq_hz
+        ),
+        "SleepLockReap must restore always-on node to (working_freq_hz, base_phy)"
+    );
+
+    // 2. EU868 dual-channel split: TxDone opens RxListen on lease.freq_hz (869_462_500 Hz for even uid=20).
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.cfg.enable_eu_ma_split_ch = true;
+    let split_freq = micro_anchor_reply_freq_hz(
+        SimRegime::Eu868,
+        leaf.cfg.working_freq_hz,
+        PhyModulation::EU_DEF_FAST,
+        20,
+        true,
+    );
+    assert_eq!(split_freq, EU868_MA_SPLIT_FREQ_A_HZ);
+    out.clear();
+    let lctx = leaf.power_eval_context();
+    leaf.radio.ctrl.commit_tx_started(
+        2_000,
+        TxId::from_sequence(6),
+        80,
+        AnchorTxMeta {
+            post_beacon: None,
+            then_listen: Some(RxPhyLease {
+                freq_hz: split_freq,
+                phy: PhyModulation::EU_DEF_FAST,
+                peer: NodeUid(20),
+                until_ms: 2_800,
+            }),
+        },
+        lctx,
+    );
+    complete_tx(&mut leaf, 2_080, &mut out);
+    assert!(matches!(
+        leaf.radio_mode(),
+        RadioMode::RxListen {
+            freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            ..
+        } if freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
+    ));
 }

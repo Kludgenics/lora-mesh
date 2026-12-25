@@ -180,6 +180,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             (PhyLeaseToken::Discovery, true) => Some(self.discovery_phy()),
             (PhyLeaseToken::Peer(lease), false) => lease.authorized_phy(dst_uid, now_ms),
+            (PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }, false)
+                if self.cfg.role == NodeRoleKind::MicroAnchor
+                    && self.cfg.enable_eu_ma_split_ch
+                    && self.cfg.region == SimRegime::Eu868
+                    && self.cfg.base_phy.bw_khz() <= 125
+                    && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
+                        || freq_hz == EU868_MA_SPLIT_FREQ_B_HZ) =>
+            {
+                Some(self.cfg.base_phy)
+            }
             (PhyLeaseToken::ScheduledBackbone { phy }, false)
                 if self.cfg.enable_fast_backbone
                     && self.cfg.role == NodeRoleKind::HilltopAnchor
@@ -226,7 +236,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let nominal_freq = if is_discovery {
             self.cfg.discovery_freq_hz
         } else {
-            self.cfg.working_freq_hz
+            match phy_token {
+                PhyLeaseToken::Peer(lease) => lease.freq_hz(),
+                PhyLeaseToken::MicroAnchorSplitChannel { freq_hz } => freq_hz,
+                _ => self.cfg.working_freq_hz,
+            }
         };
 
         let configured_power = Centibel(self.cfg.tx_power_cb);
@@ -342,6 +356,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     beacon_ctx.2,
                     self.cfg.beacon_interval_s,
                     self.cfg.region,
+                    self.cfg.sync_schedule_tuning(),
                 );
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: wait_plan.timeout_at_ms,
@@ -379,9 +394,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         };
         let then_listen = match phy_token {
-            PhyLeaseToken::Pull { peer, reply_phy } => Some(RxPhyLease {
+            PhyLeaseToken::Pull {
                 peer,
+                reply_phy,
+                reply_freq_hz,
+            } => Some(RxPhyLease {
+                freq_hz: reply_freq_hz,
                 phy: reply_phy,
+                peer,
                 until_ms: now_ms
                     .saturating_add(toa_ms)
                     .saturating_add(lease_window_ms(reply_phy)),

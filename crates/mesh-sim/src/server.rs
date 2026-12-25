@@ -118,6 +118,7 @@ pub fn serve_web(
                         coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
                         enable_ma_coalesce: false,
                         enable_eu_sf7_upshift: false,
+                        enable_eu_ma_split_ch: false,
                         enable_scoped_sync: false,
                         enable_rateless_iblt: false,
                         enable_graph_color_beacons: false,
