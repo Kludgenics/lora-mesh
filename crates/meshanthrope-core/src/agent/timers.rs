@@ -363,10 +363,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 );
             }
             TimerId::DtnDrain => {
-                if let Some(item) = self
-                    .dtn_queue
-                    .pop_admitted(&mut self.dtn_bucket, self.util_pct)
-                {
+                if let Some(item) = self.reg.pop_dtn_admitted(self.util_pct) {
                     let mut found: Option<PendingUplink> = None;
                     let mut i = 0;
                     while i < self.deferred_items.len() {
@@ -391,7 +388,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             out,
                         );
                     }
-                } else if !self.dtn_queue.is_empty()
+                } else if !self.reg.dtn_queue_is_empty()
                     && (self.cfg.sim_duration_ms == 0
                         || now_ms.saturating_add(self.cfg.p2_defer_backoff_ms)
                             < self.cfg.sim_duration_ms)

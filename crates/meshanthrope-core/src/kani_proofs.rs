@@ -4269,3 +4269,80 @@ fn proof_rlnc_bundle_wire_header_and_stashed_drop_recovery() {
     kani::cover!(drop_idx == 0);
     kani::cover!(drop_idx == 1);
 }
+
+/// Proof 61: `RegulatoryGate` single-owner admission, fail-closed rejection on unknown/out-of-band
+/// frequencies, and exact `AdmittedTx::rollback` restoration of charged airtime + FHSS hop cursor.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_regulatory_gate_admit_rollback_and_fail_closed() {
+    use crate::agent::regulatory_gate::{RegReject, RegTxRequest, RegulatoryGate};
+    use crate::regulatory::SimRegime;
+
+    let init_cursor: usize = kani::any();
+    kani::assume(init_cursor < 50);
+    let mut gate = RegulatoryGate::new(init_cursor, 60_000);
+
+    // 1. Unknown region must fail closed without mutating cursor or buckets.
+    let unk = gate.admit_tx(RegTxRequest {
+        now_ms: 1_000,
+        region: SimRegime::Unknown,
+        phy: PhyModulation::SHORT_FAST,
+        frame_len: 32,
+        is_discovery: false,
+        is_p2_traffic: false,
+        nominal_freq_hz: 906_875_000,
+        concentrator_freq_hz: None,
+        effective_tx_power_cb: 2_000,
+        antenna_gain_cb: 0,
+        util_pct: 10,
+    });
+    assert!(unk == Err(RegReject::UnknownOrOutOfBand));
+    assert!(gate.fhss_hop_cursor() == init_cursor);
+
+    // 2. Legal EU868 or US915 FHSS admission + rollback must restore bucket airtime & cursor exactly.
+    let use_eu: bool = kani::any();
+    let frame_len: usize = if kani::any() { 1 } else { 64 };
+    let req = if use_eu {
+        RegTxRequest {
+            now_ms: 1_000,
+            region: SimRegime::Eu868,
+            phy: PhyModulation::EU_DEF_FAST,
+            frame_len,
+            is_discovery: false,
+            is_p2_traffic: false,
+            nominal_freq_hz: 869_525_000,
+            concentrator_freq_hz: None,
+            effective_tx_power_cb: 1_400,
+            antenna_gain_cb: 0,
+            util_pct: 10,
+        }
+    } else {
+        RegTxRequest {
+            now_ms: 1_000,
+            region: SimRegime::Us915,
+            phy: PhyModulation::SHORT_FAST,
+            frame_len,
+            is_discovery: false,
+            is_p2_traffic: false,
+            nominal_freq_hz: 906_875_000,
+            concentrator_freq_hz: None,
+            effective_tx_power_cb: 2_000,
+            antenna_gain_cb: 0,
+            util_pct: 10,
+        }
+    };
+    let Ok(tok) = gate.admit_tx(req) else {
+        panic!("legal EU868/US915 TX must admit");
+    };
+    assert!(tok.toa_ms() >= 1);
+    tok.rollback(&mut gate);
+    assert!(gate.fhss_hop_cursor() == init_cursor);
+    let w_eu: usize = kani::any();
+    kani::assume(w_eu < 8);
+    assert!(gate.eu_buckets()[w_eu].used_airtime_us == 0);
+    let w_us: usize = kani::any();
+    kani::assume(w_us < 50);
+    assert!(gate.us_dwell_buckets()[w_us].used_airtime_us == 0);
+    kani::cover!(use_eu);
+    kani::cover!(!use_eu);
+}

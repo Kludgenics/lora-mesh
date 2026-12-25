@@ -11,16 +11,20 @@
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
 pub mod radio_power;
+pub mod regulatory_gate;
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
+pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 /// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
 pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
 /// Maximum Negentropy Mode-2 reply depth (strictly covers Mode-1 splits at `depth <= 3`
 /// so one-way `miss_cnt > 0` requests are never starved, while strictly terminating).
 pub const NEG_MODE2_MAX_DEPTH: u8 = 4;
 
+#[cfg(kani)]
+pub(crate) use regulatory_gate::resolve_tx_subband_or_ch;
 pub use sync::{
     coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
     SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
@@ -28,8 +32,6 @@ pub use sync::{
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
-#[cfg(kani)]
-pub(crate) use tx::resolve_tx_subband_or_ch;
 
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -46,7 +48,7 @@ use crate::discovery::{
     SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN,
     SIGNED_DISCOVERY_ADVERT_LEN,
 };
-use crate::dtn::{AirtimeBucket, DtnPriorityQueue, Priority, P2_UTIL_SUPPRESS_PCT};
+use crate::dtn::{Priority, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{
     CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole,
 };
@@ -66,17 +68,13 @@ use crate::records::{
     ScopedRecordStore, StorePolicy, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, RECORD_FLAG_INLINE_BODY,
     SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ, SUBTYPE_RECORD_INLINE,
 };
-use crate::regulatory::{
-    check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
-    legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
-    SimRegime,
-};
+use crate::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
 use crate::rtc_margin::{
     ClockSource, Confidence, Coverage, LocalGroupSchedule, RtcEstimate, RtcMarginEstimator,
     RtcPolicy, DEFAULT_OBSERVE_MAX_GAP_MS,
 };
 use crate::state_plane::{LatestStateSlot, LatestStateTable};
-use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
+use crate::toa::{phy_toa_ms_ceil, BandwidthKhz, PhyModulation, SpreadingFactor};
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
 
 pub const DEFAULT_AGENT_OUT_CAP: usize = 16;
@@ -1482,15 +1480,8 @@ pub struct AnchorBeaconedAgent<
     cell_id: CellId,
     active_epoch: u16,
     now_ms: u64,
-    eu_last_update_ms: [u64; 8],
-    us_dwell_last_update_ms: [u64; 50],
-    last_dtn_refill_ms: u64,
     last_sync_ms: u64,
-    eu_buckets: [AirtimeTokenBucket; 8],
-    us_dwell_buckets: [AirtimeTokenBucket; 50],
-    fhss_hop_cursor: usize,
-    dtn_bucket: AirtimeBucket,
-    dtn_queue: DtnPriorityQueue<16>,
+    reg: RegulatoryGate,
     deferred_items: [PendingUplink; 8],
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
@@ -1616,15 +1607,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             cell_id: CellId(1),
             active_epoch: 1,
             now_ms: 0,
-            eu_last_update_ms: [0u64; 8],
-            us_dwell_last_update_ms: [0u64; 50],
-            last_dtn_refill_ms: 0,
             last_sync_ms: 0,
-            eu_buckets: default_eu868_buckets(),
-            us_dwell_buckets: default_us915_dwell_buckets(),
-            fhss_hop_cursor: 0,
-            dtn_bucket: AirtimeBucket::new(60_000),
-            dtn_queue: DtnPriorityQueue::new(),
+            reg: RegulatoryGate::new(0, 60_000),
             deferred_items: [PendingUplink::EMPTY; 8],
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
@@ -1725,15 +1709,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             cell_id: CellId(cell_id),
             active_epoch: 1,
             now_ms: 0,
-            eu_last_update_ms: [0u64; 8],
-            us_dwell_last_update_ms: [0u64; 50],
-            last_dtn_refill_ms: 0,
             last_sync_ms: 0,
-            eu_buckets: default_eu868_buckets(),
-            us_dwell_buckets: default_us915_dwell_buckets(),
-            fhss_hop_cursor: init_hop_cursor,
-            dtn_bucket: AirtimeBucket::new(dtn_cap),
-            dtn_queue: DtnPriorityQueue::new(),
+            reg: RegulatoryGate::new(init_hop_cursor, dtn_cap),
             deferred_items: [PendingUplink::EMPTY; 8],
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
@@ -1834,15 +1811,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.cell_id = CellId(cell_id);
         self.active_epoch = 1;
         self.now_ms = 0;
-        self.eu_last_update_ms = [0u64; 8];
-        self.us_dwell_last_update_ms = [0u64; 50];
-        self.last_dtn_refill_ms = 0;
         self.last_sync_ms = 0;
-        self.eu_buckets = default_eu868_buckets();
-        self.us_dwell_buckets = default_us915_dwell_buckets();
-        self.fhss_hop_cursor = init_hop_cursor;
-        self.dtn_bucket = AirtimeBucket::new(dtn_cap);
-        self.dtn_queue = DtnPriorityQueue::new();
+        self.reg.reset(init_hop_cursor, dtn_cap);
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
@@ -2041,7 +2011,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             anchor.sync_retry_count = 0;
             anchor.pending_batches = [(0, 0); 8];
         }
-        self.dtn_queue = DtnPriorityQueue::new();
+        self.reg.clear_dtn_queue();
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
@@ -2768,11 +2738,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         self.now_ms = now_ms;
-        if now_ms > self.last_dtn_refill_ms {
-            let delta = (now_ms - self.last_dtn_refill_ms) as u32;
-            self.last_dtn_refill_ms = now_ms;
-            self.dtn_bucket.refill(delta / 2);
-        }
+        self.reg.refill_dtn(now_ms);
         let cur_s = now_ms / 1_000;
         if cur_s > self.last_airtime_sec {
             let gap = cur_s - self.last_airtime_sec;

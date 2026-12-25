@@ -1,5 +1,6 @@
 use super::*;
 use crate::identity::DeterministicTestHash;
+use crate::regulatory::subband_or_ch_for_freq;
 use crate::regulatory::TxLegalError;
 
 #[test]
@@ -979,7 +980,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
             },
         );
         leaf.radio.ctrl_queue[0].occupied = true;
-        assert!(leaf.dtn_queue.enqueue(Priority::P2Backfill, 30, 33, 500));
+        assert!(leaf.reg.enqueue_dtn(Priority::P2Backfill, 30, 33, 500));
         leaf.set_warm_working_lease(20, 0, 100);
         let epoch = leaf.reboot_epoch();
         let now_ms = 3_000;
@@ -990,7 +991,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
             assert_eq!(leaf.reboot_epoch(), epoch + 1);
         }
         assert!(!leaf.warm_working_valid());
-        assert!(leaf.dtn_queue.is_empty());
+        assert!(leaf.reg.dtn_queue_is_empty());
         assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
         let mode = leaf.radio_mode();
         assert!(matches!(
@@ -1250,13 +1251,14 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
         };
         assert!(transmit(&mut agent, &mut out).is_ok());
         assert_eq!(transmit(&mut agent, &mut out), Err(TxError::Blocked));
-        let hop_cursor = agent.fhss_hop_cursor;
+        let hop_cursor = agent.reg.fhss_hop_cursor();
         let telemetry = agent.last_tx_telemetry();
         let used_airtime = |agent: &AnchorBeaconedAgent<16, DeterministicTestHash>| {
             agent
-                .eu_buckets
+                .reg
+                .eu_buckets()
                 .iter()
-                .chain(agent.us_dwell_buckets.iter())
+                .chain(agent.reg.us_dwell_buckets().iter())
                 .map(|bucket| bucket.used_airtime_us)
                 .sum::<u64>()
         };
@@ -1266,7 +1268,7 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
         assert!(!agent.radio.tx_active());
         assert!(!agent.sleep_locks().has_lock(SleepLockKind::RadioTxActive));
         assert_eq!(agent.last_tx_telemetry(), telemetry);
-        assert_eq!(agent.fhss_hop_cursor, hop_cursor);
+        assert_eq!(agent.reg.fhss_hop_cursor(), hop_cursor);
         assert!(used_airtime(&agent) <= charged);
         assert!(agent.radio.ctrl_queue[0].occupied);
         assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
@@ -1286,15 +1288,16 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
 #[test]
 fn rejected_app_tx_does_not_commit_delivery_or_spend_airtime() {
     let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
-    let airtime = leaf.dtn_bucket;
+    let airtime = leaf.reg.dtn_bucket();
     let epoch = leaf.reboot_epoch();
     let mut full = AgentOutputBuf::<0>::new();
     leaf.step_app_tx(1_000, 30, Priority::P1Standard, None, &[1], &mut full);
     assert!(!leaf.radio.tx_active());
     assert_eq!(leaf.reboot_epoch(), epoch);
-    assert_eq!(leaf.dtn_bucket, airtime);
+    assert_eq!(leaf.reg.dtn_bucket(), airtime);
     assert!(leaf
-        .eu_buckets
+        .reg
+        .eu_buckets()
         .iter()
         .all(|bucket| bucket.used_airtime_us == 0));
     assert_eq!(leaf.last_tx_telemetry(), None);
@@ -1757,10 +1760,11 @@ fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
         false,
         anchor.cfg.base_phy.bw_khz() as u32,
         legal_fhss_channels_for_phy(SimRegime::Us915, anchor.cfg.base_phy),
-        anchor.fhss_hop_cursor,
+        anchor.reg.fhss_hop_cursor(),
     );
-    anchor.us_dwell_last_update_ms[next_ch] = 1_000;
-    anchor.us_dwell_buckets[next_ch].used_airtime_us = 400_000;
+    anchor
+        .reg
+        .set_us_dwell_used_for_test(next_ch, 1_000, 400_000);
     anchor.radio.pending_coalesce.record(0);
     let blocked_before = anchor.stats.legal_tx_blocked;
 
