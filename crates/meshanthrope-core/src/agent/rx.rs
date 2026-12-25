@@ -685,7 +685,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let req_pow_bits = required_pow_bits(self.util_pct);
-        if !verify_join_pow(&req, req_pow_bits, &self.crypto) {
+        if !self.cfg.skip_join_pow && !verify_join_pow(&req, req_pow_bits, &self.crypto) {
             self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             return;
         }

@@ -679,6 +679,9 @@ pub struct AnchorAgentConfig {
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
+    /// Simulator-only CPU speedup: skip `JoinReq` Hashcash PoW solving/verification.
+    /// Defaults to `false` (mandatory real PoW on firmware and in security/Kani proofs).
+    pub skip_join_pow: bool,
 }
 
 impl AnchorAgentConfig {
@@ -758,6 +761,7 @@ impl AnchorAgentConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             is_concentrator: false,
+            skip_join_pow: false,
         }
     }
 
@@ -828,6 +832,7 @@ impl AnchorAgentConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             is_concentrator: false,
+            skip_join_pow: false,
         }
     }
 }

@@ -487,12 +487,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             pow_nonce: 0,
             cap_bitmap: 0x0F,
         };
-        let pow_bits = required_pow_bits(self.util_pct);
-        #[cfg(kani)]
-        const POW_SOLVE_MAX_ITERS: u32 = 4;
-        #[cfg(not(kani))]
-        const POW_SOLVE_MAX_ITERS: u32 = 4_096;
-        let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
+        if !self.cfg.skip_join_pow {
+            let pow_bits = required_pow_bits(self.util_pct);
+            #[cfg(kani)]
+            const POW_SOLVE_MAX_ITERS: u32 = 4;
+            #[cfg(not(kani))]
+            const POW_SOLVE_MAX_ITERS: u32 = 4_096;
+            let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
+        }
 
         let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
         req.encode_with_role(self.cfg.role as u8, &mut body);

@@ -1710,8 +1710,11 @@ impl<'a> SimEther<'a> {
                     deliveries.clear();
                     let mut any_collision = false;
                     let n_nodes = self.scenario.nodes.len();
-                    let proto_name = format!("{:?}", self.proto);
-                    let phy_name = format!("{:?}", tx.phy);
+                    let (proto_name, phy_name) = if self.trace.is_some() {
+                        (format!("{:?}", self.proto), format!("{:?}", tx.phy))
+                    } else {
+                        (String::new(), String::new())
+                    };
                     let trace_tx_seq = trace_tx_row_idx
                         .and_then(|idx| self.trace.as_deref().map(|t| t.tx_frames[idx].tx_seq))
                         .unwrap_or(0);
@@ -2185,9 +2188,14 @@ impl<'a> SimEther<'a> {
         tx_id: meshanthrope_core::agent::TxId,
         result: crate::agents::RadioAdmission,
     ) {
-        let mut sink = VecOutputSink(Vec::new());
-        self.agents[node_idx].radio_admission(now_ms, tx_id, result, &mut sink);
-        self.process_outputs(node_idx, now_ms, &sink.0);
+        let mut sink = std::mem::take(&mut self.out_buf.0);
+        sink.clear();
+        let mut wrapper = VecOutputSink(sink);
+        self.agents[node_idx].radio_admission(now_ms, tx_id, result, &mut wrapper);
+        sink = wrapper.0;
+        self.process_outputs(node_idx, now_ms, &sink);
+        sink.clear();
+        self.out_buf.0 = sink;
     }
 
     fn process_outputs(&mut self, node_idx: usize, now_ms: u64, outputs: &[NodeOutput]) {

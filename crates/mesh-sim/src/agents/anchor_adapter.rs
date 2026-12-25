@@ -140,6 +140,7 @@ impl AnchorBeaconedSimAgent {
             enable_iblt_sync: cfg.enable_iblt_sync || prof.anchor_always_on.enable_iblt_sync,
             enable_rlnc_broadcast: cfg.enable_rlnc_broadcast,
             is_concentrator: cfg.is_hilltop_concentrator(scenario, nd.id),
+            skip_join_pow: true,
         };
 
         let mut inner = Box::new(PLACEHOLDER_AGENT);
