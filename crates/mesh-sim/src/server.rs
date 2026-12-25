@@ -115,6 +115,7 @@ pub fn serve_web(
                         enable_iblt_sync: false,
                         enable_rlnc_broadcast: false,
                         enable_sack_rlnc: true,
+                        coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
                         enable_scoped_sync: false,
                         enable_rateless_iblt: false,
                         enable_graph_color_beacons: false,

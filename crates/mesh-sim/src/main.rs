@@ -39,6 +39,25 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CliCoalesceSchedule {
+    #[default]
+    Immediate,
+    PostBeacon,
+    NextBeacon,
+}
+
+impl CliCoalesceSchedule {
+    const fn to_core(self) -> meshanthrope_core::agent::CoalesceSchedule {
+        match self {
+            Self::Immediate => meshanthrope_core::agent::CoalesceSchedule::Immediate,
+            Self::PostBeacon => meshanthrope_core::agent::CoalesceSchedule::PostBeaconSlot,
+            Self::NextBeacon => meshanthrope_core::agent::CoalesceSchedule::NextBeaconEpoch,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run the experimental Meshtastic backend using a public simulation-only PSK.
@@ -171,6 +190,9 @@ enum Commands {
         /// Disable SACK-driven GF(256) IDNC Coded Repair for anchor-to-leaf downlinks (default: enabled).
         #[arg(long, default_value_t = false)]
         no_sack_rlnc: bool,
+        /// Opt-in coalescing schedule (`immediate|post-beacon|next-beacon`, default: `immediate`).
+        #[arg(long, value_enum, default_value_t = CliCoalesceSchedule::Immediate)]
+        coalesce_mode: CliCoalesceSchedule,
         /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
@@ -278,6 +300,10 @@ struct BatchCandidate {
     enable_scoped_sync: bool,
     #[serde(default)]
     enable_rateless_iblt: bool,
+    #[serde(default)]
+    enable_sack_rlnc: bool,
+    #[serde(default)]
+    coalesce_mode: CliCoalesceSchedule,
     #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
@@ -564,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             iblt_sync,
             rlnc_broadcast,
             no_sack_rlnc,
+            coalesce_mode,
             scoped_sync,
             no_scoped_sync,
             rateless_iblt,
@@ -667,6 +694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_iblt_sync: iblt_sync,
                 enable_rlnc_broadcast: rlnc_broadcast,
                 enable_sack_rlnc: !no_sack_rlnc,
+                coalesce_schedule: coalesce_mode.to_core(),
                 enable_scoped_sync: scoped_sync || !no_scoped_sync,
                 enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
                     && (scoped_sync || !no_scoped_sync),
@@ -996,7 +1024,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         concentrator_anchor_pct: 0,
                         enable_iblt_sync: c.enable_iblt_sync,
                         enable_rlnc_broadcast: c.enable_rlnc_broadcast,
-                        enable_sack_rlnc: true,
+                        enable_sack_rlnc: c.enable_sack_rlnc,
+                        coalesce_schedule: c.coalesce_mode.to_core(),
                         enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
                         enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,

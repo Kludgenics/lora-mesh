@@ -470,6 +470,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 tag: TIMER_TAG_BACKBONE_END,
                 arg,
             } => self.on_backbone_window_end(now_ms, arg, out),
+            TimerId::Custom {
+                tag: TIMER_TAG_SYNC_SLOT_WAKE,
+                ..
+            } => {
+                if !self.is_always_on()
+                    && self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
+                {
+                    self.open_rx_listen(
+                        now_ms,
+                        self.cfg.working_freq_hz,
+                        self.cfg.base_phy,
+                        now_ms.saturating_add(LEAF_SLOT_RX_WINDOW_MS),
+                        false,
+                        out,
+                    );
+                }
+            }
             TimerId::Custom { .. } => {}
         }
     }
@@ -574,8 +591,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let latest_bcast = self.bcast_hist[0];
         let raw_base = self.bcast_hist[overlap_idx];
         let has_state_work = !self.state_plane.is_empty();
+        let has_deferred_coalesce = !self.radio.pending_coalesce.is_empty()
+            && self.cfg.coalesce_schedule.flushes_on_next_beacon();
         let bcast_base_seq = if self.cfg.enable_cell_tdma
-            && (head_seq > latest_bcast || (allow_overlap && latest_bcast > raw_base))
+            && (head_seq > latest_bcast
+                || (allow_overlap && latest_bcast > raw_base)
+                || has_deferred_coalesce)
         {
             Some(raw_base.max(head_seq.saturating_sub(self.cfg.bundle_burst_cap as u32)))
         } else if has_state_work {
@@ -583,6 +604,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             None
         };
+        self.last_beacon_emitted_ms = now_ms;
+        self.last_beacon_had_post_bcast = bcast_base_seq.is_some();
 
         let mut ver_flags = if bcast_base_seq.is_some() {
             0x10 | FLAG_BEACON_POST_BCAST

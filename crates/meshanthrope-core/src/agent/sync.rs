@@ -776,25 +776,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             l
         };
 
-        let rx_ready = if self.is_always_on() {
-            true
-        } else {
-            let rx_win_ms: u64 = if is_micro_anchor_pull {
-                550
-            } else if self.cfg.enable_cell_tdma {
-                2_000
+        // For `enable_cell_tdma` non-MicroAnchor pulls, `tx.rs` (`TxPurpose::CursorSync`) is the
+        // single owner of post-TX RX listen / sleep-until-slot wake / `CursorSyncTimeout` so leaves
+        // never stay awake unnecessarily while queued or waiting for a scheduled broadcast slot.
+        let rx_ready =
+            if self.is_always_on() || (!is_micro_anchor_pull && self.cfg.enable_cell_tdma) {
+                true
             } else {
-                1_500
+                let rx_win_ms: u64 = if is_micro_anchor_pull { 550 } else { 1_500 };
+                self.open_rx_listen(
+                    now_ms,
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    now_ms.saturating_add(rx_win_ms),
+                    false,
+                    out,
+                )
             };
-            self.open_rx_listen(
-                now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                now_ms.saturating_add(rx_win_ms),
-                false,
-                out,
-            )
-        };
 
         let phy_token = if requested_phy == self.cfg.base_phy {
             if !self.is_infra_role() && !is_micro_anchor_pull {
@@ -1890,6 +1888,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         if self.cfg.role != NodeRoleKind::HilltopAnchor {
+            return;
+        }
+        // In `NextBeaconEpoch` / `Hybrid`, flush any full-epoch accumulated `pending_coalesce`
+        // requests right here while the entire cell is awake in `PostBeaconSnoop`!
+        if !self.radio.pending_coalesce.is_empty()
+            && self.cfg.coalesce_schedule.flushes_on_next_beacon()
+        {
+            self.on_flush_coalesced_sync(now_ms, out);
             return;
         }
         let end_seq = self.mmr.head_seq;

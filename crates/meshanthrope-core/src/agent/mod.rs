@@ -13,6 +13,7 @@ pub(crate) mod kani_fixtures;
 pub mod leaf_sync;
 pub mod radio_power;
 pub mod regulatory_gate;
+pub mod sync_schedule;
 pub mod tx_scheduler;
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
@@ -20,6 +21,10 @@ pub use radio_power::{
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
+pub use sync_schedule::{
+    plan_anchor_flush, plan_leaf_cursor_wait, post_beacon_sync_slot_ms, AnchorFlushPlan,
+    CoalesceSchedule, LeafCursorWaitPlan, LeafRxPlan, LEAF_SLOT_RX_WINDOW_MS,
+};
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
 };
@@ -268,6 +273,7 @@ const TIMER_TAG_CTRL_PUMP: u16 = 2;
 const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
 const TIMER_TAG_BACKBONE_START: u16 = 4;
 const TIMER_TAG_BACKBONE_END: u16 = 5;
+const TIMER_TAG_SYNC_SLOT_WAKE: u16 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
@@ -690,6 +696,9 @@ pub struct AnchorAgentConfig {
     /// 64-bit SACK bitmap to `SyncCursorReq` when holding out-of-order holes, and anchors
     /// emit 1 GF(256) coded repair frame whenever `>= 2` leaves hold complementary holes.
     pub enable_sack_rlnc: bool,
+    /// Opt-in coalescing schedule for `SyncCursorReq` -> broadcast `DataBundle` replies
+    /// (default: `CoalesceSchedule::Immediate`, featured off for Optuna tuning).
+    pub coalesce_schedule: CoalesceSchedule,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     pub enable_scoped_sync: bool,
@@ -786,6 +795,7 @@ impl AnchorAgentConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
+            coalesce_schedule: CoalesceSchedule::Immediate,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -861,6 +871,7 @@ impl AnchorAgentConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
+            coalesce_schedule: CoalesceSchedule::Immediate,
             enable_scoped_sync: false,
             enable_rateless_iblt: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
@@ -987,6 +998,7 @@ struct TrackedAnchor {
     peer_uid: u32,
     is_micro_anchor: bool,
     is_concentrator: bool,
+    last_beacon_had_post_bcast: bool,
     last_snr_db_x4: SnrQuarterDb,
     last_heard_ms: u64,
     last_beacon_seq: u16,
@@ -1012,6 +1024,7 @@ impl TrackedAnchor {
         peer_uid: 0,
         is_micro_anchor: false,
         is_concentrator: false,
+        last_beacon_had_post_bcast: false,
         last_snr_db_x4: SnrQuarterDb(i16::MIN),
         last_heard_ms: 0,
         last_beacon_seq: 0,
@@ -1631,6 +1644,8 @@ pub struct AnchorBeaconedAgent<
     next_beacon_seq: u16,
     next_bundle_id: u16,
     next_beacon_at_ms: u64,
+    last_beacon_emitted_ms: u64,
+    last_beacon_had_post_bcast: bool,
     inter_anchor_rr: usize,
     last_inter_anchor_sync_ms: u64,
     concentrator_adr_tier: u8,
@@ -1762,6 +1777,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
+            last_beacon_emitted_ms: 0,
+            last_beacon_had_post_bcast: false,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
@@ -1860,6 +1877,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
+            last_beacon_emitted_ms: 0,
+            last_beacon_had_post_bcast: false,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,

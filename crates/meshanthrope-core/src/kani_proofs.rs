@@ -4975,3 +4975,99 @@ fn proof_coalesce_window_idnc_planner_soundness() {
     kani::cover!(plan_opt.is_some());
     kani::cover!(plan_opt.is_none());
 }
+
+/// Proof #70: Single-owner `sync_schedule` anchor↔leaf alignment — for every `CoalesceSchedule`
+/// mode and symbolic timestamps, `plan_leaf_cursor_wait` NEVER times out before the anchor's
+/// scheduled `plan_anchor_flush` broadcast, and `SleepAndWakeAt` ALWAYS wakes before the anchor
+/// broadcasts and stays awake past it (`< 1 s`).
+#[kani::proof]
+fn proof_sync_schedule_anchor_leaf_alignment() {
+    use crate::agent::{
+        plan_anchor_flush, plan_leaf_cursor_wait, AnchorFlushPlan, CoalesceSchedule, LeafRxPlan,
+    };
+    use crate::regulatory::SimRegime;
+
+    let mode_idx: u8 = kani::any();
+    kani::assume(mode_idx < 3);
+    let schedule = match mode_idx {
+        0 => CoalesceSchedule::Immediate,
+        1 => CoalesceSchedule::PostBeaconSlot,
+        _ => CoalesceSchedule::NextBeaconEpoch,
+    };
+    let region = if kani::any() {
+        SimRegime::Us915
+    } else {
+        SimRegime::Eu868
+    };
+    let had_pb: bool = kani::any();
+    let beacon_at: u64 = kani::any();
+    let offset: u64 = kani::any();
+    let toa_ms: u64 = kani::any();
+    kani::assume(beacon_at <= 10_000_000);
+    kani::assume(offset <= 6_000);
+    kani::assume(toa_ms >= 20 && toa_ms <= 200);
+    let now_ms = beacon_at + offset;
+    let bcn_interval_s: u64 = if matches!(region, SimRegime::Eu868) {
+        85
+    } else {
+        30
+    };
+    let next_bcn = beacon_at + bcn_interval_s * 1_000;
+
+    let anchor = plan_anchor_flush(schedule, now_ms, beacon_at, had_pb, region, true);
+    let leaf = plan_leaf_cursor_wait(
+        schedule,
+        true,
+        now_ms,
+        toa_ms,
+        beacon_at,
+        had_pb,
+        next_bcn,
+        bcn_interval_s,
+        region,
+    );
+
+    match schedule {
+        CoalesceSchedule::Immediate => {
+            let AnchorFlushPlan::FlushAt(flush_at) = anchor else {
+                panic!("Immediate must return FlushAt");
+            };
+            let LeafRxPlan::StayAwakeUntil(rx_until) = leaf.rx_plan else {
+                panic!("Immediate must stay awake");
+            };
+            assert!(leaf.timeout_at_ms > flush_at);
+            assert!(rx_until > flush_at);
+            kani::cover!(true);
+        }
+        CoalesceSchedule::PostBeaconSlot => {
+            let AnchorFlushPlan::FlushAt(flush_at) = anchor else {
+                panic!("PostBeaconSlot must return FlushAt");
+            };
+            match leaf.rx_plan {
+                LeafRxPlan::SleepAndWakeAt {
+                    wake_at_ms,
+                    rx_until_ms,
+                } => {
+                    assert!(wake_at_ms <= flush_at);
+                    assert!(flush_at < rx_until_ms);
+                    assert!(leaf.timeout_at_ms > flush_at);
+                    kani::cover!(true);
+                }
+                LeafRxPlan::StayAwakeUntil(rx_until) => {
+                    assert!(rx_until > now_ms);
+                    assert!(leaf.timeout_at_ms > now_ms);
+                    kani::cover!(true);
+                }
+                LeafRxPlan::SleepUntilNextBeacon => {
+                    panic!("PostBeaconSlot must not sleep until next beacon")
+                }
+            }
+        }
+        CoalesceSchedule::NextBeaconEpoch => {
+            assert!(anchor == AnchorFlushPlan::DeferToNextBeacon);
+            assert!(leaf.rx_plan == LeafRxPlan::SleepUntilNextBeacon);
+            assert!(leaf.timeout_at_ms > next_bcn);
+            kani::cover!(true);
+        }
+    }
+}

@@ -332,6 +332,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.schedule_next_slotted_beacon_wake(now_ms, out);
         let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
+        self.tracked_anchors[a_idx].last_beacon_had_post_bcast = has_post_bcast;
         if self.leaf_sync.best_anchor_cell_id() != Some(beacon.cell_id) {
             if has_post_bcast {
                 self.open_rx_listen_kind(
@@ -911,9 +912,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 eff_scope,
                 eff_sack,
             );
-            if was_empty {
+            if let AnchorFlushPlan::FlushAt(at_ms) = plan_anchor_flush(
+                self.cfg.coalesce_schedule,
+                now_ms,
+                self.last_beacon_emitted_ms,
+                self.last_beacon_had_post_bcast,
+                self.cfg.region,
+                was_empty,
+            ) {
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(350),
+                    at_ms,
                     timer_id: TimerId::FlushCoalescedSync,
                 });
             }

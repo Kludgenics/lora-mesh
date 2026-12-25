@@ -253,6 +253,8 @@ pub struct SimConfig {
     #[serde(default)]
     pub enable_rlnc_broadcast: bool,
     pub enable_sack_rlnc: bool,
+    #[serde(skip)]
+    pub coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule,
     /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
     /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
     #[serde(default)]
@@ -406,6 +408,7 @@ impl SimConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
+            coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
             enable_scoped_sync: true,
             enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
@@ -431,6 +434,7 @@ impl Default for SimConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             enable_sack_rlnc: true,
+            coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
             enable_scoped_sync: true,
             enable_rateless_iblt: true,
             enable_graph_color_beacons: false,

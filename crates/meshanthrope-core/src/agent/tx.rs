@@ -321,20 +321,30 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 is_micro_anchor_pull,
             } => {
+                let mut beacon_ctx = (0u64, false, 0u64);
                 if let Some(a_idx) = self.find_anchor_idx(CellId(peer_cell_id)) {
                     self.tracked_anchors[a_idx].pending_cursor_tx = Some(tx_id);
                     self.tracked_anchors[a_idx].pending_cursor_start_seq = known_seq;
                     self.tracked_anchors[a_idx].pending_cursor_target_seq = target_seq;
+                    beacon_ctx = (
+                        self.tracked_anchors[a_idx].last_beacon_at_ms,
+                        self.tracked_anchors[a_idx].last_beacon_had_post_bcast,
+                        self.tracked_anchors[a_idx].next_beacon_at_ms,
+                    );
                 }
-                let timeout_ms = if is_micro_anchor_pull {
-                    1_200
-                } else if self.cfg.enable_cell_tdma {
-                    1_800
-                } else {
-                    1_200
-                };
+                let wait_plan = plan_leaf_cursor_wait(
+                    self.cfg.coalesce_schedule,
+                    !is_micro_anchor_pull && self.cfg.enable_cell_tdma,
+                    now_ms,
+                    toa_ms,
+                    beacon_ctx.0,
+                    beacon_ctx.1,
+                    beacon_ctx.2,
+                    self.cfg.beacon_interval_s,
+                    self.cfg.region,
+                );
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(timeout_ms),
+                    at_ms: wait_plan.timeout_at_ms,
                     timer_id: TimerId::CursorSyncTimeout {
                         peer_cell: CellId(peer_cell_id),
                         request_tx: tx_id,
@@ -342,14 +352,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     },
                 });
                 if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
-                    let _ = self.open_rx_listen(
-                        now_ms,
-                        self.cfg.working_freq_hz,
-                        self.cfg.base_phy,
-                        now_ms.saturating_add(toa_ms).saturating_add(timeout_ms),
-                        false,
-                        out,
-                    );
+                    match wait_plan.rx_plan {
+                        LeafRxPlan::StayAwakeUntil(rx_until) => {
+                            let _ = self.open_rx_listen(
+                                now_ms,
+                                self.cfg.working_freq_hz,
+                                self.cfg.base_phy,
+                                rx_until,
+                                false,
+                                out,
+                            );
+                        }
+                        LeafRxPlan::SleepAndWakeAt { wake_at_ms, .. } => {
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: wake_at_ms,
+                                timer_id: TimerId::Custom {
+                                    tag: TIMER_TAG_SYNC_SLOT_WAKE,
+                                    arg: wake_at_ms,
+                                },
+                            });
+                        }
+                        LeafRxPlan::SleepUntilNextBeacon => {}
+                    }
                 }
                 (TxTrafficClass::ControlSync, None)
             }
