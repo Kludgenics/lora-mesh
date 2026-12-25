@@ -725,6 +725,53 @@ pub enum ConfigValidationError {
     EuSf7UpshiftRequiresEu868,
 }
 
+/// Private-field validated witness wrapping an `AnchorAgentConfig` that passed
+/// [`AnchorAgentConfig::validate`].
+///
+/// Direct tuple construction is forbidden at compile time:
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::{AnchorAgentConfig, ValidatedAnchorAgentConfig};
+/// use meshanthrope_core::reconcile::NodeRoleKind;
+///
+/// let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
+/// let _forged = ValidatedAnchorAgentConfig(cfg);
+/// ```
+///
+/// Construct via [`ValidatedAnchorAgentConfig::try_new`] or
+/// [`AnchorAgentConfig::into_validated`]:
+///
+/// ```
+/// use meshanthrope_core::agent::{AnchorAgentConfig, ValidatedAnchorAgentConfig};
+/// use meshanthrope_core::reconcile::NodeRoleKind;
+///
+/// let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
+/// let validated = ValidatedAnchorAgentConfig::try_new(cfg).expect("default_us915 is valid");
+/// assert_eq!(validated.inner().node_uid, 1);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedAnchorAgentConfig(AnchorAgentConfig);
+
+impl ValidatedAnchorAgentConfig {
+    /// Validate `cfg` and mint a `ValidatedAnchorAgentConfig` witness.
+    pub const fn try_new(cfg: AnchorAgentConfig) -> Result<Self, ConfigValidationError> {
+        match cfg.validate() {
+            Ok(()) => Ok(Self(cfg)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borrow the validated configuration read-only.
+    pub const fn inner(&self) -> &AnchorAgentConfig {
+        &self.0
+    }
+
+    /// Unwrap the inner `AnchorAgentConfig`.
+    pub const fn into_inner(self) -> AnchorAgentConfig {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnchorAgentConfig {
     pub node_uid: u32,
@@ -865,6 +912,11 @@ impl AnchorAgentConfig {
             return Err(ConfigValidationError::EuSf7UpshiftRequiresEu868);
         }
         Ok(())
+    }
+
+    /// Validate `self` and return a compile-time-checked [`ValidatedAnchorAgentConfig`].
+    pub const fn into_validated(self) -> Result<ValidatedAnchorAgentConfig, ConfigValidationError> {
+        ValidatedAnchorAgentConfig::try_new(self)
     }
 
     pub const fn default_board_for_role(role: NodeRoleKind) -> BoardTarget {
@@ -2096,6 +2148,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_telemetry: None,
             stats: AgentStats::new(),
         }
+    }
+
+    /// Construct a new agent from a compile-time-validated configuration witness.
+    pub fn new_validated(cfg: ValidatedAnchorAgentConfig, crypto: H) -> Self {
+        Self::new(cfg.into_inner(), crypto)
+    }
+
+    /// Reset this agent in place from a compile-time-validated configuration witness.
+    pub fn reset_with_validated_config(&mut self, cfg: ValidatedAnchorAgentConfig, crypto: H) {
+        self.reset_with_config(cfg.into_inner(), crypto);
     }
 
     pub fn reset_with_config(&mut self, cfg: AnchorAgentConfig, crypto: H) {

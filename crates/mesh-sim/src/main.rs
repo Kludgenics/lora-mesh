@@ -8,11 +8,11 @@ use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
 use mesh_sim::loss_diagnostics::{PairedControlsReport, ProtocolControlResult};
 use mesh_sim::protocols::{
-    precompute_scenario, resolve_channel_plan, resolve_chunk_parity_mode, resolve_reconcile_mode,
-    run_anchor_batch_precomputed, run_execution_plans, run_head_to_head_with_campaign_options,
-    run_protocol, BatchCandidateSpec, ExecutionPlan, HeadToHeadCampaignOptions, ProtocolKind,
-    RoleTuningProfileSet, ScenarioDigests, SimChannelPlan, SimChunkParityMode, SimConfig,
-    SimReconcileMode,
+    build_sim_config_from_cli, precompute_scenario, run_anchor_batch_precomputed,
+    run_execution_plans, run_head_to_head_with_campaign_options, run_protocol, BatchCandidateSpec,
+    CliSimConfigInputs, ExecutionPlan, HeadToHeadCampaignOptions, ProtocolKind,
+    RoleTuningProfileSet, ScenarioDigests, SimChannelPlan, SimChunkParityMode, SimCoalesceSchedule,
+    SimConfig, SimReconcileMode,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::repair_observer::{
@@ -729,82 +729,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let parsed_region = parse_region(&region);
             let profiles = load_profiles(profile_json.as_ref(), parsed_region)?;
-            let beacon_interval_s = profiles.anchor_always_on.beacon_interval_s;
-            let (enable_fsk_local, enable_adaptive_phy) = match parsed_region {
-                RegionConfig::Us915 => {
-                    (fsk_local && !no_fsk_local, adaptive_phy && !no_adaptive_phy)
-                }
-                RegionConfig::Eu868 => (
-                    fsk_local && !no_fsk_local,
-                    adaptive_phy || (!no_adaptive_phy && !fsk_local),
-                ),
-            };
             let parsed_phy = parse_phy(&phy);
-            let enable_scoped_sync = scoped_sync || !no_scoped_sync;
-            let legacy_rateless = if rateless_iblt {
-                Some(true)
-            } else if no_rateless_iblt {
-                Some(false)
-            } else {
-                None
-            };
-            let resolved_reconcile_mode = resolve_reconcile_mode(
-                reconcile_mode.map(CliReconcileMode::to_sim),
-                profiles.anchor_always_on.reconcile_mode,
-                enable_scoped_sync,
-                iblt_sync.then_some(true),
-                legacy_rateless,
-                profiles.anchor_always_on.enable_iblt_sync,
-            )
-            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
-            let resolved_chunk_parity_mode = resolve_chunk_parity_mode(
-                chunk_parity_mode.map(CliChunkParityMode::to_sim),
-                profiles.anchor_always_on.chunk_parity_mode,
-                rlnc_broadcast.then_some(true),
-                profiles.anchor_always_on.enable_xor_fec,
-            )
-            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
-            let resolved_channel_plan = resolve_channel_plan(
-                parsed_region,
-                channel_plan.map(CliChannelPlan::to_sim),
-                eu_ma_split_ch.then_some(true),
-                eu_h17_dual_cell.then_some(true),
-            )
-            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
-            let cfg = SimConfig {
+            let cfg = build_sim_config_from_cli(CliSimConfigInputs {
                 region: parsed_region,
                 phy: parsed_phy,
-                enable_fsk_local,
-                enable_cad_wake: cad_wake,
-                enable_adaptive_phy,
-                enable_uplink_ack: uplink_ack || !no_uplink_ack,
-                enable_cell_tdma: cell_tdma || !no_cell_tdma,
-                tdma_overlap_beacons: tdma_overlap.clamp(1, 3),
-                enable_concentrator_anchors: concentrator_anchors || concentrator_pct > 0,
-                concentrator_anchor_pct: if concentrator_pct > 0 {
-                    concentrator_pct.min(100)
-                } else if concentrator_anchors {
-                    100
-                } else {
-                    0
-                },
-                reconcile_mode: resolved_reconcile_mode,
-                chunk_parity_mode: resolved_chunk_parity_mode,
-                enable_sack_rlnc: !no_sack_rlnc,
-                coalesce_schedule: coalesce_mode.to_core(),
-                enable_ma_coalesce: ma_coalesce,
-                enable_eu_sf7_upshift: eu_sf7_upshift,
-                channel_plan: resolved_channel_plan,
-                enable_lbt_cad: lbt_cad,
-                lbt_max_retries: lbt_max_retries.clamp(1, 8),
-                lbt_backoff_max_ms: lbt_backoff_max_ms.clamp(80, 2_000),
-                enable_scoped_sync,
-                enable_graph_color_beacons: graph_color_beacons,
-                beacon_interval_s,
+                fsk_local,
+                no_fsk_local,
+                cad_wake,
+                adaptive_phy,
+                no_adaptive_phy,
+                uplink_ack,
+                no_uplink_ack,
+                cell_tdma,
+                no_cell_tdma,
+                tdma_overlap,
+                concentrator_anchors,
+                concentrator_pct,
+                reconcile_mode: reconcile_mode.map(CliReconcileMode::to_sim),
+                chunk_parity_mode: chunk_parity_mode.map(CliChunkParityMode::to_sim),
+                channel_plan: channel_plan.map(CliChannelPlan::to_sim),
+                iblt_sync,
+                rlnc_broadcast,
+                no_sack_rlnc,
+                coalesce_mode: SimCoalesceSchedule::from_core(coalesce_mode.to_core()),
+                ma_coalesce,
+                eu_sf7_upshift,
+                eu_ma_split_ch,
+                eu_h17_dual_cell,
+                lbt_cad,
+                lbt_max_retries,
+                lbt_backoff_max_ms,
+                scoped_sync,
+                no_scoped_sync,
+                rateless_iblt,
+                no_rateless_iblt,
+                graph_color_beacons,
                 profiles,
-            };
-            cfg.validate()
-                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+            })
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
             let cohort_bundle = match generator_mode {
                 GeneratorMode::Cohorts | GeneratorMode::CohortsUniform => {
                     let bundle = build_cohort_scenario(

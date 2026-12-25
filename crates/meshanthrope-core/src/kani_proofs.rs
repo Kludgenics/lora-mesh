@@ -6361,6 +6361,11 @@ fn proof_anchor_config_validate_invariants() {
     cfg.enable_eu_sf7_upshift = enable_eu_sf7_upshift;
 
     let res = cfg.validate();
+    let val_res = cfg.into_validated();
+    assert!(val_res.is_ok() == res.is_ok());
+    if let Ok(validated) = val_res {
+        assert!(*validated.inner() == cfg);
+    }
 
     // Independent oracle over raw enum tags & bandwidths
     let plan_is_us = plan_idx == 0;

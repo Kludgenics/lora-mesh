@@ -353,12 +353,7 @@ fn sim_ether_enforces_rx_listen_gating_and_preamble_to_end_coverage() {
     );
 
     let scenario = make_single_tx_scenario(8, 14, tx_start_ms, payload.len());
-    let cfg = SimConfig {
-        region: RegionConfig::Eu868,
-        phy,
-        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-        ..SimConfig::default()
-    };
+    let cfg = SimConfig::for_region(RegionConfig::Eu868, phy);
     let freq = cfg.region.default_freq_hz(); // 869_525_000
     let phy_mod = phy.to_modulation();
 
@@ -471,12 +466,7 @@ fn sim_ether_rejects_mismatched_freq_or_phy_and_delivers_exact_bytes_on_match() 
     let phy = PhyPreset::EuDefFast;
     let payload: Vec<u8> = (0..180).map(|i| ((i * 3) ^ 0xA7) as u8).collect();
     let scenario = make_single_tx_scenario(4, 14, 2_000, payload.len());
-    let cfg = SimConfig {
-        region: RegionConfig::Eu868,
-        phy,
-        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-        ..SimConfig::default()
-    };
+    let cfg = SimConfig::for_region(RegionConfig::Eu868, phy);
     let working_freq = cfg.region.default_freq_hz(); // 869_525_000
     let discovery_freq = cfg.region.discovery_freq_hz(); // 868_100_000
 
@@ -608,12 +598,7 @@ fn sim_ether_blocks_rogue_node_agent_illegal_tx_and_increments_legal_tx_violatio
 
     for c in cases {
         let scenario = make_single_tx_scenario(2, c.tx_power_dbm, 2_000, payload.len());
-        let cfg = SimConfig {
-            region: c.region,
-            phy: c.cfg_phy,
-            profiles: RoleTuningProfileSet::for_region(c.region),
-            ..SimConfig::default()
-        };
+        let cfg = SimConfig::for_region(c.region, c.cfg_phy);
         let received = Arc::new(Mutex::new(Vec::new()));
         let agents: Vec<Box<dyn SimProtocolAgent>> = vec![
             Box::new(ScriptedTxAgent {
@@ -940,12 +925,7 @@ fn all_three_protocols_implement_node_agent_with_237b_byte_parity() {
         (RegionConfig::Us915, PhyPreset::ShortFast),
         (RegionConfig::Eu868, PhyPreset::EuDefFast),
     ] {
-        let cfg = SimConfig {
-            region,
-            phy,
-            profiles: RoleTuningProfileSet::for_region(region),
-            ..SimConfig::default()
-        };
+        let cfg = SimConfig::for_region(region, phy);
 
         let rep_node = make_sim_node(0, 0xA001, NodeRole::RepeaterHilltop);
         let leaf_a_node = make_sim_node(1, 0xB001, NodeRole::HandheldOutdoor);
@@ -1104,12 +1084,7 @@ fn run_head_to_head_byte_only_parity_and_us915_longfast_fail_closed() {
         (RegionConfig::Us915, PhyPreset::ShortFast),
         (RegionConfig::Eu868, PhyPreset::EuDefFast),
     ] {
-        let cfg = SimConfig {
-            region,
-            phy,
-            profiles: RoleTuningProfileSet::for_region(region),
-            ..SimConfig::default()
-        };
+        let cfg = SimConfig::for_region(region, phy);
         let res = run_head_to_head(&terrain, &scenario, &cfg);
         assert_eq!(res.runs.len(), 3);
         assert_eq!(res.runs[0].summary.protocol, ProtocolKind::ManagedFlooding);
@@ -1250,11 +1225,8 @@ fn anchor_radio_feature_non_regression_matrix() {
 
     // EU868 CAD-wake non-regression gate
     let eu_cfg = SimConfig {
-        region: RegionConfig::Eu868,
-        phy: PhyPreset::ShortFast,
         enable_cad_wake: true,
-        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-        ..SimConfig::default()
+        ..SimConfig::for_region(RegionConfig::Eu868, PhyPreset::ShortFast)
     };
     let eu_res = run_head_to_head(&terrain, &scenario, &eu_cfg);
     let eu_anchor = &eu_res.runs[2].summary;
@@ -1290,12 +1262,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
     let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 32, 32);
     let phy = PhyPreset::EuDefFast;
     let scenario = make_single_tx_scenario(2, 24, 500, 24);
-    let cfg = SimConfig {
-        region: RegionConfig::Eu868,
-        phy,
-        profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-        ..SimConfig::default()
-    };
+    let cfg = SimConfig::for_region(RegionConfig::Eu868, phy);
     let freq = cfg.region.default_freq_hz();
     let phy_mod = phy.to_modulation();
 

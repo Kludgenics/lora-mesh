@@ -352,7 +352,10 @@ def parse_run_file(path: Path, is_controls_json: bool) -> dict[str, Any]:
             "repair_opportunities": item.get("repair_opportunities"),
         }
     cfg = raw.get("config") or {}
-    iblt_flag = bool(cfg.get("enable_iblt_sync", False))
+    rec_mode = cfg.get("reconcile_mode")
+    iblt_flag = bool(cfg.get("enable_iblt_sync", False)) or (
+        rec_mode is not None and rec_mode != "negentropy"
+    )
     iblt_prof = bool(
         ((cfg.get("profiles") or {}).get("anchor_always_on") or {}).get("enable_iblt_sync", False)
     )

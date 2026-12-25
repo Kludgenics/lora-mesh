@@ -38,38 +38,111 @@ def base_profile(region: str) -> dict[str, Any]:
 
 
 def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, Any]:
+    """Sample the full conditional search space documented in `tools/optuna/knob_inventory.json`."""
     prof = base_profile(region)
     a = prof["anchor_always_on"]
     m = prof["micro_anchor_proxy"]
     l = prof["leaf_handheld_battery"]
 
-    a["beacon_interval_s"] = trial.suggest_int("beacon_interval_s", 35, 110, step=5)
-    a["inter_anchor_sync_interval_s"] = trial.suggest_int("inter_anchor_sync_interval_s", 12, 48, step=4)
-    a["bundle_max_items_per_frame"] = trial.suggest_int("bundle_max_items_per_frame", 8, 22, step=2)
-    a["bundle_burst_cap"] = trial.suggest_int("bundle_burst_cap", 24, 80, step=8)
-    a["immediate_flush_delay_ms"] = trial.suggest_int("immediate_flush_delay_ms", 100, 1200, step=50)
-
-    m["max_bundle_burst"] = trial.suggest_int("ma_max_bundle_burst", 12, 48, step=4)
-    m["micro_anchor_coalesce_delay_ms"] = trial.suggest_int("ma_coalesce_delay_ms", 100, 900, step=50)
-    m["micro_pull_min_interval_ms"] = trial.suggest_int("ma_pull_min_interval_ms", 15000, 110000, step=5000)
-    m["ma_reply_cooldown_ms"] = trial.suggest_int("ma_reply_cooldown_ms", 0, 20000, step=1000)
-    m["ma_suppress_when_hilltop_heard"] = trial.suggest_categorical("ma_suppress_when_hilltop_heard", [False, True])
-
-    l["cursor_backoff_base_ms"] = trial.suggest_int("cursor_backoff_base_ms", 40, 280, step=20)
-    l["uplink_retry_limit"] = trial.suggest_int("uplink_retry_limit", 1, 3)
-    l["active_chat_hold_ms"] = trial.suggest_int("active_chat_hold_ms", 0, 6000, step=1000)
-    l["leaf_slot_rx_window_ms"] = trial.suggest_int("leaf_slot_rx_window_ms", 500, 2200, step=100)
-    l["adaptive_phy_snr_margin_qdb"] = trial.suggest_int("adaptive_phy_snr_margin_qdb", -8, 24, step=4)
-
-    coalesce_mode = trial.suggest_categorical("coalesce_mode", ["immediate", "post-beacon", "next-beacon"])
+    # 1. Core protocol mode switches (all categoricals exposed, conditional dependencies enforced)
+    enable_scoped_sync = trial.suggest_categorical("enable_scoped_sync", [False, True])
+    if enable_scoped_sync:
+        reconcile_mode = trial.suggest_categorical(
+            "reconcile_mode_scoped", ["scoped_iblt20", "rateless_iblt"]
+        )
+    else:
+        reconcile_mode = trial.suggest_categorical(
+            "reconcile_mode_unscoped", ["negentropy", "unfiltered_iblt20"]
+        )
+    chunk_parity_mode = trial.suggest_categorical(
+        "chunk_parity_mode", ["none", "xor_fec", "rlnc_broadcast"]
+    )
+    enable_cell_tdma = trial.suggest_categorical("enable_cell_tdma", [False, True])
+    tdma_overlap_beacons = (
+        trial.suggest_int("tdma_overlap_beacons", 1, 3) if enable_cell_tdma else 2
+    )
+    enable_uplink_ack = trial.suggest_categorical("enable_uplink_ack", [False, True])
+    enable_cad_wake = trial.suggest_categorical("enable_cad_wake", [False, True])
+    coalesce_mode = trial.suggest_categorical(
+        "coalesce_mode", ["immediate", "post-beacon", "next-beacon"]
+    )
     enable_ma_coalesce = trial.suggest_categorical("enable_ma_coalesce", [False, True])
     enable_adaptive_phy = trial.suggest_categorical("enable_adaptive_phy", [False, True])
     enable_fsk_local = trial.suggest_categorical("enable_fsk_local", [False, True])
     enable_sack_rlnc = trial.suggest_categorical("enable_sack_rlnc", [False, True])
-    enable_graph_color_beacons = trial.suggest_categorical("enable_graph_color_beacons", [False, True])
+    enable_graph_color_beacons = trial.suggest_categorical(
+        "enable_graph_color_beacons", [False, True]
+    )
     enable_lbt_cad = trial.suggest_categorical("enable_lbt_cad", [False, True])
-    lbt_max_retries = trial.suggest_int("lbt_max_retries", 2, 8, step=2)
-    lbt_backoff_max_ms = trial.suggest_int("lbt_backoff_max_ms", 150, 1200, step=150)
+    if enable_lbt_cad:
+        lbt_max_retries = trial.suggest_int("lbt_max_retries", 1, 8)
+        lbt_backoff_max_ms = trial.suggest_int("lbt_backoff_max_ms", 150, 1200, step=150)
+    else:
+        lbt_max_retries = 4
+        lbt_backoff_max_ms = 400
+
+    # 2. Anchor always-on numeric knobs (conditional where mode-gated)
+    a["beacon_interval_s"] = trial.suggest_int("beacon_interval_s", 35, 110, step=5)
+    a["inter_anchor_sync_interval_s"] = trial.suggest_int(
+        "inter_anchor_sync_interval_s", 12, 48, step=4
+    )
+    a["bundle_max_items_per_frame"] = trial.suggest_int("bundle_max_items_per_frame", 8, 22, step=2)
+    a["bundle_burst_cap"] = trial.suggest_int("bundle_burst_cap", 24, 80, step=8)
+    a["disc_dwell_ms"] = trial.suggest_int("disc_dwell_ms", 800, 1800, step=100)
+    a["p2_suppress_util_pct"] = trial.suggest_int("p2_suppress_util_pct", 30, 60, step=5)
+    if reconcile_mode == "negentropy":
+        a["neg_mode1_split_k"] = trial.suggest_int("neg_mode1_split_k", 4, 10, step=2)
+    if coalesce_mode == "immediate":
+        a["immediate_flush_delay_ms"] = trial.suggest_int(
+            "immediate_flush_delay_ms", 100, 1200, step=50
+        )
+
+    # 3. MicroAnchor & ferry numeric knobs (conditional on ma_coalesce / suppression)
+    m["upstream_sync_interval_s"] = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
+    m["max_bundle_burst"] = trial.suggest_int("ma_max_bundle_burst", 12, 48, step=4)
+    if enable_ma_coalesce:
+        m["micro_anchor_coalesce_delay_ms"] = trial.suggest_int(
+            "ma_coalesce_delay_ms", 100, 900, step=50
+        )
+    m["micro_pull_min_interval_ms"] = trial.suggest_int(
+        "ma_pull_min_interval_ms", 15000, 110000, step=5000
+    )
+    m["ma_suppress_when_hilltop_heard"] = trial.suggest_categorical(
+        "ma_suppress_when_hilltop_heard", [False, True]
+    )
+    if not m["ma_suppress_when_hilltop_heard"]:
+        m["ma_reply_cooldown_ms"] = trial.suggest_int("ma_reply_cooldown_ms", 0, 20000, step=1000)
+    m["ferry_sync_interval_ms"] = trial.suggest_int(
+        "ferry_sync_interval_ms", 10000, 40000, step=2000
+    )
+
+    # 4. Leaf handheld battery knobs (conditional on uplink_ack, cad_wake, post-beacon, adaptive_phy)
+    l["cursor_backoff_base_ms"] = trial.suggest_int("cursor_backoff_base_ms", 40, 280, step=20)
+    l["cursor_backoff_snr_scale_ms"] = trial.suggest_int(
+        "cursor_backoff_snr_scale_ms", 10, 60, step=5
+    )
+    l["anchor_hyst_db"] = round(trial.suggest_float("anchor_hyst_db", 2.0, 8.0, step=0.5), 2)
+    if enable_uplink_ack:
+        l["uplink_retry_limit"] = trial.suggest_int("uplink_retry_limit", 1, 3)
+    l["p2_defer_backoff_ms"] = trial.suggest_int("p2_defer_backoff_ms", 1000, 4000, step=500)
+    l["direct_p2p_snr_margin_db"] = round(
+        trial.suggest_float("direct_p2p_snr_margin_db", 2.0, 8.0, step=0.5), 2
+    )
+    if enable_cad_wake:
+        l["cad_wake_window_ms"] = trial.suggest_int("cad_wake_window_ms", 80, 300, step=20)
+        l["cad_wake_cooldown_ms"] = trial.suggest_int("cad_wake_cooldown_ms", 1000, 6000, step=500)
+    l["active_chat_hold_ms"] = trial.suggest_int("active_chat_hold_ms", 0, 6000, step=1000)
+    if coalesce_mode == "post-beacon":
+        l["leaf_slot_rx_window_ms"] = trial.suggest_int(
+            "leaf_slot_rx_window_ms", 500, 2200, step=100
+        )
+    if enable_adaptive_phy:
+        l["adaptive_phy_snr_margin_qdb"] = trial.suggest_int(
+            "adaptive_phy_snr_margin_qdb", -8, 24, step=4
+        )
+    l["alligator_cooldown_ms"] = trial.suggest_int(
+        "alligator_cooldown_ms", 15000, 60000, step=5000
+    )
 
     if region == "eu868":
         enable_eu_sf7_upshift = trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
@@ -86,15 +159,15 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
 
     return {
         "id": trial.number,
-        "enable_cell_tdma": True,
-        "tdma_overlap_beacons": 2,
-        "enable_uplink_ack": True,
+        "enable_cell_tdma": enable_cell_tdma,
+        "tdma_overlap_beacons": tdma_overlap_beacons,
+        "enable_uplink_ack": enable_uplink_ack,
         "enable_adaptive_phy": enable_adaptive_phy,
         "enable_fsk_local": enable_fsk_local,
-        "enable_cad_wake": False,
-        "reconcile_mode": "rateless_iblt",
-        "chunk_parity_mode": "none",
-        "enable_scoped_sync": True,
+        "enable_cad_wake": enable_cad_wake,
+        "reconcile_mode": reconcile_mode,
+        "chunk_parity_mode": chunk_parity_mode,
+        "enable_scoped_sync": enable_scoped_sync,
         "enable_sack_rlnc": enable_sack_rlnc,
         "coalesce_mode": coalesce_mode,
         "enable_ma_coalesce": enable_ma_coalesce,

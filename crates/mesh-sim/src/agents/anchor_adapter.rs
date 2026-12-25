@@ -121,11 +121,7 @@ impl AnchorBeaconedSimAgent {
             beacon_slot_offset_ms,
             inter_anchor_sync_interval_s: prof.anchor_always_on.inter_anchor_sync_interval_s,
             upstream_sync_interval_s: prof.micro_anchor_proxy.upstream_sync_interval_s,
-            ferry_sync_interval_ms: if matches!(cfg.region, crate::radio::RegionConfig::Eu868) {
-                25_000
-            } else {
-                18_000
-            },
+            ferry_sync_interval_ms: prof.micro_anchor_proxy.ferry_sync_interval_ms,
             bundle_max_items_per_frame: prof.anchor_always_on.bundle_max_items_per_frame,
             bundle_burst_cap: prof.anchor_always_on.bundle_burst_cap,
             ma_bundle_burst_cap: prof.micro_anchor_proxy.max_bundle_burst,
@@ -147,7 +143,7 @@ impl AnchorBeaconedSimAgent {
             p2_defer_backoff_ms: prof.leaf_handheld_battery.p2_defer_backoff_ms,
             direct_p2p_snr_margin_db_x4: (prof.leaf_handheld_battery.direct_p2p_snr_margin_db * 4.0)
                 .round() as i16,
-            alligator_cooldown_ms: 30_000,
+            alligator_cooldown_ms: prof.leaf_handheld_battery.alligator_cooldown_ms,
             active_chat_hold_ms: prof.leaf_handheld_battery.active_chat_hold_ms,
             clock_source: if nd.board.to_core().profile().has_ext_xtal32k {
                 meshanthrope_core::rtc_margin::ClockSource::Xtal32k {
@@ -198,8 +194,11 @@ impl AnchorBeaconedSimAgent {
             },
         };
 
+        let validated_cfg = agent_cfg
+            .into_validated()
+            .expect("AnchorBeaconedSimAgent requires a validated AnchorAgentConfig");
         let mut inner = Box::new(PLACEHOLDER_AGENT);
-        inner.reset_with_config(agent_cfg, RustCryptoProvider);
+        inner.reset_with_validated_config(validated_cfg, RustCryptoProvider);
         Self {
             inner,
             allow_beacons,

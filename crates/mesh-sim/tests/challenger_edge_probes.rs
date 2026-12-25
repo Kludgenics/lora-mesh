@@ -265,13 +265,10 @@ fn probe_head_to_head_us915_adaptive_fsk_and_eu868_multi_seed() {
             "EU868 EuDefFast Adaptive+FSK seed=77",
             77u64,
             SimConfig {
-                region: RegionConfig::Eu868,
-                phy: PhyPreset::EuDefFast,
                 enable_adaptive_phy: true,
                 enable_fsk_local: true,
                 beacon_interval_s: 85,
-                profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-                ..SimConfig::default()
+                ..SimConfig::for_region(RegionConfig::Eu868, PhyPreset::EuDefFast)
             },
         ),
     ];

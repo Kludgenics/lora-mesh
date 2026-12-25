@@ -233,6 +233,14 @@ fn default_leaf_slot_rx_window_ms() -> u64 {
     meshanthrope_core::agent::LEAF_SLOT_RX_WINDOW_MS
 }
 
+fn default_ferry_sync_interval_ms() -> u64 {
+    18_000
+}
+
+fn default_alligator_cooldown_ms() -> u64 {
+    30_000
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MicroAnchorProxyProfile {
     pub upstream_sync_interval_s: u64,
@@ -247,6 +255,8 @@ pub struct MicroAnchorProxyProfile {
     pub ma_reply_cooldown_ms: u64,
     #[serde(default)]
     pub ma_suppress_when_hilltop_heard: bool,
+    #[serde(default = "default_ferry_sync_interval_ms")]
+    pub ferry_sync_interval_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,6 +279,8 @@ pub struct LeafHandheldBatteryProfile {
     pub leaf_slot_rx_window_ms: u64,
     #[serde(default)]
     pub adaptive_phy_snr_margin_qdb: i16,
+    #[serde(default = "default_alligator_cooldown_ms")]
+    pub alligator_cooldown_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,6 +345,7 @@ impl RoleTuningProfileSet {
                 micro_pull_min_interval_ms: base.micro_pull_min_interval_ms,
                 ma_reply_cooldown_ms: base.ma_reply_cooldown_ms,
                 ma_suppress_when_hilltop_heard: base.ma_suppress_when_hilltop_heard,
+                ferry_sync_interval_ms: base.ferry_sync_interval_ms,
             },
             leaf_handheld_battery: LeafHandheldBatteryProfile {
                 wor_cad_interval_ms: 3_500,
@@ -348,6 +361,7 @@ impl RoleTuningProfileSet {
                 active_chat_hold_ms: base.active_chat_hold_ms,
                 leaf_slot_rx_window_ms: base.leaf_slot_rx_window_ms,
                 adaptive_phy_snr_margin_qdb: base.adaptive_phy_snr_margin_qdb,
+                alligator_cooldown_ms: base.alligator_cooldown_ms,
             },
         }
     }
@@ -403,7 +417,7 @@ pub struct SimConfig {
     pub chunk_parity_mode: SimChunkParityMode,
     /// Independent SACK-driven 1-TX GF(256) IDNC coded repair (composable with any `chunk_parity_mode`).
     pub enable_sack_rlnc: bool,
-    #[serde(skip)]
+    #[serde(default, with = "coalesce_schedule_serde")]
     pub coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule,
     pub enable_ma_coalesce: bool,
     /// Independent EU868 short-range adaptive link PHY upshift to SF7 (`Eu868` only).
@@ -439,6 +453,20 @@ fn default_chunk_parity_mode() -> SimChunkParityMode {
 
 fn default_channel_plan() -> SimChannelPlan {
     SimChannelPlan::Us915Fhss
+}
+
+mod coalesce_schedule_serde {
+    use super::SimCoalesceSchedule;
+    use meshanthrope_core::agent::CoalesceSchedule;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &CoalesceSchedule, s: S) -> Result<S::Ok, S::Error> {
+        SimCoalesceSchedule::from_core(*val).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CoalesceSchedule, D::Error> {
+        SimCoalesceSchedule::deserialize(d).map(SimCoalesceSchedule::to_core)
+    }
 }
 
 impl SimConfig {
@@ -564,8 +592,32 @@ impl SimConfig {
     }
 
     /// Validate simulator configuration against the single `meshanthrope_core::agent::AnchorAgentConfig::validate`
-    /// SSOT plus `RoleTuningProfileSet` internal consistency.
+    /// SSOT plus explicit range checks and `RoleTuningProfileSet` internal consistency.
     pub fn validate(&self) -> Result<(), String> {
+        if !(1..=3).contains(&self.tdma_overlap_beacons) {
+            return Err(format!(
+                "invalid field tdma_overlap_beacons={}: must be in 1..=3",
+                self.tdma_overlap_beacons
+            ));
+        }
+        if !(1..=8).contains(&self.lbt_max_retries) {
+            return Err(format!(
+                "invalid field lbt_max_retries={}: must be in 1..=8",
+                self.lbt_max_retries
+            ));
+        }
+        if !(80..=2_000).contains(&self.lbt_backoff_max_ms) {
+            return Err(format!(
+                "invalid field lbt_backoff_max_ms={}: must be in 80..=2000",
+                self.lbt_backoff_max_ms
+            ));
+        }
+        if self.concentrator_anchor_pct > 100 {
+            return Err(format!(
+                "invalid field concentrator_anchor_pct={}: must be in 0..=100",
+                self.concentrator_anchor_pct
+            ));
+        }
         if let Some(prof_parity) = self.profiles.anchor_always_on.chunk_parity_mode {
             if self.profiles.anchor_always_on.enable_xor_fec
                 && prof_parity != SimChunkParityMode::XorFec
@@ -582,6 +634,11 @@ impl SimConfig {
             }
         }
         if let Some(prof_rec) = self.profiles.anchor_always_on.reconcile_mode {
+            if self.profiles.anchor_always_on.enable_iblt_sync && !prof_rec.uses_iblt() {
+                return Err(format!(
+                    "conflicting profile fields: profiles.anchor_always_on.reconcile_mode={prof_rec:?} conflicts with legacy enable_iblt_sync=true"
+                ));
+            }
             if prof_rec != self.reconcile_mode {
                 return Err(format!(
                     "conflicting fields: SimConfig.reconcile_mode={:?} conflicts with profiles.anchor_always_on.reconcile_mode={prof_rec:?}",
@@ -604,7 +661,8 @@ impl SimConfig {
         probe.enable_scoped_sync = self.enable_scoped_sync;
         probe.enable_eu_sf7_upshift = self.enable_eu_sf7_upshift;
         probe
-            .validate()
+            .into_validated()
+            .map(|_| ())
             .map_err(|err| format!("invalid SimConfig ({err:?})"))
     }
 
@@ -707,8 +765,8 @@ pub struct BatchCandidateSpec {
     pub enable_iblt_sync: Option<bool>,
     #[serde(default)]
     pub enable_rlnc_broadcast: Option<bool>,
-    #[serde(default = "default_true")]
-    pub enable_scoped_sync: bool,
+    #[serde(default)]
+    pub enable_scoped_sync: Option<bool>,
     #[serde(default)]
     pub enable_rateless_iblt: Option<bool>,
     #[serde(default = "default_true")]
@@ -736,18 +794,25 @@ pub struct BatchCandidateSpec {
 
 impl BatchCandidateSpec {
     /// Resolve and validate a `BatchCandidateSpec` into a canonical `SimConfig`.
+    /// Preserves explicit `"enable_scoped_sync": false` so contradictory combinations
+    /// (e.g. `enable_scoped_sync=false` with `reconcile_mode=rateless_iblt`) fail closed.
     pub fn into_sim_config(
         self,
         region: RegionConfig,
         phy: PhyPreset,
     ) -> Result<SimConfig, String> {
-        // 1. Resolve `enable_scoped_sync` and `reconcile_mode`
-        let enable_scoped_sync = self.enable_scoped_sync
-            || self.enable_rateless_iblt == Some(true)
-            || matches!(
-                self.reconcile_mode,
-                Some(SimReconcileMode::ScopedIblt20 | SimReconcileMode::RatelessIblt)
-            );
+        // 1. Resolve `enable_scoped_sync` without coercing an explicit `false`.
+        let enable_scoped_sync = match self.enable_scoped_sync {
+            Some(explicit) => explicit,
+            None => {
+                self.enable_rateless_iblt == Some(true)
+                    || matches!(
+                        self.reconcile_mode,
+                        Some(SimReconcileMode::ScopedIblt20 | SimReconcileMode::RatelessIblt)
+                    )
+                    || (self.reconcile_mode.is_none() && self.enable_rateless_iblt.is_none())
+            }
+        };
         let reconcile_mode = resolve_reconcile_mode(
             self.reconcile_mode,
             self.profiles.anchor_always_on.reconcile_mode,
@@ -777,7 +842,7 @@ impl BatchCandidateSpec {
             region,
             phy,
             enable_cell_tdma: self.enable_cell_tdma,
-            tdma_overlap_beacons: self.tdma_overlap_beacons.clamp(1, 3),
+            tdma_overlap_beacons: self.tdma_overlap_beacons,
             enable_concentrator_anchors: false,
             concentrator_anchor_pct: 0,
             reconcile_mode,
@@ -788,8 +853,8 @@ impl BatchCandidateSpec {
             enable_eu_sf7_upshift: self.enable_eu_sf7_upshift,
             channel_plan,
             enable_lbt_cad: self.enable_lbt_cad,
-            lbt_max_retries: self.lbt_max_retries.clamp(1, 8),
-            lbt_backoff_max_ms: self.lbt_backoff_max_ms.clamp(80, 2_000),
+            lbt_max_retries: self.lbt_max_retries,
+            lbt_backoff_max_ms: self.lbt_backoff_max_ms,
             enable_scoped_sync,
             enable_graph_color_beacons: self.enable_graph_color_beacons,
             enable_uplink_ack: self.enable_uplink_ack,
@@ -802,6 +867,187 @@ impl BatchCandidateSpec {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+/// Resolve a mutually exclusive positive/negative CLI boolean flag pair, rejecting when both are set.
+pub fn resolve_bool_pair(
+    pos: bool,
+    neg: bool,
+    pos_flag: &str,
+    neg_flag: &str,
+    default_val: bool,
+) -> Result<bool, String> {
+    if pos && neg {
+        return Err(format!(
+            "conflicting CLI flags: {pos_flag} and {neg_flag} cannot both be set"
+        ));
+    }
+    if pos {
+        Ok(true)
+    } else if neg {
+        Ok(false)
+    } else {
+        Ok(default_val)
+    }
+}
+
+/// Structured CLI inputs for building and validating a `SimConfig` through the exact same
+/// resolution & validation boundary as `BatchCandidateSpec`.
+#[derive(Clone, Debug)]
+pub struct CliSimConfigInputs {
+    pub region: RegionConfig,
+    pub phy: PhyPreset,
+    pub fsk_local: bool,
+    pub no_fsk_local: bool,
+    pub cad_wake: bool,
+    pub adaptive_phy: bool,
+    pub no_adaptive_phy: bool,
+    pub uplink_ack: bool,
+    pub no_uplink_ack: bool,
+    pub cell_tdma: bool,
+    pub no_cell_tdma: bool,
+    pub tdma_overlap: u8,
+    pub concentrator_anchors: bool,
+    pub concentrator_pct: u8,
+    pub reconcile_mode: Option<SimReconcileMode>,
+    pub chunk_parity_mode: Option<SimChunkParityMode>,
+    pub channel_plan: Option<SimChannelPlan>,
+    pub iblt_sync: bool,
+    pub rlnc_broadcast: bool,
+    pub no_sack_rlnc: bool,
+    pub coalesce_mode: SimCoalesceSchedule,
+    pub ma_coalesce: bool,
+    pub eu_sf7_upshift: bool,
+    pub eu_ma_split_ch: bool,
+    pub eu_h17_dual_cell: bool,
+    pub lbt_cad: bool,
+    pub lbt_max_retries: u8,
+    pub lbt_backoff_max_ms: u16,
+    pub scoped_sync: bool,
+    pub no_scoped_sync: bool,
+    pub rateless_iblt: bool,
+    pub no_rateless_iblt: bool,
+    pub graph_color_beacons: bool,
+    pub profiles: RoleTuningProfileSet,
+}
+
+/// Build and validate a `SimConfig` from CLI flags, rejecting conflicting flag pairs,
+/// conflicting legacy/canonical fields, out-of-range integers, and illegal PHY/channel combos.
+pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig, String> {
+    let enable_fsk_local = resolve_bool_pair(
+        inputs.fsk_local,
+        inputs.no_fsk_local,
+        "--fsk-local",
+        "--no-fsk-local",
+        false,
+    )?;
+    let default_adaptive_phy = match inputs.region {
+        RegionConfig::Us915 => false,
+        RegionConfig::Eu868 => !enable_fsk_local,
+    };
+    let enable_adaptive_phy = resolve_bool_pair(
+        inputs.adaptive_phy,
+        inputs.no_adaptive_phy,
+        "--adaptive-phy",
+        "--no-adaptive-phy",
+        default_adaptive_phy,
+    )?;
+    let enable_uplink_ack = resolve_bool_pair(
+        inputs.uplink_ack,
+        inputs.no_uplink_ack,
+        "--uplink-ack",
+        "--no-uplink-ack",
+        true,
+    )?;
+    let enable_cell_tdma = resolve_bool_pair(
+        inputs.cell_tdma,
+        inputs.no_cell_tdma,
+        "--cell-tdma",
+        "--no-cell-tdma",
+        true,
+    )?;
+    let enable_scoped_sync = resolve_bool_pair(
+        inputs.scoped_sync,
+        inputs.no_scoped_sync,
+        "--scoped-sync",
+        "--no-scoped-sync",
+        true,
+    )?;
+    if inputs.rateless_iblt && inputs.no_rateless_iblt {
+        return Err(
+            "conflicting CLI flags: --rateless-iblt and --no-rateless-iblt cannot both be set"
+                .to_string(),
+        );
+    }
+    let legacy_rateless = if inputs.rateless_iblt {
+        Some(true)
+    } else if inputs.no_rateless_iblt {
+        Some(false)
+    } else {
+        None
+    };
+
+    let reconcile_mode = resolve_reconcile_mode(
+        inputs.reconcile_mode,
+        inputs.profiles.anchor_always_on.reconcile_mode,
+        enable_scoped_sync,
+        inputs.iblt_sync.then_some(true),
+        legacy_rateless,
+        inputs.profiles.anchor_always_on.enable_iblt_sync,
+    )?;
+    let chunk_parity_mode = resolve_chunk_parity_mode(
+        inputs.chunk_parity_mode,
+        inputs.profiles.anchor_always_on.chunk_parity_mode,
+        inputs.rlnc_broadcast.then_some(true),
+        inputs.profiles.anchor_always_on.enable_xor_fec,
+    )?;
+    let channel_plan = resolve_channel_plan(
+        inputs.region,
+        inputs.channel_plan,
+        inputs.eu_ma_split_ch.then_some(true),
+        inputs.eu_h17_dual_cell.then_some(true),
+    )?;
+    if inputs.concentrator_pct > 100 {
+        return Err(format!(
+            "invalid field --concentrator-pct={}: must be in 0..=100",
+            inputs.concentrator_pct
+        ));
+    }
+    let concentrator_anchor_pct = if inputs.concentrator_pct > 0 {
+        inputs.concentrator_pct
+    } else if inputs.concentrator_anchors {
+        100
+    } else {
+        0
+    };
+    let cfg = SimConfig {
+        region: inputs.region,
+        phy: inputs.phy,
+        enable_fsk_local,
+        enable_cad_wake: inputs.cad_wake,
+        enable_adaptive_phy,
+        enable_uplink_ack,
+        enable_cell_tdma,
+        tdma_overlap_beacons: inputs.tdma_overlap,
+        enable_concentrator_anchors: inputs.concentrator_anchors || inputs.concentrator_pct > 0,
+        concentrator_anchor_pct,
+        reconcile_mode,
+        chunk_parity_mode,
+        enable_sack_rlnc: !inputs.no_sack_rlnc,
+        coalesce_schedule: inputs.coalesce_mode.to_core(),
+        enable_ma_coalesce: inputs.ma_coalesce,
+        enable_eu_sf7_upshift: inputs.eu_sf7_upshift,
+        channel_plan,
+        enable_lbt_cad: inputs.lbt_cad,
+        lbt_max_retries: inputs.lbt_max_retries,
+        lbt_backoff_max_ms: inputs.lbt_backoff_max_ms,
+        enable_scoped_sync,
+        enable_graph_color_beacons: inputs.graph_color_beacons,
+        beacon_interval_s: inputs.profiles.anchor_always_on.beacon_interval_s,
+        profiles: inputs.profiles,
+    };
+    cfg.validate()?;
+    Ok(cfg)
 }
 
 /// Resolve canonical `SimReconcileMode` from optional canonical enum + optional legacy booleans,
@@ -818,6 +1064,13 @@ pub fn resolve_reconcile_mode(
         if c != p {
             return Err(format!(
                 "conflicting fields: reconcile_mode={c:?} conflicts with profiles.anchor_always_on.reconcile_mode={p:?}"
+            ));
+        }
+    }
+    if let Some(p) = profile_canonical {
+        if profile_legacy_iblt_sync && !p.uses_iblt() {
+            return Err(format!(
+                "conflicting profile fields: profiles.anchor_always_on.reconcile_mode={p:?} conflicts with legacy enable_iblt_sync=true"
             ));
         }
     }
@@ -853,6 +1106,8 @@ pub fn resolve_reconcile_mode(
 
 /// Resolve canonical `SimChunkParityMode` from optional canonical enum + optional legacy booleans,
 /// rejecting conflicting explicit combinations.
+/// Top-level `canonical` cleanly overrides `profiles.anchor_always_on.enable_xor_fec`, while
+/// conflicts within `profiles.anchor_always_on` or between top-level fields fail closed.
 pub fn resolve_chunk_parity_mode(
     canonical: Option<SimChunkParityMode>,
     profile_canonical: Option<SimChunkParityMode>,
@@ -866,6 +1121,13 @@ pub fn resolve_chunk_parity_mode(
             ));
         }
     }
+    if let Some(p) = profile_canonical {
+        if profile_legacy_xor_fec && p != SimChunkParityMode::XorFec {
+            return Err(format!(
+                "conflicting profile fields: profiles.anchor_always_on.chunk_parity_mode={p:?} conflicts with legacy enable_xor_fec=true"
+            ));
+        }
+    }
     if let Some(mode) = canonical.or(profile_canonical) {
         if let Some(rlnc) = legacy_rlnc_broadcast {
             if rlnc != (mode == SimChunkParityMode::RlncBroadcast) {
@@ -873,11 +1135,6 @@ pub fn resolve_chunk_parity_mode(
                     "conflicting fields: chunk_parity_mode={mode:?} conflicts with legacy enable_rlnc_broadcast={rlnc}"
                 ));
             }
-        }
-        if profile_legacy_xor_fec && mode != SimChunkParityMode::XorFec {
-            return Err(format!(
-                "conflicting fields: chunk_parity_mode={mode:?} conflicts with legacy profiles.anchor_always_on.enable_xor_fec=true"
-            ));
         }
         return Ok(mode);
     }

@@ -12,6 +12,7 @@ combinatorial + continuous Optuna Pareto sweep (`--mode optuna`).
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import json
 import subprocess
@@ -22,46 +23,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "mesh-sim"
+BEST_PROFILES_PATH = ROOT / "tools" / "optuna" / "best_profiles.json"
 
 
 def base_us915_profile() -> dict[str, Any]:
-    return {
-        "anchor_always_on": {
-            "beacon_interval_s": 70,
-            "inter_anchor_sync_interval_s": 20,
-            "bundle_max_items_per_frame": 10,
-            "bundle_burst_cap": 40,
-            "disc_dwell_ms": 1100,
-            "p2_suppress_util_pct": 40,
-            "neg_mode1_split_k": 6,
-            "enable_inter_anchor_state_sync": False,
-            "state_sync_max_items": 15,
-            "enable_fast_backbone": False,
-            "backbone_phy_mode": 0,
-            "backbone_period_ms": 15000,
-            "backbone_window_ms": 1500,
-            "enable_sync_circuit": False,
-            "circuit_p2_suppress_util_pct": 30,
-        },
-        "micro_anchor_proxy": {
-            "upstream_sync_interval_s": 26,
-            "pull_backoff_ms": 180,
-            "max_cached_items": 256,
-            "max_bundle_burst": 32,
-        },
-        "leaf_handheld_battery": {
-            "wor_cad_interval_ms": 3500,
-            "slotted_rx_stride": 1,
-            "cursor_backoff_base_ms": 120,
-            "cursor_backoff_snr_scale_ms": 15,
-            "anchor_hyst_db": 5.0,
-            "uplink_retry_limit": 2,
-            "p2_defer_backoff_ms": 2500,
-            "direct_p2p_snr_margin_db": 4.0,
-            "cad_wake_window_ms": 200,
-            "cad_wake_cooldown_ms": 4250,
-        },
-    }
+    with BEST_PROFILES_PATH.open("r", encoding="utf-8") as f:
+        return copy.deepcopy(json.load(f)["us915"])
 
 
 def run_benchmark(

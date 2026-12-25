@@ -1,0 +1,456 @@
+{
+  "schema_version": 1,
+  "description": "Machine-readable inventory of every tunable protocol and simulator parameter across CLI, BatchCandidateSpec JSON, RoleTuningProfileSet, AnchorAgentConfig, and tools/optuna/tune_scoped_cohorts.py.",
+  "knobs": [
+    {
+      "name": "enable_scoped_sync",
+      "json_path": "enable_scoped_sync",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_scoped_sync",
+      "optuna_param": "enable_scoped_sync",
+      "cli_flag": "--scoped-sync / --no-scoped-sync"
+    },
+    {
+      "name": "reconcile_mode",
+      "json_path": "reconcile_mode",
+      "units": "enum",
+      "domain": ["negentropy", "unfiltered_iblt20", "scoped_iblt20", "rateless_iblt"],
+      "activating_mode": "scoped_iblt20|rateless_iblt require enable_scoped_sync=true",
+      "rust_consumer": "AnchorAgentConfig::reconcile_mode",
+      "optuna_param": "reconcile_mode_scoped / reconcile_mode_unscoped",
+      "cli_flag": "--reconcile-mode"
+    },
+    {
+      "name": "chunk_parity_mode",
+      "json_path": "chunk_parity_mode",
+      "units": "enum",
+      "domain": ["none", "xor_fec", "rlnc_broadcast"],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::chunk_parity_mode",
+      "optuna_param": "chunk_parity_mode",
+      "cli_flag": "--chunk-parity-mode"
+    },
+    {
+      "name": "channel_plan",
+      "json_path": "channel_plan",
+      "units": "enum",
+      "domain": ["us915_fhss", "eu868_h17_single", "eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"],
+      "activating_mode": "eu868_h17_*125k require region=eu868 and phy.bw_khz<=125",
+      "rust_consumer": "AnchorAgentConfig::channel_plan",
+      "optuna_param": "channel_plan",
+      "cli_flag": "--channel-plan"
+    },
+    {
+      "name": "enable_sack_rlnc",
+      "json_path": "enable_sack_rlnc",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_sack_rlnc",
+      "optuna_param": "enable_sack_rlnc",
+      "cli_flag": "--no-sack-rlnc"
+    },
+    {
+      "name": "coalesce_mode",
+      "json_path": "coalesce_mode",
+      "units": "enum",
+      "domain": ["immediate", "post-beacon", "next-beacon"],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::coalesce_schedule",
+      "optuna_param": "coalesce_mode",
+      "cli_flag": "--coalesce-mode"
+    },
+    {
+      "name": "enable_ma_coalesce",
+      "json_path": "enable_ma_coalesce",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_ma_coalesce",
+      "optuna_param": "enable_ma_coalesce",
+      "cli_flag": "--ma-coalesce"
+    },
+    {
+      "name": "enable_cell_tdma",
+      "json_path": "enable_cell_tdma",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_cell_tdma",
+      "optuna_param": "enable_cell_tdma",
+      "cli_flag": "--cell-tdma / --no-cell-tdma"
+    },
+    {
+      "name": "tdma_overlap_beacons",
+      "json_path": "tdma_overlap_beacons",
+      "units": "beacons",
+      "domain": [1, 3],
+      "activating_mode": "enable_cell_tdma=true",
+      "rust_consumer": "AnchorAgentConfig::tdma_overlap_beacons",
+      "optuna_param": "tdma_overlap_beacons",
+      "cli_flag": "--tdma-overlap"
+    },
+    {
+      "name": "enable_uplink_ack",
+      "json_path": "enable_uplink_ack",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_uplink_ack",
+      "optuna_param": "enable_uplink_ack",
+      "cli_flag": "--uplink-ack / --no-uplink-ack"
+    },
+    {
+      "name": "enable_adaptive_phy",
+      "json_path": "enable_adaptive_phy",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_adaptive_phy",
+      "optuna_param": "enable_adaptive_phy",
+      "cli_flag": "--adaptive-phy / --no-adaptive-phy"
+    },
+    {
+      "name": "enable_fsk_local",
+      "json_path": "enable_fsk_local",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_fsk_local",
+      "optuna_param": "enable_fsk_local",
+      "cli_flag": "--fsk-local / --no-fsk-local"
+    },
+    {
+      "name": "enable_cad_wake",
+      "json_path": "enable_cad_wake",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_cad_wake",
+      "optuna_param": "enable_cad_wake",
+      "cli_flag": "--cad-wake"
+    },
+    {
+      "name": "enable_eu_sf7_upshift",
+      "json_path": "enable_eu_sf7_upshift",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "region=eu868",
+      "rust_consumer": "AnchorAgentConfig::enable_eu_sf7_upshift",
+      "optuna_param": "enable_eu_sf7_upshift",
+      "cli_flag": "--eu-sf7-upshift"
+    },
+    {
+      "name": "enable_lbt_cad",
+      "json_path": "enable_lbt_cad",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "SimConfig::enable_lbt_cad",
+      "optuna_param": "enable_lbt_cad",
+      "cli_flag": "--lbt-cad"
+    },
+    {
+      "name": "lbt_max_retries",
+      "json_path": "lbt_max_retries",
+      "units": "count",
+      "domain": [1, 8],
+      "activating_mode": "enable_lbt_cad=true",
+      "rust_consumer": "SimConfig::lbt_max_retries",
+      "optuna_param": "lbt_max_retries",
+      "cli_flag": "--lbt-max-retries"
+    },
+    {
+      "name": "lbt_backoff_max_ms",
+      "json_path": "lbt_backoff_max_ms",
+      "units": "ms",
+      "domain": [80, 2000],
+      "activating_mode": "enable_lbt_cad=true",
+      "rust_consumer": "SimConfig::lbt_backoff_max_ms",
+      "optuna_param": "lbt_backoff_max_ms",
+      "cli_flag": "--lbt-backoff-max-ms"
+    },
+    {
+      "name": "enable_graph_color_beacons",
+      "json_path": "enable_graph_color_beacons",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "SimConfig::enable_graph_color_beacons",
+      "optuna_param": "enable_graph_color_beacons",
+      "cli_flag": "--graph-color-beacons"
+    },
+    {
+      "name": "beacon_interval_s",
+      "json_path": "profiles.anchor_always_on.beacon_interval_s",
+      "units": "s",
+      "domain": [35, 110],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::beacon_interval_s",
+      "optuna_param": "beacon_interval_s",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "inter_anchor_sync_interval_s",
+      "json_path": "profiles.anchor_always_on.inter_anchor_sync_interval_s",
+      "units": "s",
+      "domain": [12, 48],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::inter_anchor_sync_interval_s",
+      "optuna_param": "inter_anchor_sync_interval_s",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "bundle_max_items_per_frame",
+      "json_path": "profiles.anchor_always_on.bundle_max_items_per_frame",
+      "units": "items",
+      "domain": [8, 22],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::bundle_max_items_per_frame",
+      "optuna_param": "bundle_max_items_per_frame",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "bundle_burst_cap",
+      "json_path": "profiles.anchor_always_on.bundle_burst_cap",
+      "units": "items",
+      "domain": [24, 80],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::bundle_burst_cap",
+      "optuna_param": "bundle_burst_cap",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "disc_dwell_ms",
+      "json_path": "profiles.anchor_always_on.disc_dwell_ms",
+      "units": "ms",
+      "domain": [800, 1800],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::disc_dwell_ms",
+      "optuna_param": "disc_dwell_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "p2_suppress_util_pct",
+      "json_path": "profiles.anchor_always_on.p2_suppress_util_pct",
+      "units": "pct",
+      "domain": [30, 60],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::p2_suppress_util_pct",
+      "optuna_param": "p2_suppress_util_pct",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "neg_mode1_split_k",
+      "json_path": "profiles.anchor_always_on.neg_mode1_split_k",
+      "units": "count",
+      "domain": [4, 10],
+      "activating_mode": "reconcile_mode=negentropy",
+      "rust_consumer": "AnchorAgentConfig::neg_mode1_split_k",
+      "optuna_param": "neg_mode1_split_k",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "immediate_flush_delay_ms",
+      "json_path": "profiles.anchor_always_on.immediate_flush_delay_ms",
+      "units": "ms",
+      "domain": [100, 1200],
+      "activating_mode": "coalesce_mode=immediate",
+      "rust_consumer": "AnchorAgentConfig::immediate_flush_delay_ms",
+      "optuna_param": "immediate_flush_delay_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "upstream_sync_interval_s",
+      "json_path": "profiles.micro_anchor_proxy.upstream_sync_interval_s",
+      "units": "s",
+      "domain": [8, 28],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::upstream_sync_interval_s",
+      "optuna_param": "upstream_sync_interval_s",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ma_max_bundle_burst",
+      "json_path": "profiles.micro_anchor_proxy.max_bundle_burst",
+      "units": "items",
+      "domain": [12, 48],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::ma_bundle_burst_cap",
+      "optuna_param": "ma_max_bundle_burst",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ma_coalesce_delay_ms",
+      "json_path": "profiles.micro_anchor_proxy.micro_anchor_coalesce_delay_ms",
+      "units": "ms",
+      "domain": [100, 900],
+      "activating_mode": "enable_ma_coalesce=true",
+      "rust_consumer": "AnchorAgentConfig::micro_anchor_coalesce_delay_ms",
+      "optuna_param": "ma_coalesce_delay_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ma_pull_min_interval_ms",
+      "json_path": "profiles.micro_anchor_proxy.micro_pull_min_interval_ms",
+      "units": "ms",
+      "domain": [15000, 110000],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::micro_pull_min_interval_ms",
+      "optuna_param": "ma_pull_min_interval_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ma_reply_cooldown_ms",
+      "json_path": "profiles.micro_anchor_proxy.ma_reply_cooldown_ms",
+      "units": "ms",
+      "domain": [0, 20000],
+      "activating_mode": "ma_suppress_when_hilltop_heard=false",
+      "rust_consumer": "AnchorAgentConfig::ma_reply_cooldown_ms",
+      "optuna_param": "ma_reply_cooldown_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ma_suppress_when_hilltop_heard",
+      "json_path": "profiles.micro_anchor_proxy.ma_suppress_when_hilltop_heard",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::ma_suppress_when_hilltop_heard",
+      "optuna_param": "ma_suppress_when_hilltop_heard",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "ferry_sync_interval_ms",
+      "json_path": "profiles.micro_anchor_proxy.ferry_sync_interval_ms",
+      "units": "ms",
+      "domain": [10000, 40000],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::ferry_sync_interval_ms",
+      "optuna_param": "ferry_sync_interval_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "cursor_backoff_base_ms",
+      "json_path": "profiles.leaf_handheld_battery.cursor_backoff_base_ms",
+      "units": "ms",
+      "domain": [40, 280],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::cursor_backoff_base_ms",
+      "optuna_param": "cursor_backoff_base_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "cursor_backoff_snr_scale_ms",
+      "json_path": "profiles.leaf_handheld_battery.cursor_backoff_snr_scale_ms",
+      "units": "ms",
+      "domain": [10, 60],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::cursor_backoff_snr_scale_ms",
+      "optuna_param": "cursor_backoff_snr_scale_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "anchor_hyst_db",
+      "json_path": "profiles.leaf_handheld_battery.anchor_hyst_db",
+      "units": "dB",
+      "domain": [2.0, 8.0],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::anchor_hyst_db_x4",
+      "optuna_param": "anchor_hyst_db",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "uplink_retry_limit",
+      "json_path": "profiles.leaf_handheld_battery.uplink_retry_limit",
+      "units": "count",
+      "domain": [1, 3],
+      "activating_mode": "enable_uplink_ack=true",
+      "rust_consumer": "AnchorAgentConfig::uplink_retry_limit",
+      "optuna_param": "uplink_retry_limit",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "p2_defer_backoff_ms",
+      "json_path": "profiles.leaf_handheld_battery.p2_defer_backoff_ms",
+      "units": "ms",
+      "domain": [1000, 4000],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::p2_defer_backoff_ms",
+      "optuna_param": "p2_defer_backoff_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "direct_p2p_snr_margin_db",
+      "json_path": "profiles.leaf_handheld_battery.direct_p2p_snr_margin_db",
+      "units": "dB",
+      "domain": [2.0, 8.0],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::direct_p2p_snr_margin_db_x4",
+      "optuna_param": "direct_p2p_snr_margin_db",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "cad_wake_window_ms",
+      "json_path": "profiles.leaf_handheld_battery.cad_wake_window_ms",
+      "units": "ms",
+      "domain": [80, 300],
+      "activating_mode": "enable_cad_wake=true",
+      "rust_consumer": "AnchorAgentConfig::cad_wake_window_ms",
+      "optuna_param": "cad_wake_window_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "cad_wake_cooldown_ms",
+      "json_path": "profiles.leaf_handheld_battery.cad_wake_cooldown_ms",
+      "units": "ms",
+      "domain": [1000, 6000],
+      "activating_mode": "enable_cad_wake=true",
+      "rust_consumer": "AnchorAgentConfig::cad_wake_cooldown_ms",
+      "optuna_param": "cad_wake_cooldown_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "active_chat_hold_ms",
+      "json_path": "profiles.leaf_handheld_battery.active_chat_hold_ms",
+      "units": "ms",
+      "domain": [0, 6000],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::active_chat_hold_ms",
+      "optuna_param": "active_chat_hold_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "leaf_slot_rx_window_ms",
+      "json_path": "profiles.leaf_handheld_battery.leaf_slot_rx_window_ms",
+      "units": "ms",
+      "domain": [500, 2200],
+      "activating_mode": "coalesce_mode=post-beacon",
+      "rust_consumer": "AnchorAgentConfig::leaf_slot_rx_window_ms",
+      "optuna_param": "leaf_slot_rx_window_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "adaptive_phy_snr_margin_qdb",
+      "json_path": "profiles.leaf_handheld_battery.adaptive_phy_snr_margin_qdb",
+      "units": "qdb",
+      "domain": [-8, 24],
+      "activating_mode": "enable_adaptive_phy=true",
+      "rust_consumer": "AnchorAgentConfig::adaptive_phy_snr_margin_qdb",
+      "optuna_param": "adaptive_phy_snr_margin_qdb",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "alligator_cooldown_ms",
+      "json_path": "profiles.leaf_handheld_battery.alligator_cooldown_ms",
+      "units": "ms",
+      "domain": [15000, 60000],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::alligator_cooldown_ms",
+      "optuna_param": "alligator_cooldown_ms",
+      "cli_flag": "--profile-json"
+    }
+  ]
+}

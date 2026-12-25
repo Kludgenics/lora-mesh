@@ -26,7 +26,7 @@ optuna: Any = importlib.import_module("optuna")
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "mesh-sim"
 DEFAULT_TRACE = ROOT / "data" / "traces" / "sample_us_200n.jsonl"
-DEFAULT_OUT = Path(__file__).resolve().parent / "best_profiles.json"
+DEFAULT_OUT = Path(__file__).resolve().parent / "candidate_profiles.json"
 
 
 def build_profile_from_trial(trial: Any, region: str) -> dict[str, Any]:

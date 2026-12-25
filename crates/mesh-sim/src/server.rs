@@ -130,6 +130,16 @@ pub fn serve_web(
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };
+                    if let Err(err) = cfg.validate() {
+                        let resp =
+                            Response::from_string(serde_json::json!({ "error": err }).to_string())
+                                .with_status_code(StatusCode(400))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                                );
+                        let _ = req.respond(resp);
+                        continue;
+                    }
                     let scenario = build_scenario(&terrain, &opts, trace_path.as_deref());
                     let result = run_head_to_head(&terrain, &scenario, &cfg);
                     let resp = SimulateResponse {
