@@ -1185,7 +1185,7 @@ dependencies = [
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 
 [[package]]
 name = "ml-kem"

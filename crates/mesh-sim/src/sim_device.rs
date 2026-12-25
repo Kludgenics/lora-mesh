@@ -56,6 +56,7 @@ pub struct SimDevice {
     next_timer_ms: Option<u64>,
     last_wake_ms: u64,
     last_rc_period_q19: u32,
+    last_pushed_clock_source: meshanthrope_core::rtc_margin::ClockSource,
     mcu_busy_until_us: u64,
     pub mcu_low_mhz_us: u64,
     pub mcu_high_mhz_us: u64,
@@ -127,6 +128,11 @@ impl SimDevice {
             )
         };
 
+        let initial_clock_source =
+            meshanthrope_device::clocks::SleepClockCoreExt::to_core_clock_source(
+                &clock_state,
+                None,
+            );
         Self {
             board,
             sleep_ctrl,
@@ -144,6 +150,7 @@ impl SimDevice {
             next_timer_ms: None,
             last_wake_ms: 0,
             last_rc_period_q19: 0x0008_0000,
+            last_pushed_clock_source: initial_clock_source,
             mcu_busy_until_us: 0,
             mcu_low_mhz_us: 0,
             mcu_high_mhz_us: 0,
@@ -288,15 +295,26 @@ impl SimDevice {
     }
 
     /// Advances any standalone quiet-interval maintenance wakes that had to fire between
-    /// `last_wake_ms` and `now_ms` when no radio/timer wake occurred.
+    /// `last_wake_ms` and `now_ms` when no radio/timer wake occurred, driven directly by
+    /// `WakeScheduler::next_due_ms` (matching `hypnos::HypnosRunner::sleep_and_service_until`).
     pub fn advance_maintenance_to(&mut self, now_ms: u64) {
-        let max_silence_ms = if self.clock_state.needs_rc_calibration() {
+        let mut cursor_ms = self.last_wake_ms;
+        let first_due_floor_ms = if self.clock_state.needs_rc_calibration() {
             RC_CAL_INTERVAL_MS as u64
         } else {
             BAT_OCV_INTERVAL_MS as u64
         };
-        while now_ms.saturating_sub(self.last_wake_ms) > max_silence_ms {
-            let wake_ms = self.last_wake_ms.saturating_add(max_silence_ms);
+        while let Some(raw_due_ms) = self.wake_sched.next_due_ms(cursor_ms) {
+            // Before any hook has run once (`raw_due_ms == 0`), wait up to one interval so the
+            // first execution packs into an early radio/app wake rather than firing at t = 1 ms.
+            let wake_ms = if raw_due_ms == 0 {
+                first_due_floor_ms
+            } else {
+                raw_due_ms.max(cursor_ms.saturating_add(1))
+            };
+            if wake_ms >= now_ms {
+                break;
+            }
             self.standalone_wakes = self.standalone_wakes.saturating_add(1);
             let plan = self.evaluate_plan(wake_ms, Some(PowerState::Active));
             self.add_active_span_us(
@@ -307,6 +325,7 @@ impl SimDevice {
             let headroom = self.radio_headroom_us(wake_ms);
             self.pack_due_hooks(wake_ms, headroom, false);
             self.last_wake_ms = wake_ms;
+            cursor_ms = wake_ms;
         }
     }
 
@@ -314,6 +333,31 @@ impl SimDevice {
     pub fn finalize(&mut self, duration_ms: u64) {
         self.advance_maintenance_to(duration_ms);
         let _ = self.evaluate_plan(duration_ms, None);
+    }
+
+    /// Projects the live `miser::clocks::SleepClockState` + `RtcMarginEstimator` into
+    /// `meshanthrope_core::rtc_margin::ClockSource`.
+    pub fn core_clock_source(&self) -> meshanthrope_core::rtc_margin::ClockSource {
+        let est = self.rtc_margin.estimate();
+        let cal_ppm = est.margin_ppm.or(est.fast_ppm);
+        meshanthrope_device::clocks::SleepClockCoreExt::to_core_clock_source(
+            &self.clock_state,
+            cal_ppm,
+        )
+    }
+
+    /// Returns `Some(new_source)` once whenever `core_clock_source()` changes (e.g.
+    /// `UncalibratedRc -> CalibratedRc { margin_ppm }` after periodic `RC_CAL_HOOK_ID` runs).
+    pub fn take_clock_source_update(
+        &mut self,
+    ) -> Option<meshanthrope_core::rtc_margin::ClockSource> {
+        let cur = self.core_clock_source();
+        if cur != self.last_pushed_clock_source {
+            self.last_pushed_clock_source = cur;
+            Some(cur)
+        } else {
+            None
+        }
     }
 
     /// Convenience wrapper with explicit headroom (`u32` microseconds).
@@ -531,5 +575,59 @@ mod tests {
         let after_first = nrf.mcu_wake_burst_us();
         nrf.on_forced_wake(10_002, 500); // overlaps by 3 ms with first 5 ms burst
         assert_eq!(nrf.mcu_wake_burst_us(), after_first + 2_000);
+    }
+
+    #[test]
+    fn esp32_s3_rc_only_leaf_calibrates_via_sim_device_and_locks_eu868_beacons() {
+        use meshanthrope_core::agent::{
+            AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput,
+        };
+        use meshanthrope_core::reconcile::NodeRoleKind;
+        use meshanthrope_core::rtc_margin::{ClockSource, RC_STOCK_FALLBACK_PPM};
+        use meshanthrope_crypto::RustCryptoProvider;
+
+        let mut dev = SimDevice::new(BoardTarget::XiaoEsp32S3WioSx1262, false);
+        assert_eq!(dev.core_clock_source(), ClockSource::UncalibratedRc);
+        assert_eq!(dev.take_clock_source_update(), None);
+
+        let mut cfg = AnchorAgentConfig::default_eu868(77, 1, NodeRoleKind::BatteryLeaf);
+        cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
+        cfg.clock_source = dev.core_clock_source();
+        let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, RustCryptoProvider);
+        let mut out = AgentOutputBuf::<16>::new();
+        leaf.bootstrap(0, &mut out);
+        assert_eq!(leaf.effective_clock_source(), ClockSource::UncalibratedRc);
+
+        // Simulate 5 EU868 85 s beacon intervals (425 s total): SimDevice's 60 s RC_CAL_HOOK_ID
+        // standalone wakes prevent DEFAULT_OBSERVE_MAX_GAP_MS (65 s) reset and push CalibratedRc
+        // into AnchorBeaconedAgent via NodeInput::ClockSourceUpdated!
+        let mut saw_calibrated = false;
+        for step_idx in 1..=5u64 {
+            let now_ms = step_idx * 85_000;
+            dev.on_timer_fired(now_ms);
+            if let Some(cs) = dev.take_clock_source_update() {
+                out.clear();
+                leaf.step(
+                    NodeInput::ClockSourceUpdated {
+                        now_ms,
+                        clock_source: cs,
+                    },
+                    &mut out,
+                );
+            }
+            if let ClockSource::CalibratedRc { margin_ppm } = leaf.effective_clock_source() {
+                assert!(
+                    margin_ppm < RC_STOCK_FALLBACK_PPM,
+                    "calibrated RC margin must stay below 70,000 ppm stock fallback"
+                );
+                saw_calibrated = true;
+            }
+        }
+        assert!(
+            saw_calibrated,
+            "ESP32-S3 RC-only leaf must calibrate and receive ClockSourceUpdated across 85 s EU868 beacons"
+        );
+        assert!(dev.rc_cal_runs >= 6);
+        assert!(dev.standalone_wakes >= 4);
     }
 }

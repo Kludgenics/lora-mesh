@@ -60,6 +60,7 @@ impl NodeAgent for ProbeAgent {
         match input {
             NodeInput::RadioRx { .. } => self.radio_rx_seen += 1,
             NodeInput::CadActivity { .. } => self.cad_seen += 1,
+            NodeInput::ClockSourceUpdated { .. } => {}
             _ => {}
         }
     }

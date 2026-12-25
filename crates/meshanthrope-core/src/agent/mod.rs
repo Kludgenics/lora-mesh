@@ -407,6 +407,12 @@ pub enum NodeInput<'a> {
         freq_hz: u32,
         phy: PhyModulation,
     },
+    /// Live sleep-clock state update pushed by `hypnos` (firmware) or `SimDevice` (`mesh-sim`)
+    /// after oscillator discovery or periodic RC calibration (`RC_CAL_HOOK_ID`).
+    ClockSourceUpdated {
+        now_ms: u64,
+        clock_source: ClockSource,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2176,9 +2182,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub const fn effective_clock_source(&self) -> ClockSource {
         match self.cfg.clock_source {
             ClockSource::Xtal32k { ppm } => ClockSource::Xtal32k { ppm },
-            ClockSource::CalibratedRc { .. } => ClockSource::CalibratedRc {
-                margin_ppm: self.rtc_estimator.effective_ppm(),
-            },
+            ClockSource::CalibratedRc { margin_ppm } => {
+                let local_ppm = self.rtc_estimator.effective_ppm();
+                let eff = if local_ppm < crate::rtc_margin::RC_STOCK_FALLBACK_PPM {
+                    local_ppm
+                } else {
+                    margin_ppm
+                };
+                ClockSource::CalibratedRc { margin_ppm: eff }
+            }
             ClockSource::UncalibratedRc => ClockSource::UncalibratedRc,
         }
     }
@@ -3588,6 +3600,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } => {
                 if let Some(token) = self.radio.ctrl.try_mint_cad_wake_token(self.uses_cad_wor()) {
                     self.wake_from_cad(token, now_ms, freq_hz, phy, out);
+                }
+            }
+            NodeInput::ClockSourceUpdated {
+                now_ms,
+                clock_source,
+            } => {
+                self.advance_time(now_ms);
+                self.cfg.clock_source = clock_source;
+                if let ClockSource::Xtal32k { ppm } = clock_source {
+                    self.cfg.xtal_ppm = ppm.clamp(20, 100);
                 }
             }
         }

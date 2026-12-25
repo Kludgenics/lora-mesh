@@ -232,7 +232,7 @@ impl NodeAgent for MeshtasticTunnel {
                 );
                 self.publish(inner, out, |agent, sink| agent.step(input, sink));
             }
-            NodeInput::CadActivity { .. } => {
+            NodeInput::CadActivity { .. } | NodeInput::ClockSourceUpdated { .. } => {
                 self.publish(true, out, |agent, sink| agent.step(input, sink))
             }
         }

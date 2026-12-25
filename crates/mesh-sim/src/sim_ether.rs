@@ -1624,6 +1624,16 @@ impl<'a> SimEther<'a> {
                     let app = &self.scenario.events[ev_idx];
                     let src = app.origin_idx;
                     self.sim_devices[src].on_local_app_wake(now_ms);
+                    if let Some(clock_source) = self.sim_devices[src].take_clock_source_update() {
+                        let mut clk_sink = VecOutputSink(Vec::new());
+                        self.agents[src].step(
+                            NodeInput::ClockSourceUpdated {
+                                now_ms,
+                                clock_source,
+                            },
+                            &mut clk_sink,
+                        );
+                    }
                     if let Some(obs) = self.repair_observer.as_deref_mut() {
                         if !self.is_spammer_node[src] {
                             obs.observe_app_origin(src, ev_idx);
@@ -1668,6 +1678,17 @@ impl<'a> SimEther<'a> {
                     let mut sink = std::mem::take(&mut self.out_buf.0);
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
+                    if let Some(clock_source) =
+                        self.sim_devices[node_idx].take_clock_source_update()
+                    {
+                        self.agents[node_idx].step(
+                            NodeInput::ClockSourceUpdated {
+                                now_ms,
+                                clock_source,
+                            },
+                            &mut wrapper,
+                        );
+                    }
                     self.agents[node_idx].step(NodeInput::Timer { now_ms, timer_id }, &mut wrapper);
                     sink = wrapper.0;
                     self.process_outputs(node_idx, now_ms, &sink);
@@ -1999,6 +2020,16 @@ impl<'a> SimEther<'a> {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
                         sink.clear();
                         let mut wrapper = VecOutputSink(sink);
+                        if let Some(clock_source) = self.sim_devices[src].take_clock_source_update()
+                        {
+                            self.agents[src].step(
+                                NodeInput::ClockSourceUpdated {
+                                    now_ms,
+                                    clock_source,
+                                },
+                                &mut wrapper,
+                            );
+                        }
                         self.agents[src].step(
                             NodeInput::TxDone {
                                 now_ms,
@@ -2026,6 +2057,16 @@ impl<'a> SimEther<'a> {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
                         sink.clear();
                         let mut wrapper = VecOutputSink(sink);
+                        if let Some(clock_source) = self.sim_devices[rx].take_clock_source_update()
+                        {
+                            self.agents[rx].step(
+                                NodeInput::ClockSourceUpdated {
+                                    now_ms,
+                                    clock_source,
+                                },
+                                &mut wrapper,
+                            );
+                        }
                         self.agents[rx].step(
                             NodeInput::RadioRx {
                                 now_ms,

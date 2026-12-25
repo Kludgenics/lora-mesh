@@ -351,6 +351,7 @@ impl RealisticAppAgent {
             | NodeInput::RadioRx { now_ms, .. }
             | NodeInput::TxDone { now_ms, .. }
             | NodeInput::CadActivity { now_ms, .. }
+            | NodeInput::ClockSourceUpdated { now_ms, .. }
             | NodeInput::AppTx { now_ms, .. }
             | NodeInput::RecordTx { now_ms, .. } => now_ms,
         }

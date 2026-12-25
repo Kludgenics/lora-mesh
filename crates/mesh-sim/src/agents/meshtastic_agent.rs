@@ -509,7 +509,8 @@ impl NodeAgent for ExperimentalMeshtasticAgent {
             | NodeInput::RecordTx { now_ms, .. }
             | NodeInput::RadioRx { now_ms, .. }
             | NodeInput::TxDone { now_ms, .. }
-            | NodeInput::CadActivity { now_ms, .. } => now_ms,
+            | NodeInput::CadActivity { now_ms, .. }
+            | NodeInput::ClockSourceUpdated { now_ms, .. } => now_ms,
         };
         self.drain(now_ms, out);
         match input {

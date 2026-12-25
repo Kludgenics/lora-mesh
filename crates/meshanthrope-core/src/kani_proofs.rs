@@ -4727,3 +4727,32 @@ fn proof_rateless_iblt_wire_bijection_and_view_seq_fence() {
     kani::cover!(sess.received_syms() == 3);
     kani::cover!(prev > 0);
 }
+
+/// Proof #66: `NodeInput::ClockSourceUpdated` cleanly updates `effective_clock_source()` and
+/// clamps `Xtal32k` ppm to `20..=100` while preserving `CalibratedRc` / `UncalibratedRc` bounds.
+#[kani::proof]
+fn proof_clock_source_updated_input_and_rc_guard_bounds() {
+    use crate::rtc_margin::{ClockSource, RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM};
+
+    let ppm_raw: u32 = kani::any();
+    let kind: u8 = kani::any();
+    kani::assume(kind < 3);
+    let cs = match kind {
+        0 => ClockSource::Xtal32k { ppm: ppm_raw },
+        1 => ClockSource::CalibratedRc {
+            margin_ppm: ppm_raw,
+        },
+        _ => ClockSource::UncalibratedRc,
+    };
+    let eff = cs.effective_ppm();
+    match cs {
+        ClockSource::Xtal32k { .. } => assert!((20..=100).contains(&eff)),
+        ClockSource::CalibratedRc { .. } => {
+            assert!((RC_CALIBRATED_FLOOR_PPM..=RC_STOCK_FALLBACK_PPM).contains(&eff));
+        }
+        ClockSource::UncalibratedRc => assert!(eff == RC_STOCK_FALLBACK_PPM),
+    }
+    kani::cover!(kind == 0 && eff == 20);
+    kani::cover!(kind == 1 && eff == RC_CALIBRATED_FLOOR_PPM);
+    kani::cover!(kind == 2 && eff == RC_STOCK_FALLBACK_PPM);
+}

@@ -638,7 +638,9 @@ impl NodeAgent for MeshCoreAgent {
                 }
                 _ => {}
             },
-            NodeInput::Timer { .. } | NodeInput::CadActivity { .. } => {}
+            NodeInput::Timer { .. }
+            | NodeInput::CadActivity { .. }
+            | NodeInput::ClockSourceUpdated { .. } => {}
             NodeInput::TxDone { tx_id, .. } => {
                 if self.active_tx != Some(tx_id) {
                     return;

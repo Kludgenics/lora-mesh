@@ -745,7 +745,7 @@ impl NodeAgent for CausalSleepAgent {
                         .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                NodeInput::CadActivity { .. } => {
+                NodeInput::CadActivity { .. } | NodeInput::ClockSourceUpdated { .. } => {
                     let _ = self.gate.apply(WakeTrigger::RemoteCadActivity, false);
                     self.counters
                         .ignored_remote_cad
@@ -757,6 +757,9 @@ impl NodeAgent for CausalSleepAgent {
         }
 
         match input {
+            NodeInput::ClockSourceUpdated { .. } => {
+                self.inner.step(input, out);
+            }
             NodeInput::RadioRx { .. } | NodeInput::CadActivity { .. } => {
                 self.flush_deferred_and_retries(
                     match input {
