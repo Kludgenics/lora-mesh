@@ -271,22 +271,21 @@ pub(crate) const fn compute_header_binding_bytes(
     };
     let hdr_words = [hdr.src_node, hdr.dst_node, hdr.epoch as u32, sid];
     let w0 = checksum_words_miser_compat(hdr_tag, &hdr_words);
-    let mut p_lanes = [payload.len() as u32, hdr.src_node, hdr.dst_node, sid];
+    let mut p_acc = w0 ^ (payload.len() as u32);
     let mut j = 0usize;
     while j < payload.len() && j < MAX_INNER_MTU {
-        let lane = j & 3;
-        p_lanes[lane] = p_lanes[lane].rotate_left(5) ^ (payload[j] as u32);
+        p_acc = p_acc.rotate_left(5) ^ (payload[j] as u32);
         j += 1;
     }
-    let w1 = checksum_words_miser_compat(w0, &p_lanes);
+    let w1 = checksum_words_miser_compat(p_acc, &hdr_words);
     let words = [
         w0,
         w1,
         w0 ^ w1.rotate_left(7),
         w1 ^ w0.rotate_left(13),
         w0.wrapping_add(w1),
-        w1.rotate_left(5) ^ p_lanes[0],
-        w0.rotate_left(11) ^ p_lanes[1],
+        w1.rotate_left(5) ^ p_acc,
+        w0.rotate_left(11) ^ (payload.len() as u32),
     ];
     let mut out = [0u8; 28];
     let mut i = 0usize;

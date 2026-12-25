@@ -117,46 +117,49 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             (hdr, body)
         };
 
-        match classify_decoded_frame(&hdr, body) {
-            WireIntentTag::DiscoveryAdvert => {
-                self.on_rx_discovery_advert(now_ms, snr_db_x4, &hdr, body, out);
+        match decode_decoded_frame(&hdr, body) {
+            WireDecodeOutcome::Decoded(DecodedWireFrame::DiscoveryAdvert(adv)) => {
+                self.on_rx_discovery_advert(now_ms, snr_db_x4, &hdr, adv, out);
             }
-            WireIntentTag::JoinReq { .. } => {
-                self.on_rx_join_req(now_ms, freq_hz, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::JoinRequest(req)) => {
+                self.on_rx_join_req(now_ms, freq_hz, snr_db_x4, &hdr, req, out);
             }
-            WireIntentTag::JoinAck { .. } => {
-                self.on_rx_join_ack(now_ms, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::JoinAck(ack)) => {
+                self.on_rx_join_ack(now_ms, snr_db_x4, &hdr, ack, out);
             }
-            WireIntentTag::SyncCursorPull { .. } => {
-                self.on_rx_sync_cursor_req(now_ms, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::CursorPull(pull)) => {
+                self.on_rx_sync_cursor_req(now_ms, snr_db_x4, &hdr, pull, out);
             }
-            WireIntentTag::PostBeaconDelta { .. }
-            | WireIntentTag::CoalescedCursorReply { .. }
-            | WireIntentTag::MicroAnchorPullReply { .. }
-            | WireIntentTag::InterAnchorBundle
-            | WireIntentTag::SackCodedRepair => {
-                self.on_rx_data_bundle(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::Bundle(bundle)) => {
+                self.on_rx_data_bundle(now_ms, freq_hz, phy, snr_db_x4, &hdr, bundle, out);
             }
-            WireIntentTag::NegentropySync { .. }
-            | WireIntentTag::UnfilteredIblt20Sync
-            | WireIntentTag::ScopedIblt20Sync
-            | WireIntentTag::RatelessIbltSync => {
+            WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(neg)) => {
                 if allow_neg_sync {
-                    self.on_rx_neg_sync(now_ms, snr_db_x4, &hdr, body, out);
+                    self.on_rx_neg_sync(now_ms, snr_db_x4, &hdr, neg, out);
                 }
             }
-            WireIntentTag::DirectP2pData
-            | WireIntentTag::UplinkLinkAck
-            | WireIntentTag::BodyReqFrame
-            | WireIntentTag::BodyChunkFrame => {
-                self.on_rx_direct_p2p(now_ms, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(data)) => {
+                self.on_rx_direct_data(now_ms, snr_db_x4, &hdr, data, out);
             }
-            WireIntentTag::LeafAppUplink => {
-                self.on_rx_app_uplink(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
+            WireDecodeOutcome::Decoded(DecodedWireFrame::LinkAck(ack)) => {
+                self.on_rx_link_ack(now_ms, snr_db_x4, &hdr, ack, out);
             }
-            WireIntentTag::Beacon
-            | WireIntentTag::EncryptedOpaque { .. }
-            | WireIntentTag::Unknown => {}
+            WireDecodeOutcome::Decoded(DecodedWireFrame::BodyReq(req)) => {
+                self.on_rx_body_req(now_ms, snr_db_x4, &hdr, req, out);
+            }
+            WireDecodeOutcome::Decoded(DecodedWireFrame::BodyChunk { header, data }) => {
+                self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+                if hdr.dst_node == self.cfg.node_uid || hdr.dst_node == u32::MAX {
+                    self.on_rx_body_chunk(now_ms, hdr.src_node, header, data, out);
+                }
+            }
+            WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink { header, raw_body }) => {
+                self.on_rx_app_uplink(now_ms, freq_hz, phy, snr_db_x4, &hdr, header, raw_body, out);
+            }
+            WireDecodeOutcome::Decoded(DecodedWireFrame::Beacon(_))
+            | WireDecodeOutcome::EncryptedOpaque { .. }
+            | WireDecodeOutcome::Unsupported { .. }
+            | WireDecodeOutcome::Malformed => {}
         }
     }
 
@@ -565,16 +568,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         now_ms: u64,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        adv: SignedDiscoveryAdvert,
         out: &mut dyn OutputSink,
     ) {
         if self.cfg.role == NodeRoleKind::HilltopAnchor {
             self.record_neighbor(hdr.src_node, true, snr_db_x4, now_ms);
             return;
         }
-        let Ok(adv) = SignedDiscoveryAdvert::decode(body) else {
-            return;
-        };
         match self.lookup_peer_pubkey(hdr.src_node) {
             Some(peer_pk) => {
                 if !adv.verify_signature(&peer_pk, &self.crypto) {
@@ -673,7 +673,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         rx_freq_hz: u32,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedJoinRequest,
         out: &mut dyn OutputSink,
     ) {
         if !self.is_infra_role() {
@@ -682,9 +682,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
             self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
-        let Ok((req, sender_role)) = JoinReq::decode_with_role(body) else {
-            return;
-        };
+        let req = decoded.req;
+        let sender_role = decoded.sender_role;
         let target_id = req.repeater_id;
         if target_id != 0 && CellId(target_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid
         {
@@ -776,10 +775,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         now_ms: u64,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedJoinAck,
         out: &mut dyn OutputSink,
     ) {
-        let is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;
+        let is_ma = decoded.from_micro;
         if self.is_infra_role() {
             // Overhearing a HilltopAnchor's JoinAck cancels redundant pending JoinAcks
             // for the same leaf (`stepMicroSuppressJoinAck` in `eu868_discovery.qnt`).
@@ -797,9 +796,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
             return;
         }
-        let Ok((ack, head_seq)) = JoinAck::decode_with_head_seq(body) else {
-            return;
-        };
+        let ack = decoded.ack;
+        let head_seq = decoded.head_seq;
         let cell_id = ack.repeater_id;
         let working_freq_hz = ack.working_freq_hz;
         if self.cfg.enable_eu_h17_dual_cell
@@ -889,7 +887,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         now_ms: u64,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedCursorPull,
         out: &mut dyn OutputSink,
     ) {
         if !self.is_infra_role() {
@@ -898,11 +896,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
             self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
-        let Ok((req, req_scope_mask, req_sack_bitmap, req_since_ts_ms)) =
-            SyncCursorReq::decode_body_full(body)
-        else {
-            return;
-        };
+        let req = decoded.req;
+        let req_scope_mask = decoded.scope_mask;
+        let req_sack_bitmap = decoded.sack_bitmap;
+        let req_since_ts_ms = decoded.since_ts_ms;
         let eff_last_seq = self
             .mmr
             .resolve_handoff_base_seq(req.last_seq, req_since_ts_ms);
@@ -914,8 +911,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cell_scope_mask = self.cell_scope_mask.union(req_scope_mask);
         }
 
-        let is_micro_pull = (hdr.flags_suite & FLAG_SYNC_MICRO_ANCHOR_PULL) != 0;
-        let sender_is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;
+        let is_micro_pull = decoded.target_micro;
+        let sender_is_ma = decoded.sender_is_micro;
         let requested_phy = code_to_phy(hdr.flags_suite & 0x07, self.cfg.base_phy);
 
         if self.cfg.role == NodeRoleKind::MicroAnchor {
@@ -1079,7 +1076,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         phy: PhyModulation,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedBundle<'_>,
         out: &mut dyn OutputSink,
     ) {
         let always_on = self.is_infra_role();
@@ -1087,18 +1084,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;
         let is_leaf = self.cfg.role == NodeRoleKind::BatteryLeaf;
         let track_mmr = always_on || self.cfg.role == NodeRoleKind::MobileFerry;
-        let Ok(bh) = DataBundleHeader::decode(body) else {
-            return;
-        };
+        let bh = decoded.header;
+        let body = decoded.raw_body;
         let is_target = hdr.dst_node == self.cfg.node_uid;
         let is_broadcast = hdr.dst_node == u32::MAX;
-        let is_handoff_safe = (hdr.flags_suite & FLAG_BUNDLE_HANDOFF_SAFE) != 0;
-        let is_state_sync = (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0;
-        let is_inter_anchor = (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0;
-        let is_micro_pull = (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0;
-        let is_sparse_fallback = (hdr.flags_suite & FLAG_BUNDLE_SPARSE_FALLBACK) != 0;
-        let is_uplink = (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0;
-        let at_head = (hdr.flags_suite & FLAG_BUNDLE_AT_HEAD) != 0;
+        let is_handoff_safe = decoded.handoff_safe;
+        let is_state_sync = decoded.purpose == BundlePurpose::PostBeaconStateSync;
+        let is_inter_anchor = decoded.purpose == BundlePurpose::InterAnchor;
+        let is_micro_pull = decoded.purpose == BundlePurpose::MicroAnchorPullReply;
+        let is_sparse_fallback = decoded.sparse_fallback;
+        let is_uplink = decoded.purpose == BundlePurpose::Uplink;
+        let at_head = decoded.at_head;
 
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
 
@@ -2007,7 +2003,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         now_ms: u64,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedNegSync<'_>,
         out: &mut dyn OutputSink,
     ) {
         if !self.is_infra_role() && self.cfg.role != NodeRoleKind::MobileFerry {
@@ -2016,7 +2012,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
             return;
         }
-        let is_inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
+        let (is_inter_anchor, body) = match decoded {
+            DecodedNegSync::Negentropy {
+                inter_anchor, body, ..
+            }
+            | DecodedNegSync::UnfilteredIblt20 { inter_anchor, body }
+            | DecodedNegSync::ScopedIblt20 { inter_anchor, body }
+            | DecodedNegSync::RatelessIblt { inter_anchor, body } => (inter_anchor, body),
+        };
         // Phase 0A Arm A: Scope-filtered, watermark-fenced 1-RTT 20-cell IBLT (`0x64`, 197 B body).
         if body.len() == crate::iblt::SCOPED_IBLT_WIRE_LEN
             && body[0] == crate::iblt::NEG_SUBTYPE_SCOPED_IBLT_20
@@ -2573,192 +2576,184 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn on_rx_direct_p2p(
+    fn on_rx_direct_data(
         &mut self,
         now_ms: u64,
         snr_db_x4: i16,
         hdr: &FrameHeader,
-        body: &[u8],
+        decoded: DecodedDirectData<'_>,
         out: &mut dyn OutputSink,
     ) {
-        if body.is_empty() {
+        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+        if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
             return;
         }
-        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-        match body[0] {
-            DIRECT_P2P_SUBTYPE_DATA if body.len() >= crate::codec::DIRECT_P2P_DATA_HDR_LEN => {
-                if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
-                    return;
-                }
-                let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-                let tail = &body[crate::codec::DIRECT_P2P_DATA_HDR_LEN..];
-                if tail.first().copied() == Some(SUBTYPE_RECORD_INLINE) {
-                    if let Ok((idx, rec_body)) = decode_inline_record(tail) {
-                        let policy = if idx.is_latest_wins() {
-                            StorePolicy::LatestWins
-                        } else {
-                            StorePolicy::AppendOnly
-                        };
-                        let _ = self.record_store.insert(idx, rec_body, policy);
-                        self.emit_record_deliver(event_id, idx, rec_body, out);
-                    } else {
-                        self.emit_app_deliver_once(event_id, out);
-                    }
+        let event_id = decoded.event_id;
+        let tail = decoded.tail;
+        if tail.first().copied() == Some(SUBTYPE_RECORD_INLINE) {
+            if let Ok((idx, rec_body)) = decode_inline_record(tail) {
+                let policy = if idx.is_latest_wins() {
+                    StorePolicy::LatestWins
                 } else {
-                    self.emit_app_deliver_once(event_id, out);
+                    StorePolicy::AppendOnly
+                };
+                let _ = self.record_store.insert(idx, rec_body, policy);
+                self.emit_record_deliver(event_id, idx, rec_body, out);
+            } else {
+                self.emit_app_deliver_once(event_id, out);
+            }
+        } else {
+            self.emit_app_deliver_once(event_id, out);
+        }
+        self.send_link_ack(
+            now_ms,
+            hdr.src_node,
+            event_id,
+            0,
+            true,
+            PhyLeaseToken::Base,
+            0,
+            out,
+        );
+    }
+
+    fn on_rx_body_req(
+        &mut self,
+        now_ms: u64,
+        snr_db_x4: i16,
+        hdr: &FrameHeader,
+        req: BodyReq,
+        out: &mut dyn OutputSink,
+    ) {
+        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+        if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
+            return;
+        }
+        // Serve from local LRU cache (bumps recency so hot records stay pinned).
+        if let Some((_idx, stored_body)) = self.record_store.get_lru(&req.record_id) {
+            let max_chunk = (req.max_chunk_bytes as usize).clamp(32, 192);
+            let Ok(total_chunks) = BodyChunk::total_chunks_for(stored_body.len(), max_chunk) else {
+                return;
+            };
+            let Some(chunk_data) = BodyChunk::chunk_slice(stored_body, req.start_chunk, max_chunk)
+            else {
+                return;
+            };
+            let chunk_hdr = BodyChunk {
+                record_id: req.record_id,
+                chunk_idx: req.start_chunk,
+                total_chunks,
+                total_body_len: stored_body.len() as u16,
+            };
+            let mut p2p_body = [0u8; MAX_INNER_MTU];
+            let Ok(blen) = chunk_hdr.encode_with_data(chunk_data, &mut p2p_body) else {
+                return;
+            };
+            let resp_hdr = FrameHeader {
+                msg_type: MsgType::DirectP2p as u8,
+                proto_ver: PROTO_VER_BASELINE,
+                src_node: self.cfg.node_uid,
+                dst_node: hdr.src_node,
+                epoch: self.active_epoch,
+                flags_suite: 0x01,
+                scope_id: None,
+            };
+            let mut frame = [0u8; MAX_INNER_MTU];
+            if let Ok(flen) = encode_frame(
+                HeaderProfile::Baseline,
+                &resp_hdr,
+                &p2p_body[..blen],
+                &mut frame,
+            ) {
+                if !self.is_always_on() && req.start_chunk.saturating_add(1) < total_chunks {
+                    self.open_rx_listen(
+                        now_ms,
+                        self.cfg.working_freq_hz,
+                        self.cfg.base_phy,
+                        now_ms.saturating_add(2_000),
+                        false,
+                        out,
+                    );
                 }
-                self.send_link_ack(
+                let _ = self.try_transmit_or_queue_ctrl(
                     now_ms,
-                    hdr.src_node,
-                    event_id,
-                    0,
-                    true,
                     PhyLeaseToken::Base,
-                    0,
+                    false,
+                    false,
+                    TxTrafficClass::ControlSync,
+                    Some(hdr.src_node),
+                    &frame[..flen],
                     out,
                 );
             }
-            SUBTYPE_BODY_REQ => {
-                if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
-                    return;
+        }
+    }
+
+    fn on_rx_link_ack(
+        &mut self,
+        now_ms: u64,
+        snr_db_x4: i16,
+        hdr: &FrameHeader,
+        decoded: DecodedLinkAck,
+        out: &mut dyn OutputSink,
+    ) {
+        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
+        let is_target = hdr.dst_node == self.cfg.node_uid;
+        let event_id = decoded.event_id;
+        let head_seq = decoded.head_seq;
+        if is_target {
+            if self.mark_uplink_acked(event_id) {
+                let _ = out.push(NodeOutput::UplinkStatus {
+                    event_id,
+                    status: UplinkDeliveryStatus::Acked,
+                });
+            }
+            if now_ms >= self.radio.rx_until_ms() {
+                self.maybe_enter_sleep(now_ms, out);
+            }
+            if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {
+                let cid = self.tracked_anchors[a_idx].cell_id;
+                self.reward_uplink_ewma(cid);
+                if self.tracked_anchors[a_idx].is_concentrator {
+                    if let Some(adr_byte) = decoded.adr_tpc_byte {
+                        let (tier, backoff_cb) = decode_concentrator_adr_tpc(adr_byte);
+                        self.concentrator_adr_tier = tier;
+                        self.concentrator_adr_backoff_2db = (backoff_cb / 200) as u8;
+                    }
                 }
-                let Ok(req) = BodyReq::decode(body) else {
-                    return;
-                };
-                // Serve from local LRU cache (bumps recency so hot records stay pinned).
-                if let Some((_idx, stored_body)) = self.record_store.get_lru(&req.record_id) {
-                    let max_chunk = (req.max_chunk_bytes as usize).clamp(32, 192);
-                    let Ok(total_chunks) =
-                        BodyChunk::total_chunks_for(stored_body.len(), max_chunk)
-                    else {
-                        return;
-                    };
-                    let Some(chunk_data) =
-                        BodyChunk::chunk_slice(stored_body, req.start_chunk, max_chunk)
-                    else {
-                        return;
-                    };
-                    let chunk_hdr = BodyChunk {
-                        record_id: req.record_id,
-                        chunk_idx: req.start_chunk,
-                        total_chunks,
-                        total_body_len: stored_body.len() as u16,
-                    };
-                    let mut p2p_body = [0u8; MAX_INNER_MTU];
-                    let Ok(blen) = chunk_hdr.encode_with_data(chunk_data, &mut p2p_body) else {
-                        return;
-                    };
-                    let resp_hdr = FrameHeader {
-                        msg_type: MsgType::DirectP2p as u8,
-                        proto_ver: PROTO_VER_BASELINE,
-                        src_node: self.cfg.node_uid,
-                        dst_node: hdr.src_node,
-                        epoch: self.active_epoch,
-                        flags_suite: 0x01,
-                        scope_id: None,
-                    };
-                    let mut frame = [0u8; MAX_INNER_MTU];
-                    if let Ok(flen) = encode_frame(
-                        HeaderProfile::Baseline,
-                        &resp_hdr,
-                        &p2p_body[..blen],
-                        &mut frame,
-                    ) {
-                        if !self.is_always_on() && req.start_chunk.saturating_add(1) < total_chunks
+                if head_seq > 0 {
+                    if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
+                        self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
+                    }
+                    if head_seq == self.tracked_anchors[a_idx].leaf_cursor.saturating_add(1) {
+                        self.tracked_anchors[a_idx].leaf_cursor = head_seq;
+                    }
+                }
+            }
+        }
+        if head_seq > 0 && self.cfg.role == NodeRoleKind::MicroAnchor {
+            if let Some(up_cid) = self.micro_upstream_cell_id {
+                if let Some(a_idx) = self.find_anchor_idx(CellId(up_cid)) {
+                    if self.tracked_anchors[a_idx].peer_uid == hdr.src_node
+                        || self.tracked_anchors[a_idx].cell_id == hdr.src_node
+                    {
+                        if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
+                            self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
+                        }
+                        let known = self.tracked_anchors[a_idx].leaf_cursor;
+                        if head_seq > known
+                            && now_ms.saturating_sub(self.last_ma_sync_sched_ms) >= 3_000
                         {
-                            self.open_rx_listen(
-                                now_ms,
-                                self.cfg.working_freq_hz,
-                                self.cfg.base_phy,
-                                now_ms.saturating_add(2_000),
-                                false,
-                                out,
-                            );
-                        }
-                        let _ = self.try_transmit_or_queue_ctrl(
-                            now_ms,
-                            PhyLeaseToken::Base,
-                            false,
-                            false,
-                            TxTrafficClass::ControlSync,
-                            Some(hdr.src_node),
-                            &frame[..flen],
-                            out,
-                        );
-                    }
-                }
-            }
-            SUBTYPE_BODY_CHUNK => {
-                if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
-                    return;
-                }
-                let Ok((chunk_hdr, chunk_data)) = BodyChunk::decode_with_data(body) else {
-                    return;
-                };
-                self.on_rx_body_chunk(now_ms, hdr.src_node, chunk_hdr, chunk_data, out);
-            }
-            DIRECT_P2P_SUBTYPE_LINK_ACK if body.len() >= 9 => {
-                let is_target = hdr.dst_node == self.cfg.node_uid;
-                let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-                let head_seq = u32::from_le_bytes([body[5], body[6], body[7], body[8]]);
-                if is_target {
-                    if self.mark_uplink_acked(event_id) {
-                        let _ = out.push(NodeOutput::UplinkStatus {
-                            event_id,
-                            status: UplinkDeliveryStatus::Acked,
-                        });
-                    }
-                    if now_ms >= self.radio.rx_until_ms() {
-                        self.maybe_enter_sleep(now_ms, out);
-                    }
-                    if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {
-                        let cid = self.tracked_anchors[a_idx].cell_id;
-                        self.reward_uplink_ewma(cid);
-                        if self.tracked_anchors[a_idx].is_concentrator
-                            && body.len() >= 10
-                            && body[9] != 0
-                        {
-                            let (tier, backoff_cb) = decode_concentrator_adr_tpc(body[9]);
-                            self.concentrator_adr_tier = tier;
-                            self.concentrator_adr_backoff_2db = (backoff_cb / 200) as u8;
-                        }
-                        if head_seq > 0 {
-                            if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
-                                self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
-                            }
-                            if head_seq == self.tracked_anchors[a_idx].leaf_cursor.saturating_add(1)
-                            {
-                                self.tracked_anchors[a_idx].leaf_cursor = head_seq;
-                            }
-                        }
-                    }
-                }
-                if head_seq > 0 && self.cfg.role == NodeRoleKind::MicroAnchor {
-                    if let Some(up_cid) = self.micro_upstream_cell_id {
-                        if let Some(a_idx) = self.find_anchor_idx(CellId(up_cid)) {
-                            if self.tracked_anchors[a_idx].peer_uid == hdr.src_node
-                                || self.tracked_anchors[a_idx].cell_id == hdr.src_node
-                            {
-                                if head_seq > self.tracked_anchors[a_idx].last_known_head_seq {
-                                    self.tracked_anchors[a_idx].last_known_head_seq = head_seq;
-                                }
-                                let known = self.tracked_anchors[a_idx].leaf_cursor;
-                                if head_seq > known
-                                    && now_ms.saturating_sub(self.last_ma_sync_sched_ms) >= 3_000
-                                {
-                                    self.last_ma_sync_sched_ms = now_ms;
-                                    let delay = 1_200 + ((self.cfg.node_idx as u64 * 173) % 2_500);
-                                    let _ = out.push(NodeOutput::SetTimer {
-                                        at_ms: now_ms.saturating_add(delay),
-                                        timer_id: TimerId::MicroAnchorUpstreamSync,
-                                    });
-                                }
-                            }
+                            self.last_ma_sync_sched_ms = now_ms;
+                            let delay = 1_200 + ((self.cfg.node_idx as u64 * 173) % 2_500);
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(delay),
+                                timer_id: TimerId::MicroAnchorUpstreamSync,
+                            });
                         }
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -2770,12 +2765,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         rx_phy: PhyModulation,
         snr_db_x4: i16,
         hdr: &FrameHeader,
+        up: crate::codec::AppUplinkHeader,
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        let Ok(up) = crate::codec::AppUplinkHeader::decode(body) else {
-            return;
-        };
         let always_on = self.is_infra_role();
         let is_hilltop = self.cfg.role == NodeRoleKind::HilltopAnchor;
         let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;

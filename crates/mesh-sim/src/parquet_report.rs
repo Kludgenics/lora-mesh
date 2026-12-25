@@ -215,6 +215,8 @@ pub struct RxOutcomeRow {
     pub control_bytes: u64,
     pub unknown_bytes: u64,
     pub bundle_item_count: u16,
+    pub rx_wire_intent: Option<String>,
+    pub rx_decode_outcome: String,
 }
 
 /// One row in `memberships.parquet` — per-`(node_idx, scope_id)` membership & cohort audit row.
@@ -894,6 +896,33 @@ impl SimTraceCollector {
         }
     }
 
+    /// Decode the receiver-side semantic intent and decode outcome for `rx_outcomes.parquet`.
+    /// A receiver that failed physical RF reception (`!delivered`) MUST NEVER appear to have
+    /// decoded a semantic intent (`(None, "unavailable")`).
+    pub fn decode_rx_wire_semantics(
+        delivered: bool,
+        is_anchor_protocol: bool,
+        bytes: &[u8],
+    ) -> (Option<&'static str>, &'static str) {
+        if !delivered {
+            return (None, "unavailable");
+        }
+        if !is_anchor_protocol {
+            return (None, "opaque");
+        }
+        let outcome = meshanthrope_core::wire_intent::decode_raw_wire_frame(bytes);
+        let outcome_str = outcome.outcome_str();
+        let intent = match outcome {
+            meshanthrope_core::wire_intent::WireDecodeOutcome::Decoded(f) => {
+                Some(f.intent_tag().as_static_str())
+            }
+            meshanthrope_core::wire_intent::WireDecodeOutcome::EncryptedOpaque { .. }
+            | meshanthrope_core::wire_intent::WireDecodeOutcome::Unsupported { .. }
+            | meshanthrope_core::wire_intent::WireDecodeOutcome::Malformed => None,
+        };
+        (intent, outcome_str)
+    }
+
     /// Decode the semantic [`meshanthrope_core::wire_intent::WireIntentTag`] label
     /// from raw wire bytes (post-hoc only, SSOT shared with `meshanthrope-core`).
     pub fn decode_wire_intent(is_anchor_protocol: bool, bytes: &[u8]) -> &'static str {
@@ -1553,6 +1582,8 @@ fn write_rx_outcomes_parquet(
         Field::new("control_bytes", DataType::UInt64, false),
         Field::new("unknown_bytes", DataType::UInt64, false),
         Field::new("bundle_item_count", DataType::UInt16, false),
+        Field::new("rx_wire_intent", DataType::Utf8, true),
+        Field::new("rx_decode_outcome", DataType::Utf8, false),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
@@ -1613,6 +1644,12 @@ fn write_rx_outcomes_parquet(
         )),
         Arc::new(UInt16Array::from_iter_values(
             rows.iter().map(|r| r.bundle_item_count),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.iter().map(|r| r.rx_wire_intent.as_deref()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.rx_decode_outcome.as_str()),
         )),
     ];
     write_batch(path, schema, cols)

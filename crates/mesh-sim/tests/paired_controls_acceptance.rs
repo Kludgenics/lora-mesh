@@ -526,6 +526,12 @@ fn make_rx_row(tx_seq: u64, rx_idx: u32, outcome: &str) -> RxOutcomeRow {
         control_bytes: 0,
         unknown_bytes: 0,
         bundle_item_count: 0,
+        rx_wire_intent: (outcome == "Delivered").then(|| "DataBundle".to_string()),
+        rx_decode_outcome: if outcome == "Delivered" {
+            "accepted".to_string()
+        } else {
+            "unavailable".to_string()
+        },
     }
 }
 

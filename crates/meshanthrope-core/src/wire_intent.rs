@@ -1,21 +1,25 @@
-//! Single-pass semantic wire-frame classifier (`WireIntentTag`).
+//! Single-pass borrowed semantic wire-frame decoder (`DecodedWireFrame<'a>`)
+//! and derived `WireIntentTag`.
 //!
-//! Keeps the compact `<= 237 B` wire encoding unchanged while decoding overloaded
-//! `MsgType` + `flags_suite` + byte-0 subtype + body-length combinations **once**
-//! at the codec boundary into an exhaustive domain enum with zero heap allocation.
+//! Keeps the compact `<= 237 B` wire encoding unchanged while decoding and
+//! validating overloaded `MsgType` + `flags_suite` + byte-0 subtype + body-length
+//! combinations **once** at the codec boundary into a zero-allocation borrowed
+//! domain enum (`WireDecodeOutcome<'a>`).
 //!
-//! Shared identically between `meshanthrope-core::agent::rx` and `mesh-sim`
-//! Parquet telemetry (`tx_frames.parquet` `wire_intent` column).
+//! Shared identically between `meshanthrope-core::agent::rx` (which consumes
+//! validated `DecodedWireFrame<'a>` values directly without re-decoding) and
+//! `mesh-sim` Parquet telemetry (`tx_frames.parquet` `wire_intent` and
+//! `rx_outcomes.parquet` `rx_wire_intent` / `rx_decode_outcome`).
 
 use crate::codec::{
-    decode_frame, unpack_ver_type, BeaconFrame, DataBundleHeader, FrameHeader, HeaderProfile,
-    MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, FLAG_CHUNKED,
-    FLAG_CHUNK_RLNC, MAX_INNER_MTU,
+    decode_frame, unpack_ver_type, AppUplinkHeader, BeaconFrame, DataBundleHeader, FrameHeader,
+    HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN,
+    DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED, FLAG_CHUNK_RLNC, MAX_INNER_MTU,
 };
-use crate::discovery::{JoinReq, CAP_JOIN_NEEDS_MICRO_ANCHOR};
-use crate::iblt::NEG_SUBTYPE_SCOPED_IBLT_20;
-use crate::rateless_iblt::NEG_SUBTYPE_RATELESS_IBLT;
-use crate::records::{SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use crate::discovery::{JoinAck, JoinReq, SignedDiscoveryAdvert, CAP_JOIN_NEEDS_MICRO_ANCHOR};
+use crate::iblt::{ScopeMask64, IBLT_WIRE_LEN, NEG_SUBTYPE_SCOPED_IBLT_20, SCOPED_IBLT_WIRE_LEN};
+use crate::rateless_iblt::{NEG_SUBTYPE_RATELESS_IBLT, RATELESS_HDR_LEN};
+use crate::records::{BodyChunk, BodyReq, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
 
 /// Wire-header flag constants (single source of truth shared with `agent/`).
 pub const FLAG_SYNC_MICRO_ANCHOR_PULL: u8 = 0x08;
@@ -34,12 +38,14 @@ pub const FLAG_NEG_FERRY: u8 = 0x20;
 
 pub const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
 pub const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
+pub const DIRECT_P2P_LINK_ACK_MIN_LEN: usize = 9;
 pub const NEG_SUBTYPE_IBLT_20: u8 = 0x63;
+pub const NEG_IBLT_20_MIN_LEN: usize = 5 + IBLT_WIRE_LEN;
 
 pub const PROTO_VER_BASELINE: u8 = 1;
 pub const PROTO_VER_SCOPED_AEAD: u8 = 2;
 
-/// Explicit wire form of a decoded `SyncCursorReq` body.
+/// Explicit wire form of a validated `SyncCursorReq` body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorReqForm {
     /// 10-byte base cursor (`cell_id`, `last_seq`, `mmr_tip_trunc`).
@@ -52,7 +58,231 @@ pub enum CursorReqForm {
     ScopeSackWatermark30,
 }
 
-/// Semantic protocol conversation intent decoded from a `<= 237 B` wire frame.
+/// Orthogonal semantic purpose of a decoded `DataBundle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundlePurpose {
+    PostBeaconDelta,
+    PostBeaconStateSync,
+    CoalescedCursorReply,
+    MicroAnchorPullReply,
+    InterAnchor,
+    Uplink,
+}
+
+/// Orthogonal coding / framing mode of a decoded `DataBundle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleCodingMode {
+    Plain,
+    Chunked,
+    ChunkedRlnc,
+    SackCodedRepair,
+}
+
+/// Validated, single-pass decoded `JoinReq` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedJoinRequest {
+    pub req: JoinReq,
+    pub sender_role: u8,
+    pub solicits_micro: bool,
+}
+
+/// Validated, single-pass decoded `JoinAck` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedJoinAck {
+    pub ack: JoinAck,
+    pub head_seq: u32,
+    pub from_micro: bool,
+}
+
+/// Validated, single-pass decoded `SyncCursorReq` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedCursorPull {
+    pub req: SyncCursorReq,
+    pub scope_mask: ScopeMask64,
+    pub sack_bitmap: u64,
+    pub since_ts_ms: u32,
+    pub target_micro: bool,
+    pub sender_is_micro: bool,
+    pub form: CursorReqForm,
+}
+
+/// Validated, single-pass decoded `DataBundle` preserving all orthogonal dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedBundle<'a> {
+    pub header: DataBundleHeader,
+    pub purpose: BundlePurpose,
+    pub coding: BundleCodingMode,
+    pub handoff_safe: bool,
+    pub at_head: bool,
+    pub sparse_fallback: bool,
+    pub raw_body: &'a [u8],
+}
+
+impl<'a> DecodedBundle<'a> {
+    /// Derive the stable reporting [`WireIntentTag`] from orthogonal bundle dimensions.
+    pub const fn intent_tag(&self) -> WireIntentTag {
+        if matches!(self.coding, BundleCodingMode::SackCodedRepair) {
+            return WireIntentTag::SackCodedRepair;
+        }
+        match self.purpose {
+            BundlePurpose::InterAnchor => WireIntentTag::InterAnchorBundle,
+            BundlePurpose::MicroAnchorPullReply => WireIntentTag::MicroAnchorPullReply {
+                at_head: self.at_head,
+            },
+            BundlePurpose::PostBeaconStateSync => {
+                WireIntentTag::PostBeaconDelta { state_sync: true }
+            }
+            BundlePurpose::PostBeaconDelta => WireIntentTag::PostBeaconDelta { state_sync: false },
+            BundlePurpose::CoalescedCursorReply => WireIntentTag::CoalescedCursorReply {
+                handoff_safe: self.handoff_safe,
+                at_head: self.at_head,
+            },
+            BundlePurpose::Uplink => WireIntentTag::BundleUplink,
+        }
+    }
+}
+
+/// Validated, single-pass decoded `DirectP2p` link ACK (`0x02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedLinkAck {
+    pub event_id: u32,
+    pub head_seq: u32,
+    pub adr_tpc_byte: Option<u8>,
+}
+
+/// Validated, single-pass decoded `DirectP2p` data frame (`0x01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedDirectData<'a> {
+    pub event_id: u32,
+    pub tail: &'a [u8],
+}
+
+/// Validated, single-pass decoded `NegSyncFrame` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedNegSync<'a> {
+    Negentropy {
+        inter_anchor: bool,
+        ferry: bool,
+        body: &'a [u8],
+    },
+    UnfilteredIblt20 {
+        inter_anchor: bool,
+        body: &'a [u8],
+    },
+    ScopedIblt20 {
+        inter_anchor: bool,
+        body: &'a [u8],
+    },
+    RatelessIblt {
+        inter_anchor: bool,
+        body: &'a [u8],
+    },
+}
+
+/// Borrowed, validated single-pass semantic representation of a decoded wire frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedWireFrame<'a> {
+    Beacon(BeaconFrame),
+    DiscoveryAdvert(SignedDiscoveryAdvert),
+    JoinRequest(DecodedJoinRequest),
+    JoinAck(DecodedJoinAck),
+    CursorPull(DecodedCursorPull),
+    Bundle(DecodedBundle<'a>),
+    NegSync(DecodedNegSync<'a>),
+    DirectData(DecodedDirectData<'a>),
+    LinkAck(DecodedLinkAck),
+    BodyReq(BodyReq),
+    BodyChunk {
+        header: BodyChunk,
+        data: &'a [u8],
+    },
+    AppUplink {
+        header: AppUplinkHeader,
+        raw_body: &'a [u8],
+    },
+}
+
+impl<'a> DecodedWireFrame<'a> {
+    /// Derive the canonical reporting [`WireIntentTag`] from the validated semantic frame.
+    pub const fn intent_tag(&self) -> WireIntentTag {
+        match self {
+            Self::Beacon(_) => WireIntentTag::Beacon,
+            Self::DiscoveryAdvert(_) => WireIntentTag::DiscoveryAdvert,
+            Self::JoinRequest(j) => WireIntentTag::JoinReq {
+                solicits_micro: j.solicits_micro,
+            },
+            Self::JoinAck(a) => WireIntentTag::JoinAck {
+                from_micro: a.from_micro,
+            },
+            Self::CursorPull(c) => WireIntentTag::SyncCursorPull {
+                target_micro: c.target_micro,
+                form: c.form,
+            },
+            Self::Bundle(b) => b.intent_tag(),
+            Self::NegSync(DecodedNegSync::Negentropy {
+                inter_anchor,
+                ferry,
+                ..
+            }) => WireIntentTag::NegentropySync {
+                inter_anchor: *inter_anchor,
+                ferry: *ferry,
+            },
+            Self::NegSync(DecodedNegSync::UnfilteredIblt20 { .. }) => {
+                WireIntentTag::UnfilteredIblt20Sync
+            }
+            Self::NegSync(DecodedNegSync::ScopedIblt20 { .. }) => WireIntentTag::ScopedIblt20Sync,
+            Self::NegSync(DecodedNegSync::RatelessIblt { .. }) => WireIntentTag::RatelessIbltSync,
+            Self::DirectData(_) => WireIntentTag::DirectP2pData,
+            Self::LinkAck(_) => WireIntentTag::UplinkLinkAck,
+            Self::BodyReq(_) => WireIntentTag::BodyReqFrame,
+            Self::BodyChunk { .. } => WireIntentTag::BodyChunkFrame,
+            Self::AppUplink { .. } => WireIntentTag::LeafAppUplink,
+        }
+    }
+}
+
+/// Explicit 4-way semantic wire decode outcome (no permissive fallbacks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireDecodeOutcome<'a> {
+    /// Validated semantic frame ready for direct handler consumption.
+    Decoded(DecodedWireFrame<'a>),
+    /// Sealed `ScopedAead` (`proto_ver == 2`) frame whose plaintext cannot be inferred
+    /// without the scope key.
+    EncryptedOpaque {
+        profile: HeaderProfile,
+        header: FrameHeader,
+    },
+    /// Well-formed `MsgType` that is currently unsupported by this node agent.
+    Unsupported { msg_type: MsgType },
+    /// Truncated, oversized, invalid-length, unknown `MsgType`, or undecodable body.
+    Malformed,
+}
+
+impl<'a> WireDecodeOutcome<'a> {
+    /// Stable telemetry outcome label for `rx_outcomes.parquet` (`rx_decode_outcome`).
+    pub const fn outcome_str(&self) -> &'static str {
+        match self {
+            Self::Decoded(_) => "accepted",
+            Self::EncryptedOpaque { .. } => "opaque",
+            Self::Unsupported { .. } => "unsupported",
+            Self::Malformed => "malformed",
+        }
+    }
+
+    /// Derive the canonical [`WireIntentTag`] for this decode outcome.
+    pub const fn intent_tag(&self) -> WireIntentTag {
+        match self {
+            Self::Decoded(f) => f.intent_tag(),
+            Self::EncryptedOpaque { profile, .. } => {
+                WireIntentTag::EncryptedOpaque { profile: *profile }
+            }
+            Self::Unsupported { .. } => WireIntentTag::Unsupported,
+            Self::Malformed => WireIntentTag::Malformed,
+        }
+    }
+}
+
+/// Semantic protocol conversation intent derived from [`WireDecodeOutcome`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireIntentTag {
     Beacon,
@@ -78,6 +308,7 @@ pub enum WireIntentTag {
         at_head: bool,
     },
     InterAnchorBundle,
+    BundleUplink,
     SackCodedRepair,
     BodyReqFrame,
     BodyChunkFrame,
@@ -94,12 +325,13 @@ pub enum WireIntentTag {
     EncryptedOpaque {
         profile: HeaderProfile,
     },
-    Unknown,
+    Unsupported,
+    Malformed,
 }
 
 impl WireIntentTag {
-    /// Zero-allocation static label for Parquet `tx_frames.parquet` (`wire_intent` column)
-    /// and DuckDB forensic queries.
+    /// Zero-allocation static label for Parquet (`tx_frames.parquet` `wire_intent`
+    /// and `rx_outcomes.parquet` `rx_wire_intent`) and DuckDB forensic queries.
     pub const fn as_static_str(self) -> &'static str {
         match self {
             Self::Beacon => "Beacon",
@@ -155,6 +387,7 @@ impl WireIntentTag {
             } => "HandoffCertifiedReply",
             Self::MicroAnchorPullReply { .. } => "MicroAnchorPullReply",
             Self::InterAnchorBundle => "InterAnchorBundle",
+            Self::BundleUplink => "BundleUplink",
             Self::SackCodedRepair => "SackCodedRepair",
             Self::BodyReqFrame => "BodyReq",
             Self::BodyChunkFrame => "BodyChunk",
@@ -173,152 +406,270 @@ impl WireIntentTag {
             Self::UplinkLinkAck => "UplinkLinkAck",
             Self::LeafAppUplink => "LeafAppUplink",
             Self::EncryptedOpaque { .. } => "EncryptedOpaque",
-            Self::Unknown => "Unknown",
+            Self::Unsupported => "Unsupported",
+            Self::Malformed => "Malformed",
         }
     }
 }
 
-/// Classify an already-decoded `(FrameHeader, body)` pair into its semantic [`WireIntentTag`].
-/// Never panics on any body slice length or malformed payload.
-pub fn classify_decoded_frame(hdr: &FrameHeader, body: &[u8]) -> WireIntentTag {
+/// Decode and validate an already-framed `(FrameHeader, body)` pair into a
+/// borrowed [`WireDecodeOutcome`]. Zero heap allocation, zero panics, zero
+/// permissive fallbacks.
+pub fn decode_decoded_frame<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcome<'a> {
     let Some(msg_type) = MsgType::from_u8(hdr.msg_type) else {
-        return WireIntentTag::Unknown;
+        return WireDecodeOutcome::Malformed;
     };
     match msg_type {
-        MsgType::Beacon => WireIntentTag::Beacon,
-        MsgType::DiscoveryAdvert => WireIntentTag::DiscoveryAdvert,
-        MsgType::JoinReq => {
-            let solicits_micro = JoinReq::decode(body)
-                .map(|r| (r.cap_bitmap & CAP_JOIN_NEEDS_MICRO_ANCHOR) != 0)
-                .unwrap_or(false);
-            WireIntentTag::JoinReq { solicits_micro }
-        }
-        MsgType::JoinAck => WireIntentTag::JoinAck {
-            from_micro: (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0,
+        MsgType::Beacon => match BeaconFrame::decode(body) {
+            Ok(b) => WireDecodeOutcome::Decoded(DecodedWireFrame::Beacon(b)),
+            Err(_) => WireDecodeOutcome::Malformed,
+        },
+        MsgType::DiscoveryAdvert => match SignedDiscoveryAdvert::decode(body) {
+            Ok(adv) => WireDecodeOutcome::Decoded(DecodedWireFrame::DiscoveryAdvert(adv)),
+            Err(_) => WireDecodeOutcome::Malformed,
+        },
+        MsgType::JoinReq => match JoinReq::decode_with_role(body) {
+            Ok((req, sender_role)) => {
+                WireDecodeOutcome::Decoded(DecodedWireFrame::JoinRequest(DecodedJoinRequest {
+                    solicits_micro: (req.cap_bitmap & CAP_JOIN_NEEDS_MICRO_ANCHOR) != 0,
+                    req,
+                    sender_role,
+                }))
+            }
+            Err(_) => WireDecodeOutcome::Malformed,
+        },
+        MsgType::JoinAck => match JoinAck::decode_with_head_seq(body) {
+            Ok((ack, head_seq)) => {
+                WireDecodeOutcome::Decoded(DecodedWireFrame::JoinAck(DecodedJoinAck {
+                    ack,
+                    head_seq,
+                    from_micro: (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0,
+                }))
+            }
+            Err(_) => WireDecodeOutcome::Malformed,
         },
         MsgType::SyncCursorReq => {
-            let target_micro = (hdr.flags_suite & FLAG_SYNC_MICRO_ANCHOR_PULL) != 0;
+            let Ok((req, scope_mask, sack_bitmap, since_ts_ms)) =
+                SyncCursorReq::decode_body_full(body)
+            else {
+                return WireDecodeOutcome::Malformed;
+            };
             let form = if body.len() == SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN {
                 CursorReqForm::ScopeSackWatermark30
             } else if body.len() == SyncCursorReq::BODY_WITH_SCOPE_AND_SACK_LEN {
                 CursorReqForm::ScopeSack26
             } else if body.len() == SyncCursorReq::BODY_WITH_SCOPE_LEN {
                 CursorReqForm::Scope18
-            } else {
+            } else if body.len() == SyncCursorReq::BODY_LEN {
                 CursorReqForm::Len10
-            };
-            WireIntentTag::SyncCursorPull { target_micro, form }
-        }
-        MsgType::DataBundle => classify_data_bundle(hdr, body),
-        MsgType::NegSyncFrame => {
-            if let Some(&sub) = body.first() {
-                if sub == NEG_SUBTYPE_IBLT_20 {
-                    return WireIntentTag::UnfilteredIblt20Sync;
-                }
-                if sub == NEG_SUBTYPE_SCOPED_IBLT_20 {
-                    return WireIntentTag::ScopedIblt20Sync;
-                }
-                if sub == NEG_SUBTYPE_RATELESS_IBLT {
-                    return WireIntentTag::RatelessIbltSync;
-                }
-            }
-            WireIntentTag::NegentropySync {
-                inter_anchor: (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0,
-                ferry: (hdr.flags_suite & FLAG_NEG_FERRY) != 0,
-            }
-        }
-        MsgType::DirectP2p => {
-            if let Some(&sub) = body.first() {
-                if sub == DIRECT_P2P_SUBTYPE_LINK_ACK {
-                    WireIntentTag::UplinkLinkAck
-                } else if sub == DIRECT_P2P_SUBTYPE_DATA {
-                    WireIntentTag::DirectP2pData
-                } else if sub == SUBTYPE_BODY_REQ {
-                    WireIntentTag::BodyReqFrame
-                } else if sub == SUBTYPE_BODY_CHUNK {
-                    WireIntentTag::BodyChunkFrame
-                } else {
-                    WireIntentTag::Unknown
-                }
             } else {
-                WireIntentTag::Unknown
-            }
+                return WireDecodeOutcome::Malformed;
+            };
+            WireDecodeOutcome::Decoded(DecodedWireFrame::CursorPull(DecodedCursorPull {
+                req,
+                scope_mask,
+                sack_bitmap,
+                since_ts_ms,
+                target_micro: (hdr.flags_suite & FLAG_SYNC_MICRO_ANCHOR_PULL) != 0,
+                sender_is_micro: (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0,
+                form,
+            }))
         }
-        MsgType::AppUplink => WireIntentTag::LeafAppUplink,
+        MsgType::DataBundle => decode_data_bundle(hdr, body),
+        MsgType::NegSyncFrame => decode_neg_sync(hdr, body),
+        MsgType::DirectP2p => decode_direct_p2p(body),
+        MsgType::AppUplink => match AppUplinkHeader::decode(body) {
+            Ok(header) => WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink {
+                header,
+                raw_body: body,
+            }),
+            Err(_) => WireDecodeOutcome::Malformed,
+        },
         MsgType::MailboxIndex
         | MsgType::ConfigEpoch
         | MsgType::PhyLease
         | MsgType::OwnerControl
-        | MsgType::KemHandshake => WireIntentTag::Unknown,
+        | MsgType::KemHandshake => WireDecodeOutcome::Unsupported { msg_type },
     }
 }
 
-fn classify_data_bundle(hdr: &FrameHeader, body: &[u8]) -> WireIntentTag {
-    if let Ok(bh) = DataBundleHeader::decode(body) {
-        if (bh.flags & FLAG_CHUNK_RLNC) != 0 && (bh.flags & FLAG_CHUNKED) == 0 {
-            return WireIntentTag::SackCodedRepair;
-        }
-    }
-    if (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0 {
-        return WireIntentTag::InterAnchorBundle;
-    }
-    let at_head = (hdr.flags_suite & FLAG_BUNDLE_AT_HEAD) != 0;
-    if (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0 {
-        return WireIntentTag::MicroAnchorPullReply { at_head };
-    }
-    if (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0 {
-        return WireIntentTag::PostBeaconDelta { state_sync: true };
-    }
+fn decode_data_bundle<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcome<'a> {
+    let Ok(header) = DataBundleHeader::decode(body) else {
+        return WireDecodeOutcome::Malformed;
+    };
+    let is_chunked = (header.flags & FLAG_CHUNKED) != 0;
+    let is_rlnc = (header.flags & FLAG_CHUNK_RLNC) != 0;
+    let coding = match (is_chunked, is_rlnc) {
+        (false, false) => BundleCodingMode::Plain,
+        (true, false) => BundleCodingMode::Chunked,
+        (true, true) => BundleCodingMode::ChunkedRlnc,
+        (false, true) => BundleCodingMode::SackCodedRepair,
+    };
     let handoff_safe = (hdr.flags_suite & FLAG_BUNDLE_HANDOFF_SAFE) != 0;
-    if hdr.dst_node == u32::MAX && !handoff_safe {
-        return WireIntentTag::PostBeaconDelta { state_sync: false };
-    }
-    WireIntentTag::CoalescedCursorReply {
+    let at_head = (hdr.flags_suite & FLAG_BUNDLE_AT_HEAD) != 0;
+    let sparse_fallback = (hdr.flags_suite & FLAG_BUNDLE_SPARSE_FALLBACK) != 0;
+    let purpose = if (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0 {
+        BundlePurpose::InterAnchor
+    } else if (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0 {
+        BundlePurpose::Uplink
+    } else if (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0 {
+        BundlePurpose::MicroAnchorPullReply
+    } else if (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0 {
+        BundlePurpose::PostBeaconStateSync
+    } else if hdr.dst_node == u32::MAX && !handoff_safe {
+        BundlePurpose::PostBeaconDelta
+    } else {
+        BundlePurpose::CoalescedCursorReply
+    };
+    WireDecodeOutcome::Decoded(DecodedWireFrame::Bundle(DecodedBundle {
+        header,
+        purpose,
+        coding,
         handoff_safe,
         at_head,
-    }
+        sparse_fallback,
+        raw_body: body,
+    }))
 }
 
-/// Classify raw `<= 237 B` wire bytes directly (e.g. post-hoc `SimEther` / Parquet telemetry).
+fn decode_neg_sync<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcome<'a> {
+    let Some(&sub) = body.first() else {
+        return WireDecodeOutcome::Malformed;
+    };
+    let inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
+    let ferry = (hdr.flags_suite & FLAG_NEG_FERRY) != 0;
+    if sub == NEG_SUBTYPE_IBLT_20 {
+        if body.len() < NEG_IBLT_20_MIN_LEN {
+            return WireDecodeOutcome::Malformed;
+        }
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
+            DecodedNegSync::UnfilteredIblt20 { inter_anchor, body },
+        ));
+    }
+    if sub == NEG_SUBTYPE_SCOPED_IBLT_20 {
+        if body.len() != SCOPED_IBLT_WIRE_LEN {
+            return WireDecodeOutcome::Malformed;
+        }
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
+            DecodedNegSync::ScopedIblt20 { inter_anchor, body },
+        ));
+    }
+    if sub == NEG_SUBTYPE_RATELESS_IBLT {
+        if body.len() < RATELESS_HDR_LEN {
+            return WireDecodeOutcome::Malformed;
+        }
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
+            DecodedNegSync::RatelessIblt { inter_anchor, body },
+        ));
+    }
+    WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(DecodedNegSync::Negentropy {
+        inter_anchor,
+        ferry,
+        body,
+    }))
+}
+
+fn decode_direct_p2p<'a>(body: &'a [u8]) -> WireDecodeOutcome<'a> {
+    let Some(&sub) = body.first() else {
+        return WireDecodeOutcome::Malformed;
+    };
+    if sub == DIRECT_P2P_SUBTYPE_LINK_ACK {
+        if body.len() < DIRECT_P2P_LINK_ACK_MIN_LEN {
+            return WireDecodeOutcome::Malformed;
+        }
+        let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        let head_seq = u32::from_le_bytes([body[5], body[6], body[7], body[8]]);
+        let adr_tpc_byte = if body.len() >= 10 && body[9] != 0 {
+            Some(body[9])
+        } else {
+            None
+        };
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::LinkAck(DecodedLinkAck {
+            event_id,
+            head_seq,
+            adr_tpc_byte,
+        }));
+    }
+    if sub == DIRECT_P2P_SUBTYPE_DATA {
+        if body.len() < DIRECT_P2P_DATA_HDR_LEN {
+            return WireDecodeOutcome::Malformed;
+        }
+        let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(DecodedDirectData {
+            event_id,
+            tail: &body[DIRECT_P2P_DATA_HDR_LEN..],
+        }));
+    }
+    if sub == SUBTYPE_BODY_REQ {
+        return match BodyReq::decode(body) {
+            Ok(req) => WireDecodeOutcome::Decoded(DecodedWireFrame::BodyReq(req)),
+            Err(_) => WireDecodeOutcome::Malformed,
+        };
+    }
+    if sub == SUBTYPE_BODY_CHUNK {
+        return match BodyChunk::decode_with_data(body) {
+            Ok((header, data)) => {
+                WireDecodeOutcome::Decoded(DecodedWireFrame::BodyChunk { header, data })
+            }
+            Err(_) => WireDecodeOutcome::Malformed,
+        };
+    }
+    WireDecodeOutcome::Malformed
+}
+
+/// Decode raw `<= 237 B` wire bytes directly (e.g. post-hoc `SimEther` / Parquet telemetry).
 /// Never panics on arbitrary or truncated byte slices.
-pub fn classify_raw_wire_frame(bytes: &[u8]) -> WireIntentTag {
+pub fn decode_raw_wire_frame<'a>(bytes: &'a [u8]) -> WireDecodeOutcome<'a> {
     if bytes.is_empty() || bytes.len() > MAX_INNER_MTU {
-        return WireIntentTag::Unknown;
+        return WireDecodeOutcome::Malformed;
     }
     if matches!(
         bytes.len(),
         BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
     ) && (bytes[0] & 0xF0) == 0x10
-        && BeaconFrame::decode(bytes).is_ok()
     {
-        return WireIntentTag::Beacon;
+        if let Ok(beacon) = BeaconFrame::decode(bytes) {
+            return WireDecodeOutcome::Decoded(DecodedWireFrame::Beacon(beacon));
+        }
     }
     let (proto_ver, _, _) = unpack_ver_type(bytes[0]);
     if proto_ver == PROTO_VER_SCOPED_AEAD {
-        return if decode_frame(HeaderProfile::ScopedAead, bytes).is_ok() {
-            WireIntentTag::EncryptedOpaque {
+        return match decode_frame(HeaderProfile::ScopedAead, bytes) {
+            Ok((header, _)) => WireDecodeOutcome::EncryptedOpaque {
                 profile: HeaderProfile::ScopedAead,
-            }
-        } else {
-            WireIntentTag::Unknown
+                header,
+            },
+            Err(_) => WireDecodeOutcome::Malformed,
         };
     }
     if let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) {
-        return classify_decoded_frame(&hdr, body);
+        return decode_decoded_frame(&hdr, body);
     }
-    WireIntentTag::Unknown
+    WireDecodeOutcome::Malformed
+}
+
+/// Classify an already-decoded `(FrameHeader, body)` pair into its [`WireIntentTag`].
+/// Single-source wrapper over [`decode_decoded_frame`].
+pub fn classify_decoded_frame(hdr: &FrameHeader, body: &[u8]) -> WireIntentTag {
+    decode_decoded_frame(hdr, body).intent_tag()
+}
+
+/// Classify raw `<= 237 B` wire bytes into their [`WireIntentTag`].
+/// Single-source wrapper over [`decode_raw_wire_frame`].
+pub fn classify_raw_wire_frame(bytes: &[u8]) -> WireIntentTag {
+    decode_raw_wire_frame(bytes).intent_tag()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::{encode_frame, DataBundleHeader};
-    use crate::iblt::ScopeMask64;
 
     #[test]
-    fn classifies_all_key_wire_intents_cleanly() {
-        // 1. DirectP2pData vs UplinkLinkAck
+    fn classifies_all_key_wire_intents_and_rejects_malformed_inputs() {
         let mut frame = [0u8; MAX_INNER_MTU];
+
+        // 1. DirectP2pData vs UplinkLinkAck + truncated rejection
         let hdr_p2p = FrameHeader {
             msg_type: MsgType::DirectP2p as u8,
             proto_ver: PROTO_VER_BASELINE,
@@ -331,7 +682,7 @@ mod tests {
         let n = encode_frame(
             HeaderProfile::Baseline,
             &hdr_p2p,
-            &[DIRECT_P2P_SUBTYPE_LINK_ACK, 0, 0, 0, 0],
+            &[DIRECT_P2P_SUBTYPE_LINK_ACK, 1, 0, 0, 0, 2, 0, 0, 0],
             &mut frame,
         )
         .unwrap();
@@ -339,24 +690,25 @@ mod tests {
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::UplinkLinkAck
         );
+        // 1-byte LinkAck MUST be Malformed (not UplinkLinkAck).
         assert_eq!(
-            classify_raw_wire_frame(&frame[..n]).as_static_str(),
-            "UplinkLinkAck"
+            decode_decoded_frame(&hdr_p2p, &[DIRECT_P2P_SUBTYPE_LINK_ACK]),
+            WireDecodeOutcome::Malformed
         );
 
-        let n = encode_frame(
-            HeaderProfile::Baseline,
-            &hdr_p2p,
-            &[DIRECT_P2P_SUBTYPE_DATA, 0, 0, 0, 0],
-            &mut frame,
-        )
-        .unwrap();
+        let mut p2p_data = [0u8; DIRECT_P2P_DATA_HDR_LEN];
+        p2p_data[0] = DIRECT_P2P_SUBTYPE_DATA;
+        let n = encode_frame(HeaderProfile::Baseline, &hdr_p2p, &p2p_data, &mut frame).unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::DirectP2pData
         );
+        assert_eq!(
+            decode_decoded_frame(&hdr_p2p, &[DIRECT_P2P_SUBTYPE_DATA, 1]),
+            WireDecodeOutcome::Malformed
+        );
 
-        // 2. 30 B SyncCursorReq with watermark
+        // 2. 30 B SyncCursorReq with watermark + invalid length rejection
         let req = SyncCursorReq {
             cell_id: 2,
             last_seq: 0,
@@ -381,8 +733,13 @@ mod tests {
                 form: CursorReqForm::ScopeSackWatermark30,
             }
         );
+        // Invalid cursor length (e.g. 12 B) MUST be Malformed (not Len10).
+        assert_eq!(
+            decode_decoded_frame(&hdr_req, &[0u8; 12]),
+            WireDecodeOutcome::Malformed
+        );
 
-        // 3. Handoff-safe DataBundle vs SackCodedRepair
+        // 3. Handoff-safe DataBundle vs SackCodedRepair + truncated DataBundle rejection
         let mut b_body = [0u8; 9];
         DataBundleHeader {
             cell_id: 1,
@@ -405,6 +762,11 @@ mod tests {
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::SackCodedRepair
         );
+        // Truncated DataBundle (< 9 B) MUST be Malformed.
+        assert_eq!(
+            decode_decoded_frame(&hdr_b, &b_body[..8]),
+            WireDecodeOutcome::Malformed
+        );
 
         DataBundleHeader {
             cell_id: 1,
@@ -422,7 +784,7 @@ mod tests {
             }
         );
 
-        // 4. ScopedIblt20Sync
+        // 4. ScopedIblt20Sync exact length + empty NegSyncFrame Malformed
         let hdr_neg = FrameHeader {
             msg_type: MsgType::NegSyncFrame as u8,
             proto_ver: PROTO_VER_BASELINE,
@@ -432,16 +794,50 @@ mod tests {
             flags_suite: 0x01 | FLAG_NEG_INTER_ANCHOR,
             scope_id: None,
         };
-        let n = encode_frame(
-            HeaderProfile::Baseline,
-            &hdr_neg,
-            &[NEG_SUBTYPE_SCOPED_IBLT_20, 0, 0],
-            &mut frame,
-        )
-        .unwrap();
+        let mut scoped_iblt = [0u8; SCOPED_IBLT_WIRE_LEN];
+        scoped_iblt[0] = NEG_SUBTYPE_SCOPED_IBLT_20;
+        let n = encode_frame(HeaderProfile::Baseline, &hdr_neg, &scoped_iblt, &mut frame).unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::ScopedIblt20Sync
+        );
+        assert_eq!(
+            decode_decoded_frame(&hdr_neg, &[]),
+            WireDecodeOutcome::Malformed
+        );
+        assert_eq!(
+            decode_decoded_frame(&hdr_neg, &[NEG_SUBTYPE_SCOPED_IBLT_20, 0, 0]),
+            WireDecodeOutcome::Malformed
+        );
+
+        // 5. Undecodable JoinReq MUST be Malformed, and unsupported MsgType -> Unsupported.
+        let hdr_join = FrameHeader {
+            msg_type: MsgType::JoinReq as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: 10,
+            dst_node: u32::MAX,
+            epoch: 1,
+            flags_suite: 1,
+            scope_id: None,
+        };
+        assert_eq!(
+            decode_decoded_frame(&hdr_join, &[0u8; 3]),
+            WireDecodeOutcome::Malformed
+        );
+        let hdr_unsup = FrameHeader {
+            msg_type: MsgType::ConfigEpoch as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: 10,
+            dst_node: u32::MAX,
+            epoch: 1,
+            flags_suite: 1,
+            scope_id: None,
+        };
+        assert_eq!(
+            decode_decoded_frame(&hdr_unsup, &[]),
+            WireDecodeOutcome::Unsupported {
+                msg_type: MsgType::ConfigEpoch
+            }
         );
     }
 }

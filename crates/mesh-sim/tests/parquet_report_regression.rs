@@ -85,7 +85,17 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     );
 
     assert!(rx_rows > 0 && rx_rows == summary.rx_outcomes_rows);
-    assert_eq!(rx_cols, 21);
+    assert_eq!(rx_cols, 23);
+    assert!(
+        trace.rx_outcomes.iter().all(|r| {
+            if r.outcome == "Delivered" {
+                r.rx_decode_outcome == "accepted" && r.rx_wire_intent.is_some()
+            } else {
+                r.rx_decode_outcome == "unavailable" && r.rx_wire_intent.is_none()
+            }
+        }),
+        "rx_outcomes.parquet must only expose rx_wire_intent when physically Delivered"
+    );
 
     assert!(deliv_rows > 0 && deliv_rows == summary.deliveries_rows);
     assert_eq!(deliv_cols, 10);
@@ -108,7 +118,8 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
         !trace.tx_frames.is_empty()
             && trace.tx_frames.iter().all(|f| f.msg_type != "Unknown"
                 && f.msg_type != "Opaque"
-                && f.wire_intent != "Unknown"
+                && f.wire_intent != "Malformed"
+                && f.wire_intent != "Unsupported"
                 && f.wire_intent != "Opaque"),
         "AnchorBeaconed tx_frames.parquet must decode known MsgType and WireIntentTag variants"
     );

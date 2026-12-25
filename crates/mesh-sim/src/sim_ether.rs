@@ -1830,6 +1830,8 @@ impl<'a> SimEther<'a> {
                                     control_bytes: 0,
                                     unknown_bytes: 0,
                                     bundle_item_count: 0,
+                                    rx_wire_intent: None,
+                                    rx_decode_outcome: "unavailable".to_string(),
                                 });
                             }
                             continue;
@@ -1888,6 +1890,8 @@ impl<'a> SimEther<'a> {
                                     control_bytes: 0,
                                     unknown_bytes: 0,
                                     bundle_item_count: 0,
+                                    rx_wire_intent: None,
+                                    rx_decode_outcome: "unavailable".to_string(),
                                 });
                             }
                             continue;
@@ -1979,6 +1983,12 @@ impl<'a> SimEther<'a> {
                                 }
                                 None => ("not_received", 0, 0, 0, 0, 0, 0),
                             };
+                            let (rx_intent_opt, rx_decode_str) =
+                                SimTraceCollector::decode_rx_wire_semantics(
+                                    outcome_str == "Delivered",
+                                    self.node_protocols[rx] == ProtocolKind::AnchorBeaconed,
+                                    &bytes,
+                                );
                             rx_outcome_row_idx = Some(t.rx_outcomes.len());
                             t.rx_outcomes.push(RxOutcomeRow {
                                 protocol: proto_name.clone(),
@@ -2002,6 +2012,8 @@ impl<'a> SimEther<'a> {
                                 control_bytes: cb,
                                 unknown_bytes: ub,
                                 bundle_item_count: item_cnt,
+                                rx_wire_intent: rx_intent_opt.map(str::to_string),
+                                rx_decode_outcome: rx_decode_str.to_string(),
                             });
                         }
                         if let Some(pl) = self.pair_loss_observer.as_deref_mut() {

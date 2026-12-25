@@ -1125,6 +1125,93 @@ def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
     return errs
 
 
+def check_wire_intent_coverage() -> list[str]:
+    """Mechanically enforce single-pass wire_intent coverage across MsgType,
+    subtypes, DecodedWireFrame, WireIntentTag telemetry labels, RX single-pass
+    dispatch, Parquet telemetry, and required Kani harnesses (MA-61 / MA-55)."""
+    errs: list[str] = []
+    wi_path = ROOT / "crates" / "meshanthrope-core" / "src" / "wire_intent.rs"
+    codec_path = ROOT / "crates" / "meshanthrope-core" / "src" / "codec.rs"
+    rx_path = ROOT / "crates" / "meshanthrope-core" / "src" / "agent" / "rx.rs"
+    kani_path = ROOT / "crates" / "meshanthrope-core" / "src" / "kani_proofs.rs"
+    parquet_path = ROOT / "crates" / "mesh-sim" / "src" / "parquet_report.rs"
+
+    if not wi_path.exists():
+        return [f"Missing wire_intent module {wi_path}"]
+
+    wi_src = wi_path.read_text(encoding="utf-8")
+    codec_src = codec_path.read_text(encoding="utf-8")
+    rx_src = rx_path.read_text(encoding="utf-8")
+    kani_src = kani_path.read_text(encoding="utf-8")
+    parquet_src = parquet_path.read_text(encoding="utf-8")
+
+    # 1. Zero `_ =>` wildcards in wire_intent.rs.
+    if re.search(r"_\s*=>", wi_src):
+        errs.append("Forbidden wildcard `_ =>` found in wire_intent.rs")
+
+    # 2. Every MsgType variant in codec.rs must be explicitly handled in wire_intent.rs.
+    m_msg = re.search(r"pub enum MsgType\s*\{([^}]+)\}", codec_src, re.DOTALL)
+    if not m_msg:
+        errs.append("Could not locate `pub enum MsgType` in codec.rs")
+    else:
+        for variant in re.findall(r"^\s*([A-Z][A-Za-z0-9_]*)\s*=", m_msg.group(1), re.MULTILINE):
+            if f"MsgType::{variant}" not in wi_src:
+                errs.append(f"wire_intent.rs does not explicitly handle MsgType::{variant}")
+
+    # 3. All supported wire subtypes must be handled in wire_intent.rs.
+    for subtype in (
+        "DIRECT_P2P_SUBTYPE_DATA",
+        "DIRECT_P2P_SUBTYPE_LINK_ACK",
+        "SUBTYPE_BODY_REQ",
+        "SUBTYPE_BODY_CHUNK",
+        "NEG_SUBTYPE_IBLT_20",
+        "NEG_SUBTYPE_SCOPED_IBLT_20",
+        "NEG_SUBTYPE_RATELESS_IBLT",
+    ):
+        if subtype not in wi_src:
+            errs.append(f"wire_intent.rs missing wire subtype `{subtype}`")
+
+    # 4. All 4 decode outcomes + single-pass RX dispatch (no double-decoding in rx.rs).
+    for outcome in ("Decoded(", "EncryptedOpaque", "Unsupported", "Malformed"):
+        if outcome not in wi_src:
+            errs.append(f"wire_intent.rs missing WireDecodeOutcome variant `{outcome}`")
+    if "decode_decoded_frame(&hdr, body)" not in rx_src:
+        errs.append("agent/rx.rs must dispatch inbound frames via decode_decoded_frame(&hdr, body)")
+    for forbidden_redecode in (
+        "JoinReq::decode_with_role(",
+        "JoinAck::decode_with_head_seq(",
+        "SyncCursorReq::decode_body_full(",
+        "AppUplinkHeader::decode(",
+        "BodyReq::decode(",
+        "BodyChunk::decode_with_data(",
+        "SignedDiscoveryAdvert::decode(",
+    ):
+        if forbidden_redecode in rx_src:
+            errs.append(f"agent/rx.rs must not re-decode `{forbidden_redecode}` (single-pass violation)")
+
+    # 5. Parquet telemetry exports both TX and RX wire-intent semantics.
+    for col in ('"wire_intent"', '"rx_wire_intent"', '"rx_decode_outcome"'):
+        if col not in parquet_src:
+            errs.append(f"mesh-sim/src/parquet_report.rs missing Parquet column {col}")
+
+    # 6. Required Kani harnesses for wire_intent totality, validation, isolation & encoder parity.
+    for harness in (
+        "proof_wire_intent_raw_length_totality_lo",
+        "proof_wire_intent_raw_length_totality_hi",
+        "proof_wire_intent_decoded_length_totality",
+        "proof_wire_intent_cursor_classification",
+        "proof_wire_intent_direct_p2p_subtype_validation",
+        "proof_wire_intent_bundle_orthogonal_classification",
+        "proof_wire_intent_opaque_isolation",
+        "proof_classify_wire_intent_total_and_consistent",
+        "proof_wire_intent_encoder_p2p_and_uplink",
+    ):
+        if f"fn {harness}(" not in kani_src:
+            errs.append(f"Missing required wire_intent Kani harness `{harness}` in kani_proofs.rs")
+
+    return errs
+
+
 def main(timeout_seconds: int = 30) -> int:
     rust_src = read_all_core_rs()
     quint_src = QUINT_FILE.read_text(encoding="utf-8")
@@ -1157,6 +1244,7 @@ def main(timeout_seconds: int = 30) -> int:
     errors.extend(check_node_agent_conformance())
     errors.extend(check_eu868_discovery_conformance(rust_src))
     errors.extend(check_protocol_quint_specs(timeout_seconds=timeout_seconds))
+    errors.extend(check_wire_intent_coverage())
     arch_script = ROOT / "tools" / "check_architecture_docs.py"
     arch_proc = subprocess.run(
         [sys.executable, str(arch_script), str(ROOT)],
