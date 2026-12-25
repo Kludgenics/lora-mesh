@@ -62,7 +62,8 @@ sig MicroAnchor extends Node {
   upstreamAfter        : one RepeaterCell,
   alligatorFailed      : one Bool,
   emitsBeacons         : one Bool,
-  isAuthorizedEndpoint : one Bool
+  isAuthorizedEndpoint : one Bool,
+  lateralSidePeers     : set MicroAnchor
 }
 
 abstract sig Bool {}
@@ -333,17 +334,19 @@ abstract sig RecordScopeKind {}
 one sig PublicBoardScope, PrivateBoardScope, PairwiseDmScope extends RecordScopeKind {}
 
 sig RecordScope {
-  scopeKind : one RecordScopeKind,
-  scopeKey  : lone KeyScope
+  scopeKind        : one RecordScopeKind,
+  scopeKey         : lone KeyScope,
+  neighborhoodOnly : one Bool
 }
 
 sig ScopedRecord {
-  recOrigin    : one Node,
-  recScope     : one RecordScope,
-  recKey       : lone KeyScope,
-  isPrivate    : one Bool,
-  reconciledTo : set Node,
-  decryptedBy  : set Node
+  recOrigin                 : one Node,
+  recScope                  : one RecordScope,
+  recKey                    : lone KeyScope,
+  isPrivate                 : one Bool,
+  reconciledTo              : set Node,
+  decryptedBy               : set Node,
+  designatedHilltopUploader : lone MicroAnchor
 }
 
 abstract sig TelemetryTier {}
@@ -386,6 +389,23 @@ fact ScopedRecordAndTelemetryRules {
       t.authCmd.targetDevice = t.reqTarget and
       t.authCmd.authorized = True
     )
+
+  -- Lateral MicroAnchor <-> MicroAnchor side-channel set reconciliation (orthogonal h1.4 / DTS / FHSS):
+  -- symmetric, irreflexive, mutually audible on RF; keeps neighborhood-only scopes 100% off RepeaterCells
+  -- and elects at most one designatedHilltopUploader per wide-area record.
+  all m: MicroAnchor | m not in m.lateralSidePeers
+  all m1, m2: MicroAnchor |
+    m2 in m1.lateralSidePeers implies (
+      m1 in m2.lateralSidePeers and m2 in m1.rfHeardBy and m1 in m2.rfHeardBy
+    )
+  all r: ScopedRecord |
+    r.recScope.neighborhoodOnly = True implies (
+      no r.designatedHilltopUploader and
+      no (r.reconciledTo & RepeaterCell)
+    )
+  all r: ScopedRecord, m: r.designatedHilltopUploader |
+    m in r.reconciledTo and
+    (m.upstreamCell in m.rfHeardBy or m in m.upstreamCell.rfHeardBy)
 }
 
 -- =========================
@@ -594,6 +614,21 @@ assert OwnerTelemetryRequiresAuthorizedAcl {
 }
 check OwnerTelemetryRequiresAuthorizedAcl for 6 Node, 10 PrincipalId, 4 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 3 KeyScope, 2 BloomHint, 3 RecordScope, 3 ScopedRecord, 4 TelemetryExchange, 5 Int
 
+-- ASSERTION 20: Lateral MicroAnchor Side-Channel Sync Offloads Neighborhood Scopes, Elects <=1 Hilltop Uploader & Preserves Opacity
+assert LateralMicroAnchorSideChannelAndSingleUploader {
+  (no s: ForwardStep | s.from in MicroAnchor and s.to in MicroAnchor) and
+  (all r: ScopedRecord |
+    r.recScope.neighborhoodOnly = True implies (
+      no r.designatedHilltopUploader and
+      no (r.reconciledTo & RepeaterCell)
+    )) and
+  (all r: ScopedRecord |
+    lone r.designatedHilltopUploader) and
+  (all r: ScopedRecord, m: MicroAnchor |
+    (m.isAuthorizedEndpoint = False and r.isPrivate = True) implies m not in r.decryptedBy)
+}
+check LateralMicroAnchorSideChannelAndSingleUploader for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 3 KeyScope, 2 BloomHint, 3 RecordScope, 3 ScopedRecord, 2 TelemetryExchange, 5 Int
+
 -- =========================
 -- 7. NON-VACUITY WITNESSES (ALL MUST BE SAT)
 -- =========================
@@ -731,3 +766,38 @@ pred witness_scoped_board_and_dm_isolation {
     tOwner.tier = OwnerDetailed and tOwner.respGranted = True
 }
 run witness_scoped_board_and_dm_isolation for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 3 KeyScope, 1 BloomHint, 3 RecordScope, 3 ScopedRecord, 2 TelemetryExchange, 5 Int
+
+-- Witness 9: Lateral MicroAnchor <-> MicroAnchor side-channel set sync keeps neighborhood scope off Hilltops and elects 1 uploader for wide scope
+pred witness_micro_lateral_side_channel_and_single_uploader {
+  some disj rc1, rc2: RepeaterCell,
+       disj m1, m2: MicroAnchor,
+       disj l1, l2: LeafNode,
+       disj sLocal, sWide: RecordScope,
+       disj recLocal, recWide: ScopedRecord |
+    m1.isAuthorizedEndpoint = False and m2.isAuthorizedEndpoint = False and
+    m1.upstreamCell = rc1 and m2.upstreamCell = rc1 and
+    m2 in m1.lateralSidePeers and
+    l1.homeCell = rc1 and l2.homeCell = rc1 and
+    m1 in l1.rfHeardBy and l1 in m1.rfHeardBy and
+    m2 in l2.rfHeardBy and l2 in m2.rfHeardBy and
+    (all rc: RepeaterCell | rc not in l1.rfHeardBy and l1 not in rc.rfHeardBy) and
+    (all rc: RepeaterCell | rc not in l2.rfHeardBy and l2 not in rc.rfHeardBy) and
+    -- Neighborhood-only scope reconciles l1 -> m1 <-> m2 -> l2 with ZERO Hilltop involvement
+    sLocal.scopeKind = PrivateBoardScope and sLocal.neighborhoodOnly = True and
+    sLocal in l1.followedScopes and sLocal in l2.followedScopes and
+    sLocal.scopeKey in l1.keysHeld and sLocal.scopeKey in l2.keysHeld and
+    recLocal.recOrigin = l1 and recLocal.recScope = sLocal and
+    (m1 + m2 + l2) in recLocal.reconciledTo and
+    no (recLocal.reconciledTo & (rc1 + rc2)) and
+    no recLocal.designatedHilltopUploader and
+    -- Wide-area private scope reconciles across rooftops and elects ONLY m1 to upload to rc1 (opaque!)
+    sWide.scopeKind = PrivateBoardScope and sWide.neighborhoodOnly = False and
+    sWide in l1.followedScopes and sWide in l2.followedScopes and
+    sWide.scopeKey in l1.keysHeld and sWide.scopeKey in l2.keysHeld and
+    recWide.recOrigin = l1 and recWide.recScope = sWide and
+    (m1 + m2 + rc1 + l2) in recWide.reconciledTo and
+    recWide.designatedHilltopUploader = m1 and
+    no ((m1 + m2 + rc1 + rc2) & recWide.decryptedBy) and
+    AllLeavesCanReachACell
+}
+run witness_micro_lateral_side_channel_and_single_uploader for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 3 KeyScope, 1 BloomHint, 2 RecordScope, 2 ScopedRecord, 1 TelemetryExchange, 5 Int

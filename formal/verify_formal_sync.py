@@ -269,6 +269,7 @@ REQUIRED_TOPO_COMMANDS = (
     "check PrivateRecordNeverLeaksToUnfollowedScope",
     "check OpaqueAnchorNeverHoldsBoardOrDmKey",
     "check OwnerTelemetryRequiresAuthorizedAcl",
+    "check LateralMicroAnchorSideChannelAndSingleUploader",
     "run witness_bridged_mesh",
     "run witness_multi_device_and_shared_owner",
     "run witness_sleep_lock_and_discovery_handoff",
@@ -277,6 +278,7 @@ REQUIRED_TOPO_COMMANDS = (
     "run witness_micro_anchor_shadowed_leaf",
     "run witness_dynamic_micro_anchor_reparenting",
     "run witness_scoped_board_and_dm_isolation",
+    "run witness_micro_lateral_side_channel_and_single_uploader",
 )
 
 REQUIRED_REG_COMMANDS = (
@@ -1036,6 +1038,8 @@ def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
         "cross_anchor_handoff",
         "leased_phy_turnaround",
         "inter_anchor_sync",
+        "micro_anchor_tier",
+        "micro_lateral_mesh",
     )
     for name in specs:
         qnt_path = ROOT / "formal" / "quint" / f"{name}.qnt"
