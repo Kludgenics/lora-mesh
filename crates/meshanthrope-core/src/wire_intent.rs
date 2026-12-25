@@ -12,14 +12,18 @@
 //! `rx_outcomes.parquet` `rx_wire_intent` / `rx_decode_outcome`).
 
 use crate::codec::{
-    decode_frame, unpack_ver_type, AppUplinkHeader, BeaconFrame, DataBundleHeader, FrameHeader,
-    HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN,
-    DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED, FLAG_CHUNK_RLNC, MAX_INNER_MTU,
+    decode_frame, unpack_ver_type, AppUplinkHeader, BeaconFrame, ChunkHeader, DataBundleHeader,
+    FrameHeader, HeaderProfile, MsgType, SyncCursorReq, BEACON_EXT_LEN, BEACON_MIN_LEN,
+    BEACON_STD_LEN, DATA_BUNDLE_HDR_LEN, DIRECT_P2P_DATA_HDR_LEN, FLAG_CHUNKED, FLAG_CHUNK_RLNC,
+    MAX_INNER_MTU, NEGENTROPY_VERSION,
 };
 use crate::discovery::{JoinAck, JoinReq, SignedDiscoveryAdvert, CAP_JOIN_NEEDS_MICRO_ANCHOR};
 use crate::iblt::{ScopeMask64, IBLT_WIRE_LEN, NEG_SUBTYPE_SCOPED_IBLT_20, SCOPED_IBLT_WIRE_LEN};
-use crate::rateless_iblt::{NEG_SUBTYPE_RATELESS_IBLT, RATELESS_HDR_LEN};
+use crate::rateless_iblt::{
+    RatelessIbltHeader, NEG_SUBTYPE_RATELESS_IBLT, RATELESS_HDR_LEN, RATELESS_SYM_WIRE_LEN,
+};
 use crate::records::{BodyChunk, BodyReq, SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ};
+use crate::rlnc::CodedRepairHeader;
 
 /// Wire-header flag constants (single source of truth shared with `agent/`).
 pub const FLAG_SYNC_MICRO_ANCHOR_PULL: u8 = 0x08;
@@ -40,7 +44,7 @@ pub const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
 pub const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
 pub const DIRECT_P2P_LINK_ACK_MIN_LEN: usize = 9;
 pub const NEG_SUBTYPE_IBLT_20: u8 = 0x63;
-pub const NEG_IBLT_20_MIN_LEN: usize = 5 + IBLT_WIRE_LEN;
+pub const NEG_IBLT_20_EXACT_LEN: usize = 5 + IBLT_WIRE_LEN;
 
 pub const PROTO_VER_BASELINE: u8 = 1;
 pub const PROTO_VER_SCOPED_AEAD: u8 = 2;
@@ -421,14 +425,15 @@ impl WireIntentTag {
 /// borrowed [`WireDecodeOutcome`]. Zero heap allocation, zero panics, zero
 /// permissive fallbacks.
 pub fn decode_decoded_frame<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcome<'a> {
+    if hdr.proto_ver != PROTO_VER_BASELINE && hdr.proto_ver != PROTO_VER_SCOPED_AEAD {
+        return WireDecodeOutcome::Malformed;
+    }
     let Some(msg_type) = MsgType::from_u8(hdr.msg_type) else {
         return WireDecodeOutcome::Malformed;
     };
     match msg_type {
-        MsgType::Beacon => match BeaconFrame::decode(body) {
-            Ok(b) => WireDecodeOutcome::Decoded(DecodedWireFrame::Beacon(b)),
-            Err(_) => WireDecodeOutcome::Malformed,
-        },
+        // Beacons are raw 16/24/32 B frames, never wrapped inside a FrameHeader.
+        MsgType::Beacon => WireDecodeOutcome::Malformed,
         MsgType::DiscoveryAdvert => match SignedDiscoveryAdvert::decode(body) {
             Ok(adv) => WireDecodeOutcome::Decoded(DecodedWireFrame::DiscoveryAdvert(adv)),
             Err(_) => WireDecodeOutcome::Malformed,
@@ -506,9 +511,33 @@ fn decode_data_bundle<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcom
     let is_rlnc = (header.flags & FLAG_CHUNK_RLNC) != 0;
     let coding = match (is_chunked, is_rlnc) {
         (false, false) => BundleCodingMode::Plain,
-        (true, false) => BundleCodingMode::Chunked,
-        (true, true) => BundleCodingMode::ChunkedRlnc,
-        (false, true) => BundleCodingMode::SackCodedRepair,
+        (true, false) => {
+            let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
+                return WireDecodeOutcome::Malformed;
+            };
+            if !ch.is_valid_wire_chunk(header.flags) {
+                return WireDecodeOutcome::Malformed;
+            }
+            BundleCodingMode::Chunked
+        }
+        (true, true) => {
+            let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
+                return WireDecodeOutcome::Malformed;
+            };
+            if !ch.is_valid_wire_chunk(header.flags) {
+                return WireDecodeOutcome::Malformed;
+            }
+            BundleCodingMode::ChunkedRlnc
+        }
+        (false, true) => {
+            if !CodedRepairHeader::is_canonical_wire_slice(
+                &body[DATA_BUNDLE_HDR_LEN..],
+                header.count,
+            ) {
+                return WireDecodeOutcome::Malformed;
+            }
+            BundleCodingMode::SackCodedRepair
+        }
     };
     let is_inter_anchor = (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0;
     let is_uplink = (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0;
@@ -551,35 +580,45 @@ fn decode_neg_sync<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcome<'
     };
     let inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
     let ferry = (hdr.flags_suite & FLAG_NEG_FERRY) != 0;
-    if sub == NEG_SUBTYPE_IBLT_20 {
-        if body.len() < NEG_IBLT_20_MIN_LEN {
-            return WireDecodeOutcome::Malformed;
-        }
-        return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
-            DecodedNegSync::UnfilteredIblt20 { inter_anchor, body },
-        ));
-    }
-    if sub == NEG_SUBTYPE_SCOPED_IBLT_20 {
-        if body.len() != SCOPED_IBLT_WIRE_LEN {
-            return WireDecodeOutcome::Malformed;
-        }
+    // Match exact (subtype && canonical wire length/header) so classic Negentropy-LoRa
+    // frames whose `lo_ts: u32` low byte happens to equal `0x63`, `0x64`, or `0x65`
+    // fall through cleanly to the `body[6] == NEGENTROPY_VERSION (0x61)` check.
+    if sub == NEG_SUBTYPE_SCOPED_IBLT_20 && body.len() == SCOPED_IBLT_WIRE_LEN {
         return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
             DecodedNegSync::ScopedIblt20 { inter_anchor, body },
         ));
     }
-    if sub == NEG_SUBTYPE_RATELESS_IBLT {
-        if body.len() < RATELESS_HDR_LEN {
-            return WireDecodeOutcome::Malformed;
+    if sub == NEG_SUBTYPE_RATELESS_IBLT && body.len() >= RATELESS_HDR_LEN {
+        let rhdr = RatelessIbltHeader {
+            scope_mask: ScopeMask64::from_raw(u64::from_le_bytes([
+                body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
+            ])),
+            view_seq: u32::from_le_bytes([body[9], body[10], body[11], body[12]]),
+            min_ts_ms: u32::from_le_bytes([body[13], body[14], body[15], body[16]]),
+            start_sym: u16::from_le_bytes([body[17], body[18]]),
+            sym_count: body[19],
+            flags: body[20],
+        };
+        let expected_len = RATELESS_HDR_LEN + (rhdr.sym_count as usize) * RATELESS_SYM_WIRE_LEN;
+        if rhdr.is_valid() && body.len() == expected_len {
+            return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
+                DecodedNegSync::RatelessIblt { inter_anchor, body },
+            ));
         }
+    }
+    if sub == NEG_SUBTYPE_IBLT_20 && body.len() == NEG_IBLT_20_EXACT_LEN {
         return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(
-            DecodedNegSync::RatelessIblt { inter_anchor, body },
+            DecodedNegSync::UnfilteredIblt20 { inter_anchor, body },
         ));
     }
-    WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(DecodedNegSync::Negentropy {
-        inter_anchor,
-        ferry,
-        body,
-    }))
+    if body.len() >= 7 && body[6] == NEGENTROPY_VERSION {
+        return WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(DecodedNegSync::Negentropy {
+            inter_anchor,
+            ferry,
+            body,
+        }));
+    }
+    WireDecodeOutcome::Malformed
 }
 
 fn decode_direct_p2p<'a>(body: &'a [u8]) -> WireDecodeOutcome<'a> {
@@ -654,6 +693,9 @@ pub fn decode_raw_wire_frame<'a>(bytes: &'a [u8]) -> WireDecodeOutcome<'a> {
             },
             Err(_) => WireDecodeOutcome::Malformed,
         };
+    }
+    if proto_ver != PROTO_VER_BASELINE {
+        return WireDecodeOutcome::Malformed;
     }
     if let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) {
         return decode_decoded_frame(&hdr, body);
@@ -753,14 +795,25 @@ mod tests {
         );
 
         // 3. Handoff-safe DataBundle vs SackCodedRepair + truncated DataBundle rejection
-        let mut b_body = [0u8; 9];
+        let mut b_body = [0u8; 27];
+        let mut bh_bytes = [0u8; 9];
         DataBundleHeader {
             cell_id: 1,
             base_seq: 3,
             flags: FLAG_CHUNK_RLNC,
             count: 2,
         }
-        .encode(&mut b_body);
+        .encode(&mut bh_bytes);
+        b_body[..9].copy_from_slice(&bh_bytes);
+        let rhdr = CodedRepairHeader {
+            gen_id: 1,
+            coded_idx: 0,
+            k: 2,
+            seq_deltas: [0, 1, 0, 0],
+            eids: [101, 102, 0, 0],
+            item_lens: [2, 2, 0, 0],
+        };
+        let rlen = rhdr.encode(&[0xAA, 0xBB], &mut b_body[9..]).unwrap();
         let hdr_b = FrameHeader {
             msg_type: MsgType::DataBundle as u8,
             proto_ver: PROTO_VER_BASELINE,
@@ -770,14 +823,24 @@ mod tests {
             flags_suite: 0x01 | FLAG_BUNDLE_HANDOFF_SAFE | FLAG_BUNDLE_AT_HEAD,
             scope_id: None,
         };
-        let n = encode_frame(HeaderProfile::Baseline, &hdr_b, &b_body, &mut frame).unwrap();
+        let n = encode_frame(
+            HeaderProfile::Baseline,
+            &hdr_b,
+            &b_body[..9 + rlen],
+            &mut frame,
+        )
+        .unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::SackCodedRepair
         );
-        // Truncated DataBundle (< 9 B) MUST be Malformed.
+        // Truncated DataBundle (< 9 B) or missing CodedRepairHeader MUST be Malformed.
         assert_eq!(
             decode_decoded_frame(&hdr_b, &b_body[..8]),
+            WireDecodeOutcome::Malformed
+        );
+        assert_eq!(
+            decode_decoded_frame(&hdr_b, &b_body[..9]),
             WireDecodeOutcome::Malformed
         );
 
@@ -787,8 +850,8 @@ mod tests {
             flags: 0,
             count: 2,
         }
-        .encode(&mut b_body);
-        let n = encode_frame(HeaderProfile::Baseline, &hdr_b, &b_body, &mut frame).unwrap();
+        .encode(&mut bh_bytes);
+        let n = encode_frame(HeaderProfile::Baseline, &hdr_b, &bh_bytes, &mut frame).unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::CoalescedCursorReply {
@@ -797,7 +860,7 @@ mod tests {
             }
         );
 
-        // 4. ScopedIblt20Sync exact length + empty NegSyncFrame Malformed
+        // 4. Negentropy with lo_ts & 0xFF == 0x64 (100 ms) MUST NOT collide with ScopedIblt20!
         let hdr_neg = FrameHeader {
             msg_type: MsgType::NegSyncFrame as u8,
             proto_ver: PROTO_VER_BASELINE,
@@ -807,6 +870,16 @@ mod tests {
             flags_suite: 0x01 | FLAG_NEG_INTER_ANCHOR,
             scope_id: None,
         };
+        let mut neg_mode1 = [0u8; 23];
+        neg_mode1[0..4].copy_from_slice(&100u32.to_le_bytes()); // byte 0 == 0x64!
+        neg_mode1[6] = NEGENTROPY_VERSION;
+        assert_eq!(
+            classify_decoded_frame(&hdr_neg, &neg_mode1),
+            WireIntentTag::NegentropySync {
+                inter_anchor: true,
+                ferry: false,
+            }
+        );
         let mut scoped_iblt = [0u8; SCOPED_IBLT_WIRE_LEN];
         scoped_iblt[0] = NEG_SUBTYPE_SCOPED_IBLT_20;
         let n = encode_frame(HeaderProfile::Baseline, &hdr_neg, &scoped_iblt, &mut frame).unwrap();

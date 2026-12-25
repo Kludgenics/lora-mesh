@@ -5540,7 +5540,7 @@ fn proof_mmr_handoff_base_seq_and_watermark_codec_soundness() {
 /// Proof #76a-1: Genuine symbolic raw length totality (`0..=32 B`) —
 /// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `0..=32`.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn proof_wire_intent_raw_length_totality_0_to_32() {
     use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
 
@@ -5632,12 +5632,12 @@ fn proof_wire_intent_raw_totality_33_to_237_advert_join() {
     kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
 }
 
-/// Proof #76a-3: Genuine symbolic raw length totality (`33..=237 B`, data/sync/P2P/uplink
-/// `msg_type in {0x03, 0x04, 0x07, 0x0E}`, `proto_ver != 2`) —
+/// Proof #76a-3a: Genuine symbolic raw length totality (`33..=237 B`,
+/// `msg_type == 0x03 (DataBundle)`, `proto_ver != 2`) —
 /// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
 #[kani::proof]
-#[kani::unwind(8)]
-fn proof_wire_intent_raw_totality_33_to_237_data() {
+#[kani::unwind(5)]
+fn proof_wire_intent_raw_totality_33_to_237_bundle() {
     use crate::codec::MAX_INNER_MTU;
     use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
 
@@ -5645,8 +5645,31 @@ fn proof_wire_intent_raw_totality_33_to_237_data() {
     let len: usize = kani::any();
     kani::assume((33..=MAX_INNER_MTU).contains(&len));
     kani::assume(((raw[0] >> 6) & 0x03) != 2);
-    let mt = raw[0] & 0x1F;
-    kani::assume(matches!(mt, 0x03 | 0x04 | 0x07 | 0x0E));
+    kani::assume((raw[0] & 0x1F) == 0x03);
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
+
+    kani::cover!(len == 33);
+    kani::cover!(len == MAX_INNER_MTU);
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-3b: Genuine symbolic raw length totality (`33..=237 B`,
+/// `msg_type in {0x04 (NegSync), 0x07 (DirectP2p), 0x0E (AppUplink)}`, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_wire_intent_raw_totality_33_to_237_neg_p2p_uplink() {
+    use crate::codec::MAX_INNER_MTU;
+    use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
+
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    kani::assume(matches!(raw[0] & 0x1F, 0x04 | 0x07 | 0x0E));
     let out = decode_raw_wire_frame(&raw[..len]);
     assert!(!out.outcome_str().is_empty());
     assert!(!out.intent_tag().as_static_str().is_empty());
@@ -5687,17 +5710,51 @@ fn proof_wire_intent_raw_totality_33_to_237_other() {
     kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
 }
 
-/// Proof #76a-2: Full `0..=237 B` decoded-body length totality — `decode_decoded_frame`
-/// is panic-free across every permitted body length (`0..=237 B`) and arbitrary headers.
+/// Proof #76a-5a: Full `0..=237 B` decoded-body length totality (`msg_type <= 5`) —
+/// `decode_decoded_frame` is panic-free across every permitted body length (`0..=237 B`).
 #[kani::proof]
-#[kani::unwind(8)]
-fn proof_wire_intent_decoded_length_totality() {
+#[kani::unwind(5)]
+fn proof_wire_intent_decoded_length_totality_lo() {
     use crate::codec::{FrameHeader, MAX_INNER_MTU};
     use crate::wire_intent::{decode_decoded_frame, WireDecodeOutcome};
 
     let body: [u8; MAX_INNER_MTU] = kani::any();
+    let msg_type: u8 = kani::any();
+    kani::assume(msg_type <= 5);
     let hdr = FrameHeader {
-        msg_type: kani::any(),
+        msg_type,
+        proto_ver: kani::any(),
+        src_node: kani::any(),
+        dst_node: kani::any(),
+        epoch: kani::any(),
+        flags_suite: kani::any(),
+        scope_id: None,
+    };
+    let body_len: usize = kani::any();
+    kani::assume(body_len <= MAX_INNER_MTU);
+    let dec_out = decode_decoded_frame(&hdr, &body[..body_len]);
+    assert!(!dec_out.outcome_str().is_empty());
+    assert!(!dec_out.intent_tag().as_static_str().is_empty());
+
+    kani::cover!(body_len == 0);
+    kani::cover!(body_len == MAX_INNER_MTU);
+    kani::cover!(matches!(dec_out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(dec_out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-5b: Full `0..=237 B` decoded-body length totality (`msg_type > 5`) —
+/// `decode_decoded_frame` is panic-free across every permitted body length (`0..=237 B`).
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_wire_intent_decoded_length_totality_hi() {
+    use crate::codec::{FrameHeader, MAX_INNER_MTU};
+    use crate::wire_intent::{decode_decoded_frame, WireDecodeOutcome};
+
+    let body: [u8; MAX_INNER_MTU] = kani::any();
+    let msg_type: u8 = kani::any();
+    kani::assume(msg_type > 5);
+    let hdr = FrameHeader {
+        msg_type,
         proto_ver: kani::any(),
         src_node: kani::any(),
         dst_node: kani::any(),
@@ -5838,9 +5895,9 @@ fn proof_wire_intent_direct_p2p_subtype_validation() {
     }
 }
 
-/// Proof #76d: `DataBundle` classification rejects `< 9 B` as `Malformed` and
-/// preserves orthogonal `purpose`, `coding`, `handoff_safe`, `at_head`, and
-/// `sparse_fallback` dimensions across all flag combinations.
+/// Proof #76d: `DataBundle` classification rejects `< 9 B` (or invalid `ChunkHeader`
+/// / `CodedRepairHeader` sub-headers) as `Malformed` and preserves all 7 independent
+/// wire flags and orthogonal dimensions across all flag combinations.
 #[kani::proof]
 #[kani::unwind(8)]
 fn proof_wire_intent_bundle_orthogonal_classification() {
@@ -5849,9 +5906,9 @@ fn proof_wire_intent_bundle_orthogonal_classification() {
         decode_decoded_frame, BundleCodingMode, DecodedWireFrame, WireDecodeOutcome, WireIntentTag,
     };
 
-    let body: [u8; 12] = kani::any();
+    let body: [u8; 28] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 12);
+    kani::assume(len <= 28);
     let flags_suite: u8 = kani::any();
     let is_bcast: bool = kani::any();
     let hdr = FrameHeader {
@@ -5864,13 +5921,12 @@ fn proof_wire_intent_bundle_orthogonal_classification() {
         scope_id: None,
     };
     let out = decode_decoded_frame(&hdr, &body[..len]);
-    if len < 9 {
+    let wire_chunked = len >= 9 && (body[8] & 0x80) != 0;
+    let wire_rlnc = len >= 9 && (body[8] & 0x40) != 0;
+    if len < 9 || (wire_chunked && len < 13) || (!wire_chunked && wire_rlnc && len < 21) {
         assert!(out == WireDecodeOutcome::Malformed);
         kani::cover!(len == 8);
-    } else {
-        let WireDecodeOutcome::Decoded(DecodedWireFrame::Bundle(b)) = out else {
-            panic!(">= 9 B DataBundle must decode");
-        };
+    } else if let WireDecodeOutcome::Decoded(DecodedWireFrame::Bundle(b)) = out {
         assert!(b.is_inter_anchor == ((flags_suite & 0x10) != 0));
         assert!(b.is_uplink == ((flags_suite & 0x40) != 0));
         assert!(b.is_micro_pull == ((flags_suite & 0x08) != 0));
@@ -5878,13 +5934,12 @@ fn proof_wire_intent_bundle_orthogonal_classification() {
         assert!(b.handoff_safe == ((flags_suite & 0x02) != 0));
         assert!(b.at_head == ((flags_suite & 0x80) != 0));
         assert!(b.sparse_fallback == ((flags_suite & 0x20) != 0));
-        let wire_chunked = (body[8] & 0x80) != 0;
-        let wire_rlnc = (body[8] & 0x40) != 0;
         if !wire_chunked && wire_rlnc {
             assert!(b.coding == BundleCodingMode::SackCodedRepair);
             assert!(b.intent_tag() == WireIntentTag::SackCodedRepair);
             kani::cover!(true);
         }
+        kani::cover!(b.coding == BundleCodingMode::Chunked);
         kani::cover!(matches!(
             b.intent_tag(),
             WireIntentTag::CoalescedCursorReply {
@@ -5895,6 +5950,82 @@ fn proof_wire_intent_bundle_orthogonal_classification() {
         kani::cover!(b.intent_tag() == WireIntentTag::InterAnchorBundle);
         kani::cover!(b.intent_tag() == WireIntentTag::BundleUplink);
     }
+}
+
+/// Proof #76d-2: `NegSyncFrame` `lo_ts & 0xFF in {0x63, 0x64, 0x65}` non-collision
+/// + strict `NEGENTROPY_VERSION (0x61)` / `proto_ver` / framed-`Beacon` rejection.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_wire_intent_negsync_collision_and_version_bounds() {
+    use crate::codec::{FrameHeader, MsgType};
+    use crate::wire_intent::{
+        decode_decoded_frame, DecodedNegSync, DecodedWireFrame, WireDecodeOutcome,
+    };
+
+    // 1. Mode-1 Negentropy frame (23 B, body[6] == 0x61) MUST decode as Negentropy
+    // even when `lo_ts & 0xFF` collides with 0x63, 0x64, or 0x65!
+    let mut neg_body: [u8; 23] = kani::any();
+    neg_body[6] = 0x61;
+    // Prevent accidental valid 21 B MORE_REQ RatelessIblt (which requires len == 21; len here is 23,
+    // and 23 != 21 + 9*k for any k, 23 != 185, 23 != 197!).
+    let hdr_neg = FrameHeader {
+        msg_type: MsgType::NegSyncFrame as u8,
+        proto_ver: 1,
+        src_node: 1,
+        dst_node: 2,
+        epoch: 1,
+        flags_suite: 0x11,
+        scope_id: None,
+    };
+    let out_neg = decode_decoded_frame(&hdr_neg, &neg_body);
+    assert!(matches!(
+        out_neg,
+        WireDecodeOutcome::Decoded(DecodedWireFrame::NegSync(DecodedNegSync::Negentropy {
+            inter_anchor: true,
+            ferry: false,
+            ..
+        }))
+    ));
+    kani::cover!(neg_body[0] == 0x63);
+    kani::cover!(neg_body[0] == 0x64);
+    kani::cover!(neg_body[0] == 0x65);
+
+    // 2. Non-0x61 byte 6 on 23 B NegSyncFrame MUST be Malformed.
+    let mut bad_neg = neg_body;
+    bad_neg[6] = 0x60;
+    assert!(decode_decoded_frame(&hdr_neg, &bad_neg) == WireDecodeOutcome::Malformed);
+
+    // 3. proto_ver 0 or 3 and header-wrapped MsgType::Beacon MUST be Malformed.
+    let mut bad_ver = hdr_neg;
+    bad_ver.proto_ver = if kani::any() { 0 } else { 3 };
+    assert!(decode_decoded_frame(&bad_ver, &neg_body) == WireDecodeOutcome::Malformed);
+
+    let bcn_wrapped = FrameHeader {
+        msg_type: MsgType::Beacon as u8,
+        proto_ver: 1,
+        src_node: 1,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 1,
+        scope_id: None,
+    };
+    let raw_bcn: [u8; 24] = kani::any();
+    assert!(decode_decoded_frame(&bcn_wrapped, &raw_bcn) == WireDecodeOutcome::Malformed);
+
+    // 4. Prove loop-free `CodedRepairHeader::is_canonical_wire_slice` is bit-for-bit
+    // equivalent to `CodedRepairHeader::decode(s).is_some_and(|(h, _)| h.k == expected_k)`.
+    let rep_buf: [u8; 32] = kani::any();
+    let rep_len: usize = kani::any();
+    kani::assume(rep_len <= 32);
+    let exp_k: u8 = kani::any();
+    let fast_ok =
+        crate::rlnc::CodedRepairHeader::is_canonical_wire_slice(&rep_buf[..rep_len], exp_k);
+    let full_ok = match crate::rlnc::CodedRepairHeader::decode(&rep_buf[..rep_len]) {
+        Some((h, _)) => h.k == exp_k,
+        None => false,
+    };
+    assert!(fast_ok == full_ok);
+    kani::cover!(fast_ok);
 }
 
 /// Proof #76e: Opaque isolation — a `ScopedAead` (`proto_ver == 2`) frame can
@@ -5977,24 +6108,38 @@ fn proof_classify_wire_intent_total_and_consistent() {
             flags_suite: 0x01,
             scope_id: None,
         };
-        let mut b_rep = [0u8; 9];
+        let mut b_rep = [0u8; 27];
+        let mut bh_bytes = [0u8; 9];
         DataBundleHeader {
             cell_id: 1,
             base_seq: 1,
             flags: 0x04,
             count: 2,
         }
-        .encode(&mut b_rep);
+        .encode(&mut bh_bytes);
+        b_rep[..9].copy_from_slice(&bh_bytes);
+        let rhdr = crate::rlnc::CodedRepairHeader {
+            gen_id: 1,
+            coded_idx: 0,
+            k: 2,
+            seq_deltas: [0, 1, 0, 0],
+            eids: [10, 11, 0, 0],
+            item_lens: [2, 2, 0, 0],
+        };
+        let Some(rlen) = rhdr.encode(&[0xAA, 0xBB], &mut b_rep[9..]) else {
+            panic!("CodedRepairHeader encode failed");
+        };
+        assert!(rlen == 18);
         let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr_rep, &b_rep, &mut frame) else {
             panic!("SackCodedRepair encode failed");
         };
-        assert!(n == 24);
-        let Ok((d_hdr, d_body)) = decode_frame(HeaderProfile::Baseline, &frame[..24]) else {
+        assert!(n == 42);
+        let Ok((d_hdr, d_body)) = decode_frame(HeaderProfile::Baseline, &frame[..42]) else {
             panic!("SackCodedRepair decode failed");
         };
-        assert!(d_hdr == hdr_rep && d_body.len() == 9);
+        assert!(d_hdr == hdr_rep && d_body.len() == 27);
         let w: usize = kani::any();
-        kani::assume(w < 9);
+        kani::assume(w < 27);
         assert!(d_body[w] == b_rep[w]);
         assert!(classify_decoded_frame(&hdr_rep, &b_rep) == WireIntentTag::SackCodedRepair);
         kani::cover!(true);

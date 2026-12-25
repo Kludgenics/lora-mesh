@@ -274,6 +274,58 @@ impl CodedRepairHeader {
         }
         Some((hdr, &src[hlen..]))
     }
+
+    /// Loop-free `const` structural equivalence check for [`Self::decode`] + `hdr.k == expected_k`.
+    /// Eliminates 4 dynamic loops and array allocations on hot wire-classification and CBMC paths
+    /// (proved bit-for-bit equivalent to `Self::decode(src).is_some_and(|(h, _)| h.k == expected_k)`).
+    pub const fn is_canonical_wire_slice(src: &[u8], expected_k: u8) -> bool {
+        if src.len() < 4 || src[3] != expected_k {
+            return false;
+        }
+        let (k, hlen) = match expected_k {
+            2 => (2usize, 16usize),
+            3 => (3usize, 22usize),
+            4 => (4usize, 28usize),
+            _ => return false,
+        };
+        if src.len() < hlen {
+            return false;
+        }
+        let d0 = src[4];
+        let l0 = src[9] as usize;
+        let d1 = src[10];
+        let l1 = src[15] as usize;
+        if l0 == 0
+            || l0 > RLNC_REPAIR_MAX_ITEM_LEN
+            || l1 == 0
+            || l1 > RLNC_REPAIR_MAX_ITEM_LEN
+            || d1 <= d0
+        {
+            return false;
+        }
+        let mut max_len = if l0 >= l1 { l0 } else { l1 };
+        if k >= 3 {
+            let d2 = src[16];
+            let l2 = src[21] as usize;
+            if l2 == 0 || l2 > RLNC_REPAIR_MAX_ITEM_LEN || d2 <= d1 {
+                return false;
+            }
+            if l2 > max_len {
+                max_len = l2;
+            }
+            if k == 4 {
+                let d3 = src[22];
+                let l3 = src[27] as usize;
+                if l3 == 0 || l3 > RLNC_REPAIR_MAX_ITEM_LEN || d3 <= d2 {
+                    return false;
+                }
+                if l3 > max_len {
+                    max_len = l3;
+                }
+            }
+        }
+        src.len() == hlen + max_len
+    }
 }
 
 /// Instantly decode the single missing packet `missing_idx` from a GF(256) linear combination

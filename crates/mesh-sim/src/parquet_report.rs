@@ -46,8 +46,7 @@ const MC_SUBTYPE_DATA: u8 = 0x01;
 const MC_SUBTYPE_ROOM_POLL_REQ: u8 = 0x02;
 const MC_SUBTYPE_ROOM_POLL_RESP: u8 = 0x03;
 const MC_DATA_HDR_LEN: usize = 7;
-const DIRECT_P2P_SUBTYPE_DATA: u8 = 0x01;
-const DIRECT_P2P_SUBTYPE_LINK_ACK: u8 = 0x02;
+use meshanthrope_core::wire_intent::{DIRECT_P2P_SUBTYPE_DATA, DIRECT_P2P_SUBTYPE_LINK_ACK};
 
 /// Outcome of attributing a single received wire frame (`tx_seq`, `rx_idx`) across
 /// the 5 conserved RX byte buckets, plus bundle item count and relay flag.

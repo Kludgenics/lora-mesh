@@ -108,6 +108,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             (dec_hdr, &decrypted_buf[..pt_len])
         } else {
+            if proto_ver != PROTO_VER_BASELINE {
+                return;
+            }
             let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
                 return;
             };
