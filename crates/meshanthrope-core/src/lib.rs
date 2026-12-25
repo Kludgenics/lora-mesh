@@ -31,6 +31,7 @@ pub mod sram;
 pub mod state_plane;
 pub mod toa;
 pub mod ulp;
+pub mod wire_intent;
 
 #[cfg(kani)]
 mod kani_proofs;

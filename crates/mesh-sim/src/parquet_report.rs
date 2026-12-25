@@ -176,6 +176,7 @@ pub struct TxFrameRow {
     pub admitted: bool,
     pub denial_reason: Option<String>,
     pub msg_type: String,
+    pub wire_intent: String,
     pub proto_ver: Option<u8>,
     pub is_beacon: bool,
     pub cursor_base_seq: Option<u32>,
@@ -893,6 +894,15 @@ impl SimTraceCollector {
         }
     }
 
+    /// Decode the semantic [`meshanthrope_core::wire_intent::WireIntentTag`] label
+    /// from raw wire bytes (post-hoc only, SSOT shared with `meshanthrope-core`).
+    pub fn decode_wire_intent(is_anchor_protocol: bool, bytes: &[u8]) -> &'static str {
+        if !is_anchor_protocol {
+            return "Opaque";
+        }
+        meshanthrope_core::wire_intent::classify_raw_wire_frame(bytes).as_static_str()
+    }
+
     /// Decode `msg_type`, `proto_ver`, and optional cursor/bundle forensic metadata from raw
     /// `AnchorBeaconed` wire bytes (post-hoc only, using SSOT `meshanthrope_core::codec`).
     pub fn decode_wire_frame_meta(
@@ -1417,6 +1427,7 @@ fn write_tx_frames_parquet(
         Field::new("admitted", DataType::Boolean, false),
         Field::new("denial_reason", DataType::Utf8, true),
         Field::new("msg_type", DataType::Utf8, false),
+        Field::new("wire_intent", DataType::Utf8, false),
         Field::new("proto_ver", DataType::UInt8, true),
         Field::new("is_beacon", DataType::Boolean, false),
         Field::new("cursor_base_seq", DataType::UInt32, true),
@@ -1476,6 +1487,9 @@ fn write_tx_frames_parquet(
         )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.msg_type.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.wire_intent.as_str()),
         )),
         Arc::new(UInt8Array::from_iter(rows.iter().map(|r| r.proto_ver))),
         Arc::new(BooleanArray::from_iter(

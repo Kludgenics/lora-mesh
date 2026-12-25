@@ -77,7 +77,7 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
     assert_eq!(events_cols, 29);
 
     assert!(tx_rows > 0 && tx_rows == summary.tx_frames_rows);
-    assert_eq!(tx_cols, 30);
+    assert_eq!(tx_cols, 31);
     assert_eq!(
         trace.tx_frames.iter().filter(|r| r.admitted).count() as u64,
         result.summary.total_tx_count,
@@ -103,14 +103,14 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
         "nodes.parquet must reflect live ScopedRecordStore cache entries"
     );
 
-    // Every AnchorBeaconed wire frame must decode to a known MsgType (no "Unknown").
+    // Every AnchorBeaconed wire frame must decode to a known MsgType and semantic WireIntentTag.
     assert!(
         !trace.tx_frames.is_empty()
-            && trace
-                .tx_frames
-                .iter()
-                .all(|f| f.msg_type != "Unknown" && f.msg_type != "Opaque"),
-        "AnchorBeaconed tx_frames.parquet must decode known MsgType variants"
+            && trace.tx_frames.iter().all(|f| f.msg_type != "Unknown"
+                && f.msg_type != "Opaque"
+                && f.wire_intent != "Unknown"
+                && f.wire_intent != "Opaque"),
+        "AnchorBeaconed tx_frames.parquet must decode known MsgType and WireIntentTag variants"
     );
 
     // Exact RX interval union must never exceed wall-clock simulation duration.

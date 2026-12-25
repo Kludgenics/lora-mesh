@@ -5536,3 +5536,196 @@ fn proof_mmr_handoff_base_seq_and_watermark_codec_soundness() {
     kani::cover!(base == 2);
     kani::cover!(base == 3);
 }
+
+/// Proof #76a: `wire_intent::classify_decoded_frame` and `classify_raw_wire_frame`
+/// are total (panic-free, non-empty label) on arbitrary headers and arbitrary 32 B wire slices.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_classify_wire_intent_totality() {
+    use crate::codec::FrameHeader;
+    use crate::wire_intent::{classify_decoded_frame, classify_raw_wire_frame};
+
+    let arb_hdr = FrameHeader {
+        msg_type: kani::any(),
+        proto_ver: kani::any(),
+        src_node: kani::any(),
+        dst_node: kani::any(),
+        epoch: kani::any(),
+        flags_suite: kani::any(),
+        scope_id: None,
+    };
+    let arb_body: [u8; 10] = kani::any();
+    let tag_arb = classify_decoded_frame(&arb_hdr, &arb_body);
+    assert!(!tag_arb.as_static_str().is_empty());
+
+    let arb_raw: [u8; 32] = kani::any();
+    let tag_raw = classify_raw_wire_frame(&arb_raw);
+    assert!(!tag_raw.as_static_str().is_empty());
+    kani::cover!(tag_raw == crate::wire_intent::WireIntentTag::Beacon);
+    kani::cover!(tag_raw == crate::wire_intent::WireIntentTag::Unknown);
+}
+
+/// Proof #76b: `wire_intent::classify_raw_wire_frame` and `classify_decoded_frame`
+/// agree across Baseline encode/decode and match independent wire-format literals
+/// across all 6 canonical semantic intents.
+#[kani::proof]
+#[kani::unwind(34)]
+fn proof_classify_wire_intent_total_and_consistent() {
+    use crate::codec::{encode_frame, DataBundleHeader, FrameHeader, HeaderProfile, MsgType};
+    use crate::wire_intent::{
+        classify_decoded_frame, classify_raw_wire_frame, CursorReqForm, WireIntentTag,
+    };
+
+    // Concrete dst_node keeps `hlen` and `&frame[..n]` constant-length so CBMC folds
+    // slice copies cleanly (`proof_classify_wire_intent_totality` proves full symbolic totality).
+    let case: u8 = kani::any();
+    kani::assume(case < 6);
+    let src: u32 = 0x1001;
+    let dst: u32 = 0x2002;
+    let epoch: u16 = 7;
+    let mut frame = [0u8; crate::codec::MAX_INNER_MTU];
+
+    if case == 0 {
+        // DirectP2p + byte-0 0x02 => UplinkLinkAck
+        let hdr = FrameHeader {
+            msg_type: MsgType::DirectP2p as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: dst,
+            epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let body = [0x02u8, 0, 0, 0, 0];
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("UplinkLinkAck encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        assert!(raw_tag == WireIntentTag::UplinkLinkAck);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == WireIntentTag::UplinkLinkAck);
+    } else if case == 1 {
+        // DirectP2p + byte-0 0x01 => DirectP2pData
+        let hdr = FrameHeader {
+            msg_type: MsgType::DirectP2p as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: dst,
+            epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let body = [0x01u8, 0, 0, 0, 0];
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("DirectP2pData encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        assert!(raw_tag == WireIntentTag::DirectP2pData);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == WireIntentTag::DirectP2pData);
+    } else if case == 2 {
+        // SyncCursorReq 30 B watermark body (bit 0x08 clear => hilltop target)
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: dst,
+            epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let body = [0u8; 30];
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("SyncCursorReq30 encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        let expected = WireIntentTag::SyncCursorPull {
+            target_micro: false,
+            form: CursorReqForm::ScopeSackWatermark30,
+        };
+        assert!(raw_tag == expected);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == expected);
+    } else if case == 3 {
+        // DataBundle with DataBundleHeader.flags == 0x04 (FLAG_CHUNK_RLNC, unchunked) => SackCodedRepair
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: u32::MAX,
+            epoch,
+            flags_suite: 0x01,
+            scope_id: None,
+        };
+        let mut body = [0u8; 9];
+        DataBundleHeader {
+            cell_id: 1,
+            base_seq: 1,
+            flags: 0x04,
+            count: 2,
+        }
+        .encode(&mut body);
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("SackCodedRepair encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        assert!(raw_tag == WireIntentTag::SackCodedRepair);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == WireIntentTag::SackCodedRepair);
+    } else if case == 4 {
+        // DataBundle with flags_suite 0x02 (handoff_safe) | 0x80 (at_head) => CoalescedCursorReply
+        let hdr = FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: u32::MAX,
+            epoch,
+            flags_suite: 0x01 | 0x02 | 0x80,
+            scope_id: None,
+        };
+        let mut body = [0u8; 9];
+        DataBundleHeader {
+            cell_id: 1,
+            base_seq: 1,
+            flags: 0x00,
+            count: 2,
+        }
+        .encode(&mut body);
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("CoalescedCursorReply encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        let expected = WireIntentTag::CoalescedCursorReply {
+            handoff_safe: true,
+            at_head: true,
+        };
+        assert!(raw_tag == expected);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == expected);
+    } else {
+        // NegSyncFrame + byte-0 0x64 => ScopedIblt20Sync
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: src,
+            dst_node: dst,
+            epoch,
+            flags_suite: 0x01 | 0x10,
+            scope_id: None,
+        };
+        let body = [0x64u8, 0, 0, 0];
+        let Ok(n) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
+            panic!("ScopedIblt20Sync encode failed");
+        };
+        let raw_tag = classify_raw_wire_frame(&frame[..n]);
+        let dec_tag = classify_decoded_frame(&hdr, &body);
+        assert!(raw_tag == WireIntentTag::ScopedIblt20Sync);
+        assert!(raw_tag == dec_tag);
+        kani::cover!(raw_tag == WireIntentTag::ScopedIblt20Sync);
+    }
+}

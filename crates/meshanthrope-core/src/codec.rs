@@ -237,53 +237,67 @@ pub enum CodecError {
     NonCanonicalVarint,
 }
 
+/// Word-wise GF(2) rotate-XOR checksum bit-for-bit identical to
+/// `miser::retention::checksum_slot` (verified by cross-crate parity test in
+/// `meshanthrope-device::retention`). Keeps `meshanthrope-core` strictly
+/// zero-dependency while avoiding 64-bit multipliers or CRC bit-blasting in Kani.
+#[inline]
+pub const fn checksum_words_miser_compat<const N: usize>(header: u32, payload: &[u32; N]) -> u32 {
+    let mut acc: u32 = 0xA55A_3C96 ^ header;
+    let mut i = 0usize;
+    while i < N {
+        acc = acc.rotate_left(5) ^ payload[i];
+        i += 1;
+    }
+    acc
+}
+
 /// Deterministic header-binding digest for `encode_frame` so header bytes `13..hlen`
 /// are never left as an unauthenticated all-zero placeholder.
-fn compute_header_binding_bytes(
+/// Uses [`checksum_words_miser_compat`] (`miser::retention::checksum_slot`-identical
+/// GF(2) rotate-XOR) with zero 64-bit multipliers or CRC bit-blasting.
+pub(crate) const fn compute_header_binding_bytes(
     profile: HeaderProfile,
     hdr: &FrameHeader,
     payload: &[u8],
 ) -> [u8; 28] {
-    let mut s0: u64 = 0xCBF2_9CE4_8422_2325 ^ (profile as u64);
-    let mut s1: u64 = 0x9E37_79B9_7F4A_7C15 ^ (hdr.src_node as u64);
-    let mut header13 = [0u8; 17];
-    header13[0] = hdr.msg_type;
-    header13[1] = hdr.proto_ver;
-    header13[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
-    header13[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
-    header13[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
-    header13[12] = hdr.flags_suite;
-    let sid = hdr.scope_id.unwrap_or(0);
-    header13[13..17].copy_from_slice(&sid.to_le_bytes());
-
-    let mut i = 0;
-    while i < 17 {
-        s0 = (s0 ^ (header13[i] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_left(7)
-            .wrapping_add(header13[i] as u64)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        i += 1;
-    }
-    let mut j = 0;
+    let hdr_tag = ((profile as u32) << 24)
+        | ((hdr.msg_type as u32) << 16)
+        | ((hdr.proto_ver as u32) << 8)
+        | (hdr.flags_suite as u32);
+    let sid = match hdr.scope_id {
+        Some(v) => v,
+        None => 0,
+    };
+    let hdr_words = [hdr.src_node, hdr.dst_node, hdr.epoch as u32, sid];
+    let w0 = checksum_words_miser_compat(hdr_tag, &hdr_words);
+    let mut p_lanes = [payload.len() as u32, hdr.src_node, hdr.dst_node, sid];
+    let mut j = 0usize;
     while j < payload.len() && j < MAX_INNER_MTU {
-        s0 = (s0 ^ (payload[j] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_right(5)
-            .wrapping_add(payload[j] as u64)
-            .wrapping_mul(0x94D0_49BB_1331_11EB);
+        let lane = j & 3;
+        p_lanes[lane] = p_lanes[lane].rotate_left(5) ^ (payload[j] as u32);
         j += 1;
     }
-
+    let w1 = checksum_words_miser_compat(w0, &p_lanes);
+    let words = [
+        w0,
+        w1,
+        w0 ^ w1.rotate_left(7),
+        w1 ^ w0.rotate_left(13),
+        w0.wrapping_add(w1),
+        w1.rotate_left(5) ^ p_lanes[0],
+        w0.rotate_left(11) ^ p_lanes[1],
+    ];
     let mut out = [0u8; 28];
-    let b0 = s0.to_le_bytes();
-    let b1 = s1.to_le_bytes();
-    let b2 = (s0 ^ s1.rotate_left(19)).to_le_bytes();
-    let b3 = (s0.wrapping_add(s1)).to_le_bytes();
-    out[0..8].copy_from_slice(&b0);
-    out[8..16].copy_from_slice(&b1);
-    out[16..24].copy_from_slice(&b2);
-    out[24..28].copy_from_slice(&b3[0..4]);
+    let mut i = 0usize;
+    while i < 7 {
+        let bytes = words[i].to_le_bytes();
+        out[i * 4] = bytes[0];
+        out[i * 4 + 1] = bytes[1];
+        out[i * 4 + 2] = bytes[2];
+        out[i * 4 + 3] = bytes[3];
+        i += 1;
+    }
     out
 }
 

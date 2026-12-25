@@ -2559,11 +2559,11 @@ impl<'a> SimEther<'a> {
                 if let Some(t) = self.trace.as_deref_mut() {
                     t.per_node_tx_denied[node_idx] += 1;
                     t.next_tx_seq += 1;
+                    let is_anchor = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed;
                     let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
-                        SimTraceCollector::decode_wire_frame_meta(
-                            self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
-                            &bytes[..len],
-                        );
+                        SimTraceCollector::decode_wire_frame_meta(is_anchor, &bytes[..len]);
+                    let wire_intent =
+                        SimTraceCollector::decode_wire_intent(is_anchor, &bytes[..len]);
                     t.tx_frames.push(TxFrameRow {
                         protocol: format!("{:?}", self.proto),
                         tx_seq: t.next_tx_seq,
@@ -2583,6 +2583,7 @@ impl<'a> SimEther<'a> {
                         admitted: false,
                         denial_reason: Some(format!("{error:?}")),
                         msg_type: msg_type.to_string(),
+                        wire_intent: wire_intent.to_string(),
                         proto_ver,
                         is_beacon: msg_type == "Beacon",
                         cursor_base_seq,
@@ -2779,11 +2780,10 @@ impl<'a> SimEther<'a> {
         let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
             t.per_node_tx_count[node_idx] += 1;
             t.next_tx_seq += 1;
+            let is_anchor = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed;
             let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
-                SimTraceCollector::decode_wire_frame_meta(
-                    self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed,
-                    &bytes[..len],
-                );
+                SimTraceCollector::decode_wire_frame_meta(is_anchor, &bytes[..len]);
+            let wire_intent = SimTraceCollector::decode_wire_intent(is_anchor, &bytes[..len]);
             let row_idx = t.tx_frames.len();
             t.tx_frames.push(TxFrameRow {
                 protocol: format!("{:?}", self.proto),
@@ -2804,6 +2804,7 @@ impl<'a> SimEther<'a> {
                 admitted: true,
                 denial_reason: None,
                 msg_type: msg_type.to_string(),
+                wire_intent: wire_intent.to_string(),
                 proto_ver,
                 is_beacon: flash_kind == "beacon",
                 cursor_base_seq,

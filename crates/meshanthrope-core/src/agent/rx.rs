@@ -117,32 +117,46 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             (hdr, body)
         };
 
-        match MsgType::from_u8(hdr.msg_type) {
-            Some(MsgType::DiscoveryAdvert) => {
+        match classify_decoded_frame(&hdr, body) {
+            WireIntentTag::DiscoveryAdvert => {
                 self.on_rx_discovery_advert(now_ms, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::JoinReq) => {
+            WireIntentTag::JoinReq { .. } => {
                 self.on_rx_join_req(now_ms, freq_hz, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::JoinAck) => {
+            WireIntentTag::JoinAck { .. } => {
                 self.on_rx_join_ack(now_ms, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::SyncCursorReq) => {
+            WireIntentTag::SyncCursorPull { .. } => {
                 self.on_rx_sync_cursor_req(now_ms, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::DataBundle) => {
+            WireIntentTag::PostBeaconDelta { .. }
+            | WireIntentTag::CoalescedCursorReply { .. }
+            | WireIntentTag::MicroAnchorPullReply { .. }
+            | WireIntentTag::InterAnchorBundle
+            | WireIntentTag::SackCodedRepair => {
                 self.on_rx_data_bundle(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::NegSyncFrame) if allow_neg_sync => {
-                self.on_rx_neg_sync(now_ms, snr_db_x4, &hdr, body, out);
+            WireIntentTag::NegentropySync { .. }
+            | WireIntentTag::UnfilteredIblt20Sync
+            | WireIntentTag::ScopedIblt20Sync
+            | WireIntentTag::RatelessIbltSync => {
+                if allow_neg_sync {
+                    self.on_rx_neg_sync(now_ms, snr_db_x4, &hdr, body, out);
+                }
             }
-            Some(MsgType::DirectP2p) => {
+            WireIntentTag::DirectP2pData
+            | WireIntentTag::UplinkLinkAck
+            | WireIntentTag::BodyReqFrame
+            | WireIntentTag::BodyChunkFrame => {
                 self.on_rx_direct_p2p(now_ms, snr_db_x4, &hdr, body, out);
             }
-            Some(MsgType::AppUplink) => {
+            WireIntentTag::LeafAppUplink => {
                 self.on_rx_app_uplink(now_ms, freq_hz, phy, snr_db_x4, &hdr, body, out);
             }
-            _ => {}
+            WireIntentTag::Beacon
+            | WireIntentTag::EncryptedOpaque { .. }
+            | WireIntentTag::Unknown => {}
         }
     }
 

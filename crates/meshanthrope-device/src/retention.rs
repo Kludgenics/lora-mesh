@@ -118,4 +118,15 @@ mod tests {
             Err(RetentionError::ChecksumMismatch)
         );
     }
+
+    #[test]
+    fn core_codec_checksum_matches_miser_checksum_slot_bit_for_bit() {
+        let words = [0x1234_5678u32, 0x9ABC_DEF0, 0x0000_0007, 0xCAFE_BABE];
+        for header in [0u32, 1, 0x0103_0101, 0xDEAD_BEEF, u32::MAX] {
+            assert_eq!(
+                meshanthrope_core::codec::checksum_words_miser_compat(header, &words),
+                checksum_slot(header, &words),
+            );
+        }
+    }
 }

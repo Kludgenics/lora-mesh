@@ -45,31 +45,28 @@ pub(crate) const fn databundle_48(base_seq: u32, end_seq: u32, eid: u32, bid: u1
     b[47] = 1;
 
     // Baseline header-binding bytes are the low eight bytes of the codec's
-    // deterministic header/payload digest. The regular unit test compares the
+    // deterministic `miser` header/payload digest. The regular unit test compares the
     // entire fixture with encode_frame so this constant never silently drifts.
-    let mut h = [0u8; 17];
-    h[0] = MsgType::DataBundle as u8;
-    h[1] = 1;
+    let mut payload = [0u8; 33];
     i = 0;
-    while i < 4 {
-        h[2 + i] = src[i];
-        h[6 + i] = 0xff;
+    while i < 33 {
+        payload[i] = b[15 + i];
         i += 1;
     }
-    h[10] = 1;
-    h[12] = 1;
-    let mut state = 0xCBF2_9CE4_8422_2325u64;
-    i = 0;
-    while i < h.len() {
-        state = (state ^ h[i] as u64).wrapping_mul(0x100_0000_01B3);
-        i += 1;
-    }
-    i = 15;
-    while i < b.len() {
-        state = (state ^ b[i] as u64).wrapping_mul(0x100_0000_01B3);
-        i += 1;
-    }
-    let binding = state.to_le_bytes();
+    let hdr = crate::codec::FrameHeader {
+        msg_type: MsgType::DataBundle as u8,
+        proto_ver: 1,
+        src_node: 0xA000,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 1,
+        scope_id: None,
+    };
+    let binding = crate::codec::compute_header_binding_bytes(
+        crate::codec::HeaderProfile::Baseline,
+        &hdr,
+        &payload,
+    );
     i = 0;
     while i < 8 {
         b[7 + i] = binding[i];

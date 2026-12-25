@@ -487,6 +487,7 @@ fn make_tx_row(tx_seq: u64, msg_type: &str, is_beacon: bool) -> TxFrameRow {
         admitted: true,
         denial_reason: None,
         msg_type: msg_type.to_string(),
+        wire_intent: msg_type.to_string(),
         proto_ver: Some(1),
         is_beacon,
         cursor_base_seq: None,
