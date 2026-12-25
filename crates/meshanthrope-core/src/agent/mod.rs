@@ -122,18 +122,55 @@ const MAX_LOCAL_GROUPS: usize = 2;
 /// while giving `CalibratedRc` (`5,000 ppm`, `702 ms` at `70 s`) full lock headroom.
 pub const MAX_SLOTTED_BEACON_GUARD_MS: u64 = 2_500;
 
+/// Move-only capability token proving the radio TX slot is currently idle (`!radio.tx_active()`).
+///
+/// Consumed by `try_transmit_immediate_frame` so multi-chunk `DataBundle` bursts can **never**
+/// fall back into `ctrl_queue` when busy (preventing duplicate chunk-0 transmissions at compile time).
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::TxIdlePermit;
+/// // Private field prevents forging a TX-idle permit without checking `radio.tx_active()`.
+/// let _forged = TxIdlePermit(());
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TxIdlePermit(());
+
+/// Move-only capability token proving `enable_fsk_local == true` in `AnchorAgentConfig`.
+///
+/// Required to select `PhyModulation::FSK_50K`, making unauthorized FSK emission a compile error.
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::FskLocalPermit;
+/// // Private field prevents forging an FSK permit when `enable_fsk_local == false`.
+/// let _forged = FskLocalPermit(());
+/// ```
+///
+/// ```
+/// use meshanthrope_core::agent::AnchorAgentConfig;
+/// use meshanthrope_core::reconcile::NodeRoleKind;
+/// let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
+/// cfg.enable_fsk_local = false;
+/// assert!(cfg.fsk_local_permit().is_none());
+/// cfg.enable_fsk_local = true;
+/// assert!(cfg.fsk_local_permit().is_some());
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct FskLocalPermit(());
+
 /// Pure adaptive/local link PHY selection owner.
-/// Gates `PhyModulation::FSK_50K` strictly on `enable_fsk_local` across all regions and modes.
+/// Gates `PhyModulation::FSK_50K` strictly on a minted [`FskLocalPermit`] across all regions and modes.
 #[inline]
-pub(crate) const fn select_adaptive_link_phy(
+pub(crate) fn select_adaptive_link_phy(
     region: SimRegime,
     base_phy: PhyModulation,
     enable_adaptive_phy: bool,
-    enable_fsk_local: bool,
+    fsk_permit: Option<FskLocalPermit>,
     snr_db_x4: i16,
 ) -> PhyModulation {
     if !enable_adaptive_phy {
-        return if enable_fsk_local && snr_db_x4 >= 48 {
+        return if fsk_permit.is_some() && snr_db_x4 >= 48 {
             PhyModulation::FSK_50K
         } else {
             base_phy
@@ -141,7 +178,7 @@ pub(crate) const fn select_adaptive_link_phy(
     }
     match region {
         SimRegime::Us915 => {
-            if enable_fsk_local && snr_db_x4 >= 48 {
+            if fsk_permit.is_some() && snr_db_x4 >= 48 {
                 PhyModulation::FSK_50K
             } else if snr_db_x4 >= 4 {
                 PhyModulation::SHORT_TURBO
@@ -152,7 +189,7 @@ pub(crate) const fn select_adaptive_link_phy(
             }
         }
         SimRegime::Eu868 => {
-            if enable_fsk_local && snr_db_x4 >= 48 {
+            if fsk_permit.is_some() && snr_db_x4 >= 48 {
                 PhyModulation::FSK_50K
             } else {
                 base_phy
@@ -708,6 +745,14 @@ impl AnchorAgentConfig {
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
             is_concentrator: false,
+        }
+    }
+
+    pub const fn fsk_local_permit(&self) -> Option<FskLocalPermit> {
+        if self.enable_fsk_local {
+            Some(FskLocalPermit(()))
+        } else {
+            None
         }
     }
 
@@ -3227,12 +3272,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         None
     }
 
+    pub(super) fn try_mint_tx_idle_permit(&self) -> Option<TxIdlePermit> {
+        if self.radio.tx_active() {
+            None
+        } else {
+            Some(TxIdlePermit(()))
+        }
+    }
+
     fn select_link_phy(&self, SnrQuarterDb(snr_db_x4): SnrQuarterDb) -> PhyModulation {
         select_adaptive_link_phy(
             self.cfg.region,
             self.cfg.base_phy,
             self.cfg.enable_adaptive_phy,
-            self.cfg.enable_fsk_local,
+            self.cfg.fsk_local_permit(),
             snr_db_x4,
         )
     }

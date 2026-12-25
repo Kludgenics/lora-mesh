@@ -3967,7 +3967,9 @@ fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
         SimRegime::Eu868 => PhyModulation::EU_DEF_FAST,
         _ => PhyModulation::SHORT_FAST,
     };
-    let picked = select_adaptive_link_phy(region, base, adaptive, fsk_enabled, snr_x4);
+    let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
+    cfg.enable_fsk_local = fsk_enabled;
+    let picked = select_adaptive_link_phy(region, base, adaptive, cfg.fsk_local_permit(), snr_x4);
     if !fsk_enabled {
         assert!(!matches!(picked, PhyModulation::Fsk { .. }));
     }

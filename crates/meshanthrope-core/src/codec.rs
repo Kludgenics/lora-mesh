@@ -31,6 +31,47 @@ pub const FLAG_CHUNK_RLNC: u8 = 0x04;
 /// Maximum item count encoded in `DataBundleHeader` byte 8 bits `0..=5` (bit 7 = `FLAG_CHUNKED`, bit 6 = `FLAG_CHUNK_RLNC`).
 pub const DATA_BUNDLE_MAX_ITEM_COUNT: u8 = 0x3F;
 
+/// Validated `DataBundle` item count (`0..=63`, fitting in `DataBundleHeader` byte 8 bits `0..=5`).
+///
+/// ```compile_fail
+/// use meshanthrope_core::codec::BundleCount;
+/// // Private inner field prevents constructing an out-of-range (> 63) count.
+/// let _bad = BundleCount(64);
+/// ```
+///
+/// ```
+/// use meshanthrope_core::codec::BundleCount;
+/// assert!(BundleCount::new(63).is_some());
+/// assert!(BundleCount::new(64).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleCount(u8);
+
+impl BundleCount {
+    pub const fn new(count: u8) -> Option<Self> {
+        if count <= DATA_BUNDLE_MAX_ITEM_COUNT {
+            Some(Self(count))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Exhaustive wire classification of a `ChunkHeader` under `DataBundleHeader.flags`.
+///
+/// Forces receivers (`on_rx_data_bundle`, `DataBundleReassembler`) to handle systematic,
+/// single-parity XOR FEC, and GF(256) RLNC coded chunks explicitly at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireChunk {
+    Systematic { idx: u8, total: u8 },
+    XorParity { total: u8 },
+    RlncCoded { parity_idx: u8, total: u8 },
+}
+
 /// Pack 28-bit `ts_delta_ms` (low 28 bits) and 4-bit `prio_flags` (high 4 bits) into one `u32`.
 pub const fn pack_ts_prio(ts_delta_ms: u32, prio_flags: u8) -> u32 {
     (ts_delta_ms & 0x0FFF_FFFF) | (((prio_flags as u32) & 0x0F) << 28)
@@ -415,23 +456,44 @@ pub struct ChunkHeader {
 }
 
 impl ChunkHeader {
-    /// True iff `(chunk_idx, total_chunks)` is a legal systematic, XOR FEC, or GF(256) RLNC wire chunk for `bundle_flags`.
-    pub const fn is_valid_wire_chunk(&self, bundle_flags: u8) -> bool {
+    /// Classify `(chunk_idx, total_chunks)` against `bundle_flags` into an exhaustive [`WireChunk`],
+    /// returning `None` for illegal chunk indices or zero `total_chunks`.
+    pub const fn classify(&self, bundle_flags: u8) -> Option<WireChunk> {
         if self.total_chunks == 0 {
-            return false;
+            return None;
         }
         if self.chunk_idx < self.total_chunks {
-            return true;
+            return Some(WireChunk::Systematic {
+                idx: self.chunk_idx,
+                total: self.total_chunks,
+            });
         }
         if self.total_chunks < 2 {
-            return false;
+            return None;
         }
         if (bundle_flags & FLAG_CHUNK_RLNC) != 0 {
-            (self.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
+            if (self.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
                 && self.chunk_idx < self.total_chunks.saturating_add(2)
+            {
+                Some(WireChunk::RlncCoded {
+                    parity_idx: self.chunk_idx - self.total_chunks,
+                    total: self.total_chunks,
+                })
+            } else {
+                None
+            }
+        } else if self.chunk_idx == self.total_chunks {
+            Some(WireChunk::XorParity {
+                total: self.total_chunks,
+            })
         } else {
-            self.chunk_idx == self.total_chunks
+            None
         }
+    }
+
+    /// True iff `(chunk_idx, total_chunks)` is a legal systematic, XOR FEC, or GF(256) RLNC wire chunk for `bundle_flags`.
+    pub const fn is_valid_wire_chunk(&self, bundle_flags: u8) -> bool {
+        self.classify(bundle_flags).is_some()
     }
 
     pub fn encode(&self, out: &mut [u8; CHUNK_HDR_LEN]) {

@@ -18,6 +18,32 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     AnchorBeaconedAgent<W, H, R>
 {
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_immediate_frame(
+        &mut self,
+        _idle_permit: TxIdlePermit,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        dst_uid: Option<u32>,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> Result<TxReceipt, TxError> {
+        debug_assert!(!self.radio.tx_active());
+        self.try_transmit_frame(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            class,
+            dst_uid,
+            frame_bytes,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_frame(
         &mut self,
         now_ms: u64,

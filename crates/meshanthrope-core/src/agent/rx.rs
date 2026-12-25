@@ -1049,16 +1049,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             else {
                 return;
             };
-            if !ch.is_valid_wire_chunk(bh.flags) {
+            let Some(wire_chunk) = ch.classify(bh.flags) else {
                 return;
-            }
-            if ch.total_chunks == 1 {
-                Some((
+            };
+            match wire_chunk {
+                crate::codec::WireChunk::Systematic { total: 1, .. } => Some((
                     &body[crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN..],
                     ch.bundle_id,
-                ))
-            } else {
-                None
+                )),
+                crate::codec::WireChunk::Systematic { .. }
+                | crate::codec::WireChunk::XorParity { .. }
+                | crate::codec::WireChunk::RlncCoded { .. } => None,
             }
         };
 

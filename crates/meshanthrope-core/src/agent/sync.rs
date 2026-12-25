@@ -972,9 +972,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn pump_burst_frame(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
-        if self.radio.tx_active() {
+        let Some(tx_idle) = self.try_mint_tx_idle_permit() else {
             return false;
-        }
+        };
         let Some(burst) = self.radio.pending_burst else {
             return false;
         };
@@ -1137,7 +1137,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(burst.dst_uid)
         };
-        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_frame(
+        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_immediate_frame(
+            tx_idle,
             now_ms,
             burst.phy_token,
             false,
