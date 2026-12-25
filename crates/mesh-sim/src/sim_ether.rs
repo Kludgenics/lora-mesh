@@ -175,7 +175,7 @@ pub(crate) fn precompute_mobile_buckets(
                 let (ax, ay) = positions[m_idx];
                 let nf_a = base_nf + a.noise_floor_offset_db;
                 for j in 0..n {
-                    if j == m_idx {
+                    if j == m_idx || (mobile_pos[j].is_some() && j < m_idx) {
                         continue;
                     }
                     let b = &scenario.nodes[j];
