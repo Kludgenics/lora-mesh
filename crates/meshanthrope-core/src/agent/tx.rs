@@ -539,14 +539,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    pub(super) fn send_join_req(&mut self, now_ms: u64, target_uid: u32, out: &mut dyn OutputSink) {
+    pub(super) fn send_join_req_on_channel(
+        &mut self,
+        now_ms: u64,
+        target_uid: u32,
+        on_discovery_ch: bool,
+        solicit_micro_anchor: bool,
+        out: &mut dyn OutputSink,
+    ) {
+        let cap_bitmap = if solicit_micro_anchor {
+            0x0F | crate::discovery::CAP_JOIN_NEEDS_MICRO_ANCHOR
+        } else {
+            0x0F
+        };
         let mut req = JoinReq {
             repeater_id: target_uid,
             src_pubkey: self.cold.device_id.0,
             cert_digest: self.cold.device_cert.serial_hash,
             epoch_challenge: [1, 2, 3],
             pow_nonce: 0,
-            cap_bitmap: 0x0F,
+            cap_bitmap,
         };
         if !self.cfg.skip_join_pow {
             let pow_bits = required_pow_bits(self.util_pct);
@@ -575,10 +587,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
+            let (phy_token, is_discovery) = if on_discovery_ch {
+                (PhyLeaseToken::Discovery, true)
+            } else {
+                (PhyLeaseToken::Base, false)
+            };
             let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
-                PhyLeaseToken::Discovery,
-                true,
+                phy_token,
+                is_discovery,
                 false,
                 TxTrafficClass::Discovery,
                 if target_uid != 0 {
@@ -586,6 +603,65 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 } else {
                     None
                 },
+                &frame[..len],
+                out,
+            );
+        }
+    }
+
+    pub(super) fn emit_join_ack(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        on_discovery_ch: bool,
+        out: &mut dyn OutputSink,
+    ) {
+        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+        let ms_until_bcn =
+            if self.cfg.role == NodeRoleKind::HilltopAnchor && self.next_beacon_at_ms > now_ms {
+                self.next_beacon_at_ms - now_ms
+            } else {
+                interval_ms
+            };
+        let ack = JoinAck {
+            repeater_id: self.cell_id.0,
+            working_freq_hz: self.cfg.working_freq_hz,
+            working_phy: phy_to_code(self.cfg.base_phy) as u16,
+            tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
+            active_epoch: self.active_epoch,
+            lease_ttl_s: MAX_WORKING_CELL_TTL_S,
+        };
+        let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+        ack.encode_with_head_seq(self.mmr.head_seq, &mut ack_body);
+
+        let flags_suite = if self.cfg.role == NodeRoleKind::MicroAnchor {
+            0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR
+        } else {
+            0x01
+        };
+        let ack_hdr = FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
+            let (phy_token, is_discovery) = if on_discovery_ch {
+                (PhyLeaseToken::Discovery, true)
+            } else {
+                (PhyLeaseToken::Base, false)
+            };
+            let _ = self.try_transmit_or_queue_ctrl(
+                now_ms,
+                phy_token,
+                is_discovery,
+                false,
+                TxTrafficClass::Discovery,
+                Some(dst_uid),
                 &frame[..len],
                 out,
             );
@@ -1020,10 +1096,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     .enqueue_dtn(priority, toa_ms as u16, event_id, now_ms)
             {
                 self.store_deferred_item(event_id, priority, dst, is_pli, payload);
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(self.cfg.p2_defer_backoff_ms),
-                    timer_id: TimerId::DtnDrain,
-                });
+                let drain_at = now_ms.saturating_add(self.cfg.p2_defer_backoff_ms);
+                if self.radio.dtn_drain_timer.try_arm_earlier(now_ms, drain_at) {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: drain_at,
+                        timer_id: TimerId::DtnDrain,
+                    });
+                }
             }
             return;
         };
@@ -1296,8 +1375,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut i = 0;
         while i < self.pending_uplinks.len() {
             if self.pending_uplinks[i].occupied && self.pending_uplinks[i].event_id == event_id {
+                self.pending_uplinks[i].dst_uid = dst;
                 self.pending_uplinks[i].attempt = attempt;
                 self.pending_uplinks[i].is_direct_p2p = is_direct_p2p;
+                self.pending_uplinks[i].acked = false;
                 return;
             }
             i += 1;
@@ -1348,6 +1429,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut i = 0;
         while i < self.pending_uplinks.len() {
             if self.pending_uplinks[i].occupied && self.pending_uplinks[i].event_id == event_id {
+                self.pending_uplinks[i].dst_uid = dst;
+                self.pending_uplinks[i].is_direct_p2p = false;
+                self.pending_uplinks[i].acked = false;
                 self.pending_uplinks[i].attempt = attempt;
                 self.pending_uplinks[i].record_id = Some(record_id);
                 return;

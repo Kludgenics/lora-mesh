@@ -108,6 +108,7 @@ pub struct CoalesceWindow {
     scopes: [crate::iblt::ScopeMask64; COALESCE_WINDOW_CAP],
     len: u8,
     scope_mask: crate::iblt::ScopeMask64,
+    min_handoff_base: Option<u32>,
 }
 
 impl CoalesceWindow {
@@ -117,6 +118,7 @@ impl CoalesceWindow {
         scopes: [crate::iblt::ScopeMask64::ALL; COALESCE_WINDOW_CAP],
         len: 0,
         scope_mask: crate::iblt::ScopeMask64::EMPTY,
+        min_handoff_base: None,
     };
 
     pub const fn is_empty(&self) -> bool {
@@ -130,6 +132,26 @@ impl CoalesceWindow {
     pub fn clear(&mut self) {
         self.len = 0;
         self.scope_mask = crate::iblt::ScopeMask64::EMPTY;
+        self.min_handoff_base = None;
+    }
+
+    /// Record that a watermarked cross-anchor handoff request resolved to `eff_base_seq`.
+    pub fn record_handoff_base(&mut self, eff_base_seq: u32) {
+        self.min_handoff_base = Some(match self.min_handoff_base {
+            Some(cur) if cur < eff_base_seq => cur,
+            _ => eff_base_seq,
+        });
+    }
+
+    /// Returns `true` iff this window contains at least one watermarked cross-anchor handoff
+    /// request AND `chosen_base_seq` is `<=` EVERY recorded handoff floor (so snapping a
+    /// waiting leaf's `cur = 0` to `chosen_base_seq` cannot skip any post-watermark record).
+    #[inline]
+    pub const fn is_handoff_safe_for_base(&self, chosen_base_seq: u32) -> bool {
+        match self.min_handoff_base {
+            Some(min_base) => chosen_base_seq <= min_base,
+            None => false,
+        }
     }
 
     pub const fn scope_mask(&self) -> crate::iblt::ScopeMask64 {
@@ -732,8 +754,38 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_seq: known_seq,
             mmr_tip_trunc,
         };
+        let handoff_since_ts_ms = if known_seq == 0 && !self.is_infra_role() {
+            let overlap_ms = ((self.cfg.beacon_interval_s.clamp(30, 600) as u32)
+                .saturating_mul(2_000))
+            .max(90_000);
+            self.leaf_sync.handoff_since_ts_ms(overlap_ms)
+        } else {
+            0
+        };
+        if handoff_since_ts_ms > 0 {
+            self.tracked_anchors[anchor_idx].handoff_watermark_active = true;
+        }
         let mut req_buf = [0u8; MAX_INNER_MTU];
-        let req_len = if self.cfg.enable_sack_rlnc && sack_bitmap != 0 {
+        let req_len = if handoff_since_ts_ms > 0 {
+            let scope = if self.cfg.enable_scoped_sync {
+                self.cfg.local_scope_mask
+            } else {
+                crate::iblt::ScopeMask64::ALL
+            };
+            let Ok(l) = req.encode_full_with_watermark(
+                scope,
+                sack_bitmap,
+                handoff_since_ts_ms,
+                self.cfg.node_uid,
+                peer_uid,
+                self.active_epoch,
+                flags_suite,
+                &mut req_buf,
+            ) else {
+                return;
+            };
+            l
+        } else if self.cfg.enable_sack_rlnc && sack_bitmap != 0 {
             let scope = if self.cfg.enable_scoped_sync {
                 self.cfg.local_scope_mask
             } else {
@@ -892,6 +944,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .is_none()
         {
             return false;
+        }
+        self.pump_burst_frame(now_ms, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_bundle_burst_with_handoff(
+        &mut self,
+        now_ms: u64,
+        base_seq: u32,
+        end_seq: u32,
+        burst_cap: usize,
+        dst_uid: u32,
+        phy_token: PhyLeaseToken,
+        is_micro_anchor_pull: bool,
+        scope_mask: crate::iblt::ScopeMask64,
+        handoff_safe: bool,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        if self
+            .begin_burst(
+                dst_uid,
+                phy_token,
+                false,
+                is_micro_anchor_pull,
+                BurstProgress::CursorReply {
+                    cur_base_seq: base_seq,
+                    target_end_seq: end_seq.max(self.mmr.head_seq),
+                    remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
+                    scope_mask,
+                },
+            )
+            .is_none()
+        {
+            return false;
+        }
+        if handoff_safe {
+            if let Some(active) = self.radio.pending_burst.as_mut() {
+                active.handoff_safe_base_seq = Some(base_seq);
+            }
         }
         self.pump_burst_frame(now_ms, out)
     }
@@ -1442,6 +1533,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if burst.is_inter_anchor {
             flags_suite |= FLAG_BUNDLE_INTER_ANCHOR;
         }
+        if burst.handoff_safe_base_seq == Some(chunk.base_seq) {
+            flags_suite |= FLAG_BUNDLE_HANDOFF_SAFE;
+        }
         if chunk.is_sparse_fallback {
             flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
         }
@@ -1699,10 +1793,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             },
         });
         let stagger = 60 + ((self.cfg.node_idx as u64 * 173) % (win_ms / 2).max(1));
-        let _ = out.push(NodeOutput::SetTimer {
-            at_ms: now_ms.saturating_add(stagger),
-            timer_id: TimerId::InterAnchorSync,
-        });
+        let ia_at = now_ms.saturating_add(stagger);
+        if self.radio.inter_anchor_sync_timer.replace_arm(ia_at) {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: ia_at,
+                timer_id: TimerId::InterAnchorSync,
+            });
+        }
     }
 
     pub(super) fn on_backbone_window_end(
@@ -1907,6 +2004,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !self.radio.pending_coalesce.is_empty()
             && self.cfg.coalesce_schedule.flushes_on_next_beacon()
         {
+            let new_head = self.bcast_hist[0].max(self.mmr.head_seq);
+            self.bcast_hist.rotate_right(1);
+            self.bcast_hist[0] = new_head;
             self.on_flush_coalesced_sync(now_ms, out);
             return;
         }
@@ -2084,7 +2184,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             PhyLeaseToken::Base
         };
-        if self.start_bundle_burst(
+        let handoff_safe = win.is_handoff_safe_for_base(base_seq);
+        if self.start_bundle_burst_with_handoff(
             now_ms,
             base_seq,
             head,
@@ -2093,6 +2194,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             flush_token,
             is_ma,
             win.scope_mask(),
+            handoff_safe,
             out,
         ) {
             self.radio.last_bcast_base = base_seq;
@@ -2105,16 +2207,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn on_inter_anchor_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if self.cfg.role != NodeRoleKind::HilltopAnchor {
+        if self.cfg.role != NodeRoleKind::HilltopAnchor
+            || !self
+                .radio
+                .inter_anchor_sync_timer
+                .try_fire_or_unarmed(now_ms)
+        {
             return;
         }
         if !self.cfg.enable_fast_backbone {
             let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
-            if self.cfg.sim_duration_ms == 0
-                || now_ms.saturating_add(inter_ms) < self.cfg.sim_duration_ms
+            let next_at = now_ms.saturating_add(inter_ms);
+            if (self.cfg.sim_duration_ms == 0 || next_at < self.cfg.sim_duration_ms)
+                && self.radio.inter_anchor_sync_timer.replace_arm(next_at)
             {
                 let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(inter_ms),
+                    at_ms: next_at,
                     timer_id: TimerId::InterAnchorSync,
                 });
             }
@@ -2137,8 +2245,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.enable_eu_h17_dual_cell && self.cfg.region == SimRegime::Eu868 {
             let inter_ms = self.cfg.inter_anchor_sync_interval_s.clamp(4, 60) * 1_000;
             let sync_epoch = (now_ms / inter_ms) as u32;
-            let sync_freq =
-                jump_stay_sync_freq_hz(self.cfg.working_freq_hz, sync_epoch, self.cfg.region, true);
+            let sync_freq = jump_stay_sync_freq_hz(
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                sync_epoch,
+                self.cfg.region,
+                true,
+            );
             if sync_freq != self.cfg.working_freq_hz {
                 let mask = self.effective_cell_scope_mask();
                 let min_ts_ms = self.neg.eviction_watermark_ts_ms();
@@ -2482,15 +2595,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn on_ferry_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if self.cfg.role != NodeRoleKind::MobileFerry {
+        if self.cfg.role != NodeRoleKind::MobileFerry
+            || !self.radio.ferry_sync_timer.try_fire_or_unarmed(now_ms)
+        {
             return;
         }
         let interval = self.cfg.ferry_sync_interval_ms.max(5_000);
-        if self.cfg.sim_duration_ms == 0
-            || now_ms.saturating_add(interval) < self.cfg.sim_duration_ms
+        let next_at = now_ms.saturating_add(interval);
+        if (self.cfg.sim_duration_ms == 0 || next_at < self.cfg.sim_duration_ms)
+            && self.radio.ferry_sync_timer.replace_arm(next_at)
         {
             let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(interval),
+                at_ms: next_at,
                 timer_id: TimerId::FerrySync,
             });
         }

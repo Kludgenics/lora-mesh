@@ -8,6 +8,124 @@
 use crate::regulatory::SimRegime;
 use crate::toa::PhyModulation;
 
+/// Single-owner fence for push-only / non-canceling timer queues (`SimEther`, Embassy).
+///
+/// Guarantees that at most ONE live periodic/singleton timer chain can execute at a time:
+/// any stale in-flight timer left in the host queue after a phase transition, early
+/// reschedule, or `reset()`/`cold_boot()` is rejected when it fires (`now_ms < armed_at_ms`
+/// or disarmed), preventing zombie periodic timer chain multiplication.
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::sync_schedule::SingleFlightTimer;
+///
+/// fn bypass_fence(t: &mut SingleFlightTimer) {
+///     t.armed_at_ms = Some(1_000);
+/// }
+/// ```
+///
+/// ```
+/// use meshanthrope_core::agent::sync_schedule::SingleFlightTimer;
+///
+/// let mut slot = SingleFlightTimer::new();
+/// assert!(slot.replace_arm(10_000));
+/// // Early reschedule supersedes 10_000:
+/// assert!(slot.try_arm_earlier(1_000, 4_000));
+/// // Early timer fires at 4_000 and re-arms next period at 14_000:
+/// assert!(slot.try_fire(4_000));
+/// assert!(slot.replace_arm(14_000));
+/// // Stale 10_000 timer arrives later -> fenced!
+/// assert!(!slot.try_fire(10_000));
+/// assert_eq!(slot.armed_at_ms(), Some(14_000));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SingleFlightTimer {
+    armed_at_ms: Option<u64>,
+}
+
+impl SingleFlightTimer {
+    pub const fn new() -> Self {
+        Self { armed_at_ms: None }
+    }
+
+    #[inline]
+    pub const fn armed_at_ms(&self) -> Option<u64> {
+        self.armed_at_ms
+    }
+
+    #[inline]
+    pub const fn is_armed_after(&self, now_ms: u64) -> bool {
+        match self.armed_at_ms {
+            Some(t) => t > now_ms,
+            None => false,
+        }
+    }
+
+    /// Arm at `at_ms` unless an earlier or equal future timer (`> now_ms` and `<= at_ms`)
+    /// is already armed. Returns `true` iff the caller MUST emit `NodeOutput::SetTimer`.
+    pub fn try_arm_earlier(&mut self, now_ms: u64, at_ms: u64) -> bool {
+        if let Some(cur) = self.armed_at_ms {
+            if cur > now_ms && cur <= at_ms {
+                return false;
+            }
+        }
+        self.armed_at_ms = Some(at_ms);
+        true
+    }
+
+    /// Arm at `at_ms` only if no future timer (`> now_ms`) is currently armed.
+    /// Returns `true` iff the caller MUST emit `NodeOutput::SetTimer`.
+    pub fn try_arm_if_idle(&mut self, now_ms: u64, at_ms: u64) -> bool {
+        if self.is_armed_after(now_ms) {
+            return false;
+        }
+        self.armed_at_ms = Some(at_ms);
+        true
+    }
+
+    /// Replace any armed target with `at_ms` (e.g., periodic re-arm or phase reset).
+    /// Returns `true` iff the caller MUST emit `NodeOutput::SetTimer`.
+    pub fn replace_arm(&mut self, at_ms: u64) -> bool {
+        if self.armed_at_ms == Some(at_ms) {
+            return false;
+        }
+        self.armed_at_ms = Some(at_ms);
+        true
+    }
+
+    /// Disarm logical ownership; any stale in-flight timer is rejected by [`try_fire`].
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.armed_at_ms = None;
+    }
+
+    /// Strict firing gate: returns `true` (atomically disarming) iff armed for `t <= now_ms`.
+    #[must_use]
+    pub fn try_fire(&mut self, now_ms: u64) -> bool {
+        if let Some(t) = self.armed_at_ms {
+            if now_ms >= t {
+                self.armed_at_ms = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Firing gate for externally-triggerable singletons (`DiscoveryScan`, `InterAnchorSync`,
+    /// `DtnDrain`, `DiscoveryBeaconTick`, `FerrySync`): permits firing when unarmed (`None`,
+    /// e.g., before `bootstrap()`), and strictly enforces `now_ms >= t` whenever armed.
+    #[must_use]
+    pub fn try_fire_or_unarmed(&mut self, now_ms: u64) -> bool {
+        match self.armed_at_ms {
+            Some(t) if now_ms < t => false,
+            Some(_) => {
+                self.armed_at_ms = None;
+                true
+            }
+            None => true,
+        }
+    }
+}
+
 /// Two non-overlapping `125 kHz` EU868 `h1.7` (`869.400..=869.650 MHz`, `+27 dBm` ERP, `10%` DC)
 /// channels used for optional `MicroAnchor` split-channel replies (`enable_eu_ma_split_ch`).
 pub const EU868_MA_SPLIT_FREQ_A_HZ: u32 = 869_462_500;
@@ -108,14 +226,16 @@ pub const fn micro_anchor_reply_freq_hz(
 
 /// Per-cell home frequency for opt-in EU868 `h1.7` dual-channel reuse (`869.4625` / `869.5875 MHz`,
 /// both legal `+27 dBm` ERP & `10%` duty cycle for `<= 125 kHz` BW).
+/// `250 kHz` PHYs (`ShortFast`) occupy the full `869.400..=869.650 MHz` band and stay on `default_freq_hz`.
 #[inline]
 pub const fn eu868_cell_home_freq_hz(
     region: SimRegime,
+    base_phy: PhyModulation,
     default_freq_hz: u32,
     cell_parity: u8,
     enable_dual_cell: bool,
 ) -> u32 {
-    if enable_dual_cell && matches!(region, SimRegime::Eu868) {
+    if enable_dual_cell && matches!(region, SimRegime::Eu868) && base_phy.bw_khz() <= 125 {
         if (cell_parity & 1) == 0 {
             EU868_MA_SPLIT_FREQ_A_HZ
         } else {
@@ -126,7 +246,7 @@ pub const fn eu868_cell_home_freq_hz(
     }
 }
 
-/// 2-channel Jump-Stay inter-anchor sync frequency for EU868 `h1.7` dual-cell reuse.
+/// 2-channel Jump-Stay inter-anchor sync frequency for EU868 `h1.7` dual-cell reuse (`<= 125 kHz` BW).
 ///
 /// On even `sync_epoch`, `Ch0` (`869.4625 MHz`) stays home and `Ch1` (`869.5875 MHz`) jumps to
 /// `Ch0` for a brief `Iblt20` + `DataBundle` exchange; on odd `sync_epoch`, `Ch1` stays home and
@@ -134,11 +254,12 @@ pub const fn eu868_cell_home_freq_hz(
 #[inline]
 pub const fn jump_stay_sync_freq_hz(
     home_freq_hz: u32,
+    base_phy: PhyModulation,
     sync_epoch: u32,
     region: SimRegime,
     enable_dual_cell: bool,
 ) -> u32 {
-    if !enable_dual_cell || !matches!(region, SimRegime::Eu868) {
+    if !enable_dual_cell || !matches!(region, SimRegime::Eu868) || base_phy.bw_khz() > 125 {
         return home_freq_hz;
     }
     if (sync_epoch & 1) == 0 {

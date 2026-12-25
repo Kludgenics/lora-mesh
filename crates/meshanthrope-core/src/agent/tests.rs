@@ -467,7 +467,7 @@ fn micro_anchor_zero_beacons_no_chaining_and_eu868_discovery_timeshare() {
 
     // MicroAnchor -> MicroAnchor JoinReq is rejected (0 JoinAck)
     let mut out2 = AgentOutputBuf::<16>::new();
-    ma2.send_join_req(2_050, 0, &mut out2);
+    ma2.send_join_req_on_channel(2_050, 0, true, true, &mut out2);
     let mut req_frame = None;
     for o in out2.iter() {
         if let NodeOutput::RadioTx { bytes, len, .. } = o {
@@ -682,10 +682,69 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         &mut out_ma,
     );
 
-    // Leaf enters DiscoveryScan -> sends JoinReq on 868.1 MHz
+    // Attempts 1 (868.1 MHz) and 2 (869.525 MHz) are hilltop-only: MicroAnchor yields (0 JoinAck).
+    for (scan_t, exp_freq) in [(1_050u64, 868_100_000u32), (1_200u64, 869_525_000u32)] {
+        out_l.clear();
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: scan_t,
+                timer_id: TimerId::DiscoveryScan,
+            },
+            &mut out_l,
+        );
+        let (jb, jl) = out_l
+            .iter()
+            .find_map(|o| {
+                if let NodeOutput::RadioTx {
+                    freq_hz,
+                    phy,
+                    bytes,
+                    len,
+                    ..
+                } = *o
+                {
+                    assert_eq!(freq_hz, exp_freq);
+                    assert_eq!(phy, PhyModulation::EU_DEF_FAST);
+                    Some((bytes, len))
+                } else {
+                    None
+                }
+            })
+            .expect("initial hilltop-only JoinReq emitted");
+        complete_tx(&mut leaf, scan_t + 70, &mut out_l);
+        out_ma.clear();
+        ma.step(
+            NodeInput::RadioRx {
+                now_ms: scan_t + 70,
+                freq_hz: exp_freq,
+                phy: PhyModulation::EU_DEF_FAST,
+                rssi_dbm: -70,
+                snr_db_x4: 52,
+                bytes: &jb[..jl],
+            },
+            &mut out_ma,
+        );
+        assert!(
+            !out_ma.iter().any(|o| matches!(
+                o,
+                NodeOutput::RadioTx { .. }
+                    | NodeOutput::SetTimer {
+                        timer_id: TimerId::Custom {
+                            tag: TIMER_TAG_JOIN_ACK_REPLY,
+                            ..
+                        },
+                        ..
+                    }
+            )),
+            "MicroAnchor must yield initial hilltop-only JoinReq on {exp_freq} Hz"
+        );
+    }
+
+    // Attempt 3 (868.1 MHz) escalates with CAP_JOIN_NEEDS_MICRO_ANCHOR -> MicroAnchor answers!
+    out_l.clear();
     leaf.step(
         NodeInput::Timer {
-            now_ms: 1_050,
+            now_ms: 1_400,
             timer_id: TimerId::DiscoveryScan,
         },
         &mut out_l,
@@ -706,18 +765,45 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         }
     }
     let (jreq_b, jreq_l) = join_req.expect("JoinReq emitted");
-    complete_tx(&mut leaf, 1_120, &mut out_l);
+    complete_tx(&mut leaf, 1_470, &mut out_l);
 
-    // MicroAnchor receives JoinReq -> emits JoinAck on 868.1 MHz
+    // MicroAnchor receives escalated EU868 JoinReq -> defers JoinAck (>= 580 ms) to yield
+    // to any HilltopAnchor, then emits JoinAck on the exact same 868.1 MHz channel.
     out_ma.clear();
     ma.step(
         NodeInput::RadioRx {
-            now_ms: 1_120,
+            now_ms: 1_470,
             freq_hz: 868_100_000,
             phy: PhyModulation::EU_DEF_FAST,
             rssi_dbm: -70,
             snr_db_x4: 52, // +13 dB -> selects Fsk50k
             bytes: &jreq_b[..jreq_l],
+        },
+        &mut out_ma,
+    );
+    let (ack_at_ms, ack_timer) = out_ma
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::SetTimer { at_ms, timer_id } = *o {
+                if matches!(
+                    timer_id,
+                    TimerId::Custom {
+                        tag: TIMER_TAG_JOIN_ACK_REPLY,
+                        ..
+                    }
+                ) {
+                    return Some((at_ms, timer_id));
+                }
+            }
+            None
+        })
+        .expect("MicroAnchor defers broadcast EU868 JoinAck");
+    assert!(ack_at_ms >= 1_470 + crate::discovery::MICRO_JOIN_ACK_MIN_DELAY_MS);
+    out_ma.clear();
+    ma.step(
+        NodeInput::Timer {
+            now_ms: ack_at_ms,
+            timer_id: ack_timer,
         },
         &mut out_ma,
     );
@@ -737,13 +823,14 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         }
     }
     let (jack_b, jack_l) = join_ack.expect("JoinAck emitted");
-    complete_tx(&mut ma, 1_180, &mut out_ma);
+    let ack_rx_ms = ack_at_ms + 60;
+    complete_tx(&mut ma, ack_rx_ms, &mut out_ma);
 
     // Leaf receives JoinAck -> switches to LocalWorkingSlot, picks MicroAnchor
     out_l.clear();
     leaf.step(
         NodeInput::RadioRx {
-            now_ms: 1_180,
+            now_ms: ack_rx_ms,
             freq_hz: 868_100_000,
             phy: PhyModulation::EU_DEF_FAST,
             rssi_dbm: -70,
@@ -756,10 +843,11 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     assert_eq!(leaf.best_micro_anchor_id(), Some(ma.cell_id()));
 
     // Leaf sends MicroAnchorPull SyncCursorReq with FSK_50K hint; TxDone arms RxListen(FSK_50K)!
+    let pull_ms = ack_rx_ms + 120;
     out_l.clear();
     leaf.step(
         NodeInput::Timer {
-            now_ms: 1_300,
+            now_ms: pull_ms,
             timer_id: TimerId::MicroAnchorPull {
                 peer_cell: CellId(ma.cell_id()),
                 attempt: 0,
@@ -785,7 +873,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     }
     let (req_b, req_l) = req_tx.expect("SyncCursorReq emitted");
     out_l.clear();
-    complete_tx(&mut leaf, 1_380, &mut out_l);
+    complete_tx(&mut leaf, pull_ms + 80, &mut out_l);
     assert!(matches!(
         leaf.radio_mode(),
         RadioMode::RxListen {
@@ -1471,6 +1559,7 @@ fn periodic_micro_anchor_pull_keeps_the_full_cell_id() {
     leaf.upsert_tracked_anchor(7, 70, true).unwrap();
     leaf.upsert_tracked_anchor(high_cell, 71, true).unwrap();
     leaf.leaf_sync.set_best_micro_for_test(Some(high_cell));
+    assert!(leaf.leaf_sync.arm_micro_pull(0, high_cell, 1_000));
     let mut out = AgentOutputBuf::<16>::new();
     let timer_id = TimerId::MicroAnchorPull {
         peer_cell: CellId::from_wire(high_cell),
@@ -2342,7 +2431,7 @@ fn scoped_aead_opaque_anchor_and_join_pow_admission() {
     assert_eq!(anchor.join_admission.lookup_tier(20), RepTier::Unverified);
     complete_tx(&mut alice, 1_500, &mut out_al);
     out_al.clear();
-    alice.send_join_req(1_600, 1, &mut out_al);
+    alice.send_join_req_on_channel(1_600, 1, true, false, &mut out_al);
     let (jbytes, jlen, jfreq, jphy) = out_al
         .iter()
         .find_map(|o| match o {
@@ -4581,4 +4670,247 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
             ..
         } if freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
     ));
+}
+
+#[test]
+fn zombie_periodic_timers_are_fenced_across_rediscovery_and_early_reschedule() {
+    let mut cfg = AnchorAgentConfig::default_eu868(0x5099, 12, NodeRoleKind::BatteryLeaf);
+    cfg.skip_join_pow = true;
+    cfg.sim_duration_ms = 3_600_000;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    let send_ma_ack = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
+                       at_ms: u64,
+                       buf: &mut AgentOutputBuf<16>| {
+        let ack = JoinAck {
+            repeater_id: 0xB044,
+            working_freq_hz: cfg.working_freq_hz,
+            working_phy: phy_to_code(cfg.base_phy) as u16,
+            tdma_phase_ms: 15_000,
+            active_epoch: 1,
+            lease_ttl_s: 3_600,
+        };
+        let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+        ack.encode_with_head_seq(0, &mut ack_body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: PROTO_VER_BASELINE,
+            src_node: 0xB044,
+            dst_node: cfg.node_uid,
+            epoch: 1,
+            flags_suite: 0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let flen = encode_frame(HeaderProfile::Baseline, &hdr, &ack_body, &mut frame).unwrap();
+        agent.step(
+            NodeInput::RadioRx {
+                now_ms: at_ms,
+                freq_hz: cfg.working_freq_hz,
+                phy: cfg.base_phy,
+                rssi_dbm: -65,
+                snr_db_x4: 48,
+                bytes: &frame[..flen],
+            },
+            buf,
+        );
+    };
+
+    // 1. Initial MicroAnchor JoinAck arms periodic pull chain #1 at t1.
+    send_ma_ack(&mut leaf, 10_000, &mut out);
+    let t1 = out
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    TimerId::MicroAnchorPull {
+                        peer_cell: CellId(0xB044),
+                        periodic: true,
+                        ..
+                    },
+            } = *o
+            {
+                Some(at_ms)
+            } else {
+                None
+            }
+        })
+        .expect("periodic MicroAnchorPull armed");
+
+    // 2. Leaf enters discovery scan (leaving t1 in flight in host queue), then re-joins at t1 - 5_000.
+    //    New periodic pull chain #2 is armed at t2 > t1.
+    out.clear();
+    leaf.start_discovery_scan(t1 - 6_000, &mut out);
+    complete_tx(&mut leaf, t1 - 5_800, &mut out);
+    out.clear();
+    send_ma_ack(&mut leaf, t1 - 5_000, &mut out);
+    let t2 = out
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::SetTimer {
+                at_ms,
+                timer_id:
+                    TimerId::MicroAnchorPull {
+                        peer_cell: CellId(0xB044),
+                        periodic: true,
+                        ..
+                    },
+            } = *o
+            {
+                Some(at_ms)
+            } else {
+                None
+            }
+        })
+        .expect("replacement periodic MicroAnchorPull armed");
+    assert!(t2 > t1);
+
+    // 3. Stale chain #1 fires at t1 (< t2) -> MUST be fenced (0 TX, 0 re-arm)!
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: t1,
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB044),
+                attempt: 0,
+                periodic: true,
+            },
+        },
+        &mut out,
+    );
+    assert!(
+        out.is_empty(),
+        "stale periodic MicroAnchorPull must produce zero TX and zero re-arm"
+    );
+
+    // 4. Legitimate chain #2 fires at t2 -> emits SyncCursorReq and re-arms once.
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: t2,
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(0xB044),
+                attempt: 0,
+                periodic: true,
+            },
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::MicroAnchorPull { periodic: true, .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap() {
+    let mut cfg_b = AnchorAgentConfig::default_eu868(0xA002, 1, NodeRoleKind::HilltopAnchor);
+    cfg_b.enable_cell_tdma = false; // direct reply for deterministic single-RTT test
+    cfg_b.beacon_interval_s = 60;
+    let mut anchor_b =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_b, DeterministicTestHash);
+    let mut out_b = AgentOutputBuf::<16>::new();
+
+    // Seed Anchor B with 3 old events (t = 10s, 20s, 30s) and 1 recent event (t = 500s).
+    for (eid, ts) in [(1u32, 10_000u64), (2, 20_000), (3, 30_000), (4, 500_000)] {
+        out_b.clear();
+        anchor_b.step(
+            NodeInput::AppTx {
+                now_ms: ts,
+                event_id: eid,
+                priority: Priority::P1Standard,
+                dst: None,
+                payload: b"msg",
+            },
+            &mut out_b,
+        );
+        complete_tx(&mut anchor_b, ts + 60, &mut out_b);
+    }
+    assert_eq!(anchor_b.mmr.head_seq, 4);
+
+    // Leaf already caught up on Anchor A at t = 450_000 ms (overlap = 120_000 -> since_ts_ms = 330_000).
+    let mut cfg_l = AnchorAgentConfig::default_eu868(0x1055, 5, NodeRoleKind::BatteryLeaf);
+    cfg_l.beacon_interval_s = 60;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_l, DeterministicTestHash);
+    leaf.leaf_sync.advance_mesh_sync_watermark(450_000);
+    let a_idx = leaf
+        .upsert_tracked_anchor(anchor_b.cell_id(), anchor_b.cfg.node_uid, false)
+        .unwrap();
+    assert_eq!(leaf.tracked_anchors[a_idx].leaf_cursor, 0);
+
+    let mut out_l = AgentOutputBuf::<16>::new();
+    leaf.send_sync_cursor_req(505_000, a_idx, 4, 0, false, &mut out_l);
+    let (req_bytes, req_len) = out_l
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::RadioTx { bytes, len, .. } = *o {
+                Some((bytes, len))
+            } else {
+                None
+            }
+        })
+        .expect("watermarked SyncCursorReq emitted");
+    complete_tx(&mut leaf, 505_080, &mut out_l);
+
+    // Anchor B receives the watermarked SyncCursorReq -> skips seq 1..=3 and replies starting at base_seq = 3!
+    out_b.clear();
+    anchor_b.step(
+        NodeInput::RadioRx {
+            now_ms: 505_080,
+            freq_hz: cfg_b.working_freq_hz,
+            phy: cfg_b.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &req_bytes[..req_len],
+        },
+        &mut out_b,
+    );
+    let (bndl_bytes, bndl_len) = out_b
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::RadioTx { bytes, len, .. } = *o {
+                Some((bytes, len))
+            } else {
+                None
+            }
+        })
+        .expect("Anchor B DataBundle emitted");
+    let (_, bndl_body) = decode_frame(HeaderProfile::Baseline, &bndl_bytes[..bndl_len]).unwrap();
+    let bh = DataBundleHeader::decode(bndl_body).unwrap();
+    assert_eq!(
+        bh.base_seq, 3,
+        "Anchor B must skip pre-watermark seq 1..=3 and start at base_seq = 3"
+    );
+
+    // Leaf ingests the handoff DataBundle -> advances leaf_cursor to 4 with ZERO HistoryGap!
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 505_200,
+            freq_hz: cfg_b.working_freq_hz,
+            phy: cfg_b.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bndl_bytes[..bndl_len],
+        },
+        &mut out_l,
+    );
+    assert_eq!(leaf.tracked_anchors[a_idx].leaf_cursor, 4);
+    assert!(
+        !out_l
+            .iter()
+            .any(|o| matches!(o, NodeOutput::HistoryGap { .. })),
+        "planned cross-anchor watermark handoff must not emit false HistoryGap"
+    );
+    assert!(out_l
+        .iter()
+        .any(|o| matches!(o, NodeOutput::AppDeliver { event_id: 4 })));
 }

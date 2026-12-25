@@ -122,7 +122,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.on_rx_discovery_advert(now_ms, snr_db_x4, &hdr, body, out);
             }
             Some(MsgType::JoinReq) => {
-                self.on_rx_join_req(now_ms, snr_db_x4, &hdr, body, out);
+                self.on_rx_join_req(now_ms, freq_hz, snr_db_x4, &hdr, body, out);
             }
             Some(MsgType::JoinAck) => {
                 self.on_rx_join_ack(now_ms, snr_db_x4, &hdr, body, out);
@@ -656,6 +656,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     fn on_rx_join_req(
         &mut self,
         now_ms: u64,
+        rx_freq_hz: u32,
         snr_db_x4: i16,
         hdr: &FrameHeader,
         body: &[u8],
@@ -703,51 +704,56 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         );
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
 
-        // Reply with canonical JoinAck (24 B body -> 43 B frame)
-        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let ms_until_bcn =
-            if self.cfg.role == NodeRoleKind::HilltopAnchor && self.next_beacon_at_ms > now_ms {
-                self.next_beacon_at_ms - now_ms
-            } else {
-                interval_ms
-            };
-        let ack = JoinAck {
-            repeater_id: self.cell_id.0,
-            working_freq_hz: self.cfg.working_freq_hz,
-            working_phy: phy_to_code(self.cfg.base_phy) as u16,
-            tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
-            active_epoch: self.active_epoch,
-            lease_ttl_s: MAX_WORKING_CELL_TTL_S,
-        };
-        let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
-        ack.encode_with_head_seq(self.mmr.head_seq, &mut ack_body);
-
-        let flags_suite = if self.cfg.role == NodeRoleKind::MicroAnchor {
-            0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR
+        // Reply on the EXACT frequency on which `JoinReq` arrived (`inv_join_freq_symmetry`),
+        // staggered by SNR/role on EU868 so stronger HilltopAnchors win and MicroAnchors cancel
+        // upon overhearing a HilltopAnchor JoinAck.
+        let is_explicit_target = target_id != 0 || hdr.dst_node == self.cfg.node_uid;
+        // MicroAnchor yields initial hilltop-only discovery scans (`inv_micro_yields_initial_hilltop_scans`):
+        // only answer broadcast JoinReq once the leaf sets `CAP_JOIN_NEEDS_MICRO_ANCHOR`.
+        if self.cfg.role == NodeRoleKind::MicroAnchor
+            && !is_explicit_target
+            && (req.cap_bitmap & crate::discovery::CAP_JOIN_NEEDS_MICRO_ANCHOR) == 0
+        {
+            return;
+        }
+        let reply_on_discovery = self.cfg.region == SimRegime::Eu868
+            && self.cfg.discovery_freq_hz != self.cfg.working_freq_hz
+            && rx_freq_hz == self.cfg.discovery_freq_hz;
+        let delay_ms = crate::discovery::plan_join_ack_delay_ms(
+            self.cfg.region,
+            self.cfg.role,
+            snr_db_x4,
+            self.cfg.node_idx,
+            is_explicit_target,
+        );
+        if delay_ms == 0 {
+            self.emit_join_ack(now_ms, hdr.src_node, reply_on_discovery, out);
         } else {
-            0x01
-        };
-        let ack_hdr = FrameHeader {
-            msg_type: MsgType::JoinAck as u8,
-            proto_ver: PROTO_VER_BASELINE,
-            src_node: self.cfg.node_uid,
-            dst_node: hdr.src_node,
-            epoch: self.active_epoch,
-            flags_suite,
-            scope_id: None,
-        };
-        let mut frame = [0u8; MAX_INNER_MTU];
-        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
-                PhyLeaseToken::Discovery,
-                true,
-                false,
-                TxTrafficClass::Discovery,
-                Some(hdr.src_node),
-                &frame[..len],
-                out,
-            );
+            let mut slot_idx = None;
+            let mut i = 0;
+            while i < self.radio.pending_join_acks.len() {
+                if let Some(p) = self.radio.pending_join_acks[i] {
+                    if p.dst_uid == hdr.src_node {
+                        slot_idx = Some(i);
+                        break;
+                    }
+                } else if slot_idx.is_none() {
+                    slot_idx = Some(i);
+                }
+                i += 1;
+            }
+            let idx = slot_idx.unwrap_or(0);
+            self.radio.pending_join_acks[idx] = Some(PendingJoinAck {
+                dst_uid: hdr.src_node,
+                is_discovery: reply_on_discovery,
+            });
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(delay_ms),
+                timer_id: TimerId::Custom {
+                    tag: TIMER_TAG_JOIN_ACK_REPLY,
+                    arg: hdr.src_node as u64,
+                },
+            });
         }
     }
 
@@ -759,7 +765,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         body: &[u8],
         out: &mut dyn OutputSink,
     ) {
+        let is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;
         if self.is_infra_role() {
+            // Overhearing a HilltopAnchor's JoinAck cancels redundant pending JoinAcks
+            // for the same leaf (`stepMicroSuppressJoinAck` in `eu868_discovery.qnt`).
+            if !is_ma {
+                let mut i = 0;
+                while i < self.radio.pending_join_acks.len() {
+                    if self.radio.pending_join_acks[i].is_some_and(|p| p.dst_uid == hdr.dst_node) {
+                        self.radio.pending_join_acks[i] = None;
+                    }
+                    i += 1;
+                }
+            }
             return;
         }
         if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
@@ -778,7 +796,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let ms_until_bcn = ack.tdma_phase_ms as u64;
         let active_epoch = ack.active_epoch.max(1);
-        let is_ma = (hdr.flags_suite & FLAG_SYNC_SENDER_MICRO_ANCHOR) != 0;
 
         let Some(a_idx) = self.upsert_tracked_anchor(cell_id, hdr.src_node, is_ma) else {
             return;
@@ -825,7 +842,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         let known = self.tracked_anchors[a_idx].leaf_cursor;
-        if head_seq > known {
+        if head_seq > known && (!is_ma || !self.should_suppress_micro_pull_now(now_ms)) {
             self.tracked_anchors[a_idx].pending_cursor_target_seq = head_seq;
             self.open_rx_listen(
                 now_ms,
@@ -867,10 +884,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
             self.cell_interest_bloom.insert(hdr.src_node as u64);
         }
-        let Ok((req, req_scope_mask, req_sack_bitmap)) = SyncCursorReq::decode_body_extended(body)
+        let Ok((req, req_scope_mask, req_sack_bitmap, req_since_ts_ms)) =
+            SyncCursorReq::decode_body_full(body)
         else {
             return;
         };
+        let eff_last_seq = self
+            .mmr
+            .resolve_handoff_base_seq(req.last_seq, req_since_ts_ms);
         if CellId(req.cell_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid {
             return;
         }
@@ -919,10 +940,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 0
             };
             self.radio.pending_coalesce.record_with_scope_and_sack(
-                req.last_seq,
+                eff_last_seq,
                 eff_scope,
                 eff_sack,
             );
+            if req_since_ts_ms > 0 && eff_last_seq > 0 {
+                self.radio
+                    .pending_coalesce
+                    .record_handoff_base(eff_last_seq);
+            }
             let tuning = self.cfg.sync_schedule_tuning();
             let flush_plan = if self.cfg.role == NodeRoleKind::MicroAnchor {
                 plan_micro_anchor_flush(now_ms, was_empty, self.radio.last_ma_reply_ms, tuning)
@@ -952,7 +978,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cfg.bundle_burst_cap
         };
         let head = self.mmr.head_seq;
-        if head <= req.last_seq {
+        if head <= eff_last_seq {
             return;
         }
         let split_ma_ch = self.cfg.enable_eu_ma_split_ch
@@ -1001,15 +1027,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             crate::iblt::ScopeMask64::ALL
         };
-        if self.start_bundle_burst(
+        let handoff_safe = req_since_ts_ms > 0 && eff_last_seq > 0;
+        if self.start_bundle_burst_with_handoff(
             now_ms,
-            req.last_seq,
+            eff_last_seq,
             head,
             burst_cap,
             hdr.src_node,
             phy_token,
             is_micro_pull,
             reply_scope,
+            handoff_safe,
             out,
         ) && self.cfg.role == NodeRoleKind::MicroAnchor
         {
@@ -1050,6 +1078,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let is_target = hdr.dst_node == self.cfg.node_uid;
         let is_broadcast = hdr.dst_node == u32::MAX;
+        let is_handoff_safe = (hdr.flags_suite & FLAG_BUNDLE_HANDOFF_SAFE) != 0;
         let is_state_sync = (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0;
         let is_inter_anchor = (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0;
         let is_micro_pull = (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0;
@@ -1474,7 +1503,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if let Some(a_idx) = self.upsert_tracked_anchor(bh.cell_id, hdr.src_node, is_micro_pull)
             {
                 let mut cur = self.tracked_anchors[a_idx].leaf_cursor;
-                if is_sparse_fallback && bh.base_seq > cur {
+                if cur == 0
+                    && self.tracked_anchors[a_idx].handoff_watermark_active
+                    && is_handoff_safe
+                    && bh.base_seq > 0
+                {
+                    cur = bh.base_seq;
+                    self.tracked_anchors[a_idx].handoff_watermark_active = false;
+                } else if is_sparse_fallback && bh.base_seq > cur {
                     let prev_cur = cur;
                     cur = bh.base_seq;
                     let _ = out.push(NodeOutput::HistoryGap {
@@ -1577,6 +1613,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                     if at_head && cur >= batch_end_seq {
                         self.tracked_anchors[a_idx].last_known_head_seq = cur;
+                        self.tracked_anchors[a_idx].handoff_watermark_active = false;
+                        if !self.is_infra_role() {
+                            self.leaf_sync.advance_mesh_sync_watermark(now_ms);
+                        }
                         if self.tracked_anchors[a_idx].last_beacon_fp != 0
                             && (self.leaf_sync.best_anchor_cell_id() == Some(bh.cell_id)
                                 || self.micro_upstream_cell_id == Some(bh.cell_id))
@@ -1768,10 +1808,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if now_ms.saturating_sub(self.last_inter_anchor_sync_ms) >= min_gap {
                     self.last_inter_anchor_sync_ms = now_ms;
                     let delay = 300 + ((self.cfg.node_idx as u64 * 430) % 2_000);
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: now_ms.saturating_add(delay),
-                        timer_id: TimerId::InterAnchorSync,
-                    });
+                    let at_ms = now_ms.saturating_add(delay);
+                    if self
+                        .radio
+                        .inter_anchor_sync_timer
+                        .try_arm_earlier(now_ms, at_ms)
+                    {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms,
+                            timer_id: TimerId::InterAnchorSync,
+                        });
+                    }
                 }
             } else if is_micro && is_target {
                 // MicroAnchor forwards opaque uplink 1-hop to upstream HilltopAnchor (never to another MicroAnchor!)
@@ -2874,10 +2921,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if now_ms.saturating_sub(self.last_inter_anchor_sync_ms) >= min_gap {
                     self.last_inter_anchor_sync_ms = now_ms;
                     let delay = 300 + ((self.cfg.node_idx as u64 * 430) % 2_000);
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: now_ms.saturating_add(delay),
-                        timer_id: TimerId::InterAnchorSync,
-                    });
+                    let at_ms = now_ms.saturating_add(delay);
+                    if self
+                        .radio
+                        .inter_anchor_sync_timer
+                        .try_arm_earlier(now_ms, at_ms)
+                    {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms,
+                            timer_id: TimerId::InterAnchorSync,
+                        });
+                    }
                 }
             } else if is_micro && is_target {
                 let sender_is_anchor = self

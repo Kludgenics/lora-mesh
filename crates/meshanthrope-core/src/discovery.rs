@@ -570,6 +570,120 @@ pub const fn is_hilltop_sync_healthy(
         && now_ms.saturating_sub(last_heard_ms) <= beacon_interval_ms.saturating_mul(2)
 }
 
+/// Maximum `HilltopAnchor` broadcast `JoinAck` stagger delay (ms), strictly preceding `MicroAnchor`
+/// replies so HilltopAnchors win LoS leaves without colliding and `MicroAnchor`s cancel on overhear.
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`HILLTOP_ACK_MAX_DELAY_MS`).
+pub const HILLTOP_JOIN_ACK_MAX_DELAY_MS: u64 = 460;
+/// Minimum `MicroAnchor` broadcast `JoinAck` deferral delay (ms).
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`MICRO_ACK_MIN_DELAY_MS`).
+pub const MICRO_JOIN_ACK_MIN_DELAY_MS: u64 = 580;
+/// Minimum EU868 leaf discovery dwell window (ms), guaranteeing headroom for
+/// `JoinReq` ToA + worst-case `MicroAnchor` deferral (`580 + 3*80 = 820 ms`) + `JoinAck` ToA.
+pub const EU868_MIN_DISC_DWELL_MS: u32 = 1_400;
+/// `JoinReq.cap_bitmap` flag indicating the leaf has already tried initial hilltop-only
+/// discovery scans without locking and now explicitly solicits nearby `MicroAnchor` proxies.
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`leafSolicitsMicro`).
+pub const CAP_JOIN_NEEDS_MICRO_ANCHOR: u32 = 1 << 4;
+
+const _: () = assert!(HILLTOP_JOIN_ACK_MAX_DELAY_MS < MICRO_JOIN_ACK_MIN_DELAY_MS);
+const _: () = assert!(EU868_MIN_DISC_DWELL_MS as u64 >= MICRO_JOIN_ACK_MIN_DELAY_MS + 3 * 80 + 400);
+
+/// Pure single-owner escalation gate deciding whether a broadcast `JoinReq` sets
+/// [`CAP_JOIN_NEEDS_MICRO_ANCHOR`] to solicit `MicroAnchor` proxies.
+///
+/// - On EU868 (`discovery_freq_hz != working_freq_hz`), attempts 1 (`868.1 MHz`) and 2
+///   (`869.525 MHz`) solicit `HilltopAnchor`s only so `MicroAnchor`s never hijack LoS leaves
+///   or jam `869.525 MHz`; attempt `>= 3` sets `CAP_JOIN_NEEDS_MICRO_ANCHOR` so shadowed
+///   indoor leaves reliably lock onto a `MicroAnchor`.
+/// - On US915 (`discovery_freq_hz == working_freq_hz`), attempt 1 solicits `HilltopAnchor`s
+///   only and attempt `>= 2` escalates to `MicroAnchor`s (`~9 s` failover for shadowed leaves).
+#[inline]
+pub const fn should_solicit_micro_anchor(
+    region: crate::regulatory::SimRegime,
+    working_freq_hz: u32,
+    discovery_freq_hz: u32,
+    attempts_after: u8,
+) -> bool {
+    if matches!(region, crate::regulatory::SimRegime::Eu868) && discovery_freq_hz != working_freq_hz
+    {
+        attempts_after >= 3
+    } else {
+        attempts_after >= 2
+    }
+}
+
+/// Pure single-owner EU868/US915 discovery scan channel selector.
+///
+/// Returns `(scan_freq_hz, is_discovery_channel)`. On EU868 where `discovery_freq_hz != working_freq_hz`,
+/// odd scan attempts fall back to `working_freq_hz` (`is_discovery_channel = false`), and the caller
+/// MUST actively emit `JoinReq` on `scan_freq_hz` so `HilltopAnchor`s (listening on `working_freq_hz`
+/// ~98.7% of the time) receive `JoinReq`s and reply on the exact matching frequency.
+#[inline]
+pub const fn plan_discovery_scan_freq(
+    region: crate::regulatory::SimRegime,
+    working_freq_hz: u32,
+    discovery_freq_hz: u32,
+    is_odd_attempt: bool,
+) -> (u32, bool) {
+    if matches!(region, crate::regulatory::SimRegime::Eu868)
+        && discovery_freq_hz != working_freq_hz
+        && is_odd_attempt
+    {
+        (working_freq_hz, false)
+    } else {
+        (discovery_freq_hz, true)
+    }
+}
+
+/// Pure single-owner `JoinAck` stagger/deferral delay (ms) for EU868 single-channel de-collision.
+///
+/// - Targeted `JoinReq` (`is_explicit_target == true`) or non-EU868 returns `0` (immediate reply).
+/// - Broadcast `JoinReq` on EU868 staggers `HilltopAnchor`s in `[20, 380] ms <= 460 ms` (strongest
+///   SNR replies first) and defers `MicroAnchor`s to `[580, 820] ms >= 580 ms` so `MicroAnchor`s
+///   never collide with `HilltopAnchor`s and cancel via overhearing whenever a `HilltopAnchor` answers.
+#[inline]
+pub const fn plan_join_ack_delay_ms(
+    region: crate::regulatory::SimRegime,
+    role: crate::reconcile::NodeRoleKind,
+    snr_db_x4: i16,
+    node_idx: u16,
+    is_explicit_target: bool,
+) -> u64 {
+    if is_explicit_target || !matches!(region, crate::regulatory::SimRegime::Eu868) {
+        return 0;
+    }
+    match role {
+        crate::reconcile::NodeRoleKind::HilltopAnchor => {
+            let gap = 48i32 - (snr_db_x4 as i32);
+            let clamped_gap = if gap < 0 { 0 } else { gap };
+            let rank_raw = clamped_gap / 16;
+            let snr_rank = if rank_raw > 3 { 3u64 } else { rank_raw as u64 };
+            20 + snr_rank * 80 + ((node_idx % 4) as u64) * 40
+        }
+        crate::reconcile::NodeRoleKind::MicroAnchor => {
+            MICRO_JOIN_ACK_MIN_DELAY_MS + ((node_idx % 4) as u64) * 80
+        }
+        _ => 0,
+    }
+}
+
+/// Pure single-owner EU868 `DiscoveryBeaconTick` cadence (ms) for infrastructure roles.
+///
+/// Aligns `MicroAnchor` discovery visits with `beacon_interval_s` instead of `12 s` so
+/// `MicroAnchor`s do not abandon `working_freq_hz` 10% of the hour (missing hilltop beacons)
+/// or hijack `868.1 MHz` discovery before `HilltopAnchor`s can respond.
+#[inline]
+pub const fn discovery_beacon_interval_ms(beacon_interval_s: u64) -> u64 {
+    let clamped = if beacon_interval_s < 30 {
+        30
+    } else if beacon_interval_s > 600 {
+        600
+    } else {
+        beacon_interval_s
+    };
+    clamped * 1_000
+}
+
 /// Returns `true` iff a `BatteryLeaf` has at least one active discovery or sync wake path
 /// (`DiscoveryScan` while not in `LocalWorkingSlot`, scheduled hilltop `BeaconTick`, or
 /// scheduled `MicroAnchorPull`).

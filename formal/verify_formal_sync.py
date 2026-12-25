@@ -45,6 +45,11 @@ SCOPED_RECORDS_ITF = ROOT / "formal" / "quint" / "traces" / "scoped_records.itf.
 SCOPED_RECORDS_RUST_ITF = (
     ROOT / "crates" / "meshanthrope-apps" / "tests" / "scoped_records_itf_conformance.rs"
 )
+EU868_DISCOVERY_QUINT = ROOT / "formal" / "quint" / "eu868_discovery.qnt"
+EU868_DISCOVERY_ITF = ROOT / "formal" / "quint" / "traces" / "eu868_discovery.itf.json"
+EU868_DISCOVERY_RUST_ITF = (
+    ROOT / "crates" / "meshanthrope-core" / "tests" / "eu868_discovery_itf_conformance.rs"
+)
 MESHTASTIC_REPLAY = ROOT / "crates" / "meshtastic-forwarding" / "tests" / "transactional.rs"
 MESHTASTIC_KANI = ROOT / "crates" / "meshtastic-forwarding" / "src" / "proofs.rs"
 FORWARD_API_KANI = ROOT / "crates" / "mesh-forwarding-api" / "src" / "proofs.rs"
@@ -103,6 +108,41 @@ EXPECTED_SCOPED_RECORDS_ACTIONS = {
     "ActReconcileLeaf2",
     "ActTelemetryReq",
     "ActTelemetryResp",
+}
+
+EXPECTED_EU868_DISCOVERY_VARS = {
+    "airAckFreq",
+    "airAckHilltopIdx",
+    "airAckRole",
+    "hilltop0DelayMs",
+    "hilltop0PendingAckFreq",
+    "hilltop1DelayMs",
+    "hilltop1PendingAckFreq",
+    "lastAction",
+    "leafHilltopVisible",
+    "leafJoinReqFreq",
+    "leafListenFreq",
+    "leafMicroVisible",
+    "leafScanAttempts",
+    "leafSentJoinReq",
+    "leafSolicitsMicro",
+    "leafState",
+    "microDelayMs",
+    "microPendingAckFreq",
+}
+
+EXPECTED_EU868_DISCOVERY_ACTIONS = {
+    "ActInit",
+    "ActLeafScanDisc",
+    "ActLeafScanWork",
+    "ActHilltopRxJoinReq",
+    "ActMicroRxJoinReq",
+    "ActHilltopEmitJoinAck",
+    "ActMicroSuppressJoinAck",
+    "ActMicroEmitJoinAck",
+    "ActLeafRxHilltopJoinAck",
+    "ActLeafRxMicroJoinAck",
+    "ActResetLeaf",
 }
 
 EXPECTED_CONSTANTS: dict[str, int] = {
@@ -770,6 +810,119 @@ def check_node_agent_conformance() -> list[str]:
     return errs
 
 
+def check_eu868_discovery_conformance(rust_src: str) -> list[str]:
+    errs: list[str] = []
+    if not EU868_DISCOVERY_QUINT.exists():
+        return [f"Missing Quint spec {EU868_DISCOVERY_QUINT}"]
+    src = EU868_DISCOVERY_QUINT.read_text(encoding="utf-8")
+    if "_ =>" in src:
+        errs.append("Forbidden wildcard `_ =>` found in eu868_discovery.qnt")
+
+    for r_name, q_name, expected in (
+        ("HILLTOP_JOIN_ACK_MAX_DELAY_MS", "HILLTOP_ACK_MAX_DELAY_MS", 460),
+        ("MICRO_JOIN_ACK_MIN_DELAY_MS", "MICRO_ACK_MIN_DELAY_MS", 580),
+    ):
+        r_m = re.search(rf"pub\s+const\s+{r_name}\s*:\s*u64\s*=\s*([0-9_]+)\s*;", rust_src)
+        if not r_m or int(r_m.group(1).replace("_", "")) != expected:
+            errs.append(f"Rust constant {r_name} missing or != {expected}")
+        q_m = re.search(rf"pure\s+val\s+{q_name}\s*:\s*int\s*=\s*(\d+)", src)
+        if not q_m or int(q_m.group(1)) != expected:
+            errs.append(f"eu868_discovery.qnt constant {q_name} missing or != {expected}")
+
+    invs = re.findall(r"\bval\s+(inv_\w+)\s*:", src)
+    state_invs = [i for i in invs if i != "inv_all"]
+    if not state_invs:
+        errs.append("No `val inv_*` invariants found in eu868_discovery.qnt")
+    m_all = re.search(r"\bval\s+inv_all\s*=\s*and\(([^)]+)\)", src, re.DOTALL)
+    if not m_all:
+        errs.append("Missing `val inv_all = and(...)` in eu868_discovery.qnt")
+    else:
+        inv_all_body = m_all.group(1)
+        for inv in state_invs:
+            if not re.search(rf"\b{inv}\b", inv_all_body):
+                errs.append(f"eu868_discovery.qnt invariant `{inv}` is NOT included in `inv_all`")
+
+    act_m = re.search(r"type\s+DiscoveryAction\s*=\s*(.*?)(?:\n\s*\n|\n\s*var\b|\Z)", src, re.DOTALL)
+    if not act_m:
+        errs.append("Missing `type DiscoveryAction` in eu868_discovery.qnt")
+    else:
+        q_tags = set(re.findall(r"\|\s*(Act[A-Za-z0-9_]+)\b", act_m.group(1)))
+        if q_tags != EXPECTED_EU868_DISCOVERY_ACTIONS:
+            errs.append(
+                f"eu868_discovery.qnt DiscoveryAction tags drifted: got {sorted(q_tags)}, "
+                f"expected {sorted(EXPECTED_EU868_DISCOVERY_ACTIONS)}"
+            )
+
+    declared_vars = set(re.findall(r"\bvar\s+(\w+)\s*:", src))
+    if declared_vars != EXPECTED_EU868_DISCOVERY_VARS:
+        errs.append(
+            f"eu868_discovery.qnt vars drifted: got {sorted(declared_vars)}, "
+            f"expected {sorted(EXPECTED_EU868_DISCOVERY_VARS)}"
+        )
+
+    if not EU868_DISCOVERY_ITF.exists():
+        errs.append(f"Missing eu868_discovery ITF trace {EU868_DISCOVERY_ITF}")
+    else:
+        try:
+            data = json.loads(EU868_DISCOVERY_ITF.read_text(encoding="utf-8"))
+            vars_hdr = set(data.get("vars", []))
+            if len(data.get("vars", [])) != len(EXPECTED_EU868_DISCOVERY_VARS) or vars_hdr != EXPECTED_EU868_DISCOVERY_VARS:
+                errs.append(
+                    f"eu868_discovery ITF vars header mismatch: got {sorted(vars_hdr)}, "
+                    f"expected {sorted(EXPECTED_EU868_DISCOVERY_VARS)}"
+                )
+            states = data.get("states", [])
+            if len(states) < 2:
+                errs.append("eu868_discovery ITF trace must contain at least 2 states")
+            observed_actions: set[str] = set()
+            for idx, st in enumerate(states):
+                if set(st.keys()) != EXPECTED_EU868_DISCOVERY_VARS | {"#meta"} or st["#meta"].get("index") != idx:
+                    errs.append(f"eu868_discovery ITF state {idx} has invalid variables or index")
+                    break
+                if any(v == "*" for v in st.values()):
+                    errs.append(f"eu868_discovery ITF state {idx} contains forbidden wildcard `*`")
+                    break
+                act = st.get("lastAction")
+                tag = act.get("tag") if isinstance(act, dict) else None
+                if tag not in EXPECTED_EU868_DISCOVERY_ACTIONS:
+                    errs.append(f"eu868_discovery ITF state {idx} has invalid lastAction tag `{tag}`")
+                    break
+                observed_actions.add(tag)
+            if not errs and observed_actions != EXPECTED_EU868_DISCOVERY_ACTIONS:
+                errs.append(
+                    f"eu868_discovery ITF missing action coverage: "
+                    f"{sorted(EXPECTED_EU868_DISCOVERY_ACTIONS - observed_actions)}"
+                )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            errs.append(f"eu868_discovery ITF invalid: {error}")
+
+    if not EU868_DISCOVERY_RUST_ITF.exists():
+        errs.append(f"Missing Rust eu868_discovery ITF replay test {EU868_DISCOVERY_RUST_ITF}")
+    else:
+        replay_src = EU868_DISCOVERY_RUST_ITF.read_text(encoding="utf-8")
+        if "#[ignore]" in replay_src:
+            errs.append("Forbidden #[ignore] found in eu868_discovery_itf_conformance.rs")
+        if re.search(r"_\s*=>", replay_src):
+            errs.append("Forbidden wildcard fallback `_ =>` found in eu868_discovery_itf_conformance.rs")
+        if "fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents" not in replay_src:
+            errs.append("Missing replay test fn in eu868_discovery_itf_conformance.rs")
+        for var in sorted(EXPECTED_EU868_DISCOVERY_VARS):
+            if f'"{var}"' not in replay_src:
+                errs.append(f"eu868_discovery_itf_conformance.rs missing expected Quint var `{var}`")
+        decode_m = re.search(r"fn\s+decode_discovery_action\b(.*?)(?:\nfn\s|\Z)", replay_src, re.DOTALL)
+        if not decode_m:
+            errs.append("eu868_discovery_itf_conformance.rs missing `fn decode_discovery_action`")
+        else:
+            decode_body = decode_m.group(1)
+            for tag in sorted(EXPECTED_EU868_DISCOVERY_ACTIONS):
+                if f'"{tag}"' not in decode_body:
+                    errs.append(
+                        f"eu868_discovery_itf_conformance.rs `decode_discovery_action` missing tag `{tag}`"
+                    )
+
+    return errs
+
+
 def find_alloy_jar() -> Path | None:
     env_jar = os.environ.get("ALLOY_JAR")
     if env_jar and Path(env_jar).exists():
@@ -875,6 +1028,99 @@ def check_alloy_models(topo_src: str, reg_src: str, meshtastic_src: str | None =
     return errs
 
 
+def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
+    """Codified Quint-first drift gate for protocol-mechanic specs & zero-wildcard ITF tests."""
+    errs: list[str] = []
+    specs = (
+        "uplink_fallback",
+        "cross_anchor_handoff",
+        "leased_phy_turnaround",
+        "inter_anchor_sync",
+    )
+    for name in specs:
+        qnt_path = ROOT / "formal" / "quint" / f"{name}.qnt"
+        itf_path = ROOT / "formal" / "quint" / "traces" / f"{name}.itf.json"
+        rs_path = ROOT / "crates" / "meshanthrope-core" / "tests" / f"{name}_itf_conformance.rs"
+        if not qnt_path.exists():
+            errs.append(f"Missing Quint spec {qnt_path}")
+            continue
+        qnt_src = qnt_path.read_text(encoding="utf-8")
+        if "_ =>" in qnt_src:
+            errs.append(f"Forbidden wildcard `_ =>` found in {name}.qnt")
+        invs = [i for i in re.findall(r"\bval\s+(inv_\w+)\s*=", qnt_src) if i != "inv_all"]
+        m_all = re.search(r"\bval\s+inv_all\s*=\s*all\s*\{([^}]+)\}", qnt_src, re.DOTALL)
+        if not invs or not m_all:
+            errs.append(f"{name}.qnt missing `val inv_*` or `val inv_all = all {{ ... }}`")
+        else:
+            for inv in invs:
+                if not re.search(rf"\b{inv}\b", m_all.group(1)):
+                    errs.append(f"{name}.qnt invariant `{inv}` is NOT included in `inv_all`")
+
+        declared_vars = set(re.findall(r"\bvar\s+(\w+)\s*:", qnt_src))
+        act_m = re.search(r"type\s+\w+Action\s*=\s*(.*?)(?:\n\s*\n|\n\s*var\b|\Z)", qnt_src, re.DOTALL)
+        expected_actions = set(re.findall(r"\|\s*(Act[A-Za-z0-9_]+)\b", act_m.group(1))) if act_m else set()
+        if not expected_actions:
+            errs.append(f"{name}.qnt missing `type *Action` with `Act*` variants")
+
+        if not itf_path.exists():
+            errs.append(f"Missing ITF trace {itf_path}")
+        else:
+            try:
+                data = json.loads(itf_path.read_text(encoding="utf-8"))
+                vars_hdr = set(data.get("vars", []))
+                if vars_hdr != declared_vars:
+                    errs.append(
+                        f"{name} ITF vars header mismatch: got {sorted(vars_hdr)}, "
+                        f"expected {sorted(declared_vars)}"
+                    )
+                states = data.get("states", [])
+                if len(states) < 2:
+                    errs.append(f"{name} ITF trace must contain at least 2 states")
+                observed_actions: set[str] = set()
+                for idx, st in enumerate(states):
+                    if any(v == "*" for v in st.values()):
+                        errs.append(f"{name} ITF state {idx} contains forbidden wildcard `*`")
+                        break
+                    act = st.get("lastAction")
+                    tag = act.get("tag") if isinstance(act, dict) else None
+                    if tag in expected_actions:
+                        observed_actions.add(tag)
+                if expected_actions and observed_actions != expected_actions:
+                    errs.append(
+                        f"{name} ITF missing action coverage: {sorted(expected_actions - observed_actions)}"
+                    )
+            except Exception as exc:
+                errs.append(f"Invalid {name} ITF JSON: {exc}")
+
+        if not rs_path.exists():
+            errs.append(f"Missing Rust ITF conformance test {rs_path}")
+        else:
+            rs_src = rs_path.read_text(encoding="utf-8")
+            if "_ =>" in rs_src:
+                errs.append(f"Forbidden wildcard `_ =>` found in {name}_itf_conformance.rs")
+            if "#[ignore]" in rs_src:
+                errs.append(f"Forbidden #[ignore] found in {name}_itf_conformance.rs")
+
+    # Live exhaustive TLC verification for all fast (<1s) protocol specs when Quint is installed.
+    quint_bin = ROOT / "formal" / "quint" / "node_modules" / ".bin" / "quint"
+    if quint_bin.exists():
+        for name in ("eu868_discovery",) + specs:
+            qnt_path = ROOT / "formal" / "quint" / f"{name}.qnt"
+            try:
+                proc = subprocess.run(
+                    [str(quint_bin), "verify", "--backend=tlc", "--invariant=inv_all", str(qnt_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    errs.append(f"TLC verification failed for {name}.qnt: {(proc.stderr or proc.stdout).strip()[:300]}")
+            except subprocess.TimeoutExpired:
+                errs.append(f"TLC verification timed out (>{timeout_seconds}s) for {name}.qnt")
+    return errs
+
+
 def main(timeout_seconds: int = 30) -> int:
     rust_src = read_all_core_rs()
     quint_src = QUINT_FILE.read_text(encoding="utf-8")
@@ -905,6 +1151,8 @@ def main(timeout_seconds: int = 30) -> int:
     errors.extend(check_scoped_records_quint())
     errors.extend(check_rust_itf_conformance(rust_src, quint_src))
     errors.extend(check_node_agent_conformance())
+    errors.extend(check_eu868_discovery_conformance(rust_src))
+    errors.extend(check_protocol_quint_specs(timeout_seconds=timeout_seconds))
     arch_script = ROOT / "tools" / "check_architecture_docs.py"
     arch_proc = subprocess.run(
         [sys.executable, str(arch_script), str(ROOT)],

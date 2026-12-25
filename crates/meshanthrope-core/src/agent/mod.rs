@@ -121,6 +121,7 @@ pub const APP_PAYLOAD_PLI_PREFIX: &[u8; 4] = b"PLI\x01";
 const FLAG_SYNC_MICRO_ANCHOR_PULL: u8 = 0x08;
 const FLAG_SYNC_SENDER_MICRO_ANCHOR: u8 = 0x10;
 
+const FLAG_BUNDLE_HANDOFF_SAFE: u8 = 0x02;
 const FLAG_BUNDLE_STATE_SYNC: u8 = 0x04;
 const FLAG_BUNDLE_MICRO_ANCHOR_PULL: u8 = 0x08;
 const FLAG_BUNDLE_INTER_ANCHOR: u8 = 0x10;
@@ -285,6 +286,7 @@ const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
 const TIMER_TAG_BACKBONE_START: u16 = 4;
 const TIMER_TAG_BACKBONE_END: u16 = 5;
 const TIMER_TAG_SYNC_SLOT_WAKE: u16 = 6;
+const TIMER_TAG_JOIN_ACK_REPLY: u16 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
@@ -1085,6 +1087,7 @@ struct TrackedAnchor {
     pending_cursor_start_seq: u32,
     pending_cursor_target_seq: u32,
     sync_retry_count: u8,
+    handoff_watermark_active: bool,
 }
 
 impl TrackedAnchor {
@@ -1111,6 +1114,7 @@ impl TrackedAnchor {
         pending_cursor_start_seq: 0,
         pending_cursor_target_seq: 0,
         sync_retry_count: 0,
+        handoff_watermark_active: false,
     };
 }
 
@@ -1376,6 +1380,7 @@ struct ActiveBurst {
     phy_token: PhyLeaseToken,
     is_inter_anchor: bool,
     is_micro_anchor_pull: bool,
+    handoff_safe_base_seq: Option<u32>,
     progress: BurstProgress,
     chunk: Option<PreparedChunk>,
 }
@@ -1515,12 +1520,23 @@ impl CadWakeCooldown {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingJoinAck {
+    dst_uid: u32,
+    is_discovery: bool,
+}
+
 struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     discovery_until_ms: Option<u64>,
     ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
     pending_burst: PendingBurst<ActiveBurst>,
     pending_coalesce: CoalesceWindow,
+    pending_join_acks: [Option<PendingJoinAck>; 4],
+    inter_anchor_sync_timer: sync_schedule::SingleFlightTimer,
+    dtn_drain_timer: sync_schedule::SingleFlightTimer,
+    discovery_beacon_timer: sync_schedule::SingleFlightTimer,
+    ferry_sync_timer: sync_schedule::SingleFlightTimer,
     last_bcast_base: u32,
     last_bcast_end: u32,
     last_bcast_ms: u64,
@@ -1541,6 +1557,11 @@ impl VolatileRadioState {
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
+            pending_join_acks: [None; 4],
+            inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
+            dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
+            discovery_beacon_timer: sync_schedule::SingleFlightTimer::new(),
+            ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
             last_bcast_base: 0,
             last_bcast_end: 0,
             last_bcast_ms: 0,
@@ -1568,6 +1589,11 @@ impl VolatileRadioState {
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
+            pending_join_acks: [None; 4],
+            inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
+            dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
+            discovery_beacon_timer: sync_schedule::SingleFlightTimer::new(),
+            ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
             last_bcast_base: 0,
             last_bcast_end: 0,
             last_bcast_ms: 0,
@@ -2101,10 +2127,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let disc_at = now_ms
                     .saturating_add(2_000)
                     .saturating_add(self.cfg.beacon_slot_offset_ms);
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: disc_at,
-                    timer_id: TimerId::DiscoveryBeaconTick,
-                });
+                if self.radio.discovery_beacon_timer.replace_arm(disc_at) {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: disc_at,
+                        timer_id: TimerId::DiscoveryBeaconTick,
+                    });
+                }
                 if self.cfg.enable_fast_backbone {
                     let period = (self.cfg.backbone_period_ms as u64).max(4_000);
                     let _ = out.push(NodeOutput::SetTimer {
@@ -2118,10 +2146,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let ia_at = now_ms
                         .saturating_add(3_000)
                         .saturating_add(self.cfg.beacon_slot_offset_ms);
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: ia_at,
-                        timer_id: TimerId::InterAnchorSync,
-                    });
+                    if self.radio.inter_anchor_sync_timer.replace_arm(ia_at) {
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: ia_at,
+                            timer_id: TimerId::InterAnchorSync,
+                        });
+                    }
                 }
             } else if self.cfg.role == NodeRoleKind::MicroAnchor
                 && self.cfg.region == SimRegime::Eu868
@@ -2129,10 +2159,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let disc_at = now_ms
                     .saturating_add(1_500)
                     .saturating_add((self.cfg.node_idx as u64 * 410) % 4_000);
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: disc_at,
-                    timer_id: TimerId::DiscoveryBeaconTick,
-                });
+                if self.radio.discovery_beacon_timer.replace_arm(disc_at) {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: disc_at,
+                        timer_id: TimerId::DiscoveryBeaconTick,
+                    });
+                }
             }
         } else if !self.cfg.is_spammer {
             let jitter = if self.cfg.join_time_ms > 0 {
@@ -2148,18 +2180,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 .max(now_ms)
                 .saturating_add(200)
                 .saturating_add(jitter);
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: scan_at,
-                timer_id: TimerId::DiscoveryScan,
-            });
+            if self.leaf_sync.arm_discovery_scan_if_idle(now_ms, scan_at) {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: scan_at,
+                    timer_id: TimerId::DiscoveryScan,
+                });
+            }
             if self.cfg.role == NodeRoleKind::MobileFerry {
                 let ferry_at = now_ms
                     .saturating_add(12_000)
                     .saturating_add((self.cfg.node_idx as u64).saturating_mul(1_700));
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: ferry_at,
-                    timer_id: TimerId::FerrySync,
-                });
+                if self.radio.ferry_sync_timer.replace_arm(ferry_at) {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: ferry_at,
+                        timer_id: TimerId::FerrySync,
+                    });
+                }
             }
         }
     }
@@ -2669,6 +2705,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             phy_token,
             is_inter_anchor,
             is_micro_anchor_pull,
+            handoff_safe_base_seq: None,
             progress,
             chunk: None,
         };
@@ -3234,36 +3271,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
             self.rendezvous.phase = rec.next_phase;
         }
+        let min_dwell_ms = if matches!(self.cfg.region, SimRegime::Eu868) {
+            crate::discovery::EU868_MIN_DISC_DWELL_MS
+        } else {
+            100
+        };
         let dwell_ms = self
             .cfg
             .disc_dwell_ms
-            .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
+            .clamp(min_dwell_ms, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
         let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
-        // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker than
-        // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC). Alternate odd attempts onto
-        // `working_freq_hz` so distant rooftops/indoor leaves never strand at 0% PDR.
-        let use_working_fallback = self.cfg.region == SimRegime::Eu868
-            && self.cfg.discovery_freq_hz != self.cfg.working_freq_hz
-            && is_odd_attempt;
-        let (scan_freq, scan_phy) = if use_working_fallback {
-            (self.cfg.working_freq_hz, self.cfg.base_phy)
+        // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker and
+        // HilltopAnchors only visit it ~1.3% of the time. Alternate odd attempts onto
+        // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC) AND actively emit `JoinReq` on
+        // `scan_freq` (verified by `formal/quint/eu868_discovery.qnt`).
+        let (scan_freq, is_disc_ch) = crate::discovery::plan_discovery_scan_freq(
+            self.cfg.region,
+            self.cfg.working_freq_hz,
+            self.cfg.discovery_freq_hz,
+            is_odd_attempt,
+        );
+        let scan_phy = if is_disc_ch {
+            self.discovery_phy()
         } else {
-            (self.cfg.discovery_freq_hz, self.discovery_phy())
+            self.cfg.base_phy
         };
         let until = now_ms.saturating_add(dwell_ms as u64);
-        let is_listening = self.open_rx_listen(
-            now_ms,
-            scan_freq,
-            scan_phy,
-            until,
-            !use_working_fallback,
-            out,
-        );
+        let is_listening = self.open_rx_listen(now_ms, scan_freq, scan_phy, until, is_disc_ch, out);
 
-        // Solicit nearby anchors / 1-hop MicroAnchors via JoinReq on discovery channel
-        if is_listening && !use_working_fallback && !self.cfg.is_spammer {
-            self.send_join_req(now_ms, 0, out);
+        // Solicit nearby HilltopAnchors (and escalate to MicroAnchors only after initial
+        // hilltop-only scans via `CAP_JOIN_NEEDS_MICRO_ANCHOR`, verified in `eu868_discovery.qnt`).
+        if is_listening && !self.cfg.is_spammer {
+            let solicit_micro = crate::discovery::should_solicit_micro_anchor(
+                self.cfg.region,
+                self.cfg.working_freq_hz,
+                self.cfg.discovery_freq_hz,
+                attempts_after,
+            );
+            self.send_join_req_on_channel(now_ms, 0, is_disc_ch, solicit_micro, out);
         }
 
         // Schedule jittered follow-up discovery retry if still unkeyed after dwell
@@ -3271,7 +3317,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let jitter =
             ((self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31)) % 4_500;
         let retry_at = until.saturating_add(backoff).saturating_add(jitter);
-        if retry_at < self.cfg.sim_duration_ms || self.cfg.sim_duration_ms == 0 {
+        if (retry_at < self.cfg.sim_duration_ms || self.cfg.sim_duration_ms == 0)
+            && self.leaf_sync.arm_discovery_scan_if_idle(now_ms, retry_at)
+        {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: retry_at,
                 timer_id: TimerId::DiscoveryScan,

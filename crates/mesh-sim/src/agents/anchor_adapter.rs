@@ -96,6 +96,7 @@ impl AnchorBeaconedSimAgent {
         };
         let working_freq_hz = meshanthrope_core::agent::eu868_cell_home_freq_hz(
             cfg.region.to_sim_regime(),
+            cfg.phy.to_modulation(),
             cfg.region.default_freq_hz(),
             cell_parity,
             cfg.enable_eu_h17_dual_cell,

@@ -1,0 +1,607 @@
+//! Strict Zero-Wildcard Multi-Actor EU868 Discovery ITF Conformance Test.
+//!
+//! Replays `formal/quint/traces/eu868_discovery.itf.json` step-by-step directly through
+//! FOUR real `meshanthrope_core::agent::AnchorBeaconedAgent` instances (`hilltop0`, `hilltop1`,
+//! `micro`, `leaf`), asserting:
+//! - exact 17-variable `vars` header parity,
+//! - zero-wildcard `DiscoveryAction` decoding,
+//! - exact `JoinReq` -> `JoinAck` frequency symmetry (`868.1 MHz` vs `869.525 MHz`),
+//! - exact SNR/role staggered `JoinAck` timer delays (`20 ms` / `140 ms` / `580 ms`),
+//! - overhearing suppression of redundant `HilltopAnchor` and `MicroAnchor` `JoinAck`s,
+//! - hilltop priority for LoS leaves AND non-stranding `MicroAnchor` fallback for shadowed leaves.
+//!
+//! Formal: `formal/quint/eu868_discovery.qnt` (`inv_all`, `witness_eu868_discovery_handoff`)
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use meshanthrope_core::agent::{
+    AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
+    RadioMode, TimerId, TxId,
+};
+use meshanthrope_core::codec::MAX_INNER_MTU;
+use meshanthrope_core::discovery::RendezvousPhase;
+use meshanthrope_core::reconcile::NodeRoleKind;
+use meshanthrope_core::regulatory::{
+    check_tx_legal, default_eu868_buckets, subband_or_ch_for_freq, SimRegime,
+};
+use meshanthrope_core::toa::phy_toa_us;
+use meshanthrope_crypto::RustCryptoProvider;
+use serde_json::Value;
+
+const EXPECTED_EU868_DISC_VARS: [&str; 18] = [
+    "airAckFreq",
+    "airAckHilltopIdx",
+    "airAckRole",
+    "hilltop0DelayMs",
+    "hilltop0PendingAckFreq",
+    "hilltop1DelayMs",
+    "hilltop1PendingAckFreq",
+    "lastAction",
+    "leafHilltopVisible",
+    "leafJoinReqFreq",
+    "leafListenFreq",
+    "leafMicroVisible",
+    "leafScanAttempts",
+    "leafSentJoinReq",
+    "leafSolicitsMicro",
+    "leafState",
+    "microDelayMs",
+    "microPendingAckFreq",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuintDiscoveryAction {
+    Init,
+    LeafScanDisc,
+    LeafScanWork,
+    HilltopRxJoinReq { hilltop_idx: usize, freq: u32 },
+    MicroRxJoinReq { freq: u32 },
+    HilltopEmitJoinAck { hilltop_idx: usize },
+    MicroSuppressJoinAck,
+    MicroEmitJoinAck,
+    LeafRxHilltopJoinAck { hilltop_idx: usize },
+    LeafRxMicroJoinAck,
+    ResetLeaf { hilltop_visible: bool },
+}
+
+fn itf_int(v: &Value) -> i64 {
+    if let Some(n) = v.as_i64() {
+        return n;
+    }
+    if let Some(s) = v.get("#bigint").and_then(Value::as_str) {
+        return s.parse::<i64>().expect("valid ITF #bigint");
+    }
+    panic!("unexpected ITF int encoding: {v}");
+}
+
+fn decode_discovery_action(v: &Value) -> QuintDiscoveryAction {
+    let tag = v
+        .get("tag")
+        .and_then(Value::as_str)
+        .expect("lastAction tag string");
+    let val = v.get("value").expect("lastAction value");
+    match tag {
+        "ActInit" => QuintDiscoveryAction::Init,
+        "ActLeafScanDisc" => QuintDiscoveryAction::LeafScanDisc,
+        "ActLeafScanWork" => QuintDiscoveryAction::LeafScanWork,
+        "ActHilltopRxJoinReq" => QuintDiscoveryAction::HilltopRxJoinReq {
+            hilltop_idx: itf_int(&val["hilltopIdx"]) as usize,
+            freq: itf_int(&val["freq"]) as u32,
+        },
+        "ActMicroRxJoinReq" => QuintDiscoveryAction::MicroRxJoinReq {
+            freq: itf_int(&val["freq"]) as u32,
+        },
+        "ActHilltopEmitJoinAck" => QuintDiscoveryAction::HilltopEmitJoinAck {
+            hilltop_idx: itf_int(&val["hilltopIdx"]) as usize,
+        },
+        "ActMicroSuppressJoinAck" => QuintDiscoveryAction::MicroSuppressJoinAck,
+        "ActMicroEmitJoinAck" => QuintDiscoveryAction::MicroEmitJoinAck,
+        "ActLeafRxHilltopJoinAck" => QuintDiscoveryAction::LeafRxHilltopJoinAck {
+            hilltop_idx: itf_int(&val["hilltopIdx"]) as usize,
+        },
+        "ActLeafRxMicroJoinAck" => QuintDiscoveryAction::LeafRxMicroJoinAck,
+        "ActResetLeaf" => QuintDiscoveryAction::ResetLeaf {
+            hilltop_visible: val["hilltopVisible"]
+                .as_bool()
+                .expect("hilltopVisible bool"),
+        },
+        other => panic!("unhandled Quint DiscoveryAction tag: {other}"),
+    }
+}
+
+fn make_eu868_agent(
+    uid: u32,
+    node_idx: u16,
+    role: NodeRoleKind,
+) -> Box<AnchorBeaconedAgent<64, RustCryptoProvider, 4096>> {
+    let mut cfg = AnchorAgentConfig::default_eu868(uid, node_idx, role);
+    cfg.skip_join_pow = true;
+    cfg.disc_dwell_ms = 1_100;
+    cfg.sim_duration_ms = 3_600_000;
+    let mut agent = Box::new(AnchorBeaconedAgent::new(cfg, RustCryptoProvider));
+    let mut out = AgentOutputBuf::<16>::new();
+    agent.bootstrap(0, &mut out);
+    agent
+}
+
+fn assert_eu868_tx_legal(
+    buckets: &mut [meshanthrope_core::regulatory::AirtimeTokenBucket; 8],
+    freq_hz: u32,
+    phy: meshanthrope_core::toa::PhyModulation,
+    len: usize,
+) {
+    assert!(len > 0 && len <= MAX_INNER_MTU);
+    let sb = subband_or_ch_for_freq(SimRegime::Eu868, u32::from(phy.bw_khz()), 1, freq_hz)
+        .expect("legal EU868 subband");
+    let erp_cb = if sb == 7 { 2_700 } else { 1_400 };
+    check_tx_legal(
+        SimRegime::Eu868,
+        freq_hz,
+        sb,
+        1,
+        phy.bw_khz(),
+        phy_toa_us(phy, len),
+        erp_cb,
+        215,
+        10,
+        false,
+        buckets,
+        &mut [],
+    )
+    .expect("EU868 TX must be legal");
+}
+
+#[test]
+fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
+    let trace_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../formal/quint/traces/eu868_discovery.itf.json");
+    let raw = fs::read_to_string(&trace_path).expect("read eu868_discovery.itf.json");
+    let doc: Value = serde_json::from_str(&raw).expect("parse ITF JSON");
+
+    // 1. Strict `vars` header verification (zero drift allowed).
+    let vars_actual: BTreeSet<&str> = doc["vars"]
+        .as_array()
+        .expect("ITF vars array")
+        .iter()
+        .map(|v| v.as_str().expect("var name"))
+        .collect();
+    let vars_expected: BTreeSet<&str> = EXPECTED_EU868_DISC_VARS.into_iter().collect();
+    assert_eq!(vars_actual, vars_expected, "ITF vars header mismatch");
+
+    let states = doc["states"].as_array().expect("ITF states array");
+    assert!(
+        states.len() >= 10,
+        "expected full multi-actor witness trace"
+    );
+
+    let mut hilltops = [
+        make_eu868_agent(0xA001, 0, NodeRoleKind::HilltopAnchor),
+        make_eu868_agent(0xA002, 1, NodeRoleKind::HilltopAnchor),
+    ];
+    let mut micro = make_eu868_agent(0xB001, 0, NodeRoleKind::MicroAnchor);
+    let mut leaf = make_eu868_agent(0x1001, 10, NodeRoleKind::BatteryLeaf);
+
+    let mut leaf_buckets = default_eu868_buckets();
+    let mut ht_buckets = [default_eu868_buckets(), default_eu868_buckets()];
+    let mut micro_buckets = default_eu868_buckets();
+
+    let mut now_ms: u64 = 10_000;
+    let mut last_join_req: Option<(u32, meshanthrope_core::toa::PhyModulation, Vec<u8>)> = None;
+    let mut last_join_ack: Option<(u32, meshanthrope_core::toa::PhyModulation, Vec<u8>)> = None;
+    let mut ht_ack_timer: [Option<(u64, TimerId)>; 2] = [None, None];
+    let mut micro_ack_timer: Option<(u64, TimerId)> = None;
+    let mut leaf_pending_tx: Option<TxId> = None;
+    let mut next_disc_scan_ms: u64 = 10_000;
+
+    for (idx, st) in states.iter().enumerate() {
+        let act = decode_discovery_action(&st["lastAction"]);
+        let exp_leaf_state = st["leafState"]["tag"].as_str().expect("leafState tag");
+        let exp_listen_freq = itf_int(&st["leafListenFreq"]) as u32;
+        let exp_req_freq = itf_int(&st["leafJoinReqFreq"]) as u32;
+        let exp_solicits_micro = st["leafSolicitsMicro"]
+            .as_bool()
+            .expect("leafSolicitsMicro bool");
+        let exp_air_freq = itf_int(&st["airAckFreq"]) as u32;
+
+        match act {
+            QuintDiscoveryAction::Init => {
+                assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+            }
+            QuintDiscoveryAction::LeafScanDisc | QuintDiscoveryAction::LeafScanWork => {
+                if let Some(tx_id) = leaf_pending_tx.take() {
+                    let mut out = AgentOutputBuf::<16>::new();
+                    leaf.step(
+                        NodeInput::TxDone {
+                            now_ms: now_ms.saturating_add(100),
+                            tx_id,
+                        },
+                        &mut out,
+                    );
+                }
+                now_ms = (now_ms + 2_000).max(next_disc_scan_ms);
+                let mut out = AgentOutputBuf::<16>::new();
+                leaf.step(
+                    NodeInput::Timer {
+                        now_ms,
+                        timer_id: TimerId::DiscoveryScan,
+                    },
+                    &mut out,
+                );
+                let mut rx_freq = None;
+                let mut tx_frame = None;
+                for ev in out.iter() {
+                    if let NodeOutput::SetTimer {
+                        at_ms,
+                        timer_id: TimerId::DiscoveryScan,
+                    } = *ev
+                    {
+                        next_disc_scan_ms = at_ms;
+                    }
+                    if let NodeOutput::SetRadioMode(RadioMode::RxListen { freq_hz, .. }) = *ev {
+                        rx_freq = Some(freq_hz);
+                    }
+                    if let NodeOutput::RadioTx {
+                        tx_id,
+                        freq_hz,
+                        phy,
+                        bytes,
+                        len,
+                    } = *ev
+                    {
+                        assert_eu868_tx_legal(&mut leaf_buckets, freq_hz, phy, len);
+                        leaf_pending_tx = Some(tx_id);
+                        tx_frame = Some((freq_hz, phy, bytes[..len].to_vec()));
+                    }
+                }
+                assert_eq!(
+                    rx_freq,
+                    Some(exp_listen_freq),
+                    "step {idx}: leaf listen freq mismatch"
+                );
+                let (req_freq, req_phy, req_bytes) = tx_frame
+                    .expect("step: leaf MUST actively transmit JoinReq on both disc & work scans");
+                assert_eq!(
+                    req_freq, exp_req_freq,
+                    "step {idx}: leaf JoinReq TX freq mismatch"
+                );
+                // Complete leaf TX so leaf enters RxListen waiting for JoinAck.
+                let mut done_out = AgentOutputBuf::<16>::new();
+                if let Some(tx_id) = leaf_pending_tx.take() {
+                    leaf.step(
+                        NodeInput::TxDone {
+                            now_ms: now_ms + 100,
+                            tx_id,
+                        },
+                        &mut done_out,
+                    );
+                }
+                now_ms += 100;
+                // On hilltop-only scans (`!exp_solicits_micro`), prove MicroAnchor stays 100% silent!
+                if !exp_solicits_micro {
+                    let mut ma_probe_out = AgentOutputBuf::<16>::new();
+                    micro.step(
+                        NodeInput::RadioRx {
+                            now_ms,
+                            freq_hz: req_freq,
+                            phy: req_phy,
+                            rssi_dbm: -70,
+                            snr_db_x4: 48,
+                            bytes: &req_bytes,
+                        },
+                        &mut ma_probe_out,
+                    );
+                    assert!(
+                        !ma_probe_out.iter().any(|ev| matches!(
+                            ev,
+                            NodeOutput::RadioTx { .. }
+                                | NodeOutput::SetTimer {
+                                    timer_id: TimerId::Custom { tag: 7, .. },
+                                    ..
+                                }
+                        )),
+                        "step {idx}: MicroAnchor must yield initial hilltop-only JoinReq"
+                    );
+                }
+                last_join_req = Some((req_freq, req_phy, req_bytes));
+            }
+            QuintDiscoveryAction::HilltopRxJoinReq { hilltop_idx, freq } => {
+                let (req_freq, req_phy, req_bytes) =
+                    last_join_req.as_ref().expect("JoinReq present");
+                assert_eq!(*req_freq, freq);
+                let snr_x4 = if hilltop_idx == 0 { 48 } else { 32 };
+                let mut out = AgentOutputBuf::<16>::new();
+                hilltops[hilltop_idx].step(
+                    NodeInput::RadioRx {
+                        now_ms,
+                        freq_hz: *req_freq,
+                        phy: *req_phy,
+                        rssi_dbm: -75,
+                        snr_db_x4: snr_x4,
+                        bytes: req_bytes,
+                    },
+                    &mut out,
+                );
+                let timer = out.iter().find_map(|ev| {
+                    if let NodeOutput::SetTimer { at_ms, timer_id } = *ev {
+                        if matches!(timer_id, TimerId::Custom { tag: 7, .. }) {
+                            return Some((at_ms, timer_id));
+                        }
+                    }
+                    None
+                });
+                let (at_ms, tid) = timer.expect("HilltopAnchor must schedule staggered JoinAck");
+                let exp_delay = if hilltop_idx == 0 {
+                    itf_int(&st["hilltop0DelayMs"]) as u64
+                } else {
+                    itf_int(&st["hilltop1DelayMs"]) as u64
+                };
+                assert_eq!(
+                    at_ms - now_ms,
+                    exp_delay,
+                    "step {idx}: hilltop {hilltop_idx} JoinAck delay mismatch"
+                );
+                ht_ack_timer[hilltop_idx] = Some((at_ms, tid));
+            }
+            QuintDiscoveryAction::MicroRxJoinReq { freq } => {
+                let (req_freq, req_phy, req_bytes) =
+                    last_join_req.as_ref().expect("JoinReq present");
+                assert_eq!(*req_freq, freq);
+                let mut out = AgentOutputBuf::<16>::new();
+                micro.step(
+                    NodeInput::RadioRx {
+                        now_ms,
+                        freq_hz: *req_freq,
+                        phy: *req_phy,
+                        rssi_dbm: -70,
+                        snr_db_x4: 48,
+                        bytes: req_bytes,
+                    },
+                    &mut out,
+                );
+                let timer = out.iter().find_map(|ev| {
+                    if let NodeOutput::SetTimer { at_ms, timer_id } = *ev {
+                        if matches!(timer_id, TimerId::Custom { tag: 7, .. }) {
+                            return Some((at_ms, timer_id));
+                        }
+                    }
+                    None
+                });
+                let (at_ms, tid) = timer.expect("MicroAnchor must defer JoinAck");
+                assert_eq!(
+                    at_ms - now_ms,
+                    itf_int(&st["microDelayMs"]) as u64,
+                    "step {idx}: MicroAnchor JoinAck delay mismatch"
+                );
+                micro_ack_timer = Some((at_ms, tid));
+            }
+            QuintDiscoveryAction::HilltopEmitJoinAck { hilltop_idx } => {
+                let (at_ms, tid) = ht_ack_timer[hilltop_idx]
+                    .take()
+                    .expect("hilltop JoinAck timer armed");
+                now_ms = at_ms;
+                let mut out = AgentOutputBuf::<16>::new();
+                hilltops[hilltop_idx].step(
+                    NodeInput::Timer {
+                        now_ms,
+                        timer_id: tid,
+                    },
+                    &mut out,
+                );
+                let tx = out.iter().find_map(|ev| {
+                    if let NodeOutput::RadioTx {
+                        tx_id,
+                        freq_hz,
+                        phy,
+                        bytes,
+                        len,
+                    } = *ev
+                    {
+                        Some((tx_id, freq_hz, phy, bytes[..len].to_vec()))
+                    } else {
+                        None
+                    }
+                });
+                let (tx_id, ack_freq, ack_phy, ack_bytes) =
+                    tx.expect("HilltopAnchor must emit JoinAck on timer");
+                assert_eq!(
+                    ack_freq, exp_air_freq,
+                    "step {idx}: Hilltop JoinAck freq symmetry violated"
+                );
+                assert_eu868_tx_legal(
+                    &mut ht_buckets[hilltop_idx],
+                    ack_freq,
+                    ack_phy,
+                    ack_bytes.len(),
+                );
+                let mut done_out = AgentOutputBuf::<16>::new();
+                hilltops[hilltop_idx].step(
+                    NodeInput::TxDone {
+                        now_ms: now_ms + 80,
+                        tx_id,
+                    },
+                    &mut done_out,
+                );
+                now_ms += 80;
+                last_join_ack = Some((ack_freq, ack_phy, ack_bytes));
+            }
+            QuintDiscoveryAction::MicroSuppressJoinAck => {
+                let (ack_freq, ack_phy, ack_bytes) =
+                    last_join_ack.as_ref().expect("Hilltop JoinAck on air");
+                // Feed Hilltop0's JoinAck to BOTH Hilltop1 and MicroAnchor, then fire their
+                // deferred JoinAck timers and prove ZERO redundant JoinAcks are transmitted!
+                for h_idx in 0..2 {
+                    if let Some((at_ms, tid)) = ht_ack_timer[h_idx].take() {
+                        let mut rx_out = AgentOutputBuf::<16>::new();
+                        hilltops[h_idx].step(
+                            NodeInput::RadioRx {
+                                now_ms,
+                                freq_hz: *ack_freq,
+                                phy: *ack_phy,
+                                rssi_dbm: -80,
+                                snr_db_x4: 32,
+                                bytes: ack_bytes,
+                            },
+                            &mut rx_out,
+                        );
+                        let mut fire_out = AgentOutputBuf::<16>::new();
+                        hilltops[h_idx].step(
+                            NodeInput::Timer {
+                                now_ms: at_ms.max(now_ms),
+                                timer_id: tid,
+                            },
+                            &mut fire_out,
+                        );
+                        assert!(
+                            !fire_out
+                                .iter()
+                                .any(|ev| matches!(ev, NodeOutput::RadioTx { .. })),
+                            "step {idx}: secondary HilltopAnchor must cancel JoinAck on overhear"
+                        );
+                    }
+                }
+                if let Some((at_ms, tid)) = micro_ack_timer.take() {
+                    let mut rx_out = AgentOutputBuf::<16>::new();
+                    micro.step(
+                        NodeInput::RadioRx {
+                            now_ms,
+                            freq_hz: *ack_freq,
+                            phy: *ack_phy,
+                            rssi_dbm: -80,
+                            snr_db_x4: 32,
+                            bytes: ack_bytes,
+                        },
+                        &mut rx_out,
+                    );
+                    let mut fire_out = AgentOutputBuf::<16>::new();
+                    micro.step(
+                        NodeInput::Timer {
+                            now_ms: at_ms.max(now_ms),
+                            timer_id: tid,
+                        },
+                        &mut fire_out,
+                    );
+                    assert!(
+                        !fire_out
+                            .iter()
+                            .any(|ev| matches!(ev, NodeOutput::RadioTx { .. })),
+                        "step {idx}: MicroAnchor must cancel JoinAck after overhearing Hilltop JoinAck"
+                    );
+                }
+            }
+            QuintDiscoveryAction::MicroEmitJoinAck => {
+                let (at_ms, tid) = micro_ack_timer
+                    .take()
+                    .expect("MicroAnchor JoinAck timer armed");
+                now_ms = at_ms;
+                let mut out = AgentOutputBuf::<16>::new();
+                micro.step(
+                    NodeInput::Timer {
+                        now_ms,
+                        timer_id: tid,
+                    },
+                    &mut out,
+                );
+                let tx = out.iter().find_map(|ev| {
+                    if let NodeOutput::RadioTx {
+                        tx_id,
+                        freq_hz,
+                        phy,
+                        bytes,
+                        len,
+                    } = *ev
+                    {
+                        Some((tx_id, freq_hz, phy, bytes[..len].to_vec()))
+                    } else {
+                        None
+                    }
+                });
+                let (tx_id, ack_freq, ack_phy, ack_bytes) =
+                    tx.expect("MicroAnchor must emit deferred JoinAck for shadowed leaf");
+                assert_eq!(
+                    ack_freq, exp_air_freq,
+                    "step {idx}: MicroAnchor JoinAck freq symmetry violated"
+                );
+                assert_eu868_tx_legal(&mut micro_buckets, ack_freq, ack_phy, ack_bytes.len());
+                let mut done_out = AgentOutputBuf::<16>::new();
+                micro.step(
+                    NodeInput::TxDone {
+                        now_ms: now_ms + 80,
+                        tx_id,
+                    },
+                    &mut done_out,
+                );
+                now_ms += 80;
+                last_join_ack = Some((ack_freq, ack_phy, ack_bytes));
+            }
+            QuintDiscoveryAction::LeafRxHilltopJoinAck { .. } => {
+                let (ack_freq, ack_phy, ack_bytes) =
+                    last_join_ack.take().expect("Hilltop JoinAck ready");
+                let mut out = AgentOutputBuf::<16>::new();
+                leaf.step(
+                    NodeInput::RadioRx {
+                        now_ms,
+                        freq_hz: ack_freq,
+                        phy: ack_phy,
+                        rssi_dbm: -75,
+                        snr_db_x4: 40,
+                        bytes: &ack_bytes,
+                    },
+                    &mut out,
+                );
+                assert_eq!(exp_leaf_state, "HilltopLocked");
+                assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+                assert!(
+                    out.iter().any(|ev| matches!(
+                        ev,
+                        NodeOutput::SetTimer {
+                            timer_id: TimerId::BeaconTick,
+                            ..
+                        }
+                    )),
+                    "step {idx}: HilltopLocked leaf must arm BeaconTick"
+                );
+            }
+            QuintDiscoveryAction::LeafRxMicroJoinAck => {
+                let (ack_freq, ack_phy, ack_bytes) =
+                    last_join_ack.take().expect("MicroAnchor JoinAck ready");
+                let mut out = AgentOutputBuf::<16>::new();
+                leaf.step(
+                    NodeInput::RadioRx {
+                        now_ms,
+                        freq_hz: ack_freq,
+                        phy: ack_phy,
+                        rssi_dbm: -70,
+                        snr_db_x4: 44,
+                        bytes: &ack_bytes,
+                    },
+                    &mut out,
+                );
+                assert_eq!(exp_leaf_state, "MicroLocked");
+                assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+                assert!(
+                    out.iter().any(|ev| matches!(
+                        ev,
+                        NodeOutput::SetTimer {
+                            timer_id: TimerId::MicroAnchorPull { .. },
+                            ..
+                        }
+                    )),
+                    "step {idx}: MicroLocked shadowed leaf must arm MicroAnchorPull"
+                );
+            }
+            QuintDiscoveryAction::ResetLeaf { .. } => {
+                now_ms += 5_000;
+                leaf = make_eu868_agent(0x1002, 11, NodeRoleKind::BatteryLeaf);
+                leaf_pending_tx = None;
+                last_join_req = None;
+                last_join_ack = None;
+                ht_ack_timer = [None, None];
+                micro_ack_timer = None;
+                next_disc_scan_ms = now_ms + 20_000;
+                assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+            }
+        }
+    }
+}

@@ -4492,10 +4492,16 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
         fsm.mode(now_ms, true),
         LeafSyncMode::HilltopSynced { cell_id, .. } if cell_id == hilltop
     ));
-    let prev = fsm.consume_beacon_wake(now_ms + 60_000);
+    // Premature BeaconTick must be fenced (stale/early timer rejected).
+    assert!(fsm.try_consume_beacon_wake(now_ms + 59_999).is_none());
+    let Some(prev) = fsm.try_consume_beacon_wake(now_ms + 60_000) else {
+        panic!("armed beacon wake must fire at due timestamp");
+    };
     assert!(prev == 0);
     assert!(fsm.last_bcn_wake_ms() == now_ms + 60_000);
     assert!(fsm.scheduled_beacon_wake_ms() == 0);
+    // Second duplicate firing after consumption must be fenced.
+    assert!(fsm.try_consume_beacon_wake(now_ms + 60_000).is_none());
 
     // 5. Reset atomically clears every volatile binding and timer.
     fsm.reset();
@@ -5246,19 +5252,287 @@ fn proof_ma_cooldown_suppression_and_lbt_cad_bounds() {
         EU868_MA_SPLIT_FREQ_B_HZ,
     };
     use crate::regulatory::{subband_or_ch_for_freq, SimRegime};
+    use crate::toa::PhyModulation;
     let p_a: u8 = kani::any();
     let p_b: u8 = kani::any();
     let epoch: u32 = kani::any();
-    let home_a = eu868_cell_home_freq_hz(SimRegime::Eu868, 869_525_000, p_a, true);
-    let home_b = eu868_cell_home_freq_hz(SimRegime::Eu868, 869_525_000, p_b, true);
+    let home_a = eu868_cell_home_freq_hz(
+        SimRegime::Eu868,
+        PhyModulation::EU_DEF_FAST,
+        869_525_000,
+        p_a,
+        true,
+    );
+    let home_b = eu868_cell_home_freq_hz(
+        SimRegime::Eu868,
+        PhyModulation::EU_DEF_FAST,
+        869_525_000,
+        p_b,
+        true,
+    );
     assert!(subband_or_ch_for_freq(SimRegime::Eu868, 125, 1, home_a) == Some(7));
     assert!(subband_or_ch_for_freq(SimRegime::Eu868, 125, 1, home_b) == Some(7));
-    let f0 = jump_stay_sync_freq_hz(home_a, epoch, SimRegime::Eu868, true);
-    let f1 = jump_stay_sync_freq_hz(home_a, epoch.wrapping_add(1), SimRegime::Eu868, true);
+    // 250 kHz ShortFast must stay centered at 869.525 MHz (h1.7 legal).
+    let home_sf = eu868_cell_home_freq_hz(
+        SimRegime::Eu868,
+        PhyModulation::SHORT_FAST,
+        869_525_000,
+        p_a,
+        true,
+    );
+    assert!(home_sf == 869_525_000);
+    assert!(subband_or_ch_for_freq(SimRegime::Eu868, 250, 1, home_sf) == Some(7));
+    let f0 = jump_stay_sync_freq_hz(
+        home_a,
+        PhyModulation::EU_DEF_FAST,
+        epoch,
+        SimRegime::Eu868,
+        true,
+    );
+    let f1 = jump_stay_sync_freq_hz(
+        home_a,
+        PhyModulation::EU_DEF_FAST,
+        epoch.wrapping_add(1),
+        SimRegime::Eu868,
+        true,
+    );
+    assert!(
+        jump_stay_sync_freq_hz(
+            home_sf,
+            PhyModulation::SHORT_FAST,
+            epoch,
+            SimRegime::Eu868,
+            true
+        ) == 869_525_000
+    );
     assert!(f0 == EU868_MA_SPLIT_FREQ_A_HZ || f0 == EU868_MA_SPLIT_FREQ_B_HZ);
     assert!(f1 == EU868_MA_SPLIT_FREQ_A_HZ || f1 == EU868_MA_SPLIT_FREQ_B_HZ);
     // Any two cells on opposite h1.7 channels meet within 2 consecutive epochs!
     assert!(f0 == home_b || f1 == home_b);
     kani::cover!(home_a != home_b && f0 == home_b);
     kani::cover!(home_a != home_b && f1 == home_b);
+}
+
+/// Proof #73: EU868 discovery scan channel alternation + staggered non-colliding `JoinAck`
+/// ordering (`HilltopAnchor` strictly precedes `MicroAnchor`) + `DiscoveryBeaconTick` cadence (`< 1 s`).
+#[kani::proof]
+fn proof_eu868_discovery_plan_and_join_ack_ordering() {
+    use crate::discovery::{
+        discovery_beacon_interval_ms, plan_discovery_scan_freq, plan_join_ack_delay_ms,
+        HILLTOP_JOIN_ACK_MAX_DELAY_MS, MICRO_JOIN_ACK_MIN_DELAY_MS,
+    };
+    use crate::reconcile::NodeRoleKind;
+    use crate::regulatory::SimRegime;
+
+    let is_odd: bool = kani::any();
+    let (scan_freq, is_disc) =
+        plan_discovery_scan_freq(SimRegime::Eu868, 869_525_000, 868_100_000, is_odd);
+    if is_odd {
+        assert!(scan_freq == 869_525_000 && !is_disc);
+        kani::cover!(true);
+    } else {
+        assert!(scan_freq == 868_100_000 && is_disc);
+        kani::cover!(true);
+    }
+
+    let snr_ht: i16 = kani::any();
+    let snr_ma: i16 = kani::any();
+    let idx_ht: u16 = kani::any();
+    let idx_ma: u16 = kani::any();
+    let d_ht = plan_join_ack_delay_ms(
+        SimRegime::Eu868,
+        NodeRoleKind::HilltopAnchor,
+        snr_ht,
+        idx_ht,
+        false,
+    );
+    let d_ma = plan_join_ack_delay_ms(
+        SimRegime::Eu868,
+        NodeRoleKind::MicroAnchor,
+        snr_ma,
+        idx_ma,
+        false,
+    );
+    assert!(d_ht >= 20 && d_ht <= 460 && d_ht <= HILLTOP_JOIN_ACK_MAX_DELAY_MS);
+    assert!(d_ma >= 580 && d_ma >= MICRO_JOIN_ACK_MIN_DELAY_MS && d_ma <= 900);
+    assert!(d_ht + 120 <= d_ma);
+    let (us_freq, us_is_disc) =
+        plan_discovery_scan_freq(SimRegime::Us915, 906_875_000, 906_875_000, is_odd);
+    assert!(us_freq == 906_875_000 && us_is_disc);
+    assert!(
+        plan_join_ack_delay_ms(
+            SimRegime::Eu868,
+            NodeRoleKind::HilltopAnchor,
+            snr_ht,
+            idx_ht,
+            true
+        ) == 0
+    );
+    assert!(
+        plan_join_ack_delay_ms(
+            SimRegime::Us915,
+            NodeRoleKind::MicroAnchor,
+            snr_ma,
+            idx_ma,
+            false
+        ) == 0
+    );
+
+    let bcn_s: u64 = kani::any();
+    let iv = discovery_beacon_interval_ms(bcn_s);
+    assert!(iv >= 30_000 && iv <= 600_000);
+    let attempts: u8 = kani::any();
+    let eu_ma = crate::discovery::should_solicit_micro_anchor(
+        SimRegime::Eu868,
+        869_525_000,
+        868_100_000,
+        attempts,
+    );
+    assert!(eu_ma == (attempts >= 3));
+    let us_ma = crate::discovery::should_solicit_micro_anchor(
+        SimRegime::Us915,
+        906_875_000,
+        906_875_000,
+        attempts,
+    );
+    assert!(us_ma == (attempts >= 2));
+    kani::cover!(d_ht == 20);
+    kani::cover!(d_ma == MICRO_JOIN_ACK_MIN_DELAY_MS);
+    kani::cover!(!eu_ma && us_ma);
+}
+
+/// Proof #74: `SingleFlightTimer` and `LeafSyncFsm` prevent zombie periodic timer chain
+/// multiplication across early reschedules, re-discovery resets, and stale in-flight firings.
+#[kani::proof]
+fn proof_single_flight_timer_prevents_zombie_chain_multiplication() {
+    use crate::agent::leaf_sync::LeafSyncFsm;
+    use crate::agent::sync_schedule::SingleFlightTimer;
+
+    let mut slot = SingleFlightTimer::new();
+    let t0: u64 = kani::any();
+    let period: u64 = kani::any();
+    let early_delta: u64 = kani::any();
+    kani::assume(t0 >= 1_000 && t0 <= 1_000_000);
+    kani::assume(period >= 1_000 && period <= 120_000);
+    kani::assume(early_delta >= 1 && early_delta < period);
+
+    // 1. Arm original periodic timer at t0 + period, then reschedule earlier at t0 + early_delta.
+    let old_t = t0 + period;
+    let new_t = t0 + early_delta;
+    assert!(slot.replace_arm(old_t));
+    assert!(slot.try_arm_earlier(t0, new_t));
+    assert!(!slot.try_arm_earlier(t0, old_t));
+    assert!(!slot.try_arm_earlier(t0, new_t));
+
+    // Early timer fires at new_t and re-arms next period at new_t + period (> old_t).
+    assert!(slot.try_fire(new_t));
+    let next_t = new_t + period;
+    assert!(slot.replace_arm(next_t));
+    // Stale in-flight timer arriving at old_t MUST be fenced (zero chain multiplication).
+    assert!(!slot.try_fire(old_t));
+    assert!(slot.armed_at_ms() == Some(next_t));
+    kani::cover!(old_t < next_t);
+
+    // 2. Disarming rejects any stale firing until explicitly re-armed.
+    slot.disarm();
+    assert!(!slot.try_fire(next_t));
+    assert!(slot.armed_at_ms().is_none());
+
+    // 3. LeafSyncFsm periodic MicroAnchorPull fencing across begin_discovery_scan() re-join.
+    let mut fsm = LeafSyncFsm::new();
+    let ma: u32 = kani::any();
+    kani::assume(ma != 0);
+    let _ = fsm.consider_micro_anchor(ma, None, t0);
+    assert!(fsm.arm_micro_pull(t0, ma, old_t));
+    let _ = fsm.begin_discovery_scan();
+    // Stale old_t firing while unscheduled MUST be rejected.
+    assert!(!fsm.try_consume_micro_pull(old_t, ma, true));
+    // Re-joining same MicroAnchor arms new_t (< old_t), fires once at new_t, re-arms next_t.
+    assert!(fsm.arm_micro_pull(t0, ma, new_t));
+    assert!(fsm.try_consume_micro_pull(new_t, ma, true));
+    assert!(fsm.arm_micro_pull(new_t, ma, next_t));
+    // Stale old_t arriving now MUST be fenced!
+    assert!(!fsm.try_consume_micro_pull(old_t, ma, true));
+    // Legitimate next_t succeeds once and disarms.
+    assert!(fsm.try_consume_micro_pull(next_t, ma, true));
+    assert!(!fsm.try_consume_micro_pull(next_t, ma, true));
+    kani::cover!(true);
+}
+
+/// Proof #75: Cross-anchor `SyncCursorReq` `30 B` watermark codec bijection and
+/// `MmrLog::resolve_handoff_base_seq` soundness (never skips any record with
+/// `ts_delta_ms >= since_ts_ms`, preserves `last_seq` when non-zero or `since_ts_ms == 0`,
+/// and stays strictly `< head_seq` when non-empty).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_mmr_handoff_base_seq_and_watermark_codec_soundness() {
+    use crate::codec::{CodecError, SyncCursorReq};
+    use crate::iblt::ScopeMask64;
+    use crate::identity::CryptoHash;
+    use crate::reconcile::{MmrLog, SyncItem};
+
+    struct FastHash;
+    impl CryptoHash for FastHash {
+        fn sha256(&self, data: &[u8]) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            if !data.is_empty() {
+                out[0] = data[0];
+            }
+            out
+        }
+    }
+
+    // 1. 30 B SyncCursorReq watermark codec bijection & invalid-length rejection.
+    let req = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mask = ScopeMask64::from_raw(kani::any());
+    let sack: u64 = kani::any();
+    let since_ts_ms: u32 = kani::any();
+    let mut body = [0u8; SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
+    req.encode_body_with_watermark(mask, sack, since_ts_ms, &mut body);
+    let Ok((d_req, d_mask, d_sack, d_ts)) = SyncCursorReq::decode_body_full(&body) else {
+        panic!("30 B SyncCursorReq must decode");
+    };
+    assert!(d_req == req && d_mask == mask && d_sack == sack && d_ts == since_ts_ms);
+    assert!(SyncCursorReq::decode_body_full(&body[..29]) == Err(CodecError::TruncatedInput));
+    assert!(SyncCursorReq::decode_body_extended(&body) == Err(CodecError::TruncatedInput));
+
+    // 2. MmrLog::resolve_handoff_base_seq soundness across 4 symbolic timestamps (including out-of-order).
+    let mut mmr = MmrLog::<4>::new(0xA001);
+    let ts: [u32; 4] = kani::any();
+    let mut i = 0usize;
+    while i < 4 {
+        mmr.append(
+            SyncItem {
+                ts_delta_ms: ts[i],
+                id: [i as u8; 16],
+            },
+            &FastHash,
+        );
+        i += 1;
+    }
+
+    // Non-zero last_seq or zero since_ts_ms must return last_seq unchanged.
+    let nz_last: u32 = kani::any();
+    kani::assume(nz_last > 0);
+    assert!(mmr.resolve_handoff_base_seq(nz_last, since_ts_ms) == nz_last);
+    assert!(mmr.resolve_handoff_base_seq(0, 0) == 0);
+
+    // Cross-anchor handoff (last_seq == 0, since_ts_ms > 0):
+    kani::assume(since_ts_ms > 0);
+    let base = mmr.resolve_handoff_base_seq(0, since_ts_ms);
+    assert!(base < mmr.head_seq);
+    // Universal witness: NO retained entry with seq <= base may have ts_delta_ms >= since_ts_ms!
+    let w: usize = kani::any();
+    kani::assume(w < 4);
+    let seq_w = (w as u32) + 1;
+    if seq_w <= base {
+        assert!(ts[w] < since_ts_ms);
+    }
+    kani::cover!(base == 0);
+    kani::cover!(base == 2);
+    kani::cover!(base == 3);
 }

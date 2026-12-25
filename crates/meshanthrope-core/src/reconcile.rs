@@ -238,6 +238,38 @@ impl<const N: usize> MmrLog<N> {
         }
     }
 
+    /// Cross-anchor handoff base-sequence resolver (`#![no_std]`, zero heap).
+    ///
+    /// When a leaf switches to a new anchor (`last_seq == 0`) carrying a non-zero
+    /// `since_ts_ms` mesh-sync watermark, returns the largest contiguous retained prefix
+    /// sequence whose items ALL satisfy `ts_delta_ms < since_ts_ms` (capped at `head_seq - 1`
+    /// when `head_seq > 0` so the leaf still receives one trailing bundle to lock its cursor
+    /// and clear `CursorSyncTimeout`). Stops at the first item with `ts_delta_ms >= since_ts_ms`
+    /// so zero recent items are ever skipped, even under out-of-order inter-anchor sync.
+    pub fn resolve_handoff_base_seq(&self, last_seq: u32, since_ts_ms: u32) -> u32 {
+        if last_seq > 0 || since_ts_ms == 0 || N == 0 || self.len == 0 || self.head_seq == 0 {
+            return last_seq;
+        }
+        let oldest_idx = self.total_appends.saturating_sub(self.len as u64);
+        let mut prefix_seq = 0u32;
+        let mut k = 0usize;
+        while k < self.len {
+            let slot = ((oldest_idx.saturating_add(k as u64)) % (N as u64)) as usize;
+            if self.items[slot].ts_delta_ms < since_ts_ms {
+                prefix_seq = self.seqs[slot];
+            } else {
+                break;
+            }
+            k += 1;
+        }
+        let max_skip = self.head_seq.saturating_sub(1);
+        if prefix_seq > max_skip {
+            max_skip
+        } else {
+            prefix_seq
+        }
+    }
+
     /// Collect items strictly newer than `since_seq` into `out` in ascending logical `seq` order.
     /// Returns `Err(MmrError::HistoryEvicted)` if `since_seq` predates evicted ring entries so
     /// callers deterministically escalate to Stage-2 Negentropy.

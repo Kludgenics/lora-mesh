@@ -8,6 +8,7 @@
 //! - Beacon wake consumption atomically updates `last_bcn_wake_ms` and clears `scheduled_beacon_wake_ms`.
 //! - `cold_boot()` / `reset()` atomically clears every volatile wake/peer field in one place.
 
+use crate::agent::sync_schedule::SingleFlightTimer;
 use crate::discovery::{should_replace_micro_anchor, ScheduledMicroPull};
 
 /// Authoritative high-level synchronization mode derived from [`LeafSyncFsm`].
@@ -62,9 +63,11 @@ pub enum LeafSyncMode {
 pub struct LeafSyncFsm {
     best_anchor_cell_id: Option<u32>,
     best_micro_cell_id: Option<u32>,
-    scheduled_beacon_wake_ms: u64,
+    beacon_wake: SingleFlightTimer,
+    discovery_scan: SingleFlightTimer,
     scheduled_micro_pull: Option<ScheduledMicroPull>,
     last_bcn_wake_ms: u64,
+    mesh_sync_watermark_ms: u32,
     disc_attempts: u8,
 }
 
@@ -73,9 +76,11 @@ impl LeafSyncFsm {
         Self {
             best_anchor_cell_id: None,
             best_micro_cell_id: None,
-            scheduled_beacon_wake_ms: 0,
+            beacon_wake: SingleFlightTimer::new(),
+            discovery_scan: SingleFlightTimer::new(),
             scheduled_micro_pull: None,
             last_bcn_wake_ms: 0,
+            mesh_sync_watermark_ms: 0,
             disc_attempts: 0,
         }
     }
@@ -87,7 +92,8 @@ impl LeafSyncFsm {
 
     /// Clear wake timers and discovery counter while preserving cached cell IDs (e.g., bootstrap).
     pub fn reset_wake_timers(&mut self) {
-        self.scheduled_beacon_wake_ms = 0;
+        self.beacon_wake.disarm();
+        self.discovery_scan.disarm();
         self.scheduled_micro_pull = None;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
@@ -113,7 +119,10 @@ impl LeafSyncFsm {
 
     #[inline]
     pub const fn scheduled_beacon_wake_ms(&self) -> u64 {
-        self.scheduled_beacon_wake_ms
+        match self.beacon_wake.armed_at_ms() {
+            Some(t) => t,
+            None => 0,
+        }
     }
 
     #[inline]
@@ -132,8 +141,34 @@ impl LeafSyncFsm {
     }
 
     #[inline]
+    pub const fn mesh_sync_watermark_ms(&self) -> u32 {
+        self.mesh_sync_watermark_ms
+    }
+
+    /// Monotonically advance the cross-anchor mesh-sync watermark after catching up to
+    /// an anchor's head (`at_head`). Cleared on `reset()` / `cold_boot()`.
+    #[inline]
+    pub fn advance_mesh_sync_watermark(&mut self, now_ms: u64) {
+        let clamped = if now_ms > crate::reconcile::MAX_EPOCH_TS_DELTA_MS as u64 {
+            crate::reconcile::MAX_EPOCH_TS_DELTA_MS
+        } else {
+            now_ms as u32
+        };
+        if clamped > self.mesh_sync_watermark_ms {
+            self.mesh_sync_watermark_ms = clamped;
+        }
+    }
+
+    /// Cross-anchor `since_ts_ms` handoff floor (`watermark - overlap_ms`, or `0` if this
+    /// leaf has not yet synced past `overlap_ms`, preserving full history for new/cold nodes).
+    #[inline]
+    pub const fn handoff_since_ts_ms(&self, overlap_ms: u32) -> u32 {
+        self.mesh_sync_watermark_ms.saturating_sub(overlap_ms)
+    }
+
+    #[inline]
     pub const fn is_beacon_wake_armed(&self, now_ms: u64) -> bool {
-        self.scheduled_beacon_wake_ms > now_ms
+        self.beacon_wake.is_armed_after(now_ms)
     }
 
     #[inline]
@@ -147,11 +182,13 @@ impl LeafSyncFsm {
     /// Derive the authoritative [`LeafSyncMode`] at `now_ms`.
     pub const fn mode(&self, now_ms: u64, hilltop_healthy: bool) -> LeafSyncMode {
         if hilltop_healthy {
-            if let Some(cell_id) = self.best_anchor_cell_id {
-                if self.scheduled_beacon_wake_ms > now_ms {
+            if let (Some(cell_id), Some(wake_ms)) =
+                (self.best_anchor_cell_id, self.beacon_wake.armed_at_ms())
+            {
+                if wake_ms > now_ms {
                     return LeafSyncMode::HilltopSynced {
                         cell_id,
-                        scheduled_beacon_wake_ms: self.scheduled_beacon_wake_ms,
+                        scheduled_beacon_wake_ms: wake_ms,
                     };
                 }
             }
@@ -176,6 +213,16 @@ impl LeafSyncFsm {
     #[inline]
     pub fn reset_disc_attempts(&mut self) {
         self.disc_attempts = 0;
+    }
+
+    #[inline]
+    pub fn arm_discovery_scan_if_idle(&mut self, now_ms: u64, at_ms: u64) -> bool {
+        self.discovery_scan.try_arm_if_idle(now_ms, at_ms)
+    }
+
+    #[inline]
+    pub fn on_discovery_scan_fired(&mut self, now_ms: u64) {
+        let _ = self.discovery_scan.try_fire(now_ms);
     }
 
     #[inline]
@@ -209,26 +256,26 @@ impl LeafSyncFsm {
 
     /// Arm a beacon wake timestamp if no future beacon wake is currently armed.
     pub fn arm_beacon_wake(&mut self, now_ms: u64, wake_at_ms: u64) -> bool {
-        if self.scheduled_beacon_wake_ms > now_ms {
-            return false;
-        }
-        self.scheduled_beacon_wake_ms = wake_at_ms;
-        true
+        self.beacon_wake.try_arm_if_idle(now_ms, wake_at_ms)
     }
 
-    /// Consume a firing beacon wake: records `last_bcn_wake_ms = now_ms`, clears
-    /// `scheduled_beacon_wake_ms = 0`, and returns the previous `last_bcn_wake_ms`.
-    pub fn consume_beacon_wake(&mut self, now_ms: u64) -> u64 {
+    /// Strictly validate and consume a firing beacon wake via [`SingleFlightTimer`].
+    /// Returns `Some(prev_bcn_wake_ms)` iff `beacon_wake` was armed for `t <= now_ms`
+    /// (fencing stale in-flight `BeaconTick` timers after failover or phase change).
+    #[must_use]
+    pub fn try_consume_beacon_wake(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.beacon_wake.try_fire(now_ms) {
+            return None;
+        }
         let prev = self.last_bcn_wake_ms;
         self.last_bcn_wake_ms = now_ms;
-        self.scheduled_beacon_wake_ms = 0;
-        prev
+        Some(prev)
     }
 
     /// Clear any armed beacon wake (e.g., on failover to discovery).
     #[inline]
     pub fn clear_beacon_wake(&mut self) {
-        self.scheduled_beacon_wake_ms = 0;
+        self.beacon_wake.disarm();
     }
 
     /// Arm a periodic `MicroAnchorPull` for `cell_id` at `at_ms` unless an identical
@@ -244,17 +291,33 @@ impl LeafSyncFsm {
         true
     }
 
-    /// Record a periodic `MicroAnchorPull` timer firing for `peer_cell_id`.
-    /// Clears `scheduled_micro_pull` if it matches `peer_cell_id`, and returns `true`
-    /// iff `peer_cell_id` is still the active `best_micro_cell_id`.
-    pub fn on_micro_pull_fired(&mut self, peer_cell_id: u32) -> bool {
-        if self
-            .scheduled_micro_pull
-            .is_some_and(|s| s.cell_id == peer_cell_id)
-        {
+    /// Validate a firing `MicroAnchorPull` timer for `peer_cell_id` at `now_ms`.
+    ///
+    /// - When `periodic == true`, strictly requires `scheduled_micro_pull` to match
+    ///   `peer_cell_id` with `now_ms >= s.at_ms` (and atomically clears it), fencing all
+    ///   stale in-flight periodic timer chains left behind across re-discovery or peer changes.
+    /// - When `periodic == false` (explicit one-shot pull), checks `best_micro_cell_id` without
+    ///   disturbing the periodic schedule.
+    #[must_use]
+    pub fn try_consume_micro_pull(
+        &mut self,
+        now_ms: u64,
+        peer_cell_id: u32,
+        periodic: bool,
+    ) -> bool {
+        if self.best_micro_cell_id != Some(peer_cell_id) {
+            return false;
+        }
+        if periodic {
+            let Some(s) = self.scheduled_micro_pull else {
+                return false;
+            };
+            if s.cell_id != peer_cell_id || now_ms < s.at_ms {
+                return false;
+            }
             self.scheduled_micro_pull = None;
         }
-        self.best_micro_cell_id == Some(peer_cell_id)
+        true
     }
 
     /// Record a scheduled next periodic `MicroAnchorPull` after firing.
@@ -263,10 +326,11 @@ impl LeafSyncFsm {
         self.scheduled_micro_pull = pull;
     }
 
-    /// Enter a discovery scan: clears any stale `scheduled_micro_pull`, increments
-    /// `disc_attempts`, and returns `(attempts_after, is_odd_attempt)`.
+    /// Enter a discovery scan: disarms any stale `scheduled_micro_pull` and `beacon_wake`,
+    /// increments `disc_attempts`, and returns `(attempts_after, is_odd_attempt)`.
     pub fn begin_discovery_scan(&mut self) -> (u8, bool) {
         self.scheduled_micro_pull = None;
+        self.beacon_wake.disarm();
         let is_odd = (self.disc_attempts % 2) == 1;
         self.disc_attempts = self.disc_attempts.saturating_add(1);
         (self.disc_attempts, is_odd)
