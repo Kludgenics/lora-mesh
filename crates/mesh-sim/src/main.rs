@@ -391,16 +391,7 @@ fn parse_region(s: &str) -> RegionConfig {
 }
 
 fn parse_phy(s: &str) -> PhyPreset {
-    match s.to_lowercase().as_str() {
-        "short_turbo" => PhyPreset::ShortTurbo,
-        "sf8_250" => PhyPreset::Sf8_250,
-        "sf8_125" => PhyPreset::Sf8_125,
-        "sf9_125" => PhyPreset::Sf9_125,
-        "eu_def_fast" => PhyPreset::EuDefFast,
-        "long_fast" => PhyPreset::LongFast,
-        "fsk_50k" => PhyPreset::Fsk50k,
-        _ => PhyPreset::ShortFast,
-    }
+    PhyPreset::parse_cli_name(s).unwrap_or(PhyPreset::ShortFast)
 }
 
 fn validate_baseline_mode(mode: &str) -> Result<&'static str, &'static str> {

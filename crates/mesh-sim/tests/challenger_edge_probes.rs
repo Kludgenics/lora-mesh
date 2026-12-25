@@ -143,8 +143,10 @@ fn probe_micro_anchor_zero_beacons_and_no_chaining_to_micro_anchor() {
     let mut cfg_ma2 = AnchorAgentConfig::default_us915(0x2002, 11, NodeRoleKind::MicroAnchor);
     cfg_ma2.sim.sim_duration_ms = 120_000;
 
-    let mut ma1 = AnchorBeaconedAgent::<16, _>::new(cfg_ma1, RustCryptoProvider);
-    let mut ma2 = AnchorBeaconedAgent::<16, _>::new(cfg_ma2, RustCryptoProvider);
+    let mut ma1 =
+        AnchorBeaconedAgent::<16, _>::new(cfg_ma1.into_validated().unwrap(), RustCryptoProvider);
+    let mut ma2 =
+        AnchorBeaconedAgent::<16, _>::new(cfg_ma2.into_validated().unwrap(), RustCryptoProvider);
     let mut out1 = AgentOutputBuf::<16>::new();
     let mut out2 = AgentOutputBuf::<16>::new();
 

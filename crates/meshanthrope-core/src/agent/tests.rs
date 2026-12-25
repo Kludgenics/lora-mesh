@@ -39,7 +39,7 @@ fn make_agent(
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(uid, idx, role),
         _ => AnchorAgentConfig::default_us915(uid, idx, role),
     };
-    AnchorBeaconedAgent::new(cfg, DeterministicTestHash)
+    AnchorBeaconedAgent::new_unchecked(cfg, DeterministicTestHash)
 }
 
 fn complete_tx<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>(
@@ -58,7 +58,7 @@ fn fail_closed_unknown_region_out_of_band_and_long_fast() {
     // 1. Unknown region -> 0 RadioTx
     let mut cfg_unk = AnchorAgentConfig::default_us915(10, 1, NodeRoleKind::BatteryLeaf);
     cfg_unk.region = SimRegime::Unknown;
-    let mut a_unk = AnchorBeaconedAgent::<8, _>::new(cfg_unk, DeterministicTestHash);
+    let mut a_unk = AnchorBeaconedAgent::<8, _>::new_unchecked(cfg_unk, DeterministicTestHash);
     a_unk.step(
         NodeInput::AppTx {
             now_ms: 100,
@@ -76,7 +76,7 @@ fn fail_closed_unknown_region_out_of_band_and_long_fast() {
     out.clear();
     let mut cfg_oob = AnchorAgentConfig::default_us915(11, 2, NodeRoleKind::BatteryLeaf);
     cfg_oob.working_freq_hz = 433_920_000;
-    let mut a_oob = AnchorBeaconedAgent::<8, _>::new(cfg_oob, DeterministicTestHash);
+    let mut a_oob = AnchorBeaconedAgent::<8, _>::new_unchecked(cfg_oob, DeterministicTestHash);
     a_oob.step(
         NodeInput::AppTx {
             now_ms: 100,
@@ -93,7 +93,7 @@ fn fail_closed_unknown_region_out_of_band_and_long_fast() {
     out.clear();
     let mut cfg_lf = AnchorAgentConfig::default_us915(12, 3, NodeRoleKind::BatteryLeaf);
     cfg_lf.base_phy = PhyModulation::LONG_FAST;
-    let mut a_lf = AnchorBeaconedAgent::<8, _>::new(cfg_lf, DeterministicTestHash);
+    let mut a_lf = AnchorBeaconedAgent::<8, _>::new_unchecked(cfg_lf, DeterministicTestHash);
     a_lf.step(
         NodeInput::AppTx {
             now_ms: 100,
@@ -636,7 +636,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     let mut cfg_ma = AnchorAgentConfig::default_eu868(0x5001, 12, NodeRoleKind::MicroAnchor);
     cfg_ma.enable_adaptive_phy = true;
     cfg_ma.enable_fsk_local = true;
-    let mut ma = AnchorBeaconedAgent::<16, _>::new(cfg_ma, DeterministicTestHash);
+    let mut ma = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg_ma, DeterministicTestHash);
     // MicroAnchor learns upstream HilltopAnchor (cell_id = 1) via beacon
     let mut hilltop_bcn = [0u8; BEACON_EXT_LEN];
     let hb_len = BeaconFrame {
@@ -672,7 +672,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     cfg_leaf.enable_adaptive_phy = true;
     cfg_leaf.enable_fsk_local = true;
     cfg_leaf.adaptive_phy_snr_margin_qdb = 0;
-    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg_leaf, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg_leaf, DeterministicTestHash);
 
     let mut out_l = AgentOutputBuf::<16>::new();
 
@@ -1008,7 +1008,7 @@ fn bounded_uplink_retries_never_exceed_limit() {
 fn eu868_discovery_negative_power_and_high_gain_fail_closed_no_panic() {
     let mut cfg_neg = AnchorAgentConfig::default_eu868(0x6101, 15, NodeRoleKind::BatteryLeaf);
     cfg_neg.tx_power_cb = -100;
-    let mut leaf_neg = AnchorBeaconedAgent::<8, _>::new(cfg_neg, DeterministicTestHash);
+    let mut leaf_neg = AnchorBeaconedAgent::<8, _>::new_unchecked(cfg_neg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
     leaf_neg.step(
         NodeInput::Timer {
@@ -1023,7 +1023,7 @@ fn eu868_discovery_negative_power_and_high_gain_fail_closed_no_panic() {
     let mut cfg_gain = AnchorAgentConfig::default_eu868(0x6102, 16, NodeRoleKind::BatteryLeaf);
     cfg_gain.tx_power_cb = 1_400;
     cfg_gain.antenna_gain_cb = 2_000;
-    let mut leaf_gain = AnchorBeaconedAgent::<8, _>::new(cfg_gain, DeterministicTestHash);
+    let mut leaf_gain = AnchorBeaconedAgent::<8, _>::new_unchecked(cfg_gain, DeterministicTestHash);
     out.clear();
     leaf_gain.step(
         NodeInput::Timer {
@@ -1080,7 +1080,12 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         let epoch = leaf.reboot_epoch();
         let now_ms = 3_000;
         if replace_config {
-            leaf.reset_cold_boot(cfg, DeterministicTestHash, now_ms, &mut out);
+            leaf.reset_cold_boot(
+                cfg.into_validated().unwrap(),
+                DeterministicTestHash,
+                now_ms,
+                &mut out,
+            );
         } else {
             leaf.cold_boot(now_ms, &mut out);
             assert_eq!(leaf.reboot_epoch(), epoch + 1);
@@ -1614,7 +1619,7 @@ fn stale_tx_completion_cannot_finish_the_transmission_started_after_reset() {
             agent.cfg.sim.is_spammer = true;
             agent.cold_boot(2_000, &mut out);
         } else {
-            agent.reset_with_config(agent.cfg, DeterministicTestHash);
+            agent.reset_with_config_unchecked(agent.cfg, DeterministicTestHash);
         }
         agent.cfg.sim.is_spammer = false;
         out.clear();
@@ -1717,7 +1722,7 @@ fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
         )
         .expect("idle burst slot must accept initial burst");
     let old_timer = TimerId::BurstPump { burst: old_id };
-    anchor.reset_with_config(anchor.cfg, DeterministicTestHash);
+    anchor.reset_with_config_unchecked(anchor.cfg, DeterministicTestHash);
     anchor.record_item_in_mmr(31, 90, 500, Priority::P1Standard, false);
     let current_id = anchor
         .begin_burst(
@@ -1895,7 +1900,7 @@ fn s3_on_battery_arms_cad_wakes_on_activity_and_rearms_after_window() {
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
     cfg.enable_cad_wake = true;
-    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     leaf.bootstrap(0, &mut out);
@@ -1984,7 +1989,7 @@ fn battery_powered_micro_anchor_behaves_like_battery_node() {
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
     cfg.enable_cad_wake = true;
-    let mut micro = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut micro = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     micro.bootstrap(0, &mut out);
@@ -2001,7 +2006,7 @@ fn s3_cad_output_rejection_does_not_commit_cad_wor_lock() {
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
     cfg.enable_cad_wake = true;
-    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut full = AgentOutputBuf::<0>::new();
 
     leaf.bootstrap(0, &mut full);
@@ -2026,7 +2031,7 @@ fn cad_wake_disabled_keeps_battery_node_in_sleep() {
     cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
     cfg.power_source = PowerSource::Battery;
     cfg.enable_cad_wake = false;
-    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     leaf.bootstrap(0, &mut out);
@@ -2472,15 +2477,15 @@ fn leaf_stays_awake_for_body_chunk_and_anchor_waits_to_advertise_until_body_arri
     let mut cfg_a1 = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
     cfg_a1.enable_cell_tdma = false;
     let mut anchor1: AnchorBeaconedAgent<32, crate::identity::DeterministicTestHash> =
-        AnchorBeaconedAgent::new(cfg_a1, crate::identity::DeterministicTestHash);
+        AnchorBeaconedAgent::new_unchecked(cfg_a1, crate::identity::DeterministicTestHash);
     let mut cfg_a2 = AnchorAgentConfig::default_us915(11, 1, NodeRoleKind::HilltopAnchor);
     cfg_a2.enable_cell_tdma = false;
     let mut anchor2: AnchorBeaconedAgent<32, crate::identity::DeterministicTestHash> =
-        AnchorBeaconedAgent::new(cfg_a2, crate::identity::DeterministicTestHash);
+        AnchorBeaconedAgent::new_unchecked(cfg_a2, crate::identity::DeterministicTestHash);
     let mut cfg_leaf = AnchorAgentConfig::default_us915(20, 2, NodeRoleKind::BatteryLeaf);
     cfg_leaf.enable_cell_tdma = false;
     let mut leaf: AnchorBeaconedAgent<32, crate::identity::DeterministicTestHash> =
-        AnchorBeaconedAgent::new(cfg_leaf, crate::identity::DeterministicTestHash);
+        AnchorBeaconedAgent::new_unchecked(cfg_leaf, crate::identity::DeterministicTestHash);
 
     let mut out = AgentOutputBuf::<16>::new();
     anchor1.bootstrap(0, &mut out);
@@ -2737,7 +2742,7 @@ fn leaf_stays_awake_for_body_chunk_and_anchor_waits_to_advertise_until_body_arri
 #[test]
 fn require_signed_discovery_fails_closed_for_unknown_peers() {
     let mut leaf: AnchorBeaconedAgent<16, crate::identity::DeterministicTestHash> =
-        AnchorBeaconedAgent::new(
+        AnchorBeaconedAgent::new_unchecked(
             AnchorAgentConfig::default_us915(20, 1, NodeRoleKind::BatteryLeaf),
             crate::identity::DeterministicTestHash,
         );
@@ -2790,7 +2795,7 @@ fn active_chat_window_holds_rx_listen_and_returns_to_deep_sleep_on_expiry_and_re
     let mut cfg = AnchorAgentConfig::default_us915(0x3001, 1, NodeRoleKind::BatteryLeaf);
     cfg.active_chat_hold_ms = 30_000;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     // Initially a battery leaf starts in sleep.
@@ -2853,7 +2858,7 @@ fn active_chat_window_holds_rx_listen_and_returns_to_deep_sleep_on_expiry_and_re
     assert!(leaf.is_active_chat(40_000));
 
     // Hard reset clears active chat hold atomically.
-    leaf.reset_with_config(cfg, DeterministicTestHash);
+    leaf.reset_with_config_unchecked(cfg, DeterministicTestHash);
     assert!(!leaf.is_active_chat(40_000));
     assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
 }
@@ -2865,7 +2870,7 @@ fn local_group_schedule_wakes_with_calibrated_rc_under_one_percent_and_resyncs_p
     let mut cfg = AnchorAgentConfig::default_us915(0x3002, 2, NodeRoleKind::BatteryLeaf);
     cfg.clock_source = ClockSource::UncalibratedRc;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     // Uncalibrated RC starts at stock 7% fallback (70,000 ppm).
@@ -2979,7 +2984,7 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
     let mut cfg = AnchorAgentConfig::default_us915(0x4001, 1, NodeRoleKind::BatteryLeaf);
     cfg.uplink_retry_limit = 1;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     leaf.step(
@@ -3185,7 +3190,7 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
     let mut cfg = AnchorAgentConfig::default_us915(0x5001, 7, NodeRoleKind::BatteryLeaf);
     cfg.beacon_interval_s = 30;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     // Lock leaf onto hilltop anchor 0xA000 via an initial beacon at t = 1_000 ms.
@@ -3295,7 +3300,7 @@ fn beacon_rx_right_after_beacon_tick_relocks_without_drift_double_count() {
     let mut cfg = AnchorAgentConfig::default_us915(0x5011, 8, NodeRoleKind::BatteryLeaf);
     cfg.beacon_interval_s = 30;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     let send_bcn = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
@@ -3355,7 +3360,7 @@ fn leaf_with_hilltop_and_micro_anchor_recovers_from_discovery_join_ack_without_c
     cfg.beacon_interval_s = 30;
     cfg.upstream_sync_interval_s = 20;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     // 1. Lock onto hilltop anchor 0xA000 and record a MicroAnchor 0xB000.
@@ -3489,7 +3494,7 @@ fn simultaneous_micro_anchor_join_acks_preserve_periodic_pull_liveness() {
     cfg.beacon_interval_s = 70;
     cfg.upstream_sync_interval_s = 16;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     let send_ma_ack = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
@@ -3618,10 +3623,14 @@ fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
         cfg_a.chunk_parity_mode = parity;
         cfg_l.chunk_parity_mode = parity;
 
-        let mut anchor =
-            AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_a, DeterministicTestHash);
-        let mut leaf =
-            AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_l, DeterministicTestHash);
+        let mut anchor = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+            cfg_a,
+            DeterministicTestHash,
+        );
+        let mut leaf = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+            cfg_l,
+            DeterministicTestHash,
+        );
         let mut out_a = AgentOutputBuf::<16>::new();
         let mut out_l = AgentOutputBuf::<16>::new();
 
@@ -3802,7 +3811,7 @@ fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue(
     let mut cfg = AnchorAgentConfig::default_us915(0xA000, 0, NodeRoleKind::HilltopAnchor);
     cfg.chunk_parity_mode = ChunkParityMode::None;
     let mut anchor =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     // Seed two 120 B inline records so the bundle spans 2 chunks.
@@ -3905,7 +3914,7 @@ fn busy_radio_uplinks_and_cursor_sync_never_duplicate_into_ctrl_queue() {
     let mut cfg = AnchorAgentConfig::default_us915(71, 2, NodeRoleKind::BatteryLeaf);
     cfg.enable_uplink_ack = true;
     cfg.uplink_retry_limit = 2;
-    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
     let ctx = leaf.power_eval_context();
     leaf.radio.ctrl.commit_tx_started(
@@ -4011,7 +4020,7 @@ fn scoped_sync_filters_anchor_cursor_reply_and_advances_past_out_of_scope_seqs()
     let mut cfg = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
     cfg.enable_scoped_sync = true;
     cfg.enable_cell_tdma = false;
-    let mut anchor = AnchorBeaconedAgent::<32, _>::new(cfg, DeterministicTestHash);
+    let mut anchor = AnchorBeaconedAgent::<32, _>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
     anchor.bootstrap(0, &mut out);
     out.clear();
@@ -4141,8 +4150,8 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
     cfg_b.enable_scoped_sync = true;
     cfg_b.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
 
-    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
-    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
+    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new_unchecked(cfg_a, DeterministicTestHash);
+    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new_unchecked(cfg_b, DeterministicTestHash);
     let mut out_a = AgentOutputBuf::<16>::new();
     let mut out_b = AgentOutputBuf::<16>::new();
     anchor_a.bootstrap(0, &mut out_a);
@@ -4238,8 +4247,8 @@ fn rateless_iblt_eviction_watermark_prevents_repush_of_evicted_history() {
     cfg_b.enable_scoped_sync = true;
     cfg_b.reconcile_mode = InterAnchorReconcileMode::RatelessIblt;
 
-    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
-    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
+    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new_unchecked(cfg_a, DeterministicTestHash);
+    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new_unchecked(cfg_b, DeterministicTestHash);
     let mut out_a = AgentOutputBuf::<16>::new();
     let mut out_b = AgentOutputBuf::<16>::new();
     anchor_a.bootstrap(0, &mut out_a);
@@ -4323,7 +4332,7 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     anchor_cfg.enable_scoped_sync = true;
     anchor_cfg.enable_sack_rlnc = true;
     anchor_cfg.enable_cell_tdma = true;
-    let mut anchor = AnchorBeaconedAgent::<32, _>::new(anchor_cfg, DeterministicTestHash);
+    let mut anchor = AnchorBeaconedAgent::<32, _>::new_unchecked(anchor_cfg, DeterministicTestHash);
     let mut out_a = AgentOutputBuf::<16>::new();
     anchor.bootstrap(0, &mut out_a);
     complete_tx(&mut anchor, 100, &mut out_a);
@@ -4333,7 +4342,7 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     leaf1_cfg.enable_scoped_sync = true;
     leaf1_cfg.enable_sack_rlnc = true;
     leaf1_cfg.local_scope_mask = ScopeMask64::from_scope(1);
-    let mut leaf1 = AnchorBeaconedAgent::<32, _>::new(leaf1_cfg, DeterministicTestHash);
+    let mut leaf1 = AnchorBeaconedAgent::<32, _>::new_unchecked(leaf1_cfg, DeterministicTestHash);
     let mut out_1 = AgentOutputBuf::<16>::new();
     leaf1.bootstrap(0, &mut out_1);
     out_1.clear();
@@ -4342,7 +4351,7 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     leaf2_cfg.enable_scoped_sync = true;
     leaf2_cfg.enable_sack_rlnc = true;
     leaf2_cfg.local_scope_mask = ScopeMask64::from_scope(1);
-    let mut leaf2 = AnchorBeaconedAgent::<32, _>::new(leaf2_cfg, DeterministicTestHash);
+    let mut leaf2 = AnchorBeaconedAgent::<32, _>::new_unchecked(leaf2_cfg, DeterministicTestHash);
     let mut out_2 = AgentOutputBuf::<16>::new();
     leaf2.bootstrap(0, &mut out_2);
     out_2.clear();
@@ -4684,7 +4693,7 @@ fn zombie_periodic_timers_are_fenced_across_rediscovery_and_early_reschedule() {
     cfg.sim.skip_join_pow = true;
     cfg.sim.sim_duration_ms = 3_600_000;
     let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg, DeterministicTestHash);
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
     let mut out = AgentOutputBuf::<16>::new();
 
     let send_ma_ack = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
@@ -4820,8 +4829,10 @@ fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap()
     let mut cfg_b = AnchorAgentConfig::default_eu868(0xA002, 1, NodeRoleKind::HilltopAnchor);
     cfg_b.enable_cell_tdma = false; // direct reply for deterministic single-RTT test
     cfg_b.beacon_interval_s = 60;
-    let mut anchor_b =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_b, DeterministicTestHash);
+    let mut anchor_b = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        cfg_b,
+        DeterministicTestHash,
+    );
     let mut out_b = AgentOutputBuf::<16>::new();
 
     // Seed Anchor B with 3 old events (t = 10s, 20s, 30s) and 1 recent event (t = 500s).
@@ -4844,8 +4855,10 @@ fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap()
     // Leaf already caught up on Anchor A at t = 450_000 ms (overlap = 120_000 -> since_ts_ms = 330_000).
     let mut cfg_l = AnchorAgentConfig::default_eu868(0x1055, 5, NodeRoleKind::BatteryLeaf);
     cfg_l.beacon_interval_s = 60;
-    let mut leaf =
-        AnchorBeaconedAgent::<16, DeterministicTestHash>::new(cfg_l, DeterministicTestHash);
+    let mut leaf = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        cfg_l,
+        DeterministicTestHash,
+    );
     leaf.leaf_sync.advance_mesh_sync_watermark(450_000);
     let a_idx = leaf
         .upsert_tracked_anchor(anchor_b.cell_id(), anchor_b.cfg.node_uid, false)

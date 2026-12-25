@@ -92,9 +92,12 @@ impl ReplayRig {
         anchor_cfg.enable_adaptive_phy = false;
 
         let mut rig = Self {
-            leaf: AnchorBeaconedAgent::new(leaf_cfg, RustCryptoProvider),
-            peer: AnchorBeaconedAgent::new(peer_cfg, RustCryptoProvider),
-            anchor: AnchorBeaconedAgent::new(anchor_cfg, RustCryptoProvider),
+            leaf: AnchorBeaconedAgent::new(leaf_cfg.into_validated().unwrap(), RustCryptoProvider),
+            peer: AnchorBeaconedAgent::new(peer_cfg.into_validated().unwrap(), RustCryptoProvider),
+            anchor: AnchorBeaconedAgent::new(
+                anchor_cfg.into_validated().unwrap(),
+                RustCryptoProvider,
+            ),
             now_ms: 10_000,
             event_id: 500,
             in_flight_p2p: None,

@@ -2050,7 +2050,69 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    pub fn new(cfg: AnchorAgentConfig, crypto: H) -> Self {
+    /// Construct a new agent from a compile-time-validated configuration witness.
+    ///
+    /// Passing a raw unvalidated [`AnchorAgentConfig`] is a compile-time error:
+    ///
+    /// ```compile_fail
+    /// use meshanthrope_core::agent::{AnchorAgentConfig, AnchorBeaconedAgent};
+    /// use meshanthrope_core::crypto::{AeadCipher, CryptoError};
+    /// use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
+    /// use meshanthrope_core::reconcile::NodeRoleKind;
+    ///
+    /// struct DocCrypto;
+    /// impl CryptoHash for DocCrypto {
+    ///     fn sha256(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+    /// }
+    /// impl CryptoVerifier for DocCrypto {
+    ///     fn verify_ed25519(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> bool { false }
+    /// }
+    /// impl AeadCipher for DocCrypto {
+    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> [u8; 16] { [0; 16] }
+    ///     fn decrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 16]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
+    ///     fn decrypt_in_place_truncated_4b(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 4]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
+    /// }
+    ///
+    /// let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
+    /// let _agent = AnchorBeaconedAgent::<8, _>::new(cfg, DocCrypto);
+    /// ```
+    ///
+    /// Construct via [`AnchorAgentConfig::into_validated`]:
+    ///
+    /// ```
+    /// use meshanthrope_core::agent::{AnchorAgentConfig, AnchorBeaconedAgent};
+    /// use meshanthrope_core::crypto::{AeadCipher, CryptoError};
+    /// use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
+    /// use meshanthrope_core::reconcile::NodeRoleKind;
+    ///
+    /// struct DocCrypto;
+    /// impl CryptoHash for DocCrypto {
+    ///     fn sha256(&self, _: &[u8]) -> [u8; 32] { [0; 32] }
+    /// }
+    /// impl CryptoVerifier for DocCrypto {
+    ///     fn verify_ed25519(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> bool { false }
+    /// }
+    /// impl AeadCipher for DocCrypto {
+    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> [u8; 16] { [0; 16] }
+    ///     fn decrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 16]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
+    ///     fn decrypt_in_place_truncated_4b(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 4]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
+    /// }
+    ///
+    /// let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf)
+    ///     .into_validated()
+    ///     .expect("default_us915 is valid");
+    /// let _agent = AnchorBeaconedAgent::<8, _>::new(cfg, DocCrypto);
+    /// ```
+    pub fn new(cfg: ValidatedAnchorAgentConfig, crypto: H) -> Self {
+        Self::new_inner(cfg.into_inner(), crypto)
+    }
+
+    #[cfg(any(test, kani))]
+    pub(crate) fn new_unchecked(cfg: AnchorAgentConfig, crypto: H) -> Self {
+        Self::new_inner(cfg, crypto)
+    }
+
+    fn new_inner(cfg: AnchorAgentConfig, crypto: H) -> Self {
         let cell_id = cfg.node_idx as u32 + 1;
         let is_always_on = matches!(cfg.power_source, PowerSource::Mains);
         let dtn_cap = match cfg.region {
@@ -2150,17 +2212,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    /// Construct a new agent from a compile-time-validated configuration witness.
-    pub fn new_validated(cfg: ValidatedAnchorAgentConfig, crypto: H) -> Self {
-        Self::new(cfg.into_inner(), crypto)
-    }
-
     /// Reset this agent in place from a compile-time-validated configuration witness.
-    pub fn reset_with_validated_config(&mut self, cfg: ValidatedAnchorAgentConfig, crypto: H) {
-        self.reset_with_config(cfg.into_inner(), crypto);
+    pub fn reset_with_config(&mut self, cfg: ValidatedAnchorAgentConfig, crypto: H) {
+        self.reset_with_config_inner(cfg.into_inner(), crypto);
     }
 
-    pub fn reset_with_config(&mut self, cfg: AnchorAgentConfig, crypto: H) {
+    #[cfg(any(test, kani))]
+    pub(crate) fn reset_with_config_unchecked(&mut self, cfg: AnchorAgentConfig, crypto: H) {
+        self.reset_with_config_inner(cfg, crypto);
+    }
+
+    fn reset_with_config_inner(&mut self, cfg: AnchorAgentConfig, crypto: H) {
         let cell_id = cfg.node_idx as u32 + 1;
         let is_always_on = matches!(cfg.power_source, PowerSource::Mains);
         let dtn_cap = match cfg.region {
@@ -2425,7 +2487,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     pub fn reset_cold_boot(
         &mut self,
-        cfg: AnchorAgentConfig,
+        cfg: ValidatedAnchorAgentConfig,
         crypto: H,
         now_ms: u64,
         out: &mut dyn OutputSink,

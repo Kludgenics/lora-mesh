@@ -801,18 +801,9 @@ impl BatchCandidateSpec {
         region: RegionConfig,
         phy: PhyPreset,
     ) -> Result<SimConfig, String> {
-        // 1. Resolve `enable_scoped_sync` without coercing an explicit `false`.
-        let enable_scoped_sync = match self.enable_scoped_sync {
-            Some(explicit) => explicit,
-            None => {
-                self.enable_rateless_iblt == Some(true)
-                    || matches!(
-                        self.reconcile_mode,
-                        Some(SimReconcileMode::ScopedIblt20 | SimReconcileMode::RatelessIblt)
-                    )
-                    || (self.reconcile_mode.is_none() && self.enable_rateless_iblt.is_none())
-            }
-        };
+        // 1. Resolve `enable_scoped_sync` identically to CLI: omitted (`None`) defaults to `true`,
+        //    explicit `Some(false)` is preserved verbatim so contradictory modes fail closed.
+        let enable_scoped_sync = self.enable_scoped_sync.unwrap_or(true);
         let reconcile_mode = resolve_reconcile_mode(
             self.reconcile_mode,
             self.profiles.anchor_always_on.reconcile_mode,
@@ -838,6 +829,11 @@ impl BatchCandidateSpec {
             self.enable_eu_h17_dual_cell,
         )?;
 
+        // Canonicalize legacy booleans inside `profiles.anchor_always_on` from resolved enums.
+        let mut profiles = self.profiles;
+        profiles.anchor_always_on.enable_xor_fec = chunk_parity_mode == SimChunkParityMode::XorFec;
+        profiles.anchor_always_on.enable_iblt_sync = reconcile_mode.uses_iblt();
+
         let cfg = SimConfig {
             region,
             phy,
@@ -861,8 +857,8 @@ impl BatchCandidateSpec {
             enable_adaptive_phy: self.enable_adaptive_phy,
             enable_fsk_local: self.enable_fsk_local,
             enable_cad_wake: self.enable_cad_wake,
-            beacon_interval_s: self.profiles.anchor_always_on.beacon_interval_s,
-            profiles: self.profiles,
+            beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+            profiles,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1020,6 +1016,11 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
     } else {
         0
     };
+    // Canonicalize legacy booleans inside `profiles.anchor_always_on` from resolved enums.
+    let mut profiles = inputs.profiles;
+    profiles.anchor_always_on.enable_xor_fec = chunk_parity_mode == SimChunkParityMode::XorFec;
+    profiles.anchor_always_on.enable_iblt_sync = reconcile_mode.uses_iblt();
+
     let cfg = SimConfig {
         region: inputs.region,
         phy: inputs.phy,
@@ -1043,8 +1044,8 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
         lbt_backoff_max_ms: inputs.lbt_backoff_max_ms,
         enable_scoped_sync,
         enable_graph_color_beacons: inputs.graph_color_beacons,
-        beacon_interval_s: inputs.profiles.anchor_always_on.beacon_interval_s,
-        profiles: inputs.profiles,
+        beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+        profiles,
     };
     cfg.validate()?;
     Ok(cfg)

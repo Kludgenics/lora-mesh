@@ -4,8 +4,9 @@
 use mesh_sim::agents::AnchorBeaconedSimAgent;
 use mesh_sim::protocols::{
     build_sim_config_from_cli, resolve_channel_plan, resolve_chunk_parity_mode,
-    resolve_reconcile_mode, BatchCandidateSpec, CliSimConfigInputs, RoleTuningProfileSet,
-    SimChannelPlan, SimChunkParityMode, SimCoalesceSchedule, SimConfig, SimReconcileMode,
+    resolve_reconcile_mode, AnchorAlwaysOnProfile, BatchCandidateSpec, CliSimConfigInputs,
+    LeafHandheldBatteryProfile, MicroAnchorProxyProfile, RoleTuningProfileSet, SimChannelPlan,
+    SimChunkParityMode, SimCoalesceSchedule, SimConfig, SimReconcileMode,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::terrain::TerrainGrid;
@@ -16,6 +17,8 @@ use meshanthrope_core::agent::{
 };
 use meshanthrope_core::reconcile::NodeRoleKind;
 use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::process::Command;
 
 #[derive(Deserialize)]
 struct BestProfilesFile {
@@ -26,7 +29,21 @@ struct BestProfilesFile {
 #[derive(Deserialize)]
 struct KnobInventoryFile {
     schema_version: u32,
+    phy_catalog: Vec<PhyCatalogEntry>,
+    exempt_fields: Vec<ExemptFieldEntry>,
     knobs: Vec<KnobInventoryEntry>,
+}
+
+#[derive(Deserialize)]
+struct PhyCatalogEntry {
+    cli_name: String,
+    bw_khz: u16,
+}
+
+#[derive(Deserialize)]
+struct ExemptFieldEntry {
+    field: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +53,7 @@ struct KnobInventoryEntry {
     units: String,
     activating_mode: String,
     rust_consumer: String,
+    sim_field: String,
     optuna_param: String,
     cli_flag: String,
 }
@@ -439,23 +457,374 @@ fn rejects_conflicting_old_new_fields_and_illegal_phy_channel_combos() {
 
 #[test]
 fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inventory() {
-    // 1. Verify machine-readable knob inventory is complete and every optuna_param appears in tune_scoped_cohorts.py
+    // 1. Verify machine-readable knob inventory is bidirectionally complete against
+    //    exhaustive Rust struct destructuring, PhyPreset::ALL_CLI, and tune_scoped_cohorts.py.
     let inv_raw = std::fs::read_to_string("../../tools/optuna/knob_inventory.json")
         .expect("tools/optuna/knob_inventory.json must exist");
     let inv: KnobInventoryFile =
         serde_json::from_str(&inv_raw).expect("knob_inventory.json must parse");
-    assert_eq!(inv.schema_version, 1);
-    assert!(
-        inv.knobs.len() >= 40,
-        "expected full tunable knob inventory (>= 40 knobs), got {}",
-        inv.knobs.len()
-    );
+    assert_eq!(inv.schema_version, 2);
+
+    // 1a. PHY catalog matches PhyPreset::ALL_CLI 1-to-1 (name + bw_khz)
+    assert_eq!(inv.phy_catalog.len(), PhyPreset::ALL_CLI.len());
+    for phy in PhyPreset::ALL_CLI {
+        let entry = inv
+            .phy_catalog
+            .iter()
+            .find(|e| e.cli_name == phy.cli_name())
+            .unwrap_or_else(|| panic!("PhyPreset {:?} missing from phy_catalog", phy));
+        assert_eq!(
+            entry.bw_khz,
+            phy.to_modulation().bw_khz(),
+            "bw_khz mismatch for PHY {}",
+            phy.cli_name()
+        );
+        assert_eq!(PhyPreset::parse_cli_name(&entry.cli_name), Some(phy));
+    }
+
+    // 1b. Exhaustive compile-time destructuring (ZERO `..` wildcards!) of every config struct:
+    //     adding any new field anywhere in these 5 structs is a compile error until registered
+    //     in `knob_inventory.json` (either `knobs` or `exempt_fields` with a reason).
+    let mut rust_fields: BTreeSet<String> = BTreeSet::new();
+    {
+        let AnchorAgentConfig {
+            node_uid: _,
+            node_idx: _,
+            role: _,
+            board: _,
+            power_source: _,
+            join_time_ms: _,
+            region: _,
+            base_phy: _,
+            working_freq_hz: _,
+            discovery_freq_hz: _,
+            tx_power_cb: _,
+            antenna_gain_cb: _,
+            xtal_ppm: _,
+            beacon_interval_s: _,
+            beacon_slot_offset_ms: _,
+            inter_anchor_sync_interval_s: _,
+            upstream_sync_interval_s: _,
+            ferry_sync_interval_ms: _,
+            bundle_max_items_per_frame: _,
+            bundle_burst_cap: _,
+            ma_bundle_burst_cap: _,
+            disc_dwell_ms: _,
+            p2_suppress_util_pct: _,
+            neg_mode1_split_k: _,
+            tdma_overlap_beacons: _,
+            enable_cell_tdma: _,
+            enable_uplink_ack: _,
+            enable_adaptive_phy: _,
+            enable_fsk_local: _,
+            enable_cad_wake: _,
+            cad_wake_window_ms: _,
+            cad_wake_cooldown_ms: _,
+            cursor_backoff_base_ms: _,
+            cursor_backoff_snr_scale_ms: _,
+            anchor_hyst_db_x4: _,
+            uplink_retry_limit: _,
+            p2_defer_backoff_ms: _,
+            direct_p2p_snr_margin_db_x4: _,
+            alligator_cooldown_ms: _,
+            active_chat_hold_ms: _,
+            clock_source: _,
+            enable_inter_anchor_state_sync: _,
+            state_sync_max_items: _,
+            enable_fast_backbone: _,
+            backbone_phy_mode: _,
+            backbone_period_ms: _,
+            backbone_window_ms: _,
+            enable_sync_circuit: _,
+            circuit_p2_suppress_util_pct: _,
+            enable_compact_bundle: _,
+            chunk_parity_mode: _,
+            reconcile_mode: _,
+            enable_sack_rlnc: _,
+            coalesce_schedule: _,
+            enable_ma_coalesce: _,
+            enable_eu_sf7_upshift: _,
+            channel_plan: _,
+            immediate_flush_delay_ms: _,
+            micro_anchor_coalesce_delay_ms: _,
+            micro_pull_min_interval_ms: _,
+            leaf_slot_rx_window_ms: _,
+            adaptive_phy_snr_margin_qdb: _,
+            ma_reply_cooldown_ms: _,
+            ma_suppress_when_hilltop_heard: _,
+            enable_scoped_sync: _,
+            local_scope_mask: _,
+            is_concentrator: _,
+            sim: _,
+        } = AnchorAgentConfig::default_us915(0, 0, NodeRoleKind::HilltopAnchor);
+        for f in [
+            "node_uid",
+            "node_idx",
+            "role",
+            "board",
+            "power_source",
+            "join_time_ms",
+            "region",
+            "base_phy",
+            "working_freq_hz",
+            "discovery_freq_hz",
+            "tx_power_cb",
+            "antenna_gain_cb",
+            "xtal_ppm",
+            "beacon_interval_s",
+            "beacon_slot_offset_ms",
+            "inter_anchor_sync_interval_s",
+            "upstream_sync_interval_s",
+            "ferry_sync_interval_ms",
+            "bundle_max_items_per_frame",
+            "bundle_burst_cap",
+            "ma_bundle_burst_cap",
+            "disc_dwell_ms",
+            "p2_suppress_util_pct",
+            "neg_mode1_split_k",
+            "tdma_overlap_beacons",
+            "enable_cell_tdma",
+            "enable_uplink_ack",
+            "enable_adaptive_phy",
+            "enable_fsk_local",
+            "enable_cad_wake",
+            "cad_wake_window_ms",
+            "cad_wake_cooldown_ms",
+            "cursor_backoff_base_ms",
+            "cursor_backoff_snr_scale_ms",
+            "anchor_hyst_db_x4",
+            "uplink_retry_limit",
+            "p2_defer_backoff_ms",
+            "direct_p2p_snr_margin_db_x4",
+            "alligator_cooldown_ms",
+            "active_chat_hold_ms",
+            "clock_source",
+            "enable_inter_anchor_state_sync",
+            "state_sync_max_items",
+            "enable_fast_backbone",
+            "backbone_phy_mode",
+            "backbone_period_ms",
+            "backbone_window_ms",
+            "enable_sync_circuit",
+            "circuit_p2_suppress_util_pct",
+            "enable_compact_bundle",
+            "chunk_parity_mode",
+            "reconcile_mode",
+            "enable_sack_rlnc",
+            "coalesce_schedule",
+            "enable_ma_coalesce",
+            "enable_eu_sf7_upshift",
+            "channel_plan",
+            "immediate_flush_delay_ms",
+            "micro_anchor_coalesce_delay_ms",
+            "micro_pull_min_interval_ms",
+            "leaf_slot_rx_window_ms",
+            "adaptive_phy_snr_margin_qdb",
+            "ma_reply_cooldown_ms",
+            "ma_suppress_when_hilltop_heard",
+            "enable_scoped_sync",
+            "local_scope_mask",
+            "is_concentrator",
+            "sim",
+        ] {
+            rust_fields.insert(format!("AnchorAgentConfig::{f}"));
+        }
+
+        let SimConfig {
+            region: _,
+            phy: _,
+            enable_fsk_local: _,
+            enable_cad_wake: _,
+            enable_adaptive_phy: _,
+            enable_uplink_ack: _,
+            enable_cell_tdma: _,
+            tdma_overlap_beacons: _,
+            enable_concentrator_anchors: _,
+            concentrator_anchor_pct: _,
+            reconcile_mode: _,
+            chunk_parity_mode: _,
+            enable_sack_rlnc: _,
+            coalesce_schedule: _,
+            enable_ma_coalesce: _,
+            enable_eu_sf7_upshift: _,
+            channel_plan: _,
+            enable_lbt_cad: _,
+            lbt_max_retries: _,
+            lbt_backoff_max_ms: _,
+            enable_scoped_sync: _,
+            enable_graph_color_beacons: _,
+            beacon_interval_s: _,
+            profiles,
+        } = SimConfig::default();
+        for f in [
+            "region",
+            "phy",
+            "enable_fsk_local",
+            "enable_cad_wake",
+            "enable_adaptive_phy",
+            "enable_uplink_ack",
+            "enable_cell_tdma",
+            "tdma_overlap_beacons",
+            "enable_concentrator_anchors",
+            "concentrator_anchor_pct",
+            "reconcile_mode",
+            "chunk_parity_mode",
+            "enable_sack_rlnc",
+            "coalesce_schedule",
+            "enable_ma_coalesce",
+            "enable_eu_sf7_upshift",
+            "channel_plan",
+            "enable_lbt_cad",
+            "lbt_max_retries",
+            "lbt_backoff_max_ms",
+            "enable_scoped_sync",
+            "enable_graph_color_beacons",
+            "beacon_interval_s",
+            "profiles",
+        ] {
+            rust_fields.insert(format!("SimConfig::{f}"));
+        }
+
+        let RoleTuningProfileSet {
+            anchor_always_on,
+            micro_anchor_proxy,
+            leaf_handheld_battery,
+        } = profiles;
+        let AnchorAlwaysOnProfile {
+            beacon_interval_s: _,
+            inter_anchor_sync_interval_s: _,
+            bundle_max_items_per_frame: _,
+            bundle_burst_cap: _,
+            disc_dwell_ms: _,
+            p2_suppress_util_pct: _,
+            neg_mode1_split_k: _,
+            enable_inter_anchor_state_sync: _,
+            state_sync_max_items: _,
+            enable_fast_backbone: _,
+            backbone_phy_mode: _,
+            backbone_period_ms: _,
+            backbone_window_ms: _,
+            enable_sync_circuit: _,
+            circuit_p2_suppress_util_pct: _,
+            enable_compact_bundle: _,
+            enable_xor_fec: _,
+            enable_iblt_sync: _,
+            chunk_parity_mode: _,
+            reconcile_mode: _,
+            immediate_flush_delay_ms: _,
+        } = anchor_always_on;
+        for f in [
+            "beacon_interval_s",
+            "inter_anchor_sync_interval_s",
+            "bundle_max_items_per_frame",
+            "bundle_burst_cap",
+            "disc_dwell_ms",
+            "p2_suppress_util_pct",
+            "neg_mode1_split_k",
+            "enable_inter_anchor_state_sync",
+            "state_sync_max_items",
+            "enable_fast_backbone",
+            "backbone_phy_mode",
+            "backbone_period_ms",
+            "backbone_window_ms",
+            "enable_sync_circuit",
+            "circuit_p2_suppress_util_pct",
+            "enable_compact_bundle",
+            "enable_xor_fec",
+            "enable_iblt_sync",
+            "chunk_parity_mode",
+            "reconcile_mode",
+            "immediate_flush_delay_ms",
+        ] {
+            rust_fields.insert(format!("AnchorAlwaysOnProfile::{f}"));
+        }
+
+        let MicroAnchorProxyProfile {
+            upstream_sync_interval_s: _,
+            pull_backoff_ms: _,
+            max_cached_items: _,
+            max_bundle_burst: _,
+            micro_anchor_coalesce_delay_ms: _,
+            micro_pull_min_interval_ms: _,
+            ma_reply_cooldown_ms: _,
+            ma_suppress_when_hilltop_heard: _,
+            ferry_sync_interval_ms: _,
+        } = micro_anchor_proxy;
+        for f in [
+            "upstream_sync_interval_s",
+            "pull_backoff_ms",
+            "max_cached_items",
+            "max_bundle_burst",
+            "micro_anchor_coalesce_delay_ms",
+            "micro_pull_min_interval_ms",
+            "ma_reply_cooldown_ms",
+            "ma_suppress_when_hilltop_heard",
+            "ferry_sync_interval_ms",
+        ] {
+            rust_fields.insert(format!("MicroAnchorProxyProfile::{f}"));
+        }
+
+        let LeafHandheldBatteryProfile {
+            wor_cad_interval_ms: _,
+            slotted_rx_stride: _,
+            cursor_backoff_base_ms: _,
+            cursor_backoff_snr_scale_ms: _,
+            anchor_hyst_db: _,
+            uplink_retry_limit: _,
+            p2_defer_backoff_ms: _,
+            direct_p2p_snr_margin_db: _,
+            cad_wake_window_ms: _,
+            cad_wake_cooldown_ms: _,
+            active_chat_hold_ms: _,
+            leaf_slot_rx_window_ms: _,
+            adaptive_phy_snr_margin_qdb: _,
+            alligator_cooldown_ms: _,
+        } = leaf_handheld_battery;
+        for f in [
+            "wor_cad_interval_ms",
+            "slotted_rx_stride",
+            "cursor_backoff_base_ms",
+            "cursor_backoff_snr_scale_ms",
+            "anchor_hyst_db",
+            "uplink_retry_limit",
+            "p2_defer_backoff_ms",
+            "direct_p2p_snr_margin_db",
+            "cad_wake_window_ms",
+            "cad_wake_cooldown_ms",
+            "active_chat_hold_ms",
+            "leaf_slot_rx_window_ms",
+            "adaptive_phy_snr_margin_qdb",
+            "alligator_cooldown_ms",
+        ] {
+            rust_fields.insert(format!("LeafHandheldBatteryProfile::{f}"));
+        }
+    }
+
+    // 1c. Bidirectional parity between Rust fields and knob_inventory.json
+    let mut inv_fields: BTreeSet<String> = BTreeSet::new();
+    for ex in &inv.exempt_fields {
+        assert!(
+            !ex.reason.is_empty(),
+            "exempt field {} needs a reason",
+            ex.field
+        );
+        assert!(
+            inv_fields.insert(ex.field.clone()),
+            "duplicate exempt field {}",
+            ex.field
+        );
+    }
     let tuner_src = std::fs::read_to_string("../../tools/optuna/tune_scoped_cohorts.py")
         .expect("tune_scoped_cohorts.py must exist");
     for knob in &inv.knobs {
         assert!(!knob.name.is_empty() && !knob.json_path.is_empty());
         assert!(!knob.units.is_empty() && !knob.activating_mode.is_empty());
         assert!(!knob.rust_consumer.is_empty() && !knob.cli_flag.is_empty());
+        assert!(!knob.sim_field.is_empty());
+        inv_fields.insert(knob.sim_field.clone());
+        if knob.rust_consumer.starts_with("AnchorAgentConfig::") {
+            inv_fields.insert(knob.rust_consumer.clone());
+        }
         for param in knob.optuna_param.split('/').map(str::trim) {
             assert!(
                 tuner_src.contains(&format!("\"{param}\"")),
@@ -465,6 +834,16 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             );
         }
     }
+    let missing_from_inventory: Vec<&String> = rust_fields.difference(&inv_fields).collect();
+    let stale_in_inventory: Vec<&String> = inv_fields.difference(&rust_fields).collect();
+    assert!(
+        missing_from_inventory.is_empty(),
+        "Rust config fields missing from knob_inventory.json: {missing_from_inventory:?}"
+    );
+    assert!(
+        stale_in_inventory.is_empty(),
+        "Stale fields in knob_inventory.json not in Rust structs: {stale_in_inventory:?}"
+    );
 
     // 2. Build two distinct legal EU868 125 kHz configs through BOTH BatchCandidateSpec AND CLI,
     //    and assert every mode enum and numeric knob propagates to AnchorBeaconedAgent::config()
@@ -721,4 +1100,152 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         assert_eq!(ca.sim.sim_duration_ms, 120_000);
         assert!(ca.sim.skip_join_pow);
     }
+}
+
+#[test]
+fn cli_and_batch_defaults_match_across_all_reconcile_modes_and_canonicalize_legacy_bools() {
+    let us_prof = RoleTuningProfileSet::for_region(RegionConfig::Us915);
+
+    // 1. Omitted enable_scoped_sync defaults to `true` in BOTH CLI and Batch for every reconcile mode
+    for (mode_str, mode_enum) in [
+        ("negentropy", SimReconcileMode::Negentropy),
+        ("unfiltered_iblt20", SimReconcileMode::UnfilteredIblt20),
+        ("scoped_iblt20", SimReconcileMode::ScopedIblt20),
+        ("rateless_iblt", SimReconcileMode::RatelessIblt),
+    ] {
+        let batch_cfg = serde_json::from_value::<BatchCandidateSpec>(serde_json::json!({
+            "id": 1,
+            "reconcile_mode": mode_str,
+            "chunk_parity_mode": "none",
+            "profiles": us_prof,
+        }))
+        .unwrap()
+        .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
+        .unwrap();
+
+        let mut cli = default_cli_inputs(RegionConfig::Us915, PhyPreset::ShortFast);
+        cli.reconcile_mode = Some(mode_enum);
+        cli.chunk_parity_mode = Some(SimChunkParityMode::None);
+        let cli_cfg = build_sim_config_from_cli(cli).unwrap();
+
+        assert!(batch_cfg.enable_scoped_sync);
+        assert!(cli_cfg.enable_scoped_sync);
+        assert_eq!(batch_cfg.reconcile_mode, mode_enum);
+        assert_eq!(cli_cfg.reconcile_mode, mode_enum);
+        // Legacy profile bools are canonicalized to match resolved enum
+        assert_eq!(
+            batch_cfg.profiles.anchor_always_on.enable_iblt_sync,
+            mode_enum.uses_iblt()
+        );
+        assert_eq!(
+            cli_cfg.profiles.anchor_always_on.enable_iblt_sync,
+            mode_enum.uses_iblt()
+        );
+        assert!(!batch_cfg.profiles.anchor_always_on.enable_xor_fec);
+        assert!(!cli_cfg.profiles.anchor_always_on.enable_xor_fec);
+    }
+
+    // 2. Legacy {"enable_rateless_iblt": false} (omitted enable_scoped_sync) matches CLI --no-rateless-iblt
+    let batch_no_rl = serde_json::from_value::<BatchCandidateSpec>(serde_json::json!({
+        "id": 2,
+        "enable_rateless_iblt": false,
+        "profiles": us_prof,
+    }))
+    .unwrap()
+    .into_sim_config(RegionConfig::Us915, PhyPreset::ShortFast)
+    .unwrap();
+    let mut cli_no_rl = default_cli_inputs(RegionConfig::Us915, PhyPreset::ShortFast);
+    cli_no_rl.no_rateless_iblt = true;
+    let cli_no_rl_cfg = build_sim_config_from_cli(cli_no_rl).unwrap();
+    assert!(batch_no_rl.enable_scoped_sync && cli_no_rl_cfg.enable_scoped_sync);
+    assert_eq!(batch_no_rl.reconcile_mode, SimReconcileMode::ScopedIblt20);
+    assert_eq!(cli_no_rl_cfg.reconcile_mode, SimReconcileMode::ScopedIblt20);
+}
+
+#[test]
+fn adversarial_optuna_sampling_validates_across_every_region_and_phy() {
+    let py_bin = if std::path::Path::new("../../tools/optuna/.venv/bin/python").exists() {
+        "../../tools/optuna/.venv/bin/python"
+    } else {
+        "python3"
+    };
+    let script = r#"
+import json, sys, optuna
+sys.path.insert(0, "../../tools/optuna")
+import tune_scoped_cohorts as tsc
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+out = []
+for region in ("us915", "eu868"):
+    for entry in json.load(open("../../tools/optuna/knob_inventory.json"))["phy_catalog"]:
+        phy = entry["cli_name"]
+        study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=42))
+        cands = []
+        for _ in range(25):
+            tr = study.ask()
+            cands.append(tsc.sample_candidate(tr, region, phy))
+        out.append({"region": region, "phy": phy, "candidates": cands})
+print(json.dumps(out))
+"#;
+    let output = Command::new(py_bin)
+        .arg("-c")
+        .arg(script)
+        .output()
+        .expect("failed to invoke Python Optuna sampler");
+    assert!(
+        output.status.success(),
+        "Optuna sampler script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let groups: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("sampler output must be valid JSON");
+    assert_eq!(groups.len(), 2 * PhyPreset::ALL_CLI.len());
+
+    let mut total_validated = 0usize;
+    let mut saw_scoped_negentropy = false;
+    let mut saw_scoped_unfiltered = false;
+    let mut saw_ma_coalesce_checked = 0usize;
+
+    for group in groups {
+        let region_str = group["region"].as_str().unwrap();
+        let phy_str = group["phy"].as_str().unwrap();
+        let region = if region_str == "eu868" {
+            RegionConfig::Eu868
+        } else {
+            RegionConfig::Us915
+        };
+        let phy = PhyPreset::parse_cli_name(phy_str).expect("phy must parse");
+        for cand_val in group["candidates"].as_array().unwrap() {
+            let spec: BatchCandidateSpec =
+                serde_json::from_value(cand_val.clone()).expect("candidate must deserialize");
+            let cfg = spec.into_sim_config(region, phy).unwrap_or_else(|err| {
+                panic!("invalid Optuna candidate for ({region_str}, {phy_str}): {err}\n{cand_val}")
+            });
+            if cfg.enable_scoped_sync && cfg.reconcile_mode == SimReconcileMode::Negentropy {
+                saw_scoped_negentropy = true;
+            }
+            if cfg.enable_scoped_sync && cfg.reconcile_mode == SimReconcileMode::UnfilteredIblt20 {
+                saw_scoped_unfiltered = true;
+            }
+            if cfg.enable_ma_coalesce {
+                saw_ma_coalesce_checked += 1;
+                assert!(
+                    cfg.profiles.micro_anchor_proxy.ma_reply_cooldown_ms
+                        <= cfg.profiles.leaf_handheld_battery.leaf_slot_rx_window_ms,
+                    "enable_ma_coalesce=true violated cooldown <= leaf_slot_rx_window_ms: {} > {}",
+                    cfg.profiles.micro_anchor_proxy.ma_reply_cooldown_ms,
+                    cfg.profiles.leaf_handheld_battery.leaf_slot_rx_window_ms
+                );
+            }
+            total_validated += 1;
+        }
+    }
+    assert_eq!(total_validated, 2 * PhyPreset::ALL_CLI.len() * 25);
+    assert!(
+        saw_scoped_negentropy && saw_scoped_unfiltered,
+        "enable_scoped_sync=true must independently sample negentropy and unfiltered_iblt20"
+    );
+    assert!(
+        saw_ma_coalesce_checked > 0,
+        "must have exercised enable_ma_coalesce=true cooldown constraint"
+    );
 }

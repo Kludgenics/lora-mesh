@@ -402,7 +402,10 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
     cfg.alligator_cooldown_ms = 30_000;
     cfg.disc_dwell_ms = 600;
     cfg.beacon_interval_s = 55;
-    let mut agent = AnchorBeaconedAgent::<16, RustCryptoProvider>::new(cfg, RustCryptoProvider);
+    let mut agent = AnchorBeaconedAgent::<16, RustCryptoProvider>::new(
+        cfg.into_validated().unwrap(),
+        RustCryptoProvider,
+    );
     let mut out = AgentOutputBuf::<16>::new();
     let mut eu_buckets = default_eu868_buckets();
     let mut us_dwell = default_us915_dwell_buckets();
@@ -436,7 +439,10 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
         match decoded {
             QuintAgentInput::Init => {
                 assert_eq!(idx, 0, "InInit only allowed at state 0");
-                agent = AnchorBeaconedAgent::<16, RustCryptoProvider>::new(cfg, RustCryptoProvider);
+                agent = AnchorBeaconedAgent::<16, RustCryptoProvider>::new(
+                    cfg.into_validated().unwrap(),
+                    RustCryptoProvider,
+                );
                 tracked_tx_len = 0;
             }
             QuintAgentInput::DiscoveryScan { at_ms } => {

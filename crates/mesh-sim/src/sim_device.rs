@@ -593,7 +593,8 @@ mod tests {
         let mut cfg = AnchorAgentConfig::default_eu868(77, 1, NodeRoleKind::BatteryLeaf);
         cfg.board = BoardTarget::XiaoEsp32S3WioSx1262;
         cfg.clock_source = dev.core_clock_source();
-        let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, RustCryptoProvider);
+        let mut leaf =
+            AnchorBeaconedAgent::<16, _>::new(cfg.into_validated().unwrap(), RustCryptoProvider);
         let mut out = AgentOutputBuf::<16>::new();
         leaf.bootstrap(0, &mut out);
         assert_eq!(leaf.effective_clock_source(), ClockSource::UncalibratedRc);

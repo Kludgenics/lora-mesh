@@ -198,7 +198,7 @@ impl AnchorBeaconedSimAgent {
             .into_validated()
             .expect("AnchorBeaconedSimAgent requires a validated AnchorAgentConfig");
         let mut inner = Box::new(PLACEHOLDER_AGENT);
-        inner.reset_with_validated_config(validated_cfg, RustCryptoProvider);
+        inner.reset_with_config(validated_cfg, RustCryptoProvider);
         Self {
             inner,
             allow_beacons,

@@ -264,7 +264,7 @@ fn make_core_agent(cfg: AnchorAgentConfig) -> Box<AnchorBeaconedAgent<64, RustCr
     let mut agent = Box::new(
         AnchorBeaconedAgent::<64, RustCryptoProvider>::zeroed_placeholder(RustCryptoProvider),
     );
-    agent.reset_with_config(cfg, RustCryptoProvider);
+    agent.reset_with_config(cfg.into_validated().unwrap(), RustCryptoProvider);
     agent
 }
 
@@ -675,8 +675,13 @@ fn anchor_agent_fails_closed_on_illegal_rf_configurations() {
         AnchorAgentConfig::default_us915(0x107, 6, NodeRoleKind::HilltopAnchor);
     us_longfast_cfg.base_phy = PhyModulation::LONG_FAST; // 1-ch FHSS illegal under FCC 15.247
 
+    // SimRegime::Unknown fails closed at construction time via ValidatedAnchorAgentConfig.
+    assert!(
+        unknown_cfg.into_validated().is_err(),
+        "SimRegime::Unknown must fail closed at ValidatedAnchorAgentConfig::try_new"
+    );
+
     for (label, cfg) in [
-        ("SimRegime::Unknown", unknown_cfg),
         ("US915 out-of-band 433.92 MHz", oob_us_cfg),
         ("EU868 out-of-band 915 MHz", oob_eu_cfg),
         ("US915 excessive TX power +40 dBm", hi_pwr_us_cfg),
@@ -1357,7 +1362,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
     s3_cfg.enable_cad_wake = true;
     s3_cfg.join_time_ms = 5_000;
     let s3_agent = Box::new(AnchorBeaconedAgent::<16, _>::new(
-        s3_cfg,
+        s3_cfg.into_validated().unwrap(),
         RustCryptoProvider,
     ));
 

@@ -1242,7 +1242,7 @@ fn kani_make_agent(is_anchor: bool, region: SimRegime) -> AnchorBeaconedAgent<8,
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
     cfg.region = region;
-    AnchorBeaconedAgent::new(cfg, KaniMockHash)
+    AnchorBeaconedAgent::new_unchecked(cfg, KaniMockHash)
 }
 
 fn assert_out_237b(out: &AgentOutputBuf<8>) {
@@ -1266,7 +1266,7 @@ fn kani_timer_working_case(role: NodeRoleKind, region: SimRegime, timer_id: Time
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step(
         NodeInput::Timer {
@@ -1393,7 +1393,7 @@ fn kani_timer_discovery_case(role: NodeRoleKind, region: SimRegime) {
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step(
         NodeInput::Timer {
@@ -1447,7 +1447,7 @@ fn kani_app_tx_case(role: NodeRoleKind, region: SimRegime, priority: Priority, p
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(0x2001, 1, role),
         _ => AnchorAgentConfig::default_us915(0x2001, 1, role),
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(config, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(config, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step_app_tx(
         2_000,
@@ -1733,7 +1733,7 @@ fn proof_node_agent_step_237b_radio_rx_beacon_leaf() {
     let is_min: bool = kani::any();
     let now_ms: u64 = 2_000;
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         if use_eu {
             AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
         } else {
@@ -1764,7 +1764,7 @@ fn proof_node_agent_step_237b_radio_rx_beacon_anchor() {
     let is_min: bool = kani::any();
     let now_ms: u64 = 2_000;
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         if use_eu {
             AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
         } else {
@@ -1795,7 +1795,7 @@ fn proof_node_agent_step_237b_radio_rx_frame_leaf() {
     let is_short: bool = kani::any();
     let now_ms: u64 = 2_000;
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         if use_eu {
             AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::BatteryLeaf)
         } else {
@@ -1827,7 +1827,7 @@ fn proof_node_agent_step_237b_radio_rx_frame_anchor() {
     let is_short: bool = kani::any();
     let now_ms: u64 = 2_000;
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         if use_eu {
             AnchorAgentConfig::default_eu868(0x2001, 1, NodeRoleKind::HilltopAnchor)
         } else {
@@ -1864,7 +1864,7 @@ fn proof_node_agent_step_237b_tx_done() {
     } else {
         AnchorAgentConfig::default_us915(0x2001, 1, role)
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.step(
         NodeInput::TxDone {
@@ -1913,7 +1913,7 @@ fn proof_full_output_sink_does_not_commit_tx() {
     } else {
         AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor)
     };
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     agent.seed_queued_tx_for_proof(16);
     let mut full = AgentOutputBuf::<0>::new();
     agent.step(
@@ -1935,7 +1935,7 @@ fn proof_full_output_sink_does_not_commit_tx() {
 #[kani::solver(kissat)]
 fn proof_queued_beacon_schedules_its_post_broadcast() {
     let cfg = AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::HilltopAnchor);
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
     agent.seed_queued_beacon_for_proof(kani::any());
     let blocking_tx = agent.active_tx_id().unwrap();
@@ -2041,7 +2041,7 @@ fn proof_node_agent_fail_closed_check_tx_legal() {
     if use_beacon {
         let mut cfg = AnchorAgentConfig::default_us915(0x3001, 2, NodeRoleKind::HilltopAnchor);
         configure_illegal!(cfg);
-        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
         agent.step(
             NodeInput::Timer {
                 now_ms: 1_500,
@@ -2052,7 +2052,7 @@ fn proof_node_agent_fail_closed_check_tx_legal() {
     } else {
         let mut cfg = AnchorAgentConfig::default_us915(0x3001, 2, NodeRoleKind::BatteryLeaf);
         configure_illegal!(cfg);
-        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+        let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
         agent.step(
             NodeInput::AppTx {
                 now_ms: 1_000,
@@ -2170,7 +2170,7 @@ fn proof_node_agent_monotonic_cursor_in_order_and_dup() {
     const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
     let in_order: bool = kani::any();
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
         KaniMockHash,
     );
@@ -2226,7 +2226,7 @@ fn proof_node_agent_monotonic_cursor_out_of_order_no_skip() {
     const FB: [u8; 48] = crate::agent::kani_fixtures::databundle_48(1, 2, 11, 2);
     let fill_gap: bool = kani::any();
 
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(
         AnchorAgentConfig::default_us915(0x2001, 1, NodeRoleKind::BatteryLeaf),
         KaniMockHash,
     );
@@ -2281,7 +2281,7 @@ fn proof_node_agent_bounded_retries() {
     kani::assume(limit >= 1 && limit <= 3);
     let mut cfg = AnchorAgentConfig::default_us915(0x4001, 4, NodeRoleKind::BatteryLeaf);
     cfg.uplink_retry_limit = limit;
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
 
     agent.step(
@@ -2353,7 +2353,7 @@ fn proof_node_agent_bounded_retries() {
 #[kani::solver(kissat)]
 fn proof_node_agent_p2_util_suppression() {
     let cfg = AnchorAgentConfig::default_us915(0x4001, 4, NodeRoleKind::BatteryLeaf);
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     let mut out = AgentOutputBuf::<8>::new();
 
     let util: u8 = kani::any();
@@ -2403,7 +2403,7 @@ fn proof_cad_wake_preserves_locks_and_cooldown() {
 
     let freq = cfg.working_freq_hz;
     let phy = cfg.base_phy;
-    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new(cfg, KaniMockHash);
+    let mut agent = AnchorBeaconedAgent::<8, KaniMockHash>::new_unchecked(cfg, KaniMockHash);
     let mut full = AgentOutputBuf::<0>::new();
     let mut out = AgentOutputBuf::<8>::new();
 

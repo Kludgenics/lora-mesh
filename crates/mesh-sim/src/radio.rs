@@ -84,6 +84,49 @@ pub enum PhyPreset {
 }
 
 impl PhyPreset {
+    /// All CLI-selectable `PhyPreset` values (single source of truth shared with `knob_inventory.json`).
+    pub const ALL_CLI: [Self; 8] = [
+        Self::ShortFast,
+        Self::ShortTurbo,
+        Self::Sf8_250,
+        Self::Sf8_125,
+        Self::Sf9_125,
+        Self::EuDefFast,
+        Self::LongFast,
+        Self::Fsk50k,
+    ];
+
+    /// Canonical CLI flag string for this PHY preset.
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::ShortFast => "short_fast",
+            Self::ShortTurbo => "short_turbo",
+            Self::Sf8_250 => "sf8_250",
+            Self::Sf8_125 => "sf8_125",
+            Self::Sf9_125 => "sf9_125",
+            Self::EuDefFast => "eu_def_fast",
+            Self::MeshCoreUs => "meshcore_us",
+            Self::LongFast => "long_fast",
+            Self::Fsk50k => "fsk_50k",
+        }
+    }
+
+    /// Parse a CLI PHY string into a `PhyPreset` (SSOT for `mesh-sim` CLI & Python tools).
+    pub fn parse_cli_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "short_fast" => Some(Self::ShortFast),
+            "short_turbo" => Some(Self::ShortTurbo),
+            "sf8_250" => Some(Self::Sf8_250),
+            "sf8_125" => Some(Self::Sf8_125),
+            "sf9_125" => Some(Self::Sf9_125),
+            "eu_def_fast" => Some(Self::EuDefFast),
+            "meshcore_us" => Some(Self::MeshCoreUs),
+            "long_fast" => Some(Self::LongFast),
+            "fsk_50k" => Some(Self::Fsk50k),
+            _ => None,
+        }
+    }
+
     pub fn from_modulation(m: PhyModulation) -> Self {
         match m {
             PhyModulation::Lora {

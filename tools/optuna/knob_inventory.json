@@ -1,6 +1,49 @@
 {
-  "schema_version": 1,
-  "description": "Machine-readable inventory of every tunable protocol and simulator parameter across CLI, BatchCandidateSpec JSON, RoleTuningProfileSet, AnchorAgentConfig, and tools/optuna/tune_scoped_cohorts.py.",
+  "schema_version": 2,
+  "description": "Machine-readable SSOT inventory of every tunable protocol/simulator knob, explicit field exemptions, and CLI PHY bandwidth catalog verified mechanically against Rust structs and tools/optuna/tune_scoped_cohorts.py.",
+  "phy_catalog": [
+    { "cli_name": "short_fast", "bw_khz": 250 },
+    { "cli_name": "short_turbo", "bw_khz": 500 },
+    { "cli_name": "sf8_250", "bw_khz": 250 },
+    { "cli_name": "sf8_125", "bw_khz": 125 },
+    { "cli_name": "sf9_125", "bw_khz": 125 },
+    { "cli_name": "eu_def_fast", "bw_khz": 125 },
+    { "cli_name": "long_fast", "bw_khz": 250 },
+    { "cli_name": "fsk_50k", "bw_khz": 100 }
+  ],
+  "exempt_fields": [
+    { "field": "AnchorAgentConfig::node_uid", "reason": "per-node identity" },
+    { "field": "AnchorAgentConfig::node_idx", "reason": "per-node scenario index" },
+    { "field": "AnchorAgentConfig::role", "reason": "per-node scenario topology role" },
+    { "field": "AnchorAgentConfig::board", "reason": "per-node hardware board target" },
+    { "field": "AnchorAgentConfig::power_source", "reason": "per-node mains vs battery hardware power" },
+    { "field": "AnchorAgentConfig::join_time_ms", "reason": "per-node scenario join schedule" },
+    { "field": "AnchorAgentConfig::region", "reason": "regulatory scenario regime (fixed by CLI --region)" },
+    { "field": "AnchorAgentConfig::base_phy", "reason": "base modulation (fixed by CLI --phy)" },
+    { "field": "AnchorAgentConfig::working_freq_hz", "reason": "derived from region, base_phy, cell_parity, and channel_plan" },
+    { "field": "AnchorAgentConfig::discovery_freq_hz", "reason": "fixed by regulatory region discovery channel" },
+    { "field": "AnchorAgentConfig::tx_power_cb", "reason": "per-node hardware / regulatory ERP limit" },
+    { "field": "AnchorAgentConfig::antenna_gain_cb", "reason": "per-node antenna hardware parameter" },
+    { "field": "AnchorAgentConfig::xtal_ppm", "reason": "per-node hardware crystal tolerance" },
+    { "field": "AnchorAgentConfig::beacon_slot_offset_ms", "reason": "derived from repeater slot / graph-color beacon schedule" },
+    { "field": "AnchorAgentConfig::clock_source", "reason": "derived from board hardware XTAL vs RC oscillator" },
+    { "field": "AnchorAgentConfig::local_scope_mask", "reason": "per-node cohort audience subscription" },
+    { "field": "AnchorAgentConfig::is_concentrator", "reason": "standalone SX1302 hardware study flag (outside Optuna)" },
+    { "field": "AnchorAgentConfig::sim", "reason": "simulator-only runtime hooks (SimRuntimeHooks::PRODUCTION on MCU)" },
+    { "field": "SimConfig::region", "reason": "regulatory scenario regime (fixed by CLI --region)" },
+    { "field": "SimConfig::phy", "reason": "base modulation (fixed by CLI --phy)" },
+    { "field": "SimConfig::enable_concentrator_anchors", "reason": "standalone SX1302 hardware study flag (outside Optuna)" },
+    { "field": "SimConfig::concentrator_anchor_pct", "reason": "standalone SX1302 hardware study flag (outside Optuna)" },
+    { "field": "SimConfig::beacon_interval_s", "reason": "derived mirror of profiles.anchor_always_on.beacon_interval_s" },
+    { "field": "SimConfig::profiles", "reason": "container struct whose fields are individually inventoried" },
+    { "field": "AnchorAlwaysOnProfile::enable_xor_fec", "reason": "legacy JSON compatibility mirror derived from chunk_parity_mode" },
+    { "field": "AnchorAlwaysOnProfile::enable_iblt_sync", "reason": "legacy JSON compatibility mirror derived from reconcile_mode" },
+    { "field": "AnchorAlwaysOnProfile::chunk_parity_mode", "reason": "optional profile-level override of top-level chunk_parity_mode" },
+    { "field": "AnchorAlwaysOnProfile::reconcile_mode", "reason": "optional profile-level override of top-level reconcile_mode" },
+    { "field": "MicroAnchorProxyProfile::pull_backoff_ms", "reason": "legacy_json_compat_unused_at_runtime" },
+    { "field": "MicroAnchorProxyProfile::max_cached_items", "reason": "legacy_json_compat_unused_at_runtime" },
+    { "field": "LeafHandheldBatteryProfile::slotted_rx_stride", "reason": "legacy_json_compat_unused_at_runtime" }
+  ],
   "knobs": [
     {
       "name": "enable_scoped_sync",
@@ -9,6 +52,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_scoped_sync",
+      "sim_field": "SimConfig::enable_scoped_sync",
       "optuna_param": "enable_scoped_sync",
       "cli_flag": "--scoped-sync / --no-scoped-sync"
     },
@@ -17,8 +61,9 @@
       "json_path": "reconcile_mode",
       "units": "enum",
       "domain": ["negentropy", "unfiltered_iblt20", "scoped_iblt20", "rateless_iblt"],
-      "activating_mode": "scoped_iblt20|rateless_iblt require enable_scoped_sync=true",
+      "activating_mode": "scoped_iblt20|rateless_iblt require enable_scoped_sync=true; negentropy|unfiltered_iblt20 allowed with either",
       "rust_consumer": "AnchorAgentConfig::reconcile_mode",
+      "sim_field": "SimConfig::reconcile_mode",
       "optuna_param": "reconcile_mode_scoped / reconcile_mode_unscoped",
       "cli_flag": "--reconcile-mode"
     },
@@ -29,6 +74,7 @@
       "domain": ["none", "xor_fec", "rlnc_broadcast"],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::chunk_parity_mode",
+      "sim_field": "SimConfig::chunk_parity_mode",
       "optuna_param": "chunk_parity_mode",
       "cli_flag": "--chunk-parity-mode"
     },
@@ -37,8 +83,9 @@
       "json_path": "channel_plan",
       "units": "enum",
       "domain": ["us915_fhss", "eu868_h17_single", "eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"],
-      "activating_mode": "eu868_h17_*125k require region=eu868 and phy.bw_khz<=125",
+      "activating_mode": "derived from phy_catalog bw_khz<=125 on region=eu868",
       "rust_consumer": "AnchorAgentConfig::channel_plan",
+      "sim_field": "SimConfig::channel_plan",
       "optuna_param": "channel_plan",
       "cli_flag": "--channel-plan"
     },
@@ -49,6 +96,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_sack_rlnc",
+      "sim_field": "SimConfig::enable_sack_rlnc",
       "optuna_param": "enable_sack_rlnc",
       "cli_flag": "--no-sack-rlnc"
     },
@@ -59,6 +107,7 @@
       "domain": ["immediate", "post-beacon", "next-beacon"],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::coalesce_schedule",
+      "sim_field": "SimConfig::coalesce_schedule",
       "optuna_param": "coalesce_mode",
       "cli_flag": "--coalesce-mode"
     },
@@ -69,6 +118,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_ma_coalesce",
+      "sim_field": "SimConfig::enable_ma_coalesce",
       "optuna_param": "enable_ma_coalesce",
       "cli_flag": "--ma-coalesce"
     },
@@ -79,6 +129,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_cell_tdma",
+      "sim_field": "SimConfig::enable_cell_tdma",
       "optuna_param": "enable_cell_tdma",
       "cli_flag": "--cell-tdma / --no-cell-tdma"
     },
@@ -89,6 +140,7 @@
       "domain": [1, 3],
       "activating_mode": "enable_cell_tdma=true",
       "rust_consumer": "AnchorAgentConfig::tdma_overlap_beacons",
+      "sim_field": "SimConfig::tdma_overlap_beacons",
       "optuna_param": "tdma_overlap_beacons",
       "cli_flag": "--tdma-overlap"
     },
@@ -99,6 +151,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_uplink_ack",
+      "sim_field": "SimConfig::enable_uplink_ack",
       "optuna_param": "enable_uplink_ack",
       "cli_flag": "--uplink-ack / --no-uplink-ack"
     },
@@ -109,6 +162,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_adaptive_phy",
+      "sim_field": "SimConfig::enable_adaptive_phy",
       "optuna_param": "enable_adaptive_phy",
       "cli_flag": "--adaptive-phy / --no-adaptive-phy"
     },
@@ -119,6 +173,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_fsk_local",
+      "sim_field": "SimConfig::enable_fsk_local",
       "optuna_param": "enable_fsk_local",
       "cli_flag": "--fsk-local / --no-fsk-local"
     },
@@ -129,6 +184,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::enable_cad_wake",
+      "sim_field": "SimConfig::enable_cad_wake",
       "optuna_param": "enable_cad_wake",
       "cli_flag": "--cad-wake"
     },
@@ -139,6 +195,7 @@
       "domain": [false, true],
       "activating_mode": "region=eu868",
       "rust_consumer": "AnchorAgentConfig::enable_eu_sf7_upshift",
+      "sim_field": "SimConfig::enable_eu_sf7_upshift",
       "optuna_param": "enable_eu_sf7_upshift",
       "cli_flag": "--eu-sf7-upshift"
     },
@@ -149,6 +206,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "SimConfig::enable_lbt_cad",
+      "sim_field": "SimConfig::enable_lbt_cad",
       "optuna_param": "enable_lbt_cad",
       "cli_flag": "--lbt-cad"
     },
@@ -159,6 +217,7 @@
       "domain": [1, 8],
       "activating_mode": "enable_lbt_cad=true",
       "rust_consumer": "SimConfig::lbt_max_retries",
+      "sim_field": "SimConfig::lbt_max_retries",
       "optuna_param": "lbt_max_retries",
       "cli_flag": "--lbt-max-retries"
     },
@@ -169,6 +228,7 @@
       "domain": [80, 2000],
       "activating_mode": "enable_lbt_cad=true",
       "rust_consumer": "SimConfig::lbt_backoff_max_ms",
+      "sim_field": "SimConfig::lbt_backoff_max_ms",
       "optuna_param": "lbt_backoff_max_ms",
       "cli_flag": "--lbt-backoff-max-ms"
     },
@@ -179,6 +239,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "SimConfig::enable_graph_color_beacons",
+      "sim_field": "SimConfig::enable_graph_color_beacons",
       "optuna_param": "enable_graph_color_beacons",
       "cli_flag": "--graph-color-beacons"
     },
@@ -189,6 +250,7 @@
       "domain": [35, 110],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::beacon_interval_s",
+      "sim_field": "AnchorAlwaysOnProfile::beacon_interval_s",
       "optuna_param": "beacon_interval_s",
       "cli_flag": "--profile-json"
     },
@@ -199,6 +261,7 @@
       "domain": [12, 48],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::inter_anchor_sync_interval_s",
+      "sim_field": "AnchorAlwaysOnProfile::inter_anchor_sync_interval_s",
       "optuna_param": "inter_anchor_sync_interval_s",
       "cli_flag": "--profile-json"
     },
@@ -209,6 +272,7 @@
       "domain": [8, 22],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::bundle_max_items_per_frame",
+      "sim_field": "AnchorAlwaysOnProfile::bundle_max_items_per_frame",
       "optuna_param": "bundle_max_items_per_frame",
       "cli_flag": "--profile-json"
     },
@@ -219,6 +283,7 @@
       "domain": [24, 80],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::bundle_burst_cap",
+      "sim_field": "AnchorAlwaysOnProfile::bundle_burst_cap",
       "optuna_param": "bundle_burst_cap",
       "cli_flag": "--profile-json"
     },
@@ -229,6 +294,7 @@
       "domain": [800, 1800],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::disc_dwell_ms",
+      "sim_field": "AnchorAlwaysOnProfile::disc_dwell_ms",
       "optuna_param": "disc_dwell_ms",
       "cli_flag": "--profile-json"
     },
@@ -239,6 +305,7 @@
       "domain": [30, 60],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::p2_suppress_util_pct",
+      "sim_field": "AnchorAlwaysOnProfile::p2_suppress_util_pct",
       "optuna_param": "p2_suppress_util_pct",
       "cli_flag": "--profile-json"
     },
@@ -249,7 +316,107 @@
       "domain": [4, 10],
       "activating_mode": "reconcile_mode=negentropy",
       "rust_consumer": "AnchorAgentConfig::neg_mode1_split_k",
+      "sim_field": "AnchorAlwaysOnProfile::neg_mode1_split_k",
       "optuna_param": "neg_mode1_split_k",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "enable_inter_anchor_state_sync",
+      "json_path": "profiles.anchor_always_on.enable_inter_anchor_state_sync",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_inter_anchor_state_sync",
+      "sim_field": "AnchorAlwaysOnProfile::enable_inter_anchor_state_sync",
+      "optuna_param": "enable_inter_anchor_state_sync",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "state_sync_max_items",
+      "json_path": "profiles.anchor_always_on.state_sync_max_items",
+      "units": "items",
+      "domain": [4, 24],
+      "activating_mode": "enable_inter_anchor_state_sync=true",
+      "rust_consumer": "AnchorAgentConfig::state_sync_max_items",
+      "sim_field": "AnchorAlwaysOnProfile::state_sync_max_items",
+      "optuna_param": "state_sync_max_items",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "enable_fast_backbone",
+      "json_path": "profiles.anchor_always_on.enable_fast_backbone",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_fast_backbone",
+      "sim_field": "AnchorAlwaysOnProfile::enable_fast_backbone",
+      "optuna_param": "enable_fast_backbone",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "backbone_phy_mode",
+      "json_path": "profiles.anchor_always_on.backbone_phy_mode",
+      "units": "enum_u8",
+      "domain": [0, 1],
+      "activating_mode": "enable_fast_backbone=true",
+      "rust_consumer": "AnchorAgentConfig::backbone_phy_mode",
+      "sim_field": "AnchorAlwaysOnProfile::backbone_phy_mode",
+      "optuna_param": "backbone_phy_mode",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "backbone_period_ms",
+      "json_path": "profiles.anchor_always_on.backbone_period_ms",
+      "units": "ms",
+      "domain": [6000, 30000],
+      "activating_mode": "enable_fast_backbone=true",
+      "rust_consumer": "AnchorAgentConfig::backbone_period_ms",
+      "sim_field": "AnchorAlwaysOnProfile::backbone_period_ms",
+      "optuna_param": "backbone_period_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "backbone_window_ms",
+      "json_path": "profiles.anchor_always_on.backbone_window_ms",
+      "units": "ms",
+      "domain": [400, 3000],
+      "activating_mode": "enable_fast_backbone=true",
+      "rust_consumer": "AnchorAgentConfig::backbone_window_ms",
+      "sim_field": "AnchorAlwaysOnProfile::backbone_window_ms",
+      "optuna_param": "backbone_window_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "enable_sync_circuit",
+      "json_path": "profiles.anchor_always_on.enable_sync_circuit",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_sync_circuit",
+      "sim_field": "AnchorAlwaysOnProfile::enable_sync_circuit",
+      "optuna_param": "enable_sync_circuit",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "circuit_p2_suppress_util_pct",
+      "json_path": "profiles.anchor_always_on.circuit_p2_suppress_util_pct",
+      "units": "pct",
+      "domain": [15, 50],
+      "activating_mode": "enable_sync_circuit=true",
+      "rust_consumer": "AnchorAgentConfig::circuit_p2_suppress_util_pct",
+      "sim_field": "AnchorAlwaysOnProfile::circuit_p2_suppress_util_pct",
+      "optuna_param": "circuit_p2_suppress_util_pct",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "enable_compact_bundle",
+      "json_path": "profiles.anchor_always_on.enable_compact_bundle",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_compact_bundle",
+      "sim_field": "AnchorAlwaysOnProfile::enable_compact_bundle",
+      "optuna_param": "enable_compact_bundle",
       "cli_flag": "--profile-json"
     },
     {
@@ -259,6 +426,7 @@
       "domain": [100, 1200],
       "activating_mode": "coalesce_mode=immediate",
       "rust_consumer": "AnchorAgentConfig::immediate_flush_delay_ms",
+      "sim_field": "AnchorAlwaysOnProfile::immediate_flush_delay_ms",
       "optuna_param": "immediate_flush_delay_ms",
       "cli_flag": "--profile-json"
     },
@@ -269,6 +437,7 @@
       "domain": [8, 28],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::upstream_sync_interval_s",
+      "sim_field": "MicroAnchorProxyProfile::upstream_sync_interval_s",
       "optuna_param": "upstream_sync_interval_s",
       "cli_flag": "--profile-json"
     },
@@ -279,6 +448,7 @@
       "domain": [12, 48],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::ma_bundle_burst_cap",
+      "sim_field": "MicroAnchorProxyProfile::max_bundle_burst",
       "optuna_param": "ma_max_bundle_burst",
       "cli_flag": "--profile-json"
     },
@@ -289,6 +459,7 @@
       "domain": [100, 900],
       "activating_mode": "enable_ma_coalesce=true",
       "rust_consumer": "AnchorAgentConfig::micro_anchor_coalesce_delay_ms",
+      "sim_field": "MicroAnchorProxyProfile::micro_anchor_coalesce_delay_ms",
       "optuna_param": "ma_coalesce_delay_ms",
       "cli_flag": "--profile-json"
     },
@@ -299,6 +470,7 @@
       "domain": [15000, 110000],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::micro_pull_min_interval_ms",
+      "sim_field": "MicroAnchorProxyProfile::micro_pull_min_interval_ms",
       "optuna_param": "ma_pull_min_interval_ms",
       "cli_flag": "--profile-json"
     },
@@ -307,9 +479,10 @@
       "json_path": "profiles.micro_anchor_proxy.ma_reply_cooldown_ms",
       "units": "ms",
       "domain": [0, 20000],
-      "activating_mode": "ma_suppress_when_hilltop_heard=false",
+      "activating_mode": "ma_suppress_when_hilltop_heard=false (capped <= leaf_slot_rx_window_ms when enable_ma_coalesce=true)",
       "rust_consumer": "AnchorAgentConfig::ma_reply_cooldown_ms",
-      "optuna_param": "ma_reply_cooldown_ms",
+      "sim_field": "MicroAnchorProxyProfile::ma_reply_cooldown_ms",
+      "optuna_param": "ma_reply_cooldown_ms / ma_reply_cooldown_ms_coalesced",
       "cli_flag": "--profile-json"
     },
     {
@@ -319,6 +492,7 @@
       "domain": [false, true],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::ma_suppress_when_hilltop_heard",
+      "sim_field": "MicroAnchorProxyProfile::ma_suppress_when_hilltop_heard",
       "optuna_param": "ma_suppress_when_hilltop_heard",
       "cli_flag": "--profile-json"
     },
@@ -329,7 +503,19 @@
       "domain": [10000, 40000],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::ferry_sync_interval_ms",
+      "sim_field": "MicroAnchorProxyProfile::ferry_sync_interval_ms",
       "optuna_param": "ferry_sync_interval_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "wor_cad_interval_ms",
+      "json_path": "profiles.leaf_handheld_battery.wor_cad_interval_ms",
+      "units": "ms",
+      "domain": [1500, 6000],
+      "activating_mode": "enable_cad_wake=true",
+      "rust_consumer": "SimEther::wor_cad_interval_ms",
+      "sim_field": "LeafHandheldBatteryProfile::wor_cad_interval_ms",
+      "optuna_param": "wor_cad_interval_ms",
       "cli_flag": "--profile-json"
     },
     {
@@ -339,6 +525,7 @@
       "domain": [40, 280],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::cursor_backoff_base_ms",
+      "sim_field": "LeafHandheldBatteryProfile::cursor_backoff_base_ms",
       "optuna_param": "cursor_backoff_base_ms",
       "cli_flag": "--profile-json"
     },
@@ -349,6 +536,7 @@
       "domain": [10, 60],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::cursor_backoff_snr_scale_ms",
+      "sim_field": "LeafHandheldBatteryProfile::cursor_backoff_snr_scale_ms",
       "optuna_param": "cursor_backoff_snr_scale_ms",
       "cli_flag": "--profile-json"
     },
@@ -359,6 +547,7 @@
       "domain": [2.0, 8.0],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::anchor_hyst_db_x4",
+      "sim_field": "LeafHandheldBatteryProfile::anchor_hyst_db",
       "optuna_param": "anchor_hyst_db",
       "cli_flag": "--profile-json"
     },
@@ -369,6 +558,7 @@
       "domain": [1, 3],
       "activating_mode": "enable_uplink_ack=true",
       "rust_consumer": "AnchorAgentConfig::uplink_retry_limit",
+      "sim_field": "LeafHandheldBatteryProfile::uplink_retry_limit",
       "optuna_param": "uplink_retry_limit",
       "cli_flag": "--profile-json"
     },
@@ -379,6 +569,7 @@
       "domain": [1000, 4000],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::p2_defer_backoff_ms",
+      "sim_field": "LeafHandheldBatteryProfile::p2_defer_backoff_ms",
       "optuna_param": "p2_defer_backoff_ms",
       "cli_flag": "--profile-json"
     },
@@ -389,6 +580,7 @@
       "domain": [2.0, 8.0],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::direct_p2p_snr_margin_db_x4",
+      "sim_field": "LeafHandheldBatteryProfile::direct_p2p_snr_margin_db",
       "optuna_param": "direct_p2p_snr_margin_db",
       "cli_flag": "--profile-json"
     },
@@ -399,6 +591,7 @@
       "domain": [80, 300],
       "activating_mode": "enable_cad_wake=true",
       "rust_consumer": "AnchorAgentConfig::cad_wake_window_ms",
+      "sim_field": "LeafHandheldBatteryProfile::cad_wake_window_ms",
       "optuna_param": "cad_wake_window_ms",
       "cli_flag": "--profile-json"
     },
@@ -409,6 +602,7 @@
       "domain": [1000, 6000],
       "activating_mode": "enable_cad_wake=true",
       "rust_consumer": "AnchorAgentConfig::cad_wake_cooldown_ms",
+      "sim_field": "LeafHandheldBatteryProfile::cad_wake_cooldown_ms",
       "optuna_param": "cad_wake_cooldown_ms",
       "cli_flag": "--profile-json"
     },
@@ -419,6 +613,7 @@
       "domain": [0, 6000],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::active_chat_hold_ms",
+      "sim_field": "LeafHandheldBatteryProfile::active_chat_hold_ms",
       "optuna_param": "active_chat_hold_ms",
       "cli_flag": "--profile-json"
     },
@@ -429,6 +624,7 @@
       "domain": [500, 2200],
       "activating_mode": "coalesce_mode=post-beacon",
       "rust_consumer": "AnchorAgentConfig::leaf_slot_rx_window_ms",
+      "sim_field": "LeafHandheldBatteryProfile::leaf_slot_rx_window_ms",
       "optuna_param": "leaf_slot_rx_window_ms",
       "cli_flag": "--profile-json"
     },
@@ -439,6 +635,7 @@
       "domain": [-8, 24],
       "activating_mode": "enable_adaptive_phy=true",
       "rust_consumer": "AnchorAgentConfig::adaptive_phy_snr_margin_qdb",
+      "sim_field": "LeafHandheldBatteryProfile::adaptive_phy_snr_margin_qdb",
       "optuna_param": "adaptive_phy_snr_margin_qdb",
       "cli_flag": "--profile-json"
     },
@@ -449,6 +646,7 @@
       "domain": [15000, 60000],
       "activating_mode": "always",
       "rust_consumer": "AnchorAgentConfig::alligator_cooldown_ms",
+      "sim_field": "LeafHandheldBatteryProfile::alligator_cooldown_ms",
       "optuna_param": "alligator_cooldown_ms",
       "cli_flag": "--profile-json"
     }

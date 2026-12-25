@@ -23,8 +23,36 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "mesh-sim"
 BEST_PROFILES_PATH = ROOT / "tools" / "optuna" / "best_profiles.json"
+KNOB_INVENTORY_PATH = ROOT / "tools" / "optuna" / "knob_inventory.json"
 
 _BEST_PROFILES_CACHE: dict[str, Any] | None = None
+_PHY_BW_KHZ_CACHE: dict[str, int] | None = None
+
+
+def phy_bw_khz(phy: str) -> int:
+    """Look up PHY bandwidth (kHz) from the Rust-verified `knob_inventory.json` PHY catalog."""
+    global _PHY_BW_KHZ_CACHE
+    if _PHY_BW_KHZ_CACHE is None:
+        with KNOB_INVENTORY_PATH.open("r", encoding="utf-8") as f:
+            inv = json.load(f)
+        _PHY_BW_KHZ_CACHE = {
+            entry["cli_name"].lower(): int(entry["bw_khz"]) for entry in inv["phy_catalog"]
+        }
+    key = phy.lower()
+    if key not in _PHY_BW_KHZ_CACHE:
+        raise ValueError(
+            f"unknown PHY '{phy}'; expected one of {sorted(_PHY_BW_KHZ_CACHE.keys())}"
+        )
+    return _PHY_BW_KHZ_CACHE[key]
+
+
+def legal_channel_plans(region: str, phy: str) -> list[str]:
+    """Derive legal `channel_plan` values strictly from Rust's PHY bandwidth catalog."""
+    if region != "eu868":
+        return ["us915_fhss"]
+    if phy_bw_khz(phy) > 125:
+        return ["eu868_h17_single"]
+    return ["eu868_h17_single", "eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"]
 
 
 def base_profile(region: str) -> dict[str, Any]:
@@ -48,7 +76,8 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
     enable_scoped_sync = trial.suggest_categorical("enable_scoped_sync", [False, True])
     if enable_scoped_sync:
         reconcile_mode = trial.suggest_categorical(
-            "reconcile_mode_scoped", ["scoped_iblt20", "rateless_iblt"]
+            "reconcile_mode_scoped",
+            ["negentropy", "unfiltered_iblt20", "scoped_iblt20", "rateless_iblt"],
         )
     else:
         reconcile_mode = trial.suggest_categorical(
@@ -81,7 +110,7 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
         lbt_max_retries = 4
         lbt_backoff_max_ms = 400
 
-    # 2. Anchor always-on numeric knobs (conditional where mode-gated)
+    # 2. Anchor always-on numeric & combinatorial knobs (conditional where mode-gated)
     a["beacon_interval_s"] = trial.suggest_int("beacon_interval_s", 35, 110, step=5)
     a["inter_anchor_sync_interval_s"] = trial.suggest_int(
         "inter_anchor_sync_interval_s", 12, 48, step=4
@@ -92,31 +121,28 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
     a["p2_suppress_util_pct"] = trial.suggest_int("p2_suppress_util_pct", 30, 60, step=5)
     if reconcile_mode == "negentropy":
         a["neg_mode1_split_k"] = trial.suggest_int("neg_mode1_split_k", 4, 10, step=2)
+    a["enable_inter_anchor_state_sync"] = trial.suggest_categorical(
+        "enable_inter_anchor_state_sync", [False, True]
+    )
+    if a["enable_inter_anchor_state_sync"]:
+        a["state_sync_max_items"] = trial.suggest_int("state_sync_max_items", 4, 24, step=4)
+    a["enable_fast_backbone"] = trial.suggest_categorical("enable_fast_backbone", [False, True])
+    if a["enable_fast_backbone"]:
+        a["backbone_phy_mode"] = trial.suggest_categorical("backbone_phy_mode", [0, 1])
+        a["backbone_period_ms"] = trial.suggest_int("backbone_period_ms", 6000, 30000, step=3000)
+        a["backbone_window_ms"] = trial.suggest_int("backbone_window_ms", 400, 3000, step=200)
+    a["enable_sync_circuit"] = trial.suggest_categorical("enable_sync_circuit", [False, True])
+    if a["enable_sync_circuit"]:
+        a["circuit_p2_suppress_util_pct"] = trial.suggest_int(
+            "circuit_p2_suppress_util_pct", 15, 50, step=5
+        )
+    a["enable_compact_bundle"] = trial.suggest_categorical("enable_compact_bundle", [False, True])
     if coalesce_mode == "immediate":
         a["immediate_flush_delay_ms"] = trial.suggest_int(
             "immediate_flush_delay_ms", 100, 1200, step=50
         )
 
-    # 3. MicroAnchor & ferry numeric knobs (conditional on ma_coalesce / suppression)
-    m["upstream_sync_interval_s"] = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
-    m["max_bundle_burst"] = trial.suggest_int("ma_max_bundle_burst", 12, 48, step=4)
-    if enable_ma_coalesce:
-        m["micro_anchor_coalesce_delay_ms"] = trial.suggest_int(
-            "ma_coalesce_delay_ms", 100, 900, step=50
-        )
-    m["micro_pull_min_interval_ms"] = trial.suggest_int(
-        "ma_pull_min_interval_ms", 15000, 110000, step=5000
-    )
-    m["ma_suppress_when_hilltop_heard"] = trial.suggest_categorical(
-        "ma_suppress_when_hilltop_heard", [False, True]
-    )
-    if not m["ma_suppress_when_hilltop_heard"]:
-        m["ma_reply_cooldown_ms"] = trial.suggest_int("ma_reply_cooldown_ms", 0, 20000, step=1000)
-    m["ferry_sync_interval_ms"] = trial.suggest_int(
-        "ferry_sync_interval_ms", 10000, 40000, step=2000
-    )
-
-    # 4. Leaf handheld battery knobs (conditional on uplink_ack, cad_wake, post-beacon, adaptive_phy)
+    # 3. Leaf handheld battery knobs (sampled before MicroAnchor cooldown so leaf_slot_rx_window_ms is known)
     l["cursor_backoff_base_ms"] = trial.suggest_int("cursor_backoff_base_ms", 40, 280, step=20)
     l["cursor_backoff_snr_scale_ms"] = trial.suggest_int(
         "cursor_backoff_snr_scale_ms", 10, 60, step=5
@@ -129,6 +155,7 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
         trial.suggest_float("direct_p2p_snr_margin_db", 2.0, 8.0, step=0.5), 2
     )
     if enable_cad_wake:
+        l["wor_cad_interval_ms"] = trial.suggest_int("wor_cad_interval_ms", 1500, 6000, step=500)
         l["cad_wake_window_ms"] = trial.suggest_int("cad_wake_window_ms", 80, 300, step=20)
         l["cad_wake_cooldown_ms"] = trial.suggest_int("cad_wake_cooldown_ms", 1000, 6000, step=500)
     l["active_chat_hold_ms"] = trial.suggest_int("active_chat_hold_ms", 0, 6000, step=1000)
@@ -144,18 +171,43 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
         "alligator_cooldown_ms", 15000, 60000, step=5000
     )
 
-    if region == "eu868":
-        enable_eu_sf7_upshift = trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
-        if phy in ("short_fast", "sf7_250k", "sf8_250k"):
-            channel_plan = "eu868_h17_single"
-        else:
-            channel_plan = trial.suggest_categorical(
-                "channel_plan",
-                ["eu868_h17_single", "eu868_h17_ma_split125k", "eu868_h17_dual_cell125k"],
-            )
+    # 4. MicroAnchor & ferry numeric knobs (conditional cooldown <= leaf_slot_rx_window_ms when ma_coalesce is on)
+    m["upstream_sync_interval_s"] = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
+    m["max_bundle_burst"] = trial.suggest_int("ma_max_bundle_burst", 12, 48, step=4)
+    if enable_ma_coalesce:
+        m["micro_anchor_coalesce_delay_ms"] = trial.suggest_int(
+            "ma_coalesce_delay_ms", 100, 900, step=50
+        )
+    m["micro_pull_min_interval_ms"] = trial.suggest_int(
+        "ma_pull_min_interval_ms", 15000, 110000, step=5000
+    )
+    m["ma_suppress_when_hilltop_heard"] = trial.suggest_categorical(
+        "ma_suppress_when_hilltop_heard", [False, True]
+    )
+    if m["ma_suppress_when_hilltop_heard"]:
+        m["ma_reply_cooldown_ms"] = 0
+    elif enable_ma_coalesce:
+        # Bounded <= min(leaf_slot_rx_window_ms) = 500 ms so coalesced replies never exceed leaf RX window
+        m["ma_reply_cooldown_ms"] = trial.suggest_int(
+            "ma_reply_cooldown_ms_coalesced", 0, 500, step=50
+        )
     else:
-        enable_eu_sf7_upshift = False
-        channel_plan = "us915_fhss"
+        m["ma_reply_cooldown_ms"] = trial.suggest_int("ma_reply_cooldown_ms", 0, 20000, step=1000)
+    m["ferry_sync_interval_ms"] = trial.suggest_int(
+        "ferry_sync_interval_ms", 10000, 40000, step=2000
+    )
+
+    # 5. Regional PHY-validated channel plan (derived from Rust-verified phy_catalog)
+    plans = legal_channel_plans(region, phy)
+    if len(plans) == 1:
+        channel_plan = plans[0]
+    else:
+        channel_plan = trial.suggest_categorical("channel_plan", plans)
+    enable_eu_sf7_upshift = (
+        trial.suggest_categorical("enable_eu_sf7_upshift", [False, True])
+        if region == "eu868"
+        else False
+    )
 
     return {
         "id": trial.number,
