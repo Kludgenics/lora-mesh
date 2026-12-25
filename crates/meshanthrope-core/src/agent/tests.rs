@@ -4081,11 +4081,12 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
         );
     }
 
-    // Anchor B sends initial 8-symbol Rateless IBLT (89 B body) for scope 101 to Anchor A.
+    // Anchor B sends initial 8-symbol Rateless IBLT (93 B body) for scope 101 to Anchor A.
     anchor_b.send_rateless_iblt_batch(
         1_000,
         10,
         ScopeMask64::from_scope(101),
+        0,
         0,
         crate::rateless_iblt::RATELESS_INIT_SYMS,
         &mut out_b,
@@ -4098,7 +4099,7 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
     let (hdr, body) = decode_frame(HeaderProfile::Baseline, &frame).unwrap();
     assert_eq!(hdr.msg_type, MsgType::NegSyncFrame as u8);
     assert_eq!(body[0], crate::rateless_iblt::NEG_SUBTYPE_RATELESS_IBLT);
-    assert_eq!(body.len(), 17 + 8 * 9);
+    assert_eq!(body.len(), 21 + 8 * 9);
 
     // Anchor A receives 0x65, peels diff={501} (ignoring out-of-scope 502), and pushes DataBundle!
     anchor_a.step(
@@ -4125,4 +4126,94 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
         pbh.count, 1,
         "only the in-scope Squad 101 item should be pushed"
     );
+}
+
+#[test]
+fn rateless_iblt_eviction_watermark_prevents_repush_of_evicted_history() {
+    use crate::iblt::ScopeMask64;
+    use crate::rateless_iblt::{RatelessIbltHeader, RatelessSymbol, NEG_SUBTYPE_RATELESS_IBLT};
+
+    let mut cfg_a = AnchorAgentConfig::default_us915(10, 0, NodeRoleKind::HilltopAnchor);
+    cfg_a.enable_scoped_sync = true;
+    cfg_a.enable_rateless_iblt = true;
+    cfg_a.enable_iblt_sync = true;
+    let mut cfg_b = AnchorAgentConfig::default_us915(20, 1, NodeRoleKind::HilltopAnchor);
+    cfg_b.enable_scoped_sync = true;
+    cfg_b.enable_rateless_iblt = true;
+    cfg_b.enable_iblt_sync = true;
+
+    let mut anchor_a = AnchorBeaconedAgent::<32, _>::new(cfg_a, DeterministicTestHash);
+    let mut anchor_b = AnchorBeaconedAgent::<32, _>::new(cfg_b, DeterministicTestHash);
+    let mut out_a = AgentOutputBuf::<16>::new();
+    let mut out_b = AgentOutputBuf::<16>::new();
+    anchor_a.bootstrap(0, &mut out_a);
+    anchor_b.bootstrap(0, &mut out_b);
+    out_a.clear();
+    out_b.clear();
+
+    // Anchor A still retains an old item at ts=50 (not full -> watermark 0); Anchor B fills its
+    // 32-slot NegentropyStore (`ts=100..=131`, then `ts=500`) so ts=100 is evicted and its
+    // eviction watermark rises to `101`.
+    anchor_a.record_item_in_mmr_with_record(501, 99, 50, Priority::P1Standard, false, None);
+    for i in 0..32u32 {
+        anchor_b.record_item_in_mmr_with_record(
+            600 + i,
+            99,
+            100 + i,
+            Priority::P1Standard,
+            false,
+            None,
+        );
+    }
+    anchor_b.record_item_in_mmr_with_record(700, 99, 500, Priority::P1Standard, false, None);
+    assert_eq!(anchor_a.neg.eviction_watermark_ts_ms(), 0);
+    assert_eq!(anchor_b.neg.eviction_watermark_ts_ms(), 101);
+
+    // Anchor A sends a Rateless IBLT sketch with min_ts_ms=0 (older than Anchor B's watermark 101).
+    anchor_a.send_rateless_iblt_batch(
+        1_000,
+        20,
+        ScopeMask64::ALL,
+        0,
+        0,
+        crate::rateless_iblt::RATELESS_INIT_SYMS,
+        &mut out_a,
+    );
+    let frame = out_a
+        .iter()
+        .find_map(|o| match o {
+            NodeOutput::RadioTx { bytes, len, .. } => Some(bytes[..*len].to_vec()),
+            _ => None,
+        })
+        .expect("anchor_a must emit 0x65 batch");
+
+    // Anchor B must NOT try to peel/re-request evicted ts<101 items; instead it replies with a
+    // fresh 0x65 sketch anchored at its own eviction watermark min_ts_ms=101.
+    anchor_b.step(
+        NodeInput::RadioRx {
+            now_ms: 1_100,
+            freq_hz: cfg_b.working_freq_hz,
+            phy: cfg_b.base_phy,
+            rssi_dbm: -75,
+            snr_db_x4: 48,
+            bytes: &frame,
+        },
+        &mut out_b,
+    );
+    let reply = out_b
+        .iter()
+        .find_map(|o| match o {
+            NodeOutput::RadioTx { bytes, len, .. } => {
+                let (h, b) = decode_frame(HeaderProfile::Baseline, &bytes[..*len]).ok()?;
+                (h.msg_type == MsgType::NegSyncFrame as u8
+                    && b.first().copied() == Some(NEG_SUBTYPE_RATELESS_IBLT))
+                .then_some(b.to_vec())
+            }
+            _ => None,
+        })
+        .expect("anchor_b must reply with watermark-raised 0x65 sketch");
+    let mut dec_syms = [RatelessSymbol::ZERO; crate::rateless_iblt::RATELESS_MAX_PER_FRAME];
+    let rhdr = RatelessIbltHeader::decode_frame(&reply, &mut dec_syms).unwrap();
+    assert_eq!(rhdr.min_ts_ms, 101);
+    assert_eq!(rhdr.start_sym, 0);
 }

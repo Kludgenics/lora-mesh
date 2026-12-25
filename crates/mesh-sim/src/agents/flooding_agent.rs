@@ -440,6 +440,7 @@ mod tests {
             noise_floor_offset_db: 0.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         }
     }
 

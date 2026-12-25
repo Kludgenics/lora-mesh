@@ -1822,19 +1822,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let target_uid = self.neighbors[t_idx].uid;
         let peer_fp = self.neighbors[t_idx].peer_neg_fp;
+        let min_ts_ms = self.neg.eviction_watermark_ts_ms();
         if self.cfg.enable_scoped_sync && self.cfg.enable_rateless_iblt {
             let mask = self.effective_cell_scope_mask();
             self.send_rateless_iblt_batch(
                 now_ms,
                 target_uid,
                 mask,
+                min_ts_ms,
                 0,
                 crate::rateless_iblt::RATELESS_INIT_SYMS,
                 out,
             );
         } else if self.cfg.enable_scoped_sync && self.cfg.enable_iblt_sync {
             let mask = self.effective_cell_scope_mask();
-            self.send_scoped_iblt_sync_frame(now_ms, target_uid, mask, out);
+            self.send_scoped_iblt_sync_frame(now_ms, target_uid, mask, min_ts_ms, out);
         } else if self.cfg.enable_iblt_sync {
             self.send_iblt_sync_frame(now_ms, target_uid, out);
         } else {
@@ -1851,45 +1853,51 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     /// Build a 20-cell IBLT sketch over all live `event_id`s currently in `self.neg`.
     pub(super) fn build_local_iblt20(&self) -> crate::iblt::Iblt20 {
-        self.build_scoped_iblt20(crate::iblt::ScopeMask64::ALL)
+        self.build_scoped_iblt20(crate::iblt::ScopeMask64::ALL, 0)
     }
 
-    /// Build a 20-cell IBLT sketch over live `event_id`s in `self.neg` matching `scope_mask`.
+    /// Build a 20-cell IBLT sketch over live `event_id`s in `self.neg` matching `scope_mask`
+    /// and `ts_delta_ms >= min_ts_ms` (eviction watermark).
     pub(super) fn build_scoped_iblt20(
         &self,
         scope_mask: crate::iblt::ScopeMask64,
+        min_ts_ms: u32,
     ) -> crate::iblt::Iblt20 {
         let mut iblt = crate::iblt::Iblt20::new();
         let filter = !scope_mask.is_all();
         let items = self.neg.as_slice();
         let mut i = 0;
         while i < items.len() {
-            let eid = u32::from_le_bytes([
-                items[i].id[0],
-                items[i].id[1],
-                items[i].id[2],
-                items[i].id[3],
-            ]);
-            if !filter || scope_mask.contains(self.item_scope_id(eid)) {
-                iblt.insert(eid);
+            if items[i].ts_delta_ms >= min_ts_ms {
+                let eid = u32::from_le_bytes([
+                    items[i].id[0],
+                    items[i].id[1],
+                    items[i].id[2],
+                    items[i].id[3],
+                ]);
+                if !filter || scope_mask.contains(self.item_scope_id(eid)) {
+                    iblt.insert(eid);
+                }
             }
             i += 1;
         }
         iblt
     }
 
-    /// Send a scope-filtered 1-RTT 20-cell IBLT sketch (`0x64`, `193 B` body) to a peer anchor.
+    /// Send a scope-filtered, watermark-fenced 1-RTT 20-cell IBLT sketch (`0x64`, `197 B` body).
     pub(super) fn send_scoped_iblt_sync_frame(
         &mut self,
         now_ms: u64,
         dst_uid: u32,
         scope_mask: crate::iblt::ScopeMask64,
+        min_ts_ms: u32,
         out: &mut dyn OutputSink,
     ) {
         let frame_body = crate::iblt::ScopedIblt20Frame {
             scope_mask,
             view_seq: self.mmr.head_seq,
-            sketch: self.build_scoped_iblt20(scope_mask),
+            min_ts_ms,
+            sketch: self.build_scoped_iblt20(scope_mask, min_ts_ms),
         };
         let mut body = [0u8; crate::iblt::SCOPED_IBLT_WIRE_LEN];
         let Some(blen) = frame_body.encode(&mut body) else {
@@ -1921,10 +1929,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     /// Build a slice of Rateless IBLT symbols `[start_sym, start_sym + count)` over `self.neg`
-    /// items matching `scope_mask`.
+    /// items matching `scope_mask` and `ts_delta_ms >= min_ts_ms` (eviction watermark).
     pub(super) fn fill_scoped_rateless_symbols(
         &self,
         scope_mask: crate::iblt::ScopeMask64,
+        min_ts_ms: u32,
         start_sym: u16,
         dst: &mut [crate::rateless_iblt::RatelessSymbol],
     ) {
@@ -1932,25 +1941,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let items = self.neg.as_slice();
         let mut i = 0;
         while i < items.len() {
-            let eid = u32::from_le_bytes([
-                items[i].id[0],
-                items[i].id[1],
-                items[i].id[2],
-                items[i].id[3],
-            ]);
-            if !filter || scope_mask.contains(self.item_scope_id(eid)) {
-                crate::rateless_iblt::apply_key_to_symbol_range(eid, 1, start_sym, dst);
+            if items[i].ts_delta_ms >= min_ts_ms {
+                let eid = u32::from_le_bytes([
+                    items[i].id[0],
+                    items[i].id[1],
+                    items[i].id[2],
+                    items[i].id[3],
+                ]);
+                if !filter || scope_mask.contains(self.item_scope_id(eid)) {
+                    crate::rateless_iblt::apply_key_to_symbol_range(eid, 1, start_sym, dst);
+                }
             }
             i += 1;
         }
     }
 
-    /// Send a scope-filtered Rateless IBLT symbol batch (`0x65`, `89 B` initial / `125 B` step).
+    /// Send a scope-filtered, watermark-fenced Rateless IBLT symbol batch (`0x65`, `93 B` initial/step).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_rateless_iblt_batch(
         &mut self,
         now_ms: u64,
         dst_uid: u32,
         scope_mask: crate::iblt::ScopeMask64,
+        min_ts_ms: u32,
         start_sym: u16,
         count: usize,
         out: &mut dyn OutputSink,
@@ -1964,10 +1977,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let mut syms = [crate::rateless_iblt::RatelessSymbol::ZERO;
             crate::rateless_iblt::RATELESS_MAX_PER_FRAME];
-        self.fill_scoped_rateless_symbols(scope_mask, start_sym, &mut syms[..sym_count]);
+        self.fill_scoped_rateless_symbols(scope_mask, min_ts_ms, start_sym, &mut syms[..sym_count]);
         let rhdr = crate::rateless_iblt::RatelessIbltHeader {
             scope_mask,
             view_seq: self.mmr.head_seq,
+            min_ts_ms,
             start_sym,
             sym_count: sym_count as u8,
             flags: 0,
@@ -2003,19 +2017,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    /// Send a `17 B` `RATELESS_FLAG_MORE_REQ` continuation request to stream the next batch.
+    /// Send a `21 B` `RATELESS_FLAG_MORE_REQ` continuation request to stream the next batch.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_rateless_more_req(
         &mut self,
         now_ms: u64,
         dst_uid: u32,
         scope_mask: crate::iblt::ScopeMask64,
         view_seq: u32,
+        min_ts_ms: u32,
         next_start_sym: u16,
         out: &mut dyn OutputSink,
     ) {
         let rhdr = crate::rateless_iblt::RatelessIbltHeader {
             scope_mask,
             view_seq,
+            min_ts_ms,
             start_sym: next_start_sym,
             sym_count: 0,
             flags: crate::rateless_iblt::RATELESS_FLAG_MORE_REQ,

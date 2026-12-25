@@ -705,6 +705,7 @@ mod tests {
             noise_floor_offset_db: 0.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         };
 
         for (repeaters, expected_uid) in [
@@ -789,6 +790,7 @@ mod tests {
             noise_floor_offset_db: 0.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         };
         let leaf_node = SimNode {
             id: 1,
@@ -806,6 +808,7 @@ mod tests {
             noise_floor_offset_db: 0.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         };
         let mut rep = MeshCoreAgent::for_node(&rep_node, 60_000, &cfg);
         let mut leaf = MeshCoreAgent::for_node(&leaf_node, 60_000, &cfg);

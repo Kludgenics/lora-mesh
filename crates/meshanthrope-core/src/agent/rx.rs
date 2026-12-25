@@ -1723,7 +1723,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let is_inter_anchor = (hdr.flags_suite & FLAG_NEG_INTER_ANCHOR) != 0;
-        // Phase 0A Arm A: Scope-filtered 1-RTT 20-cell IBLT (`0x64`, 193 B body).
+        // Phase 0A Arm A: Scope-filtered, watermark-fenced 1-RTT 20-cell IBLT (`0x64`, 197 B body).
         if body.len() == crate::iblt::SCOPED_IBLT_WIRE_LEN
             && body[0] == crate::iblt::NEG_SUBTYPE_SCOPED_IBLT_20
         {
@@ -1731,7 +1731,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let Some(remote) = crate::iblt::ScopedIblt20Frame::decode(body) else {
                 return;
             };
-            let local_iblt = self.build_scoped_iblt20(remote.scope_mask);
+            let local_oldest = self.neg.eviction_watermark_ts_ms();
+            if local_oldest > remote.min_ts_ms {
+                // Our cache has already evicted older items than remote's watermark: reply with
+                // our higher watermark so neither side re-pushes evicted history.
+                self.send_scoped_iblt_sync_frame(
+                    now_ms,
+                    hdr.src_node,
+                    remote.scope_mask,
+                    local_oldest,
+                    out,
+                );
+                return;
+            }
+            let local_iblt = self.build_scoped_iblt20(remote.scope_mask, remote.min_ts_ms);
             let diff = local_iblt.subtract(&remote.sketch);
             let peeled = diff.peel();
             if peeled.complete {
@@ -1763,7 +1776,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         let _ = self.pump_burst_frame(now_ms, out);
                     }
                 } else if peeled.only_b_len > 0 {
-                    self.send_scoped_iblt_sync_frame(now_ms, hdr.src_node, remote.scope_mask, out);
+                    self.send_scoped_iblt_sync_frame(
+                        now_ms,
+                        hdr.src_node,
+                        remote.scope_mask,
+                        remote.min_ts_ms,
+                        out,
+                    );
                 } else {
                     let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                     let mut i = 0;
@@ -1810,27 +1829,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             };
             if rhdr.is_more_req() {
                 if rhdr.view_seq == self.mmr.head_seq
+                    && rhdr.min_ts_ms >= self.neg.eviction_watermark_ts_ms()
                     && (rhdr.start_sym as usize) < crate::rateless_iblt::RATELESS_MAX_SYMS
                 {
                     self.send_rateless_iblt_batch(
                         now_ms,
                         hdr.src_node,
                         rhdr.scope_mask,
+                        rhdr.min_ts_ms,
                         rhdr.start_sym,
                         crate::rateless_iblt::RATELESS_STEP_SYMS,
                         out,
                     );
                 } else {
-                    // Snapshot moved (`view_seq` changed): restart cleanly from symbol 0.
+                    // Snapshot or eviction watermark moved: restart cleanly from symbol 0.
+                    let cur_min_ts = self.neg.eviction_watermark_ts_ms().max(rhdr.min_ts_ms);
                     self.send_rateless_iblt_batch(
                         now_ms,
                         hdr.src_node,
                         rhdr.scope_mask,
+                        cur_min_ts,
                         0,
                         crate::rateless_iblt::RATELESS_INIT_SYMS,
                         out,
                     );
                 }
+                return;
+            }
+            let local_oldest = self.neg.eviction_watermark_ts_ms();
+            if local_oldest > rhdr.min_ts_ms {
+                self.scratch.rateless_mut().reset();
+                self.send_rateless_iblt_batch(
+                    now_ms,
+                    hdr.src_node,
+                    rhdr.scope_mask,
+                    local_oldest,
+                    0,
+                    crate::rateless_iblt::RATELESS_INIT_SYMS,
+                    out,
+                );
                 return;
             }
             let Ok(total_syms) =
@@ -1843,7 +1880,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let n = total_syms as usize;
             let mut local_syms = [crate::rateless_iblt::RatelessSymbol::ZERO;
                 crate::rateless_iblt::RATELESS_MAX_SYMS];
-            self.fill_scoped_rateless_symbols(rhdr.scope_mask, 0, &mut local_syms[..n]);
+            self.fill_scoped_rateless_symbols(
+                rhdr.scope_mask,
+                rhdr.min_ts_ms,
+                0,
+                &mut local_syms[..n],
+            );
             let mut diff = [crate::rateless_iblt::RatelessSymbol::ZERO;
                 crate::rateless_iblt::RATELESS_MAX_SYMS];
             {
@@ -1889,6 +1931,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         now_ms,
                         hdr.src_node,
                         rhdr.scope_mask,
+                        rhdr.min_ts_ms,
                         0,
                         crate::rateless_iblt::RATELESS_INIT_SYMS,
                         out,
@@ -1910,6 +1953,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     hdr.src_node,
                     rhdr.scope_mask,
                     rhdr.view_seq,
+                    rhdr.min_ts_ms,
                     total_syms,
                     out,
                 );

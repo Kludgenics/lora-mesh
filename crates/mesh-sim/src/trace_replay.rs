@@ -819,6 +819,7 @@ fn build_replay_base_scenario(terrain: &TerrainGrid, opts: &ScenarioOptions) -> 
             noise_floor_offset_db: 0.5,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
     }
     for i in rep_count..opts.num_nodes {
@@ -841,6 +842,7 @@ fn build_replay_base_scenario(terrain: &TerrainGrid, opts: &ScenarioOptions) -> 
             noise_floor_offset_db: 2.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
     }
 
@@ -1173,6 +1175,9 @@ pub fn load_scoped_replay_scenario(
         });
     }
 
+    for (nd, scopes) in scenario.nodes.iter_mut().zip(node_scopes.iter()) {
+        nd.subscribed_scopes = scopes.clone();
+    }
     let audience = AudienceMetadata::new(&scenario, node_cohorts, node_scopes, event_scopes);
     let report = ReplayReport {
         format,

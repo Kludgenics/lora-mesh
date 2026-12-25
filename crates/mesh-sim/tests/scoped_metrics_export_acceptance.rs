@@ -143,6 +143,7 @@ fn make_node(id: usize, role: NodeRole, join_time_ms: u64, x_m: f64, y_m: f64) -
         noise_floor_offset_db: 0.0,
         join_time_ms,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     }
 }
 

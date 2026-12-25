@@ -45,6 +45,7 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
         noise_floor_offset_db: 90.0, // deaf to leaf uplinks!
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let leaf = SimNode {
         id: 1,
@@ -62,6 +63,7 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     // Events originate on anchor (which broadcasts them via PostBeaconBroadcast)
@@ -346,6 +348,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 90.0, // cannot hear leaf uplinks
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     // Node 1: HilltopAnchor 2 — healthy bidirectional anchor
     let anchor2 = SimNode {
@@ -364,6 +367,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     // Node 2: Leaf originating uplinks to deliver to Node 3 (observer)
     let leaf = SimNode {
@@ -382,6 +386,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let observer = SimNode {
         id: 3,
@@ -399,6 +404,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     let events = vec![
@@ -501,6 +507,7 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let nd_leaf = SimNode {
         id: 1,
@@ -518,6 +525,7 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     let mut flood = ManagedFloodingAgent::for_node(&nd_leaf, 60_000, &cfg);

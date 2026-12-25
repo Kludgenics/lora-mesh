@@ -9,27 +9,27 @@
 //!
 //! Strict `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero floating-point math.
 
-use crate::iblt::{iblt_key_hash, ScopeMask64};
+use crate::iblt::{iblt_key_hash, iblt_key_hash24, ScopeMask64, IBLT_HASH24_MASK};
 
 /// Wire subtype byte for scope-filtered Rateless IBLT frames (`NEG_SUBTYPE_RATELESS_IBLT`).
 pub const NEG_SUBTYPE_RATELESS_IBLT: u8 = 0x65;
 
-/// Fixed wire header length (`1 B subtype + 8 B scope_mask + 4 B view_seq + 2 B start_sym + 1 B sym_count + 1 B flags = 17 B`).
-pub const RATELESS_HDR_LEN: usize = 17;
+/// Fixed wire header length (`1 B subtype + 8 B scope_mask + 4 B view_seq + 4 B min_ts_ms + 2 B start_sym + 1 B sym_count + 1 B flags = 21 B`).
+pub const RATELESS_HDR_LEN: usize = 21;
 
-/// Serialized size of one coded symbol (`1 B count + 4 B id_xor + 4 B hash_xor = 9 B`).
+/// Serialized size of one coded symbol (`2 B i16 count + 4 B id_xor + 3 B hash24 = 9 B`).
 pub const RATELESS_SYM_WIRE_LEN: usize = 9;
 
-/// Maximum symbols per single LoRa baseline frame (`17 + 20 * 9 = 197 B <= 209 B`).
+/// Maximum symbols per single LoRa baseline frame (`21 + 20 * 9 = 201 B <= 209 B`).
 pub const RATELESS_MAX_PER_FRAME: usize = 20;
 
-/// Initial symbols sent on the first RTT (`17 + 8 * 9 = 89 B`).
+/// Initial symbols sent on the first RTT (`21 + 8 * 9 = 93 B`).
 pub const RATELESS_INIT_SYMS: usize = 8;
 
-/// Continuation symbols sent per `MORE_REQ` batch (`17 + 8 * 9 = 89 B`).
+/// Continuation symbols sent per `MORE_REQ` batch (`21 + 8 * 9 = 93 B`).
 pub const RATELESS_STEP_SYMS: usize = 8;
 
-/// Maximum symbols accumulated in a single bounded `#![no_std]` peeling session (`24 * 9 = 216 B` SoA).
+/// Maximum symbols accumulated in a single bounded `#![no_std]` peeling session (`24 * 10 = 240 B` SoA).
 pub const RATELESS_MAX_SYMS: usize = 24;
 
 /// Maximum differing keys returned per side from `peel()`.
@@ -49,10 +49,10 @@ const INV_SQRT_STEP_Q8: [u16; 64] = [
     1,
 ];
 
-/// Single `9 B` coded symbol in a Rateless IBLT stream.
+/// Single `9 B` coded symbol in a Rateless IBLT stream (`2 B i16 count + 4 B id_xor + 3 B hash24`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RatelessSymbol {
-    pub count: i8,
+    pub count: i16,
     pub id_xor: u32,
     pub hash_xor: u32,
 }
@@ -70,10 +70,10 @@ impl RatelessSymbol {
     }
 
     #[inline]
-    pub fn apply(&mut self, key: u32, kh: u32, delta: i8) {
+    pub fn apply(&mut self, key: u32, kh24: u32, delta: i16) {
         self.count = self.count.wrapping_add(delta);
         self.id_xor ^= key;
-        self.hash_xor ^= kh;
+        self.hash_xor = (self.hash_xor ^ kh24) & IBLT_HASH24_MASK;
     }
 
     #[inline]
@@ -81,7 +81,7 @@ impl RatelessSymbol {
         Self {
             count: self.count.wrapping_sub(other.count),
             id_xor: self.id_xor ^ other.id_xor,
-            hash_xor: self.hash_xor ^ other.hash_xor,
+            hash_xor: (self.hash_xor ^ other.hash_xor) & IBLT_HASH24_MASK,
         }
     }
 }
@@ -149,13 +149,13 @@ impl RatelessKeyMapper {
 
 /// Apply `key` with signed `delta` (`+1` or `-1`) into a slice representing symbol indices
 /// `[start_sym, start_sym + dst.len())`.
-pub fn apply_key_to_symbol_range(key: u32, delta: i8, start_sym: u16, dst: &mut [RatelessSymbol]) {
+pub fn apply_key_to_symbol_range(key: u32, delta: i16, start_sym: u16, dst: &mut [RatelessSymbol]) {
     let end_sym = start_sym.saturating_add(dst.len().min(u16::MAX as usize) as u16);
-    let kh = iblt_key_hash(key);
+    let kh24 = iblt_key_hash24(key);
     let mut mapper = RatelessKeyMapper::new(key);
     while let Some(idx) = mapper.next_below(end_sym) {
         if idx >= start_sym {
-            dst[(idx - start_sym) as usize].apply(key, kh, delta);
+            dst[(idx - start_sym) as usize].apply(key, kh24, delta);
         }
     }
 }
@@ -196,7 +196,7 @@ pub fn peel_rateless_diff(diff: &[RatelessSymbol]) -> RatelessPeelResult {
         let mut idx = 0;
         while idx < n {
             let c = work[idx];
-            if (c.count == 1 || c.count == -1) && c.hash_xor == iblt_key_hash(c.id_xor) {
+            if (c.count == 1 || c.count == -1) && c.hash_xor == iblt_key_hash24(c.id_xor) {
                 let key = c.id_xor;
                 if c.count == 1 {
                     if res.only_a_len < RATELESS_MAX_DIFF {
@@ -238,11 +238,12 @@ pub fn peel_rateless_diff(diff: &[RatelessSymbol]) -> RatelessPeelResult {
     res
 }
 
-/// Wire header for `NEG_SUBTYPE_RATELESS_IBLT = 0x65` (`17 B`).
+/// Wire header for `NEG_SUBTYPE_RATELESS_IBLT = 0x65` (`21 B`, scope + `view_seq` + `min_ts_ms` fenced).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RatelessIbltHeader {
     pub scope_mask: ScopeMask64,
     pub view_seq: u32,
+    pub min_ts_ms: u32,
     pub start_sym: u16,
     pub sym_count: u8,
     pub flags: u8,
@@ -285,16 +286,20 @@ impl RatelessIbltHeader {
         dst[0] = NEG_SUBTYPE_RATELESS_IBLT;
         dst[1..9].copy_from_slice(&self.scope_mask.raw().to_le_bytes());
         dst[9..13].copy_from_slice(&self.view_seq.to_le_bytes());
-        dst[13..15].copy_from_slice(&self.start_sym.to_le_bytes());
-        dst[15] = self.sym_count;
-        dst[16] = self.flags;
+        dst[13..17].copy_from_slice(&self.min_ts_ms.to_le_bytes());
+        dst[17..19].copy_from_slice(&self.start_sym.to_le_bytes());
+        dst[19] = self.sym_count;
+        dst[20] = self.flags;
         let mut i = 0;
         while i < sc {
             let off = RATELESS_HDR_LEN + i * RATELESS_SYM_WIRE_LEN;
             let s = symbols[i];
-            dst[off] = s.count as u8;
-            dst[off + 1..off + 5].copy_from_slice(&s.id_xor.to_le_bytes());
-            dst[off + 5..off + 9].copy_from_slice(&s.hash_xor.to_le_bytes());
+            dst[off..off + 2].copy_from_slice(&s.count.to_le_bytes());
+            dst[off + 2..off + 6].copy_from_slice(&s.id_xor.to_le_bytes());
+            let hb = s.hash_xor.to_le_bytes();
+            dst[off + 6] = hb[0];
+            dst[off + 7] = hb[1];
+            dst[off + 8] = hb[2];
             i += 1;
         }
         Some(total_len)
@@ -313,9 +318,10 @@ impl RatelessIbltHeader {
                 src[1], src[2], src[3], src[4], src[5], src[6], src[7], src[8],
             ])),
             view_seq: u32::from_le_bytes([src[9], src[10], src[11], src[12]]),
-            start_sym: u16::from_le_bytes([src[13], src[14]]),
-            sym_count: src[15],
-            flags: src[16],
+            min_ts_ms: u32::from_le_bytes([src[13], src[14], src[15], src[16]]),
+            start_sym: u16::from_le_bytes([src[17], src[18]]),
+            sym_count: src[19],
+            flags: src[20],
         };
         if !hdr.is_valid() {
             return None;
@@ -329,19 +335,14 @@ impl RatelessIbltHeader {
         while i < sc {
             let off = RATELESS_HDR_LEN + i * RATELESS_SYM_WIRE_LEN;
             out_syms[i] = RatelessSymbol {
-                count: src[off] as i8,
+                count: i16::from_le_bytes([src[off], src[off + 1]]),
                 id_xor: u32::from_le_bytes([
-                    src[off + 1],
                     src[off + 2],
                     src[off + 3],
                     src[off + 4],
-                ]),
-                hash_xor: u32::from_le_bytes([
                     src[off + 5],
-                    src[off + 6],
-                    src[off + 7],
-                    src[off + 8],
                 ]),
+                hash_xor: u32::from_le_bytes([src[off + 6], src[off + 7], src[off + 8], 0]),
             };
             i += 1;
         }
@@ -359,18 +360,19 @@ pub enum RatelessIngestError {
     CapacityExceeded,
 }
 
-/// Single-owner, `view_seq`-fenced streaming receiver session for Rateless IBLT batches.
-/// Uses Structure-of-Arrays (`9 B` per symbol, zero struct padding) to stay tiny on `nRF52840`.
+/// Single-owner, `(view_seq, min_ts_ms)`-fenced streaming receiver session for Rateless IBLT batches.
+/// Uses Structure-of-Arrays (`10 B` per symbol, zero struct padding) to stay tiny on `nRF52840`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RatelessPeelSession {
     active: bool,
     peer_uid: u32,
     scope_mask: ScopeMask64,
     view_seq: u32,
+    min_ts_ms: u32,
     received_syms: u16,
     remote_id_xors: [u32; RATELESS_MAX_SYMS],
     remote_hash_xors: [u32; RATELESS_MAX_SYMS],
-    remote_counts: [i8; RATELESS_MAX_SYMS],
+    remote_counts: [i16; RATELESS_MAX_SYMS],
 }
 
 impl RatelessPeelSession {
@@ -379,6 +381,7 @@ impl RatelessPeelSession {
         peer_uid: 0,
         scope_mask: ScopeMask64::EMPTY,
         view_seq: 0,
+        min_ts_ms: 0,
         received_syms: 0,
         remote_id_xors: [0; RATELESS_MAX_SYMS],
         remote_hash_xors: [0; RATELESS_MAX_SYMS],
@@ -390,6 +393,7 @@ impl RatelessPeelSession {
         self.peer_uid = 0;
         self.scope_mask = ScopeMask64::EMPTY;
         self.view_seq = 0;
+        self.min_ts_ms = 0;
         self.received_syms = 0;
     }
 
@@ -401,6 +405,11 @@ impl RatelessPeelSession {
     #[inline]
     pub const fn view_seq(&self) -> u32 {
         self.view_seq
+    }
+
+    #[inline]
+    pub const fn min_ts_ms(&self) -> u32 {
+        self.min_ts_ms
     }
 
     #[inline]
@@ -455,12 +464,13 @@ impl RatelessPeelSession {
             self.peer_uid = peer_uid;
             self.scope_mask = hdr.scope_mask;
             self.view_seq = hdr.view_seq;
+            self.min_ts_ms = hdr.min_ts_ms;
             self.received_syms = 0;
         } else {
             if !self.active || self.peer_uid != peer_uid || self.scope_mask != hdr.scope_mask {
                 return Err(RatelessIngestError::PeerOrScopeMismatch);
             }
-            if self.view_seq != hdr.view_seq {
+            if self.view_seq != hdr.view_seq || self.min_ts_ms != hdr.min_ts_ms {
                 return Err(RatelessIngestError::ViewSeqMismatch);
             }
             if hdr.start_sym != self.received_syms {
@@ -521,6 +531,7 @@ mod tests {
             let hdr = RatelessIbltHeader {
                 scope_mask: mask,
                 view_seq,
+                min_ts_ms: 0,
                 start_sym: start,
                 sym_count: batch_cnt as u8,
                 flags: 0,
@@ -582,5 +593,47 @@ mod tests {
         oa.sort_unstable();
         assert_eq!(oa, [501, 502]);
         assert_eq!(&peeled.only_b[..peeled.only_b_len], &[601]);
+    }
+
+    #[test]
+    fn rateless_iblt_i16_count_survives_over_150_shared_keys_without_wraparound() {
+        let mut local_s = [RatelessSymbol::ZERO; RATELESS_INIT_SYMS];
+        let mut remote_s = [RatelessSymbol::ZERO; RATELESS_INIT_SYMS];
+        // Symbol 0 holds every key (degree 1.0), so 200 shared keys push count to 200 > i8::MAX.
+        for id in 1u32..=200 {
+            apply_key_to_symbol_range(id, 1, 0, &mut local_s);
+            apply_key_to_symbol_range(id, 1, 0, &mut remote_s);
+        }
+        assert_eq!(local_s[0].count, 200);
+        for id in [80_001u32, 80_002] {
+            apply_key_to_symbol_range(id, 1, 0, &mut local_s);
+        }
+        apply_key_to_symbol_range(85_001u32, 1, 0, &mut remote_s);
+
+        let hdr = RatelessIbltHeader {
+            scope_mask: ScopeMask64::from_scope(1),
+            view_seq: 3,
+            min_ts_ms: 100,
+            start_sym: 0,
+            sym_count: RATELESS_INIT_SYMS as u8,
+            flags: 0,
+        };
+        let mut wire = [0u8; RATELESS_HDR_LEN + RATELESS_INIT_SYMS * RATELESS_SYM_WIRE_LEN];
+        let wlen = hdr.encode_frame(&remote_s, &mut wire).unwrap();
+        let mut dec_remote = [RatelessSymbol::ZERO; RATELESS_MAX_PER_FRAME];
+        let dec_hdr = RatelessIbltHeader::decode_frame(&wire[..wlen], &mut dec_remote).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(dec_remote[0].count, 201);
+
+        let mut diff = [RatelessSymbol::ZERO; RATELESS_INIT_SYMS];
+        for i in 0..RATELESS_INIT_SYMS {
+            diff[i] = local_s[i].sub(dec_remote[i]);
+        }
+        let peeled = peel_rateless_diff(&diff);
+        assert!(peeled.complete);
+        let mut oa = peeled.only_a[..peeled.only_a_len].to_vec();
+        oa.sort_unstable();
+        assert_eq!(oa, [80_001, 80_002]);
+        assert_eq!(&peeled.only_b[..peeled.only_b_len], &[85_001]);
     }
 }

@@ -404,8 +404,8 @@ impl SimConfig {
             concentrator_anchor_pct: 0,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
-            enable_scoped_sync: false,
-            enable_rateless_iblt: false,
+            enable_scoped_sync: true,
+            enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
@@ -428,8 +428,8 @@ impl Default for SimConfig {
             concentrator_anchor_pct: 0,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
-            enable_scoped_sync: false,
-            enable_rateless_iblt: false,
+            enable_scoped_sync: true,
+            enable_rateless_iblt: true,
             enable_graph_color_beacons: false,
             beacon_interval_s: 55,
             profiles: RoleTuningProfileSet::for_region(RegionConfig::Us915),
@@ -648,7 +648,7 @@ fn build_builtin_assignment_with_audience(
     scenario: &Scenario,
     cfg: &SimConfig,
     protocols: &[ProtocolKind],
-    audience: Option<&AudienceMetadata>,
+    _audience: Option<&AudienceMetadata>,
 ) -> Vec<Box<dyn SimProtocolAgent>> {
     let repeaters: Vec<_> = scenario
         .nodes
@@ -700,18 +700,12 @@ fn build_builtin_assignment_with_audience(
                         .iter()
                         .position(|id| *id == nd.id)
                         .map(|i| (i, repeaters.len()));
-                    let local_mask = if cfg.enable_scoped_sync {
-                        audience
-                            .map(|aud| aud.node_scopes(nd.id))
-                            .filter(|scopes| !scopes.is_empty())
-                            .map(|scopes| {
-                                let mut m = meshanthrope_core::iblt::ScopeMask64::EMPTY;
-                                for &s in scopes {
-                                    m.insert(s);
-                                }
-                                m
-                            })
-                            .unwrap_or(meshanthrope_core::iblt::ScopeMask64::ALL)
+                    let local_mask = if cfg.enable_scoped_sync && !nd.subscribed_scopes.is_empty() {
+                        let mut m = meshanthrope_core::iblt::ScopeMask64::EMPTY;
+                        for &s in &nd.subscribed_scopes {
+                            m.insert(s);
+                        }
+                        m
                     } else {
                         meshanthrope_core::iblt::ScopeMask64::ALL
                     };

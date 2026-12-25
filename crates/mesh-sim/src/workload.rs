@@ -102,6 +102,11 @@ pub struct SimNode {
     pub noise_floor_offset_db: f64,
     pub join_time_ms: u64,
     pub waypoints: Vec<Waypoint>,
+    /// Node-owned subscribed scope IDs (empty = subscribe to all scopes).
+    /// Stored on `SimNode` rather than read from passive `AudienceMetadata` so
+    /// attaching read-only scoring observers never alters protocol behavior.
+    #[serde(default)]
+    pub subscribed_scopes: Vec<u32>,
 }
 
 impl SimNode {
@@ -430,6 +435,7 @@ pub fn build_scenario(
             noise_floor_offset_db: 0.5,
             join_time_ms: 0,
             waypoints: vec![],
+            subscribed_scopes: Vec::new(),
         });
     }
 
@@ -465,6 +471,7 @@ pub fn build_scenario(
             noise_floor_offset_db: 2.5,
             join_time_ms: 0,
             waypoints: wps,
+            subscribed_scopes: Vec::new(),
         });
     }
 
@@ -488,6 +495,7 @@ pub fn build_scenario(
             noise_floor_offset_db: 3.0,
             join_time_ms: (duration_ms * 2) / 5,
             waypoints: vec![],
+            subscribed_scopes: Vec::new(),
         });
     }
 
@@ -511,6 +519,7 @@ pub fn build_scenario(
             noise_floor_offset_db: 2.0,
             join_time_ms: duration_ms / 5,
             waypoints: vec![],
+            subscribed_scopes: Vec::new(),
         });
     }
 
@@ -560,6 +569,7 @@ pub fn build_scenario(
                 noise_floor_offset_db: rng.random_range(1.0..3.0),
                 join_time_ms: 0,
                 waypoints: vec![],
+                subscribed_scopes: Vec::new(),
             });
         } else if roll < 0.55 {
             let x = rng.random_range(terrain.width_m * 0.05..terrain.width_m * 0.95);
@@ -585,6 +595,7 @@ pub fn build_scenario(
                 noise_floor_offset_db: rng.random_range(1.5..4.0),
                 join_time_ms: 0,
                 waypoints: vec![],
+                subscribed_scopes: Vec::new(),
             });
         } else {
             // Place ~30% of indoor devices near a neighbor rooftop micro-anchor with deeper indoor wall attenuation
@@ -629,6 +640,7 @@ pub fn build_scenario(
                 noise_floor_offset_db: nf_off,
                 join_time_ms: 0,
                 waypoints: vec![],
+                subscribed_scopes: Vec::new(),
             });
         }
     }

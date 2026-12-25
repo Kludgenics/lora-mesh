@@ -1332,6 +1332,7 @@ pub fn build_cohort_scenario(
             noise_floor_offset_db: nf_off,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
         personas.push(NodePersona {
             node_idx: id,
@@ -1464,6 +1465,7 @@ pub fn build_cohort_scenario(
             noise_floor_offset_db: nf_off,
             join_time_ms: 0,
             waypoints: wps,
+            subscribed_scopes: Vec::new(),
         });
         personas.push(NodePersona {
             node_idx: id,
@@ -1503,6 +1505,7 @@ pub fn build_cohort_scenario(
             noise_floor_offset_db: rng_rf.random_range(2.5..3.5),
             join_time_ms,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
         personas.push(NodePersona {
             node_idx: id,
@@ -1541,6 +1544,7 @@ pub fn build_cohort_scenario(
             noise_floor_offset_db: rng_rf.random_range(1.5..2.5),
             join_time_ms,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
         personas.push(NodePersona {
             node_idx: id,
@@ -1726,6 +1730,7 @@ pub fn build_cohort_scenario(
                 noise_floor_offset_db: rng_rf.random_range(1.5..4.0),
                 join_time_ms: 0,
                 waypoints: wps,
+                subscribed_scopes: Vec::new(),
             });
             personas.push(NodePersona {
                 node_idx: id,
@@ -1765,6 +1770,7 @@ pub fn build_cohort_scenario(
             noise_floor_offset_db: rng_rf.random_range(6.0..9.5),
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         });
         personas.push(NodePersona {
             node_idx: id,
@@ -2590,6 +2596,9 @@ pub fn build_cohort_scenario(
         &event_scopes,
         &event_schedule,
     );
+    for (nd, scopes) in nodes.iter_mut().zip(node_scopes.iter()) {
+        nd.subscribed_scopes = scopes.clone();
+    }
     let scenario = Scenario {
         duration_ms,
         nodes,

@@ -168,12 +168,18 @@ enum Commands {
         /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
         #[arg(long, default_value_t = false)]
         rlnc_broadcast: bool,
-        /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`).
+        /// Phase 0A: Scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`, default: enabled).
         #[arg(long, default_value_t = false)]
         scoped_sync: bool,
-        /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`) on top of `--scoped-sync`.
+        /// Disable Phase 0A scope-filtered sync (and Rateless IBLT).
+        #[arg(long, default_value_t = false)]
+        no_scoped_sync: bool,
+        /// Phase 0A Arm B: Integer-only Rateless IBLT (`0x65`) on top of `--scoped-sync` (default: enabled).
         #[arg(long, default_value_t = false)]
         rateless_iblt: bool,
+        /// Disable Phase 0A Rateless IBLT (falls back to scoped `Iblt20` if scoped sync is enabled).
+        #[arg(long, default_value_t = false)]
+        no_rateless_iblt: bool,
         /// Rapid-iteration mode: run only `AnchorBeaconed` (skip `ManagedFlooding` and `MeshCore`).
         #[arg(long, default_value_t = false)]
         only_anchor: bool,
@@ -555,7 +561,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             iblt_sync,
             rlnc_broadcast,
             scoped_sync,
+            no_scoped_sync,
             rateless_iblt,
+            no_rateless_iblt,
             only_anchor,
             graph_color_beacons,
             terrain,
@@ -654,8 +662,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 enable_iblt_sync: iblt_sync,
                 enable_rlnc_broadcast: rlnc_broadcast,
-                enable_scoped_sync: scoped_sync || rateless_iblt,
-                enable_rateless_iblt: rateless_iblt,
+                enable_scoped_sync: scoped_sync || !no_scoped_sync,
+                enable_rateless_iblt: (rateless_iblt || !no_rateless_iblt)
+                    && (scoped_sync || !no_scoped_sync),
                 enable_graph_color_beacons: graph_color_beacons,
                 beacon_interval_s,
                 profiles,
@@ -722,7 +731,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            let scenario = if let Some(bundle) = cohort_bundle.as_ref() {
+            let mut scenario = if let Some(bundle) = cohort_bundle.as_ref() {
                 bundle.scenario.clone()
             } else if let Some((sc, _)) = replay_bundle.as_ref() {
                 sc.clone()
@@ -739,6 +748,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            if let Some(pub_aud) = public_only_audience.as_ref() {
+                for (i, nd) in scenario.nodes.iter_mut().enumerate() {
+                    nd.subscribed_scopes = pub_aud.node_scopes(i).to_vec();
+                }
+            }
             let audience_opt = public_only_audience
                 .as_ref()
                 .or_else(|| cohort_bundle.as_ref().map(|b| &b.audience))

@@ -622,6 +622,20 @@ impl<const N: usize> NegentropyStore<N> {
         }
     }
 
+    /// Eviction watermark `ts_delta_ms`: `0` while the store still has free slots (zero evictions
+    /// have occurred), and `items[0].ts_delta_ms` once at capacity (`len == N`).
+    ///
+    /// Used by `ScopedIblt20Frame` (`0x64`) and `RatelessIbltHeader` (`0x65`) so an empty anchor
+    /// (`0`) and a non-full anchor whose first record arrived at `ts > 0` both share watermark `0`,
+    /// while a full/evicting anchor raises `min_ts_ms` to prevent evicted-history ping-pong.
+    pub const fn eviction_watermark_ts_ms(&self) -> u32 {
+        if self.len < N || N == 0 {
+            0
+        } else {
+            self.items[0].ts_delta_ms
+        }
+    }
+
     /// Insert an item in canonical `(ts_delta_ms, id)` sorted order, deduplicating exact matches.
     pub fn insert(&mut self, item: SyncItem) -> bool {
         let mut pos = 0;
