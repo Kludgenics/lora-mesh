@@ -1192,8 +1192,5 @@ fn roster_stub_position_delta_and_state_bucket_digest16_partial_sync() {
     fix_moved.encode(&mut f_buf).unwrap();
     loc_a.ingest_payload(0x1001, 2, &f_buf, 3_000).unwrap();
     let da2 = StateBucketDigest16::from_tables(roster_a.view(), loc_a.table());
-    assert_eq!(
-        da2.diff_bucket_mask(&db),
-        1u16 << bucket_for_origin(0x1001)
-    );
+    assert_eq!(da2.diff_bucket_mask(&db), 1u16 << bucket_for_origin(0x1001));
 }

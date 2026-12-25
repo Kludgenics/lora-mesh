@@ -575,7 +575,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (mut result, traces) = match (need_traces, audience_opt) {
                 (true, Some(aud)) => {
                     let (res, tr) = run_head_to_head_with_traces_and_audience(
-                        &terrain, &scenario, &cfg, aud, &[],
+                        &terrain,
+                        &scenario,
+                        &cfg,
+                        aud,
+                        &[],
                     );
                     (res, Some(tr))
                 }

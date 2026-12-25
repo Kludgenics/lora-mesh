@@ -5,8 +5,7 @@
 use meshanthrope_core::crypto::{CipherSuite, CryptoError};
 use meshanthrope_crypto::{
     verify_aes128_engine_kat, verify_aes256_engine_kat, verify_sha256_engine_kat,
-    AcceleratedCryptoProvider, Aes128BlockEngine, Aes256BlockEngine, Aes256GcmCipher,
-    Sha256Engine,
+    AcceleratedCryptoProvider, Aes128BlockEngine, Aes256BlockEngine, Aes256GcmCipher, Sha256Engine,
 };
 
 struct MockSha256;
@@ -171,7 +170,13 @@ fn hw_only_zero_sw_kat_verifiers_and_provider_dispatch() {
     let tag4 = [0u8; 4];
 
     assert_eq!(
-        provider.encrypt_for_suite(CipherSuite::LegacyPskAesCtrHmac, &key, &nonce, &[], &mut buf),
+        provider.encrypt_for_suite(
+            CipherSuite::LegacyPskAesCtrHmac,
+            &key,
+            &nonce,
+            &[],
+            &mut buf
+        ),
         Err(CryptoError::UnsupportedSuite)
     );
 

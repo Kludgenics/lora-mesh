@@ -225,9 +225,11 @@ impl PhyPreset {
             RegionConfig::Eu868 => 1,
             RegionConfig::Us915 => match self {
                 Self::ShortTurbo => 1, // 500 kHz DTS
-                Self::EuDefFast | Self::Sf8_125 | Self::Sf9_125 | Self::MeshCoreUs | Self::Fsk50k => {
-                    50
-                }
+                Self::EuDefFast
+                | Self::Sf8_125
+                | Self::Sf9_125
+                | Self::MeshCoreUs
+                | Self::Fsk50k => 50,
                 Self::ShortFast | Self::Sf8_250 => 25,
                 Self::LongFast => 1, // Legacy fixed-channel LongFast (fails FCC check!)
             },

@@ -224,10 +224,19 @@ mod tests {
 
         let mut wifi = WifiPowerPolicy::new(1_000, 5_000, 500);
         assert_eq!(wifi.evaluate(100, true, false), WifiPowerMode::Active);
-        assert_eq!(wifi.evaluate(1_200, false, false), WifiPowerMode::ModemSleep);
-        assert_eq!(wifi.evaluate(1_500, false, false), WifiPowerMode::ModemSleep); // min dwell
-        // Backward timestamp while in ModemSleep never escalates to Active without traffic.
-        assert_eq!(wifi.evaluate(2_000, false, false), WifiPowerMode::ModemSleep);
+        assert_eq!(
+            wifi.evaluate(1_200, false, false),
+            WifiPowerMode::ModemSleep
+        );
+        assert_eq!(
+            wifi.evaluate(1_500, false, false),
+            WifiPowerMode::ModemSleep
+        ); // min dwell
+           // Backward timestamp while in ModemSleep never escalates to Active without traffic.
+        assert_eq!(
+            wifi.evaluate(2_000, false, false),
+            WifiPowerMode::ModemSleep
+        );
         assert_eq!(wifi.evaluate(6_000, false, false), WifiPowerMode::Off);
         assert_eq!(wifi.evaluate(6_600, false, false), WifiPowerMode::Off);
         wifi.reset();

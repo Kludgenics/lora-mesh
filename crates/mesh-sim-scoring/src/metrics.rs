@@ -117,7 +117,12 @@ impl ChatDeadlineCounts {
     /// (`tx_time_ms + deadline_ms > horizon_ms` or overflow) are excluded from the
     /// denominator and tallied in `censored_pairs`.
     #[inline]
-    pub const fn observe_pair(&mut self, tx_time_ms: u64, horizon_ms: u64, rx_time_ms: Option<u64>) {
+    pub const fn observe_pair(
+        &mut self,
+        tx_time_ms: u64,
+        horizon_ms: u64,
+        rx_time_ms: Option<u64>,
+    ) {
         if tx_time_ms >= horizon_ms {
             return;
         }
@@ -310,7 +315,8 @@ impl RxByteAttribution {
     /// Sum of all 5 RX byte buckets (data + control).
     #[inline]
     pub const fn total_all_rx_bytes(self) -> u64 {
-        self.total_rx_data_bytes().saturating_add(self.control_bytes)
+        self.total_rx_data_bytes()
+            .saturating_add(self.control_bytes)
     }
 
     /// Fraction of received data bytes unrelated to the receiver's application interests (`[0, 100]`).
@@ -329,7 +335,9 @@ impl RxByteAttribution {
     #[inline]
     pub const fn merge(self, other: Self) -> Self {
         Self {
-            relevant_app_bytes: self.relevant_app_bytes.saturating_add(other.relevant_app_bytes),
+            relevant_app_bytes: self
+                .relevant_app_bytes
+                .saturating_add(other.relevant_app_bytes),
             irrelevant_app_bytes: self
                 .irrelevant_app_bytes
                 .saturating_add(other.irrelevant_app_bytes),
@@ -338,7 +346,9 @@ impl RxByteAttribution {
                 .saturating_add(other.mixed_frame_overhead_bytes),
             control_bytes: self.control_bytes.saturating_add(other.control_bytes),
             unknown_bytes: self.unknown_bytes.saturating_add(other.unknown_bytes),
-            forwarding_relays: self.forwarding_relays.saturating_add(other.forwarding_relays),
+            forwarding_relays: self
+                .forwarding_relays
+                .saturating_add(other.forwarding_relays),
         }
     }
 

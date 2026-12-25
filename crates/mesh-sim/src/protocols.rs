@@ -914,8 +914,12 @@ pub fn run_protocol_with_repair_observer(
     observer_cfg: crate::repair_observer::RepairObserverConfig,
 ) -> ProtocolRunResult {
     let agents = build_agents_for_protocol(proto, scenario, cfg);
-    let mut observer =
-        crate::repair_observer::RepairOpportunityObserver::new(proto, scenario, audience, observer_cfg);
+    let mut observer = crate::repair_observer::RepairOpportunityObserver::new(
+        proto,
+        scenario,
+        audience,
+        observer_cfg,
+    );
     SimEther::run_agents_with_repair_observer(
         proto,
         terrain,

@@ -162,8 +162,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let Some(sb) =
                         resolve_tx_subband_or_ch(SimRegime::Eu868, bw_khz as u32, 1, nominal_freq)
                     else {
-                        self.stats.legal_tx_blocked =
-                            self.stats.legal_tx_blocked.saturating_add(1);
+                        self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
                         if self.cfg.is_spammer {
                             self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
                         }

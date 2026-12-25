@@ -1498,8 +1498,8 @@ fn proof_chat_deadline_censoring_and_bounds() {
     // Event-level window accounting check.
     let ev_tx: u64 = kani::any();
     counts.observe_event(ev_tx, horizon_ms);
-    let ev_complete =
-        ev_tx < horizon_ms && (u128::from(ev_tx) + u128::from(deadline_ms) <= u128::from(horizon_ms));
+    let ev_complete = ev_tx < horizon_ms
+        && (u128::from(ev_tx) + u128::from(deadline_ms) <= u128::from(horizon_ms));
     assert!(ChatDeadlineCounts::is_window_complete(ev_tx, deadline_ms, horizon_ms) == ev_complete);
     assert!(counts.eligible_events == u64::from(ev_complete));
     assert!(counts.censored_events == u64::from(ev_tx < horizon_ms && !ev_complete));
@@ -1638,7 +1638,13 @@ fn proof_rx_byte_wasted_pct_bounds() {
     let bu: u8 = kani::any();
     kani::assume(bf <= 4 && br <= 4 && bi <= 4 && bu <= 4);
     let bc: bool = kani::any();
-    let ab = attribute_frame_bytes(u64::from(bf), u64::from(br), u64::from(bi), u64::from(bu), bc);
+    let ab = attribute_frame_bytes(
+        u64::from(bf),
+        u64::from(br),
+        u64::from(bi),
+        u64::from(bu),
+        bc,
+    );
     assert!(ab.is_conserved(u64::from(bf)));
     let w = ab.wasted_rx_pct();
     let d = ab.total_rx_data_bytes();
@@ -1743,14 +1749,41 @@ fn proof_squad_ttc50_half_threshold_and_right_censoring() {
     let elig_p: u8 = kani::any();
     kani::assume(deliv_p <= 4 && elig_p <= 4);
     let summary = match n_res {
-        0 => summarize_squad_ttc50(&mut vals[..0], n_total, u64::from(deliv_p), u64::from(elig_p)),
-        1 => summarize_squad_ttc50(&mut vals[..1], n_total, u64::from(deliv_p), u64::from(elig_p)),
-        2 => summarize_squad_ttc50(&mut vals[..2], n_total, u64::from(deliv_p), u64::from(elig_p)),
-        3 => summarize_squad_ttc50(&mut vals[..3], n_total, u64::from(deliv_p), u64::from(elig_p)),
-        _ => summarize_squad_ttc50(&mut vals[..4], n_total, u64::from(deliv_p), u64::from(elig_p)),
+        0 => summarize_squad_ttc50(
+            &mut vals[..0],
+            n_total,
+            u64::from(deliv_p),
+            u64::from(elig_p),
+        ),
+        1 => summarize_squad_ttc50(
+            &mut vals[..1],
+            n_total,
+            u64::from(deliv_p),
+            u64::from(elig_p),
+        ),
+        2 => summarize_squad_ttc50(
+            &mut vals[..2],
+            n_total,
+            u64::from(deliv_p),
+            u64::from(elig_p),
+        ),
+        3 => summarize_squad_ttc50(
+            &mut vals[..3],
+            n_total,
+            u64::from(deliv_p),
+            u64::from(elig_p),
+        ),
+        _ => summarize_squad_ttc50(
+            &mut vals[..4],
+            n_total,
+            u64::from(deliv_p),
+            u64::from(elig_p),
+        ),
     };
     assert!(summary.resolved_messages + summary.censored_messages == n_total);
-    assert!(summary.median_ttc50_ms.is_some() == squad_ttc50_rank(n_total, n_res as usize).is_some());
+    assert!(
+        summary.median_ttc50_ms.is_some() == squad_ttc50_rank(n_total, n_res as usize).is_some()
+    );
     if let Some(m) = summary.median_ttc50_ms {
         assert!(m >= vmin && m <= vmax);
     }
@@ -2012,8 +2045,20 @@ fn proof_burst_gap_bounds_and_horizon_truncation() {
         assert!(emitted >= 1 && cur < horizon_ms);
     }
 
-    kani::cover!(spec_res == Ok(()) && spec.participants == 3 && spec.turns == 3 && spec.turn_gap_ms == 4_000 && spec.quiet_gap_ms == 45_000);
-    kani::cover!(spec_res == Ok(()) && spec.participants == 5 && spec.turns == 6 && spec.turn_gap_ms == 12_000 && spec.quiet_gap_ms == 120_000);
+    kani::cover!(
+        spec_res == Ok(())
+            && spec.participants == 3
+            && spec.turns == 3
+            && spec.turn_gap_ms == 4_000
+            && spec.quiet_gap_ms == 45_000
+    );
+    kani::cover!(
+        spec_res == Ok(())
+            && spec.participants == 5
+            && spec.turns == 6
+            && spec.turn_gap_ms == 12_000
+            && spec.quiet_gap_ms == 120_000
+    );
     kani::cover!(spec_res == Err(BurstSpecError::ParticipantsOutOfRange));
     kani::cover!(spec_res == Err(BurstSpecError::TurnsOutOfRange));
     kani::cover!(spec_res == Err(BurstSpecError::TurnGapOutOfRange));
@@ -2250,9 +2295,7 @@ fn proof_causal_sleep_gate_blocks_remote_wakes_and_handles_reset() {
     );
     kani::cover!(dec == SleepGateDecision::AlreadyAwakeNoDowngrade);
     kani::cover!(
-        matches!(trigger, WakeTrigger::Reset)
-            && before.pending_retry().is_some()
-            && !sink_accepted
+        matches!(trigger, WakeTrigger::Reset) && before.pending_retry().is_some() && !sink_accepted
     );
     kani::cover!(
         matches!(trigger, WakeTrigger::WindowExpired { .. })
@@ -2406,7 +2449,9 @@ fn proof_catchup_target_freeze_obsolete_bytes_and_right_censoring() {
     assert!(catchup_p95_ms(&arr19, u64::MAX).is_none());
 
     kani::cover!(elig && exp_opt.is_some());
-    kani::cover!(!elig && exp_opt == Some(open_ms) && tx_ms <= open_ms && tx_ms < horizon_ms && !rx_before);
+    kani::cover!(
+        !elig && exp_opt == Some(open_ms) && tx_ms <= open_ms && tx_ms < horizon_ms && !rx_before
+    );
     kani::cover!(!elig && tx_ms > open_ms && tx_ms < horizon_ms);
     kani::cover!(!elig && rx_before && tx_ms <= open_ms && tx_ms < horizon_ms);
     kani::cover!(newer_first && obs_bytes > 0);
@@ -2565,31 +2610,47 @@ fn proof_two_record_opportunity_feasibility_and_feedback_soundness() {
     assert!(res == expected);
 
     // Non-vacuity reachability witnesses covering every variant & critical boundary.
-    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::IdenticalRecords));
+    kani::cover!(
+        res == OpportunityClassification::Rejected(OpportunityRejection::IdenticalRecords)
+    );
     kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::SameReceiver));
     kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::AlreadyClaimed));
-    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::SenderLacksRecord));
-    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary));
-    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::DisjointScopeOrUnauthorized));
+    kani::cover!(
+        res == OpportunityClassification::Rejected(OpportunityRejection::SenderLacksRecord)
+    );
+    kani::cover!(
+        res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary)
+    );
+    kani::cover!(
+        res == OpportunityClassification::Rejected(
+            OpportunityRejection::DisjointScopeOrUnauthorized
+        )
+    );
     kani::cover!(
         inp.now_ms == min_exp
-            && res == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+            && res
+                == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
     );
     kani::cover!(
         inp.now_ms < min_exp
             && inp.common_tx_window
             && inp.common_tx_ms >= inp.now_ms
             && inp.common_tx_ms > min_dl
-            && res == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
+            && res
+                == OpportunityClassification::Rejected(OpportunityRejection::ExpiredOrPastDeadline)
     );
-    kani::cover!(res == OpportunityClassification::Rejected(OpportunityRejection::MissingCommonTxWindow));
+    kani::cover!(
+        res == OpportunityClassification::Rejected(OpportunityRejection::MissingCommonTxWindow)
+    );
     kani::cover!(
         total_u128 == 238u128
-            && res == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
+            && res
+                == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
     );
     kani::cover!(
         total_u128 > (usize::MAX as u128)
-            && res == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
+            && res
+                == OpportunityClassification::Rejected(OpportunityRejection::OversizedCodedFrame)
     );
     kani::cover!(
         total_u128 == 237u128 && res == OpportunityClassification::FeasibleFeedbackActionable
@@ -2599,7 +2660,10 @@ fn proof_two_record_opportunity_feasibility_and_feedback_soundness() {
     );
     kani::cover!(res == OpportunityClassification::FeasibleOmniscientOnly && !feedback_ok);
     // Stale/contradictory feedback claiming complement when ground truth lacks complementarity.
-    kani::cover!(feedback_ok && res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary));
+    kani::cover!(
+        feedback_ok
+            && res == OpportunityClassification::Rejected(OpportunityRejection::NotComplementary)
+    );
 }
 
 /// Proof 20: Integer microsecond XOR savings estimator matches widened arithmetic across LoRa CSS

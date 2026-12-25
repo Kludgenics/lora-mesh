@@ -52,9 +52,9 @@ pub(crate) fn decode_varint_u32(buf: &[u8], mut pos: usize) -> Option<(u32, usiz
 /// Maximum `DataBundle` payload bytes that fit in a single unchunked `Baseline` LoRa frame
 /// (`237 B MTU - 19 B max Baseline header - 9 B DataBundleHeader = 209 B`), saving `4 B`
 /// `ChunkHeader` and eliminating 2-frame reassembly loss.
-pub const SINGLE_FRAME_BUNDLE_PAYLOAD_MAX: usize =
-    TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline)
-        - crate::codec::DATA_BUNDLE_HDR_LEN;
+pub const SINGLE_FRAME_BUNDLE_PAYLOAD_MAX: usize = TransportAdapter::NativeLora
+    .max_payload(HeaderProfile::Baseline)
+    - crate::codec::DATA_BUNDLE_HDR_LEN;
 
 /// Compute the authoritative `batch_end_seq` for a `CursorReply` chunk after `pack_burst_items`.
 ///
@@ -318,9 +318,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let kind_tag = record_id
                 .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
                 .unwrap_or(0);
-            let _ = self.state_plane.upsert(
-                origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty,
-            );
+            let _ = self
+                .state_plane
+                .upsert(origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty);
             return self.mmr.head_seq;
         }
 
@@ -858,14 +858,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let advance = packed.max(1).min(total - pos_usize);
                 let is_final: u32 = if pos_usize + advance >= total { 1 } else { 0 };
                 payload[0..4].copy_from_slice(&is_final.to_le_bytes());
-                let chunk = self.build_prepared_chunk(
-                    0,
-                    packed as u8,
-                    payload,
-                    plen,
-                    is_final == 1,
-                    false,
-                );
+                let chunk =
+                    self.build_prepared_chunk(0, packed as u8, payload, plen, is_final == 1, false);
                 if let Some(active) = &mut self.radio.pending_burst {
                     match active.progress {
                         BurstProgress::NegentropyPush { pos: ref mut p, .. }
@@ -1342,14 +1336,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let until_ms = now_ms.saturating_add(win_ms);
         let bphy = self.backbone_phy();
         self.backbone_window_until_ms = until_ms;
-        self.open_rx_listen(
-            now_ms,
-            self.cfg.working_freq_hz,
-            bphy,
-            until_ms,
-            false,
-            out,
-        );
+        self.open_rx_listen(now_ms, self.cfg.working_freq_hz, bphy, until_ms, false, out);
         let _ = out.push(NodeOutput::SetTimer {
             at_ms: until_ms,
             timer_id: TimerId::Custom {
@@ -1380,10 +1367,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         ) {
             self.radio.pending_burst = None;
         }
-        let resume_until = self
-            .cfg
-            .sim_duration_ms
-            .max(now_ms.saturating_add(300_000));
+        let resume_until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(300_000));
         self.open_rx_listen(
             now_ms,
             self.cfg.working_freq_hz,

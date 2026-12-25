@@ -16,17 +16,18 @@ pub mod hw;
 
 #[cfg(feature = "sw-aes128")]
 pub use hw::SoftwareAes128Engine;
+pub use hw::{
+    aes256_gcm_decrypt_in_place_detached, aes256_gcm_decrypt_in_place_truncated_4b,
+    aes256_gcm_encrypt_in_place_detached, hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract,
+    hmac_sha256_parts, verify_aes128_engine_kat, verify_aes256_engine_kat,
+    verify_sha256_engine_kat, AcceleratedCryptoProvider, AeadSuite, Aes128BlockEngine,
+    Aes256BlockEngine, Aes256GcmCipher, HardwareCryptoProvider, Sha256Engine,
+    HKDF_SHA256_MAX_OUTPUT_LEN, MAX_HMAC_PARTS,
+};
 #[cfg(feature = "sw-aes256")]
 pub use hw::{verify_aes256_engine_matches_software, SoftwareAes256Engine, SoftwareAesEngine};
 #[cfg(feature = "sw-sha256")]
 pub use hw::{verify_sha256_engine_matches_software, SoftwareSha256Engine};
-pub use hw::{
-    aes256_gcm_decrypt_in_place_detached, aes256_gcm_decrypt_in_place_truncated_4b,
-    aes256_gcm_encrypt_in_place_detached, hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract,
-    hmac_sha256_parts, verify_aes128_engine_kat, verify_aes256_engine_kat, verify_sha256_engine_kat,
-    AcceleratedCryptoProvider, AeadSuite, Aes128BlockEngine, Aes256BlockEngine, Aes256GcmCipher,
-    HardwareCryptoProvider, Sha256Engine, HKDF_SHA256_MAX_OUTPUT_LEN, MAX_HMAC_PARTS,
-};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 #[cfg(all(feature = "sw-sha256", feature = "sw-chacha"))]

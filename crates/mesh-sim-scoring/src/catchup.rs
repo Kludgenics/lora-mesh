@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{aoi_p95_rank_index, is_same_effective_version, is_version_newer_or_equal, VersionStamp};
+use crate::{
+    aoi_p95_rank_index, is_same_effective_version, is_version_newer_or_equal, VersionStamp,
+};
 
 /// Deterministic 2-hour offline absence window (`7_200_000 ms`, `Plan §3` / `MA-46`).
 pub const TWO_HOUR_ABSENCE_MS: u64 = 7_200_000;
@@ -289,7 +291,9 @@ pub const fn is_strictly_superseded(candidate: VersionStamp, reference: VersionS
 #[inline]
 const fn satisfies_version(rx: Option<VersionStamp>, target: VersionStamp) -> bool {
     match rx {
-        Some(stamp) => is_same_effective_version(stamp, target) || is_version_newer_or_equal(stamp, target),
+        Some(stamp) => {
+            is_same_effective_version(stamp, target) || is_version_newer_or_equal(stamp, target)
+        }
         None => false,
     }
 }
@@ -461,7 +465,11 @@ impl CatchUpProgress {
     /// Lock frozen target counts once before any post-open receipt is observed.
     /// Subsequent calls are ignored so post-open traffic cannot mutate the target.
     #[inline]
-    pub const fn finalize_freeze(&mut self, state_target_count: u64, msg_target_count: u64) -> bool {
+    pub const fn finalize_freeze(
+        &mut self,
+        state_target_count: u64,
+        msg_target_count: u64,
+    ) -> bool {
         if self.frozen {
             return false;
         }
@@ -734,11 +742,7 @@ impl CatchUpSession {
         if self.progress.is_frozen() {
             return false;
         }
-        let state_target = self
-            .state_slots
-            .iter()
-            .filter(|s| s.needs_catchup)
-            .count() as u64;
+        let state_target = self.state_slots.iter().filter(|s| s.needs_catchup).count() as u64;
         let msg_target = self.msg_slots.len() as u64;
         self.progress.finalize_freeze(state_target, msg_target)
     }

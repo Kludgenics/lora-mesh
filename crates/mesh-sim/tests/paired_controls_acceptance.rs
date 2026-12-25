@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use mesh_sim::cohorts::{
-    build_cohort_scenario, build_paired_uniform_and_burst, CohortScenarioOptions,
-    MobilityProfile, SpatialPreset, KIND_MAP_SLICE_SYNTH, MAP_SLICE_MAX_WIRE_LEN,
-    MAP_SLICE_MIN_WIRE_LEN,
+    build_cohort_scenario, build_paired_uniform_and_burst, CohortScenarioOptions, MobilityProfile,
+    SpatialPreset, KIND_MAP_SLICE_SYNTH, MAP_SLICE_MAX_WIRE_LEN, MAP_SLICE_MIN_WIRE_LEN,
 };
 use mesh_sim::loss_diagnostics::{
     compute_pair_loss_report, rx_outcome_awake_status, PairedControlsReport,
@@ -319,11 +318,9 @@ fn paired_uniform_and_burst_share_exact_inventory_and_obey_thread_bounds() {
         },
     )
     .expect("no p2 maps");
-    assert!(!no_maps
-        .scenario
-        .events
-        .iter()
-        .any(|e| e.record_index.is_some_and(|r| r.kind == KIND_MAP_SLICE_SYNTH)));
+    assert!(!no_maps.scenario.events.iter().any(|e| e
+        .record_index
+        .is_some_and(|r| r.kind == KIND_MAP_SLICE_SYNTH)));
 
     // Verify thread metadata, alternating speakers, turn gaps (4-12 s), and quiet intervals (45-120 s).
     assert!(!burst.meta.threads.is_empty());
@@ -331,10 +328,11 @@ fn paired_uniform_and_burst_share_exact_inventory_and_obey_thread_bounds() {
     for sched in &burst.meta.event_schedule {
         assert!(sched.tx_time_ms < burst.scenario.duration_ms);
         if let Some(tid) = sched.thread_id {
-            by_thread
-                .entry(tid)
-                .or_default()
-                .push((sched.turn_index.unwrap(), sched.tx_time_ms, sched.origin_idx));
+            by_thread.entry(tid).or_default().push((
+                sched.turn_index.unwrap(),
+                sched.tx_time_ms,
+                sched.origin_idx,
+            ));
         }
     }
 
@@ -570,8 +568,12 @@ fn tiny_audience(cohorts: Vec<UserCohort>) -> AudienceMetadata {
 fn pair_loss_diagnostics_conserves_awake_pairs_and_preserves_zero_coding_opportunities() {
     // Fixture 1: Zero coding opportunities (common miss & both received only + non-awake rows + dup).
     let mut trace_zero = SimTraceCollector::new();
-    trace_zero.tx_frames.push(make_tx_row(1, "DataBundle", false));
-    trace_zero.tx_frames.push(make_tx_row(2, "DataBundle", false));
+    trace_zero
+        .tx_frames
+        .push(make_tx_row(1, "DataBundle", false));
+    trace_zero
+        .tx_frames
+        .push(make_tx_row(2, "DataBundle", false));
     trace_zero.rx_outcomes.extend([
         make_rx_row(1, 1, "Received"),
         make_rx_row(1, 2, "Received"),
@@ -609,14 +611,19 @@ fn pair_loss_diagnostics_conserves_awake_pairs_and_preserves_zero_coding_opportu
 
     // Fixture 2: Zero comparable pairs (all non-awake) returns None percentages.
     let mut trace_empty = SimTraceCollector::new();
-    trace_empty.tx_frames.push(make_tx_row(1, "AppUplink", false));
+    trace_empty
+        .tx_frames
+        .push(make_tx_row(1, "AppUplink", false));
     trace_empty.rx_outcomes.push(make_rx_row(1, 1, "Asleep"));
     trace_empty.rx_outcomes.push(make_rx_row(1, 2, "NotJoined"));
     let rep_empty = compute_pair_loss_report(ProtocolKind::AnchorBeaconed, &trace_empty, None);
     assert_eq!(rep_empty.non_beacon_frames.comparable_pairs, 0);
     assert_eq!(rep_empty.non_beacon_frames.skipped_not_both_awake, 1);
     assert_eq!(rep_empty.non_beacon_frames.complementary_fraction_pct, None);
-    assert_eq!(rep_empty.non_beacon_frames.complementary_of_misses_pct, None);
+    assert_eq!(
+        rep_empty.non_beacon_frames.complementary_of_misses_pct,
+        None
+    );
     assert!(rep_empty.zero_coding_opportunities);
 
     // Fixture 3: Mixed beacon + data frame with tactical subset verified against naive oracle.
@@ -629,7 +636,9 @@ fn pair_loss_diagnostics_conserves_awake_pairs_and_preserves_zero_coding_opportu
     ]);
     let mut trace_mix = SimTraceCollector::new();
     trace_mix.tx_frames.push(make_tx_row(1, "Beacon", true));
-    trace_mix.tx_frames.push(make_tx_row(2, "DataBundle", false));
+    trace_mix
+        .tx_frames
+        .push(make_tx_row(2, "DataBundle", false));
     let frame2_rows = [
         (1u32, "Received"),
         (2u32, "Collision"),
@@ -692,7 +701,12 @@ fn cli_paired_controls_smoke_and_legacy_json_unchanged() {
     );
     for bad_args in [
         &["benchmark", "--cohorts-burst", "--cohorts-uniform"][..],
-        &["benchmark", "--cohorts", "--include-p2-maps", "--no-p2-maps"][..],
+        &[
+            "benchmark",
+            "--cohorts",
+            "--include-p2-maps",
+            "--no-p2-maps",
+        ][..],
         &["benchmark", "--cohorts", "--spatial-preset", "bogus"][..],
         &["benchmark", "--controls-out-json", "out.json"][..],
     ] {
@@ -792,8 +806,14 @@ fn cli_paired_controls_smoke_and_legacy_json_unchanged() {
         serde_json::from_str(&std::fs::read_to_string(&burst_ctrl).unwrap()).unwrap();
     assert!(!u_rep.cohort_meta.burst_threads);
     assert!(b_rep.cohort_meta.burst_threads);
-    assert_eq!(b_rep.cohort_meta.spatial_preset, SpatialPreset::CommonObstruction);
-    assert_ne!(u_rep.cohort_meta.workload_digest, b_rep.cohort_meta.workload_digest);
+    assert_eq!(
+        b_rep.cohort_meta.spatial_preset,
+        SpatialPreset::CommonObstruction
+    );
+    assert_ne!(
+        u_rep.cohort_meta.workload_digest,
+        b_rep.cohort_meta.workload_digest
+    );
     assert_eq!(u_rep.protocol_results.len(), 3);
     assert_eq!(b_rep.protocol_results.len(), 3);
     for pr in u_rep

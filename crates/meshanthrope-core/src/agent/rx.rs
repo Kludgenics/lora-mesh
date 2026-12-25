@@ -1189,12 +1189,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     if p2 + 5 > raw.len() {
                         break;
                     }
-                    let uid = u32::from_le_bytes([
-                        raw[p2 + 1],
-                        raw[p2 + 2],
-                        raw[p2 + 3],
-                        raw[p2 + 4],
-                    ]);
+                    let uid =
+                        u32::from_le_bytes([raw[p2 + 1], raw[p2 + 2], raw[p2 + 3], raw[p2 + 4]]);
                     (uid, p2 + 5)
                 };
                 let eid = prev_eid.wrapping_add(sync::zigzag_decode_u32(eid_zz) as u32);

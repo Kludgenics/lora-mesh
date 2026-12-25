@@ -74,7 +74,11 @@ pub const fn rlnc_coeff(gen_id: u16, coded_idx: u8, src_idx: u8) -> u8 {
     x = x.wrapping_mul(0x045D_9F3B);
     x ^= x >> 16;
     let b = (x & 0xFF) as u8;
-    if b == 0 { 1 } else { b }
+    if b == 0 {
+        1
+    } else {
+        b
+    }
 }
 
 /// Encode a single GF(256) linear combination of `packets[..k]` into `out_payload[..max_len]`,

@@ -213,8 +213,13 @@ impl NodeAgent for ScriptedFrameAgent {
                     scope_id: None,
                 };
                 let mut frame = [0u8; MAX_INNER_MTU];
-                let flen = encode_frame(HeaderProfile::Baseline, &hdr, &raw_body[..6 + blen], &mut frame)
-                    .expect("encode scripted frame");
+                let flen = encode_frame(
+                    HeaderProfile::Baseline,
+                    &hdr,
+                    &raw_body[..6 + blen],
+                    &mut frame,
+                )
+                .expect("encode scripted frame");
                 let copies = if self.duplicate_tx { 2 } else { 1 };
                 for _ in 0..copies {
                     self.tx_seq += 1;
@@ -294,7 +299,9 @@ fn parquet_independent_recompute_all_ma43_metrics() {
             .expect("extended_metrics present");
 
         let sub = out_dir.join(format!("{proto:?}"));
-        let summary = trace.write_parquet_dir(&sub).expect("write 7 parquet tables");
+        let summary = trace
+            .write_parquet_dir(&sub)
+            .expect("write 7 parquet tables");
         assert!(summary.memberships_rows > 0);
 
         // Read back exported Parquet tables and recompute EVERY metric independently.
@@ -360,10 +367,16 @@ fn parquet_independent_recompute_all_ma43_metrics() {
             let ub = col_u64(&batch, "unknown_bytes");
             for i in 0..tx_seqs.len() {
                 let key = (tx_seqs[i].unwrap(), rx_idxs[i].unwrap());
-                assert!(seen_tx_rx.insert(key), "duplicate (tx_seq, rx_idx) row {key:?}");
+                assert!(
+                    seen_tx_rx.insert(key),
+                    "duplicate (tx_seq, rx_idx) row {key:?}"
+                );
                 let outcome = outcomes[i].as_deref().unwrap();
                 let u = rx_idxs[i].unwrap();
-                if matches!(outcome, "Received" | "Collision" | "PerLoss" | "HalfDuplexTx") {
+                if matches!(
+                    outcome,
+                    "Received" | "Collision" | "PerLoss" | "HalfDuplexTx"
+                ) {
                     attempt_iv
                         .entry(u)
                         .or_default()
@@ -381,7 +394,11 @@ fn parquet_independent_recompute_all_ma43_metrics() {
                     + cb[i].unwrap()
                     + ub[i].unwrap();
                 if outcome == "Received" {
-                    assert_eq!(sum5, fbytes[i].unwrap() as u64, "5-bucket conservation violated");
+                    assert_eq!(
+                        sum5,
+                        fbytes[i].unwrap() as u64,
+                        "5-bucket conservation violated"
+                    );
                     rx_attr_from_outcomes.0 += rb[i].unwrap();
                     rx_attr_from_outcomes.1 += ib[i].unwrap();
                     rx_attr_from_outcomes.2 += mb[i].unwrap();
@@ -397,8 +414,14 @@ fn parquet_independent_recompute_all_ma43_metrics() {
         assert_eq!(rx_attr_from_outcomes.2, node_rx_attr_pqt.2);
         assert_eq!(rx_attr_from_outcomes.3, node_rx_attr_pqt.3);
         assert_eq!(rx_attr_from_outcomes.4, node_rx_attr_pqt.4);
-        assert_eq!(ext.rx_attribution.relevant_app_bytes, rx_attr_from_outcomes.0);
-        assert_eq!(ext.rx_attribution.irrelevant_app_bytes, rx_attr_from_outcomes.1);
+        assert_eq!(
+            ext.rx_attribution.relevant_app_bytes,
+            rx_attr_from_outcomes.0
+        );
+        assert_eq!(
+            ext.rx_attribution.irrelevant_app_bytes,
+            rx_attr_from_outcomes.1
+        );
         assert_eq!(
             ext.rx_attribution.mixed_frame_overhead_bytes,
             rx_attr_from_outcomes.2
@@ -410,7 +433,10 @@ fn parquet_independent_recompute_all_ma43_metrics() {
             let exp_att = union_interval_ms(attempt_iv.remove(&u).unwrap_or_default());
             let exp_fatt = union_interval_ms(failed_iv.remove(&u).unwrap_or_default());
             assert_eq!(att_ms, exp_att, "{proto:?} node {u} rx_attempt_ms mismatch");
-            assert_eq!(fatt_ms, exp_fatt, "{proto:?} node {u} failed_rx_attempt_ms mismatch");
+            assert_eq!(
+                fatt_ms, exp_fatt,
+                "{proto:?} node {u} failed_rx_attempt_ms mismatch"
+            );
         }
 
         // Read deliveries.parquet (first delivery per (node_idx, event_id)).
@@ -581,9 +607,10 @@ fn parquet_independent_recompute_all_ma43_metrics() {
         }
 
         for sq in &ext.squad_ttc50.squads {
-            let (tot, mut resolved, dp, ep) = sq_lats
-                .remove(&sq.squad_id)
-                .unwrap_or((0, Vec::new(), 0, 0));
+            let (tot, mut resolved, dp, ep) =
+                sq_lats
+                    .remove(&sq.squad_id)
+                    .unwrap_or((0, Vec::new(), 0, 0));
             assert_eq!(sq.total_messages, tot);
             assert_eq!(sq.resolved_messages, resolved.len() as u64);
             assert_eq!(sq.delivery_pairs, dp);
@@ -614,10 +641,34 @@ fn duplicate_frames_censored_windows_and_failed_rx_attempt_time() {
     ];
     let events = vec![
         // Collides directly with event 2 on nodes 2 & 3 (simultaneous TX on same freq/PHY).
-        make_chat_event(1, 1_000, 0, SCOPE_SQUAD_BASE, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 24),
-        make_chat_event(2, 1_000, 1, SCOPE_SQUAD_BASE, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 24),
+        make_chat_event(
+            1,
+            1_000,
+            0,
+            SCOPE_SQUAD_BASE,
+            KIND_CHAT_MSG,
+            "TEXT_MESSAGE_APP",
+            24,
+        ),
+        make_chat_event(
+            2,
+            1_000,
+            1,
+            SCOPE_SQUAD_BASE,
+            KIND_CHAT_MSG,
+            "TEXT_MESSAGE_APP",
+            24,
+        ),
         // Censored in 5 s / 15 s / 30 s windows (tx = 8_000, horizon = 10_000).
-        make_chat_event(3, 8_000, 0, SCOPE_SQUAD_BASE, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 24),
+        make_chat_event(
+            3,
+            8_000,
+            0,
+            SCOPE_SQUAD_BASE,
+            KIND_CHAT_MSG,
+            "TEXT_MESSAGE_APP",
+            24,
+        ),
     ];
     let scenario = Scenario {
         duration_ms: 10_000,
@@ -686,7 +737,10 @@ fn duplicate_frames_censored_windows_and_failed_rx_attempt_time() {
 
     // Failed reception (Collision) must incur rx_attempt_ms and failed_rx_attempt_ms > 0!
     assert!(
-        trace.nodes.iter().any(|n| n.failed_rx_attempt_ms > 0 && n.rx_attempt_ms >= n.failed_rx_attempt_ms),
+        trace
+            .nodes
+            .iter()
+            .any(|n| n.failed_rx_attempt_ms > 0 && n.rx_attempt_ms >= n.failed_rx_attempt_ms),
         "expected collision to incur failed_rx_attempt_ms > 0, got {:?}",
         trace
             .nodes
@@ -719,8 +773,24 @@ fn mixed_databundle_control_and_unknown_rx_attribution() {
         make_node(1, NodeRole::HandheldOutdoor, 0, 100.0, 0.0),
         make_node(2, NodeRole::HandheldOutdoor, 0, 200.0, 0.0),
     ];
-    let ev_rel = make_chat_event(10, 1_000, 2, SCOPE_SQUAD_BASE, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 8);
-    let ev_irrel = make_chat_event(11, 1_000, 2, SCOPE_SQUAD_BASE + 1, KIND_CHAT_MSG, "TEXT_MESSAGE_APP", 8);
+    let ev_rel = make_chat_event(
+        10,
+        1_000,
+        2,
+        SCOPE_SQUAD_BASE,
+        KIND_CHAT_MSG,
+        "TEXT_MESSAGE_APP",
+        8,
+    );
+    let ev_irrel = make_chat_event(
+        11,
+        1_000,
+        2,
+        SCOPE_SQUAD_BASE + 1,
+        KIND_CHAT_MSG,
+        "TEXT_MESSAGE_APP",
+        8,
+    );
     let scenario = Scenario {
         duration_ms: 10_000,
         nodes,
@@ -866,8 +936,13 @@ fn mixed_databundle_control_and_unknown_rx_attribution() {
     // 5. Truncated 2nd item in AnchorBeaconed DataBundle (cnt=2, item 2 cut short) fails closed to unknown_bytes.
     let trunc_end = body.len() - 4;
     let mut trunc_frame = [0u8; MAX_INNER_MTU];
-    let trunc_len = encode_frame(HeaderProfile::Baseline, &hdr, &body[..trunc_end], &mut trunc_frame)
-        .unwrap();
+    let trunc_len = encode_frame(
+        HeaderProfile::Baseline,
+        &hdr,
+        &body[..trunc_end],
+        &mut trunc_frame,
+    )
+    .unwrap();
     let d_trunc_ab = SimTraceCollector::attribute_received_frame(
         ProtocolKind::AnchorBeaconed,
         0,
@@ -893,8 +968,8 @@ fn mixed_databundle_control_and_unknown_rx_attribution() {
     mc_poll.push(8);
     mc_poll.extend_from_slice(&[5, 6]); // truncated (2 of 8 bytes)
     let mut mc_poll_frame = [0u8; MAX_INNER_MTU];
-    let mc_poll_len = encode_frame(HeaderProfile::Baseline, &hdr, &mc_poll, &mut mc_poll_frame)
-        .unwrap();
+    let mc_poll_len =
+        encode_frame(HeaderProfile::Baseline, &hdr, &mc_poll, &mut mc_poll_frame).unwrap();
     let d_trunc_mc = SimTraceCollector::attribute_received_frame(
         ProtocolKind::MeshCore,
         0,
@@ -1086,7 +1161,11 @@ fn legacy_summary_bit_for_bit_invariant_with_audience_and_traces() {
         let jb = serde_json::to_value(&b.summary).unwrap();
         let ja = serde_json::to_value(&a.summary).unwrap();
         let jt = serde_json::to_value(&t.summary).unwrap();
-        assert_eq!(jb, ja, "{:?} summary mutated with audience", b.summary.protocol);
+        assert_eq!(
+            jb, ja,
+            "{:?} summary mutated with audience",
+            b.summary.protocol
+        );
         assert_eq!(
             jb, jt,
             "{:?} summary mutated with trace + audience",
@@ -1102,12 +1181,26 @@ fn legacy_summary_bit_for_bit_invariant_with_audience_and_traces() {
 fn cli_trace_replay_conflicts_and_smoke_parquet_export() {
     let bin = env!("CARGO_BIN_EXE_mesh-sim");
     for bad_args in [
-        &["benchmark", "--trace-replay", "a.jsonl", "--trace", "b.jsonl"][..],
+        &[
+            "benchmark",
+            "--trace-replay",
+            "a.jsonl",
+            "--trace",
+            "b.jsonl",
+        ][..],
         &["benchmark", "--trace-replay", "a.jsonl", "--cohorts"][..],
-        &["benchmark", "--trace-replay", "a.jsonl", "--cohorts-uniform"][..],
+        &[
+            "benchmark",
+            "--trace-replay",
+            "a.jsonl",
+            "--cohorts-uniform",
+        ][..],
         &["benchmark", "--trace-replay", "a.jsonl", "--realistic"][..],
     ] {
-        let out = Command::new(bin).args(bad_args).output().expect("spawn cli");
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("spawn cli");
         assert!(
             !out.status.success(),
             "expected CLI conflict rejection for {bad_args:?}"
@@ -1165,10 +1258,7 @@ fn cli_trace_replay_conflicts_and_smoke_parquet_export() {
             "missing_state.parquet",
             "memberships.parquet",
         ] {
-            assert!(
-                pq_dir.join(sub).join(tbl).exists(),
-                "missing {sub}/{tbl}"
-            );
+            assert!(pq_dir.join(sub).join(tbl).exists(), "missing {sub}/{tbl}");
         }
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);

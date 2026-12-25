@@ -3435,7 +3435,9 @@ fn proof_single_frame_bundle_mtu_and_compact_inline_fit() {
     use crate::records::{INLINE_BODY_MAX_LEN, RECORD_INDEX_COMPACT_MAX_LEN};
 
     // 1. Single-frame bundle payload + DataBundleHeader + Baseline FrameHeader == 237 B MTU.
-    assert!(SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + DATA_BUNDLE_HDR_LEN + HDR_BASELINE_LEN <= MAX_INNER_MTU);
+    assert!(
+        SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + DATA_BUNDLE_HDR_LEN + HDR_BASELINE_LEN <= MAX_INNER_MTU
+    );
 
     // 2. Any compact inline record (<= 160 B body + <= 27 B compact index + 5 B item tag/eid + 7 B bundle hdr)
     //    fits inside 1 unchunked frame without splitting across 2 frames.

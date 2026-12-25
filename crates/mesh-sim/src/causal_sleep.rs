@@ -21,8 +21,7 @@ use mesh_sim_scoring::{
 };
 use meshanthrope_apps::{KIND_NODE_INFO, KIND_POSITION};
 use meshanthrope_core::agent::{
-    AgentStats, NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxId,
-    TxTelemetry,
+    AgentStats, NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxId, TxTelemetry,
 };
 use meshanthrope_core::toa::PhyModulation;
 use serde::{Deserialize, Serialize};
@@ -631,7 +630,9 @@ impl CausalSleepAgent {
                     active_gen: 0,
                 }
             }
-            WakeTrigger::WindowExpired { gen } => self.apply_window_expire_internal(gen, false, out),
+            WakeTrigger::WindowExpired { gen } => {
+                self.apply_window_expire_internal(gen, false, out)
+            }
             WakeTrigger::ScheduledWake { .. } | WakeTrigger::LocalAppOpen { .. } => {
                 let window_end = now_ms
                     .saturating_add(duration_ms)
@@ -1036,11 +1037,8 @@ pub(crate) fn compute_catchup_report(
             fallback_is_position: ev.portnum == "POSITION_APP" || ev.is_pli,
             fallback_is_nodeinfo: ev.portnum == "NODEINFO_APP",
         });
-        let is_chat = is_chat_deadline_event(
-            score_class,
-            ev.record_index.map(|r| r.kind),
-            &ev.portnum,
-        );
+        let is_chat =
+            is_chat_deadline_event(score_class, ev.record_index.map(|r| r.kind), &ev.portnum);
         chat_flags.push(is_chat);
 
         let state_info = match score_class {
@@ -1157,12 +1155,8 @@ pub(crate) fn compute_catchup_report(
             match score_class {
                 EventScoreClass::LatestWinsPosition | EventScoreClass::LatestWinsNonPosition => {
                     if let Some((key_id, stamp)) = state_info {
-                        let _ = session.observe_state_rx(
-                            key_id,
-                            stamp,
-                            rx_ms,
-                            ev.payload_bytes as u64,
-                        );
+                        let _ =
+                            session.observe_state_rx(key_id, stamp, rx_ms, ev.payload_bytes as u64);
                     }
                 }
                 EventScoreClass::ImmutableMessage => {
@@ -1179,7 +1173,12 @@ pub(crate) fn compute_catchup_report(
     // Concurrent chat deadlines during any `LocalAppOpen` window (`[open_ms, open_ms + dur_ms)`).
     let open_intervals: Vec<(u64, u64)> = app_opens
         .iter()
-        .map(|&(_, open_ms, dur_ms)| (open_ms, open_ms.saturating_add(dur_ms).min(scenario.duration_ms)))
+        .map(|&(_, open_ms, dur_ms)| {
+            (
+                open_ms,
+                open_ms.saturating_add(dur_ms).min(scenario.duration_ms),
+            )
+        })
         .collect();
     let mut deadline_counters = [
         ChatDeadlineCounts::new(CHAT_DEADLINES_MS[0]),
