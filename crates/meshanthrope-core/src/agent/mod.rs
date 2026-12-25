@@ -12,11 +12,15 @@
 pub(crate) mod kani_fixtures;
 pub mod radio_power;
 pub mod regulatory_gate;
+pub mod tx_scheduler;
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
+pub use tx_scheduler::{
+    BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
+};
 /// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
 pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
 /// Maximum Negentropy Mode-2 reply depth (strictly covers Mode-1 splits at `depth <= 3`
@@ -439,15 +443,9 @@ pub enum NodeOutput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TxReceipt {
-    tx_id: TxId,
-    toa_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxError {
-    Blocked,
-    OutputRejected,
+pub struct TxReceipt {
+    pub tx_id: TxId,
+    pub toa_ms: u64,
 }
 
 pub trait OutputSink {
@@ -1153,7 +1151,6 @@ enum PostBeaconState {
 
 #[derive(Clone, Copy)]
 struct QueuedCtrlTx {
-    occupied: bool,
     len: u8,
     phy_token: PhyLeaseToken,
     is_discovery: bool,
@@ -1164,8 +1161,8 @@ struct QueuedCtrlTx {
 }
 
 impl QueuedCtrlTx {
+    #[cfg(any(test, kani))]
     const EMPTY: Self = Self {
-        occupied: false,
         len: 0,
         phy_token: PhyLeaseToken::Base,
         is_discovery: false,
@@ -1357,8 +1354,8 @@ impl CadWakeCooldown {
 struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     discovery_until_ms: Option<u64>,
-    ctrl_queue: [QueuedCtrlTx; 4],
-    pending_burst: Option<ActiveBurst>,
+    ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
+    pending_burst: PendingBurst<ActiveBurst>,
     pending_coalesce: CoalesceWindow,
     last_bcast_base: u32,
     last_bcast_end: u32,
@@ -1376,8 +1373,8 @@ impl VolatileRadioState {
         Self {
             ctrl: RadioController::new_sleep_with_power(power_state),
             discovery_until_ms: None,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
-            pending_burst: None,
+            ctrl_queue: CtrlTxQueue::new(),
+            pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1402,8 +1399,8 @@ impl VolatileRadioState {
                 until_ms,
             ),
             discovery_until_ms: None,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
-            pending_burst: None,
+            ctrl_queue: CtrlTxQueue::new(),
+            pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1560,19 +1557,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 post_beacon: None,
             },
         );
-        self.radio.ctrl_queue[0] = QueuedCtrlTx {
-            occupied: true,
+        self.radio.ctrl_queue.clear();
+        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
             len,
             ..QueuedCtrlTx::EMPTY
-        };
+        });
     }
 
     #[cfg(kani)]
     pub(crate) fn seed_queued_beacon_for_proof(&mut self, base_seq: u32) {
         self.seed_queued_tx_for_proof(16);
-        self.radio.ctrl_queue[0].purpose = TxPurpose::Beacon {
-            broadcast_base_seq: Some(base_seq),
-        };
+        self.radio.ctrl_queue.clear();
+        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
+            len: 16,
+            purpose: TxPurpose::Beacon {
+                broadcast_base_seq: Some(base_seq),
+            },
+            ..QueuedCtrlTx::EMPTY
+        });
     }
 
     #[cfg(kani)]
@@ -2329,7 +2331,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(dst_uid)
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -2339,7 +2341,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..len],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     /// Enable or disable fail-closed Ed25519 signature verification on `SignedDiscoveryAdvert`.
@@ -2370,7 +2372,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
             return false;
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Discovery,
             true,
@@ -2380,7 +2382,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..len],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     /// Request a record's body chunks (`BODY_REQ`) from `peer_uid` over `DirectP2p`.
@@ -2425,7 +2427,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         else {
             return false;
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -2435,7 +2437,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..flen],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
@@ -2449,10 +2451,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_inter_anchor: bool,
         is_micro_anchor_pull: bool,
         progress: BurstProgress,
-    ) -> BurstId {
+    ) -> Option<BurstId> {
         let id = self.next_burst_id;
-        self.next_burst_id = BurstId(id.0.wrapping_add(1));
-        self.radio.pending_burst = Some(ActiveBurst {
+        let burst = ActiveBurst {
             id,
             dst_uid,
             phy_token,
@@ -2460,8 +2461,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_micro_anchor_pull,
             progress,
             chunk: None,
-        });
-        id
+        };
+        if self.radio.pending_burst.try_begin(burst).is_err() {
+            return None;
+        }
+        self.next_burst_id = BurstId(id.0.wrapping_add(1));
+        Some(id)
     }
 
     pub const fn radio_mode(&self) -> RadioMode {
@@ -2722,15 +2727,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn has_mid_chunk_burst(&self, now_ms: u64) -> bool {
-        let Some(burst) = self.radio.pending_burst else {
+        if !self.radio.pending_burst.is_in_flight_chunked() {
+            return false;
+        }
+        let Some(burst) = self.radio.pending_burst.as_ref() else {
             return false;
         };
-        let live = match burst.phy_token {
+        match burst.phy_token {
             PhyLeaseToken::Peer(lease) => lease.is_live(now_ms),
             PhyLeaseToken::ScheduledBackbone { .. } => self.is_backbone_window_active(now_ms),
             _ => true,
-        };
-        live && burst.chunk.is_some_and(|c| c.idx > 0)
+        }
     }
 
     fn advance_time(&mut self, now_ms: u64) {

@@ -979,7 +979,9 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
                 remaining_cap: 1,
             },
         );
-        leaf.radio.ctrl_queue[0].occupied = true;
+        leaf.radio
+            .ctrl_queue
+            .set_slot_for_test(0, Some(QueuedCtrlTx::EMPTY));
         assert!(leaf.reg.enqueue_dtn(Priority::P2Backfill, 30, 33, 500));
         leaf.set_warm_working_lease(20, 0, 100);
         let epoch = leaf.reboot_epoch();
@@ -1238,7 +1240,7 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
 
         let transmit = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
                         out: &mut dyn OutputSink| {
-            agent.try_transmit_frame(
+            agent.try_transmit_or_queue_ctrl(
                 1_000,
                 PhyLeaseToken::Base,
                 false,
@@ -1249,8 +1251,8 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
                 out,
             )
         };
-        assert!(transmit(&mut agent, &mut out).is_ok());
-        assert_eq!(transmit(&mut agent, &mut out), Err(TxError::Blocked));
+        assert!(transmit(&mut agent, &mut out).is_sent());
+        assert_eq!(transmit(&mut agent, &mut out), TxSubmitOutcome::QueuedCtrl);
         let hop_cursor = agent.reg.fhss_hop_cursor();
         let telemetry = agent.last_tx_telemetry();
         let used_airtime = |agent: &AnchorBeaconedAgent<16, DeterministicTestHash>| {
@@ -1270,7 +1272,7 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
         assert_eq!(agent.last_tx_telemetry(), telemetry);
         assert_eq!(agent.reg.fhss_hop_cursor(), hop_cursor);
         assert!(used_airtime(&agent) <= charged);
-        assert!(agent.radio.ctrl_queue[0].occupied);
+        assert!(agent.radio.ctrl_queue.slot(0).is_some());
         assert_eq!(agent.telemetry_stats().radio_output_rejected, 1);
 
         out.clear();
@@ -1280,7 +1282,7 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
             Some(NodeOutput::RadioTx { .. })
         ));
         assert!(agent.radio.tx_active());
-        assert!(!agent.radio.ctrl_queue[0].occupied);
+        assert!(agent.radio.ctrl_queue.slot(0).is_none());
         assert!(used_airtime(&agent) > charged);
     }
 }
@@ -1601,31 +1603,35 @@ fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
 #[test]
 fn stale_burst_pump_cannot_start_the_burst_prepared_after_reset() {
     let mut anchor = make_agent(90, 1, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
-    let old_id = anchor.begin_burst(
-        70,
-        PhyLeaseToken::Base,
-        false,
-        false,
-        BurstProgress::CursorReply {
-            cur_base_seq: 0,
-            target_end_seq: 1,
-            remaining_cap: 1,
-        },
-    );
+    let old_id = anchor
+        .begin_burst(
+            70,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            BurstProgress::CursorReply {
+                cur_base_seq: 0,
+                target_end_seq: 1,
+                remaining_cap: 1,
+            },
+        )
+        .expect("idle burst slot must accept initial burst");
     let old_timer = TimerId::BurstPump { burst: old_id };
     anchor.reset_with_config(anchor.cfg, DeterministicTestHash);
     anchor.record_item_in_mmr(31, 90, 500, Priority::P1Standard, false);
-    let current_id = anchor.begin_burst(
-        70,
-        PhyLeaseToken::Base,
-        false,
-        false,
-        BurstProgress::CursorReply {
-            cur_base_seq: 0,
-            target_end_seq: 1,
-            remaining_cap: 1,
-        },
-    );
+    let current_id = anchor
+        .begin_burst(
+            70,
+            PhyLeaseToken::Base,
+            false,
+            false,
+            BurstProgress::CursorReply {
+                cur_base_seq: 0,
+                target_end_seq: 1,
+                remaining_cap: 1,
+            },
+        )
+        .expect("reset burst slot must accept replacement burst");
     let current_timer = TimerId::BurstPump { burst: current_id };
     assert_ne!(old_timer, current_timer);
 
@@ -3749,7 +3755,7 @@ fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue(
         &mut out
     ));
     assert!(
-        !anchor.radio.ctrl_queue.iter().any(|q| q.occupied),
+        anchor.radio.ctrl_queue.is_empty(),
         "DataBundle chunk 0 must never leak into ctrl_queue while radio is TX-active"
     );
 
@@ -3782,4 +3788,90 @@ fn pump_burst_frame_while_tx_active_never_duplicates_chunk_zero_into_ctrl_queue(
     }
     assert_eq!(n_chunks, 2, "must emit exactly chunk 0 and chunk 1");
     assert_eq!(&chunk_indices[..2], &[0, 1]);
+}
+
+#[test]
+fn busy_radio_uplinks_and_cursor_sync_never_duplicate_into_ctrl_queue() {
+    // 1. Busy-radio AppTx & RecordTx must schedule AppOriginRetry WITHOUT leaking into ctrl_queue.
+    let mut cfg = AnchorAgentConfig::default_us915(71, 2, NodeRoleKind::BatteryLeaf);
+    cfg.enable_uplink_ack = true;
+    cfg.uplink_retry_limit = 2;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+    let ctx = leaf.power_eval_context();
+    leaf.radio.ctrl.commit_tx_started(
+        1_000,
+        TxId::from_sequence(1),
+        100,
+        AnchorTxMeta {
+            then_listen: None,
+            post_beacon: None,
+        },
+        ctx,
+    );
+
+    leaf.step_app_tx(1_010, 42, Priority::P1Standard, None, &[1, 2, 3], &mut out);
+    assert!(
+        leaf.radio.ctrl_queue.is_empty(),
+        "handle_app_tx must not leak into ctrl_queue while scheduling AppOriginRetry"
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::AppOriginRetry { event_id: 42, .. },
+                ..
+            }
+        )),
+        "busy handle_app_tx must schedule AppOriginRetry"
+    );
+
+    out.clear();
+    let idx_rec = RecordIndex {
+        kind: 2,
+        scope_id: 7,
+        ..RecordIndex::EMPTY
+    };
+    leaf.handle_record_tx(
+        1_020,
+        43,
+        Priority::P1Standard,
+        None,
+        idx_rec,
+        b"hi",
+        &mut out,
+    );
+    assert!(
+        leaf.radio.ctrl_queue.is_empty(),
+        "handle_record_tx must not leak into ctrl_queue while scheduling AppOriginRetry"
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::AppOriginRetry { event_id: 43, .. },
+                ..
+            }
+        )),
+        "busy handle_record_tx must schedule AppOriginRetry"
+    );
+
+    // 2. Busy-radio send_sync_cursor_req queues into ctrl_queue and MUST NOT schedule a duplicate retry timer.
+    out.clear();
+    let aidx = leaf.upsert_tracked_anchor(9, 99, false).unwrap();
+    leaf.send_sync_cursor_req(1_030, aidx, 4, 0, false, &mut out);
+    assert!(
+        !leaf.radio.ctrl_queue.is_empty(),
+        "send_sync_cursor_req should enqueue into ctrl_queue when TX-active"
+    );
+    assert!(
+        !out.iter().any(|o| matches!(
+            o,
+            NodeOutput::SetTimer {
+                timer_id: TimerId::LeafCursorSync { .. } | TimerId::MicroAnchorPull { .. },
+                ..
+            }
+        )),
+        "QueuedCtrl send_sync_cursor_req must NOT schedule a duplicate retry timer"
+    );
 }

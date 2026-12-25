@@ -695,7 +695,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             };
             let mut frame = [0u8; MAX_INNER_MTU];
             if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-                let _ = self.try_transmit_frame(
+                let _ = self.try_transmit_or_queue_ctrl(
                     now_ms,
                     PhyLeaseToken::Discovery,
                     true,

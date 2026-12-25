@@ -4346,3 +4346,69 @@ fn proof_regulatory_gate_admit_rollback_and_fail_closed() {
     kani::cover!(use_eu);
     kani::cover!(!use_eu);
 }
+
+/// Proof 62: `PendingBurst` private-field FSM refuses mid-chunk preemption unconditionally,
+/// allows replacement while `Idle`/`Queued`, and `CtrlTxQueue` preserves FIFO non-overwrite
+/// and clean removal without `occupied: bool` drift.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_pending_burst_fsm_and_ctrl_queue_invariants() {
+    use crate::agent::tx_scheduler::{BurstPreemptError, CtrlTxQueue, PendingBurst};
+
+    let b1: u16 = kani::any();
+    let b2: u16 = kani::any();
+    let b3: u16 = kani::any();
+    let mut slot = PendingBurst::idle();
+    assert!(slot.is_none());
+    assert!(!slot.is_in_flight_chunked());
+
+    assert!(slot.try_begin(b1) == Ok(()));
+    assert!(slot.is_some() && !slot.is_in_flight_chunked());
+    // Queued (before chunk 0 airs) may still be replaced:
+    assert!(slot.try_begin(b2) == Ok(()));
+    assert!(slot.as_ref().copied() == Some(b2));
+
+    // Once chunk 0 airs, preemption MUST fail closed and preserve `b2`,
+    // and repeated `mark_in_flight_chunked()` (chunk 1 -> chunk 2) MUST be idempotent:
+    slot.mark_in_flight_chunked();
+    slot.mark_in_flight_chunked();
+    assert!(slot.is_in_flight_chunked());
+    assert!(slot.try_begin(b3) == Err(BurstPreemptError::MidChunkInFlight));
+    assert!(slot.as_ref().copied() == Some(b2));
+
+    // Completing the multi-chunk bundle demotes back to Queued or clear() returns to Idle:
+    if kani::any() {
+        slot.mark_chunk_completed_stay_queued();
+        assert!(!slot.is_in_flight_chunked());
+        assert!(slot.try_begin(b3) == Ok(()));
+        assert!(slot.as_ref().copied() == Some(b3));
+        kani::cover!(true);
+    } else {
+        slot.clear();
+        assert!(slot.is_none());
+        assert!(slot.try_begin(b3) == Ok(()));
+        assert!(slot.as_ref().copied() == Some(b3));
+        kani::cover!(true);
+    }
+
+    // CtrlTxQueue capacity & non-overwrite invariant:
+    let mut q: CtrlTxQueue<u8, 2> = CtrlTxQueue::new();
+    let x0: u8 = kani::any();
+    let x1: u8 = kani::any();
+    let x2: u8 = kani::any();
+    assert!(q.is_empty());
+    assert!(q.push(x0));
+    assert!(q.push(x1));
+    assert!(!q.push(x2)); // full: must reject without overwriting x0/x1
+    let Some((idx0, v0)) = q.first_occupied() else {
+        panic!("first occupied");
+    };
+    assert!(idx0 == 0 && v0 == x0);
+    q.remove(idx0);
+    let Some((idx1, v1)) = q.first_occupied() else {
+        panic!("second occupied");
+    };
+    assert!(idx1 == 1 && v1 == x1);
+    q.remove(idx1);
+    assert!(q.is_empty());
+}
