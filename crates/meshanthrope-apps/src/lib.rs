@@ -29,6 +29,9 @@ pub mod roster;
 pub mod state_digest;
 pub mod telemetry;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Record kind IDs registered by `meshanthrope-apps` (`docs/22` §3).
 pub const KIND_NODE_INFO: u8 = 1;
 pub const KIND_CHAT_MSG: u8 = 2;
@@ -41,6 +44,59 @@ pub const KIND_TELEMETRY_RESP: u8 = 8;
 
 /// Default bounded capacity for peer roster and location tables (`256` entries).
 pub const DEFAULT_PEER_TABLE_CAP: usize = 256;
+
+/// Private-field bounded byte buffer whose constructors guarantee `len <= N` and zeroed tail bytes.
+///
+/// Prevents constructing dirty tails or out-of-bounds lengths at compile time (`AGENTS.md` §5.8).
+///
+/// ```compile_fail
+/// use meshanthrope_apps::BoundedBytes;
+/// // Private fields prevent mutating the tail or forging `len > N`.
+/// let _bad = BoundedBytes::<8> { buf: [1; 8], len: 9 };
+/// ```
+///
+/// ```
+/// use meshanthrope_apps::{AppError, BoundedBytes};
+/// let b = BoundedBytes::<8>::new(b"hi").unwrap();
+/// assert_eq!(b.as_bytes(), b"hi");
+/// assert_eq!(BoundedBytes::<2>::new(b"abc"), Err(AppError::FieldTooLong));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundedBytes<const N: usize> {
+    buf: [u8; N],
+    len: u16,
+}
+
+impl<const N: usize> BoundedBytes<N> {
+    pub const EMPTY: Self = Self {
+        buf: [0u8; N],
+        len: 0,
+    };
+
+    pub fn new(src: &[u8]) -> Result<Self, AppError> {
+        if src.len() > N || src.len() > (u16::MAX as usize) {
+            return Err(AppError::FieldTooLong);
+        }
+        let mut buf = [0u8; N];
+        buf[..src.len()].copy_from_slice(src);
+        Ok(Self {
+            buf,
+            len: src.len() as u16,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
 
 /// Typed errors returned by `meshanthrope-apps` codecs, tables, and ACL/crypto checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

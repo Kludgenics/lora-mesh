@@ -178,6 +178,11 @@ impl RecordIndex {
         if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
             return Err(RecordError::BodyTooLarge);
         }
+        if (!self.has_key() && (self.key != 0 || self.version != 0))
+            || (!self.has_recipient() && self.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
+        }
         let need = self.wire_len();
         if out.len() < need {
             return Err(RecordError::BufferTooSmall);
@@ -278,6 +283,11 @@ impl RecordIndex {
     ) -> Result<Option<usize>, RecordError> {
         if (self.body_len as usize) > MAX_RECORD_BODY_BYTES {
             return Err(RecordError::BodyTooLarge);
+        }
+        if (!self.has_key() && (self.key != 0 || self.version != 0))
+            || (!self.has_recipient() && self.recipient_tag != 0)
+        {
+            return Err(RecordError::InvalidChunk);
         }
         let derived = Self::compute_record_id(
             self.origin_uid,
@@ -548,7 +558,7 @@ impl BodyReq {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, RecordError> {
-        if buf.len() < BODY_REQ_LEN || buf[0] != SUBTYPE_BODY_REQ {
+        if buf.len() != BODY_REQ_LEN || buf[0] != SUBTYPE_BODY_REQ {
             return Err(RecordError::TruncatedInput);
         }
         let mut record_id = [0u8; 16];
@@ -739,6 +749,8 @@ pub struct ScopedRecordStore<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     slots: [RecordSlot; MAX_RECORDS],
     arena: [u8; ARENA_BYTES],
     arena_head: usize,
+    occupied_high_water: usize,
+    id_bloom: [u64; 8],
     next_seq: u32,
     stats: RecordStoreStats,
 }
@@ -751,18 +763,58 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
             slots: [RecordSlot::EMPTY; MAX_RECORDS],
             arena: [0u8; ARENA_BYTES],
             arena_head: 0,
+            occupied_high_water: 0,
+            id_bloom: [0u64; 8],
             next_seq: 1,
             stats: RecordStoreStats::new(),
         }
     }
 
+    #[inline]
+    const fn id_bloom_bits(record_id: &[u8; 16]) -> (usize, u64, usize, u64) {
+        let h1 = (((record_id[0] as usize) << 1) | ((record_id[1] as usize) & 1)) & 511;
+        let h2 = (((record_id[2] as usize) << 1) | ((record_id[3] as usize) & 1)) & 511;
+        (h1 >> 6, 1u64 << (h1 & 63), h2 >> 6, 1u64 << (h2 & 63))
+    }
+
+    #[inline]
+    const fn bloom_maybe_contains(&self, record_id: &[u8; 16]) -> bool {
+        let (w1, m1, w2, m2) = Self::id_bloom_bits(record_id);
+        (self.id_bloom[w1] & m1) != 0 && (self.id_bloom[w2] & m2) != 0
+    }
+
+    #[inline]
+    fn bloom_insert(&mut self, record_id: &[u8; 16]) {
+        let (w1, m1, w2, m2) = Self::id_bloom_bits(record_id);
+        self.id_bloom[w1] |= m1;
+        self.id_bloom[w2] |= m2;
+    }
+
+    fn rebuild_bloom_and_high_water(&mut self) {
+        self.id_bloom = [0u64; 8];
+        let mut hw = 0usize;
+        let mut i = 0usize;
+        while i < self.occupied_high_water {
+            if self.slots[i].occupied {
+                let (w1, m1, w2, m2) = Self::id_bloom_bits(&self.slots[i].index.record_id);
+                self.id_bloom[w1] |= m1;
+                self.id_bloom[w2] |= m2;
+                hw = i + 1;
+            }
+            i += 1;
+        }
+        self.occupied_high_water = hw;
+    }
+
     pub fn clear(&mut self) {
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             self.slots[i] = RecordSlot::EMPTY;
             i += 1;
         }
         self.arena_head = 0;
+        self.occupied_high_water = 0;
+        self.id_bloom = [0u64; 8];
         self.next_seq = 1;
         self.stats = RecordStoreStats::new();
     }
@@ -778,7 +830,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     pub fn live_count(&self) -> usize {
         let mut count = 0;
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied {
                 count += 1;
             }
@@ -788,8 +840,11 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     }
 
     pub fn contains(&self, record_id: &[u8; 16]) -> bool {
+        if !self.bloom_maybe_contains(record_id) {
+            return false;
+        }
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
                 return true;
             }
@@ -799,8 +854,11 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     }
 
     pub fn get(&self, record_id: &[u8; 16]) -> Option<(&RecordIndex, &[u8])> {
+        if !self.bloom_maybe_contains(record_id) {
+            return None;
+        }
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             let slot = &self.slots[i];
             if slot.occupied && slot.index.record_id == *record_id {
                 let start = slot.arena_offset as usize;
@@ -817,8 +875,11 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     /// Touch a record in the LRU cache (bumping its recency so hot records stay cached),
     /// returning `true` if present.
     pub fn touch(&mut self, record_id: &[u8; 16]) -> bool {
+        if !self.bloom_maybe_contains(record_id) {
+            return false;
+        }
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
                 self.slots[i].seq = self.next_seq;
                 self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -831,9 +892,12 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
 
     /// Retrieve a record and bump its LRU recency so frequently-served items stay cached.
     pub fn get_lru(&mut self, record_id: &[u8; 16]) -> Option<(&RecordIndex, &[u8])> {
+        if !self.bloom_maybe_contains(record_id) {
+            return None;
+        }
         let mut found: Option<usize> = None;
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
                 found = Some(i);
                 break;
@@ -863,7 +927,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     ) -> Option<(&RecordIndex, &[u8])> {
         let mut best: Option<usize> = None;
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             let slot = &self.slots[i];
             if slot.occupied
                 && slot.index.origin_uid == origin_uid
@@ -896,7 +960,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     pub fn collect_scope_indices(&self, scope_id: u32, out: &mut [RecordIndex]) -> usize {
         let mut written = 0;
         let mut i = 0;
-        while i < MAX_RECORDS && written < out.len() {
+        while i < self.occupied_high_water && written < out.len() {
             if self.slots[i].occupied && self.slots[i].index.scope_id == scope_id {
                 out[written] = self.slots[i].index;
                 written += 1;
@@ -910,7 +974,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     pub fn collect_recipient_indices(&self, recipient_tag: u32, out: &mut [RecordIndex]) -> usize {
         let mut written = 0;
         let mut i = 0;
-        while i < MAX_RECORDS && written < out.len() {
+        while i < self.occupied_high_water && written < out.len() {
             if self.slots[i].occupied
                 && self.slots[i].index.has_recipient()
                 && self.slots[i].index.recipient_tag == recipient_tag
@@ -946,22 +1010,23 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
             policy
         };
 
-        // 1. Duplicate check
-        let mut i = 0;
-        while i < MAX_RECORDS {
-            if self.slots[i].occupied && self.slots[i].index.record_id == index.record_id {
-                return Err(RecordError::DuplicateRecord);
-            }
-            i += 1;
-        }
-
-        // 2. Latest-wins monotonic version enforcement
+        // Single pass over `0..occupied_high_water` combining duplicate check (Bloom-gated),
+        // LatestWins version check, first free slot, and oldest-slot tracking.
+        let check_dup = self.bloom_maybe_contains(&index.record_id);
+        let check_lw = effective_policy == StorePolicy::LatestWins;
         let mut superseded_slot: Option<usize> = None;
-        if effective_policy == StorePolicy::LatestWins {
-            let mut j = 0;
-            while j < MAX_RECORDS {
-                let s = &self.slots[j];
-                if s.occupied
+        let mut first_free: Option<usize> = None;
+        let mut oldest_slot: Option<usize> = None;
+        let hw = self.occupied_high_water;
+        let mut i = 0usize;
+        while i < hw {
+            let s = &self.slots[i];
+            if s.occupied {
+                if check_dup && s.index.record_id == index.record_id {
+                    return Err(RecordError::DuplicateRecord);
+                }
+                if check_lw
+                    && superseded_slot.is_none()
                     && s.index.origin_uid == index.origin_uid
                     && s.index.kind == index.kind
                     && s.index.scope_id == index.scope_id
@@ -972,29 +1037,42 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
                             self.stats.stale_version_rejects.saturating_add(1);
                         return Err(RecordError::StaleVersion);
                     }
-                    superseded_slot = Some(j);
-                    break;
+                    superseded_slot = Some(i);
                 }
-                j += 1;
+                let older = match oldest_slot {
+                    None => true,
+                    Some(v) => s.seq < self.slots[v].seq,
+                };
+                if older {
+                    oldest_slot = Some(i);
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
             }
+            i += 1;
         }
 
+        let mut removed_any = false;
         if let Some(old_idx) = superseded_slot {
             self.slots[old_idx] = RecordSlot::EMPTY;
             self.stats.supersedes = self.stats.supersedes.saturating_add(1);
+            removed_any = true;
+            if first_free.is_none_or(|f| old_idx < f) {
+                first_free = Some(old_idx);
+            }
         }
 
-        // 3. Ensure a free slot (evict oldest by seq if full)
-        let target_slot = match self.find_free_slot() {
-            Some(idx) => idx,
-            None => {
-                let victim = self
-                    .find_oldest_occupied_slot()
-                    .ok_or(RecordError::StoreFull)?;
-                self.slots[victim] = RecordSlot::EMPTY;
-                self.stats.evictions_capacity = self.stats.evictions_capacity.saturating_add(1);
-                victim
-            }
+        // 3. Ensure a free slot (grow high-water if below MAX_RECORDS, else evict oldest by seq)
+        let target_slot = if let Some(idx) = first_free {
+            idx
+        } else if hw < MAX_RECORDS {
+            hw
+        } else {
+            let victim = oldest_slot.ok_or(RecordError::StoreFull)?;
+            self.slots[victim] = RecordSlot::EMPTY;
+            self.stats.evictions_capacity = self.stats.evictions_capacity.saturating_add(1);
+            removed_any = true;
+            victim
         };
 
         // 4. Ensure contiguous arena space: evict oldest until total live bytes + need <= ARENA_BYTES,
@@ -1010,10 +1088,14 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
                 live_bytes = live_bytes.saturating_sub(self.slots[victim].arena_len as usize);
                 self.slots[victim] = RecordSlot::EMPTY;
                 self.stats.evictions_arena = self.stats.evictions_arena.saturating_add(1);
+                removed_any = true;
                 evict_guard += 1;
             }
             self.compact_arena();
             if self.arena_head.saturating_add(need) > ARENA_BYTES {
+                if removed_any {
+                    self.rebuild_bloom_and_high_water();
+                }
                 return Err(RecordError::BodyTooLarge);
             }
         }
@@ -1038,6 +1120,14 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
             arena_len: need as u16,
             seq,
         };
+        if target_slot + 1 > self.occupied_high_water {
+            self.occupied_high_water = target_slot + 1;
+        }
+        if removed_any {
+            self.rebuild_bloom_and_high_water();
+        } else {
+            self.bloom_insert(&index.record_id);
+        }
         self.stats.inserts = self.stats.inserts.saturating_add(1);
         if index.is_tombstone() {
             self.stats.tombstones = self.stats.tombstones.saturating_add(1);
@@ -1048,7 +1138,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
     fn live_arena_bytes(&self) -> usize {
         let mut total = 0usize;
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied {
                 total = total.saturating_add(self.slots[i].arena_len as usize);
             }
@@ -1057,21 +1147,10 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         total
     }
 
-    fn find_free_slot(&self) -> Option<usize> {
-        let mut i = 0;
-        while i < MAX_RECORDS {
-            if !self.slots[i].occupied {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
     fn find_oldest_occupied_slot(&self) -> Option<usize> {
         let mut victim: Option<usize> = None;
         let mut i = 0;
-        while i < MAX_RECORDS {
+        while i < self.occupied_high_water {
             if self.slots[i].occupied {
                 let older = match victim {
                     None => true,

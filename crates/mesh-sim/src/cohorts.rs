@@ -1959,7 +1959,11 @@ pub fn build_cohort_scenario(
         }
 
         // B. Latest-wins 20 B PositionFix PLI for mobile vehicles and tactical leaves.
-        let base_pli_events = ((opts.duration_s as usize) / 20).clamp(1, 24);
+        let base_pli_events = if opts.duration_s <= 300 {
+            ((opts.duration_s as usize) / 20).clamp(1, 24)
+        } else {
+            ((opts.duration_s as usize) / 20).clamp(1, 180)
+        };
         let pli_count = scale_count(base_pli_events, opts.traffic_intensity_pct);
         let pli_senders: Vec<usize> = personas
             .iter()
@@ -2051,10 +2055,12 @@ pub fn build_cohort_scenario(
         //    scope, priority, portnum, payload, and RecordIndex); burst mode only reschedules tx_time_ms.
         let mut next_thread_id = 1u32;
         let mut global_turn_idx = 0usize;
-        let base_threads_per_lane = if opts.duration_s >= 300 {
+        let base_threads_per_lane = if opts.duration_s < 300 {
+            1usize
+        } else if opts.duration_s == 300 {
             2usize
         } else {
-            1usize
+            ((opts.duration_s as usize) / 115).clamp(2, 96)
         };
         let threads_per_lane = scale_count(base_threads_per_lane, opts.traffic_intensity_pct);
         let mut lanes: Vec<(u32, bool, Vec<usize>)> = Vec::new();
@@ -2197,7 +2203,15 @@ pub fn build_cohort_scenario(
 
         // D. Rare quiet-sensor threshold alerts (scope 200 unless uniform_control).
         if !sensor_ids.is_empty() {
-            let alert_count = scale_count(2.min(sensor_ids.len()), opts.traffic_intensity_pct);
+            let base_alerts = if opts.duration_s <= 300 {
+                2usize
+            } else {
+                ((opts.duration_s as usize) / 300).clamp(2, 24)
+            };
+            let alert_count = scale_count(
+                base_alerts.min(sensor_ids.len()),
+                opts.traffic_intensity_pct,
+            );
             for _ in 0..alert_count {
                 let origin_idx = sensor_ids[rng_traffic.random_range(0..sensor_ids.len())];
                 let origin_uid = nodes[origin_idx].node_uid;
@@ -2255,7 +2269,11 @@ pub fn build_cohort_scenario(
 
         // E. Optional P2 map slices (16..=120 B synthetic MAP1 records).
         if opts.include_p2_map_slices && !tactical_ids.is_empty() {
-            let base_maps = ((opts.duration_s as usize) / 60).clamp(1, 8);
+            let base_maps = if opts.duration_s <= 300 {
+                ((opts.duration_s as usize) / 60).clamp(1, 8)
+            } else {
+                ((opts.duration_s as usize) / 90).clamp(1, 48)
+            };
             let map_count = scale_count(base_maps, opts.traffic_intensity_pct);
             for _ in 0..map_count {
                 let origin_idx = tactical_ids[rng_traffic.random_range(0..tactical_ids.len())];
@@ -2313,7 +2331,11 @@ pub fn build_cohort_scenario(
 
         // F. Strictly on-demand addressed TELEMETRY_REQ probes (0 unsolicited TELEMETRY_APP!).
         if all_joined_leaf_ids.len() >= 2 {
-            let base_treq = ((opts.duration_s as usize) / 45).clamp(1, 8);
+            let base_treq = if opts.duration_s <= 300 {
+                ((opts.duration_s as usize) / 45).clamp(1, 8)
+            } else {
+                ((opts.duration_s as usize) / 75).clamp(1, 48)
+            };
             let treq_count = scale_count(base_treq, opts.traffic_intensity_pct);
             let target_pool = if !sensor_ids.is_empty() {
                 &sensor_ids

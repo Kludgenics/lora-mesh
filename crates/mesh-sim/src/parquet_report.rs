@@ -20,7 +20,10 @@ use arrow_array::{
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
-use mesh_sim_scoring::{attribute_frame_bytes, RecipientDisposition, RxByteAttribution};
+use mesh_sim_scoring::{
+    attribute_chunk_byte_window, attribute_frame_bytes, ChunkItemDisposition, ChunkItemSpan,
+    RecipientDisposition, RxByteAttribution,
+};
 use meshanthrope_core::codec::{
     decode_frame, decode_varint_u32, ChunkHeader, DataBundleHeader, HeaderProfile, MsgType,
     APP_UPLINK_HDR_LEN, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN,
@@ -270,6 +273,375 @@ pub struct ParquetReportSummary {
     pub memberships_rows: usize,
 }
 
+/// Parse item byte spans `(item_start, item_end, ev_idx_opt)` inside a complete `DataBundle`
+/// `raw` payload (`[batch_end_seq(4), cnt(2), pad(1), items...]`).
+///
+/// Returns `Some(Vec::new())` when `cnt == 0` (control/empty bundle), `Some(spans)` iff
+/// all `cnt` items decode completely within `raw`, or `None` on truncation / malformed wire bytes.
+pub(crate) fn parse_databundle_raw_spans(
+    raw: &[u8],
+    ev_id_to_idx: &HashMap<u32, usize>,
+) -> Option<Vec<(u16, u16, Option<usize>)>> {
+    if raw.len() < 7 {
+        return None;
+    }
+    let cnt = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    let pad = raw[6] as usize;
+    if cnt == 0 {
+        return Some(Vec::new());
+    }
+    let mut spans = Vec::with_capacity(cnt.min(24));
+    let mut pos = 7usize;
+    let mut parsed = 0usize;
+    if pad == BUNDLE_PAD_RECORD_V1 as usize {
+        let mut prev_scope_id: Option<u32> = None;
+        let mut prev_ts_delta_ms: Option<u32> = None;
+        while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
+            let item_start = pos;
+            let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            let entry_kind = raw[pos + 4];
+            pos += 5;
+            match entry_kind {
+                0 => {
+                    if pos + 9 > raw.len() {
+                        break;
+                    }
+                    pos += 9;
+                }
+                1..=4 => {
+                    let is_compact = entry_kind >= 3;
+                    let Ok((idx, used)) = (if is_compact {
+                        RecordIndex::decode_compact(
+                            &raw[pos..],
+                            prev_scope_id,
+                            prev_ts_delta_ms,
+                            &RustCryptoProvider,
+                        )
+                    } else {
+                        RecordIndex::decode(&raw[pos..])
+                    }) else {
+                        break;
+                    };
+                    pos += used;
+                    prev_scope_id = Some(idx.scope_id);
+                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                    if entry_kind == 1 || entry_kind == 3 {
+                        let blen = idx.body_len as usize;
+                        if pos + blen > raw.len() {
+                            break;
+                        }
+                        pos += blen;
+                    }
+                }
+                _ => break,
+            }
+            spans.push((
+                u16::try_from(item_start).ok()?,
+                u16::try_from(pos).ok()?,
+                ev_id_to_idx.get(&eid).copied(),
+            ));
+            parsed += 1;
+        }
+    } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
+        let mut prev_eid = 0u32;
+        while parsed < cnt && parsed < 24 && pos < raw.len() {
+            let item_start = pos;
+            let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
+                break;
+            };
+            let p1 = pos + u1;
+            let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
+                break;
+            };
+            let p2 = p1 + u2;
+            if p2 >= raw.len() {
+                break;
+            }
+            let is_backref = (raw[p2] & 0x80) != 0;
+            let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
+            if next_pos > raw.len() {
+                break;
+            }
+            let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
+            let eid = prev_eid.wrapping_add(delta as u32);
+            prev_eid = eid;
+            pos = next_pos;
+            spans.push((
+                u16::try_from(item_start).ok()?,
+                u16::try_from(pos).ok()?,
+                ev_id_to_idx.get(&eid).copied(),
+            ));
+            parsed += 1;
+        }
+    } else {
+        let stride = 4usize.saturating_add(pad);
+        while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
+            let item_start = pos;
+            let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+            pos += stride;
+            spans.push((
+                u16::try_from(item_start).ok()?,
+                u16::try_from(pos).ok()?,
+                ev_id_to_idx.get(&eid).copied(),
+            ));
+            parsed += 1;
+        }
+    }
+    if parsed != cnt {
+        return None;
+    }
+    Some(spans)
+}
+
+#[derive(Clone, Debug)]
+struct TxBundleRecord {
+    total_chunks: u8,
+    chunks: [Option<Vec<u8>>; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingChunkTx {
+    bundle_rec_id: usize,
+    src_idx: usize,
+    chunk_idx: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingChunkRx {
+    bundle_rec_id: usize,
+    rx_idx: usize,
+    chunk_idx: u8,
+    frame_bytes: u64,
+    rx_outcome_row_idx: Option<usize>,
+}
+
+/// Post-hoc tracker correlating multi-chunk `AnchorBeaconed` `DataBundle` TX frames
+/// (`total_chunks in 2..=4`) so every received chunk's physical byte slice is attributed
+/// across its exact item overlaps at `SimEther::build_result()` (zero protocol feedback).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TxMultiChunkTracker {
+    bundles: Vec<TxBundleRecord>,
+    active: HashMap<(usize, u16), usize>,
+    air_tx_map: HashMap<u64, (usize, u8)>,
+    pending_tx: Vec<PendingChunkTx>,
+    pending_rx: Vec<PendingChunkRx>,
+}
+
+impl TxMultiChunkTracker {
+    pub(crate) fn record_tx(&mut self, air_tx_id: u64, src_idx: usize, bytes: &[u8]) -> bool {
+        if bytes.is_empty()
+            || (matches!(
+                bytes.len(),
+                BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN
+            ) && (bytes[0] & 0xF0) == 0x10)
+        {
+            return false;
+        }
+        let Ok((hdr, body)) = decode_frame(HeaderProfile::Baseline, bytes) else {
+            return false;
+        };
+        if MsgType::from_u8(hdr.msg_type) != Some(MsgType::DataBundle) {
+            return false;
+        }
+        let Ok(bh) = DataBundleHeader::decode(body) else {
+            return false;
+        };
+        if (bh.flags & FLAG_CHUNKED) == 0 {
+            return false;
+        }
+        let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
+            return false;
+        };
+        if !(2..=4).contains(&ch.total_chunks) || ch.chunk_idx >= ch.total_chunks {
+            return false;
+        }
+        let chunk_payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+        let cidx = ch.chunk_idx as usize;
+        let key = (src_idx, ch.bundle_id);
+        let reuse_id = if ch.chunk_idx == 0 {
+            None
+        } else {
+            self.active.get(&key).copied().filter(|&bid| {
+                let rec = &self.bundles[bid];
+                rec.total_chunks == ch.total_chunks && rec.chunks[cidx].is_none()
+            })
+        };
+        let bundle_rec_id = match reuse_id {
+            Some(bid) => bid,
+            None => {
+                let bid = self.bundles.len();
+                self.bundles.push(TxBundleRecord {
+                    total_chunks: ch.total_chunks,
+                    chunks: [None, None, None, None],
+                });
+                self.active.insert(key, bid);
+                bid
+            }
+        };
+        self.bundles[bundle_rec_id].chunks[cidx] = Some(chunk_payload.to_vec());
+        self.air_tx_map
+            .insert(air_tx_id, (bundle_rec_id, ch.chunk_idx));
+        self.pending_tx.push(PendingChunkTx {
+            bundle_rec_id,
+            src_idx,
+            chunk_idx: ch.chunk_idx,
+        });
+        true
+    }
+
+    pub(crate) fn lookup_air_tx(&self, air_tx_id: u64) -> Option<(usize, u8)> {
+        self.air_tx_map.get(&air_tx_id).copied()
+    }
+
+    pub(crate) fn record_rx(
+        &mut self,
+        bundle_rec_id: usize,
+        chunk_idx: u8,
+        rx_idx: usize,
+        frame_bytes: u64,
+        rx_outcome_row_idx: Option<usize>,
+    ) {
+        self.pending_rx.push(PendingChunkRx {
+            bundle_rec_id,
+            rx_idx,
+            chunk_idx,
+            frame_bytes,
+            rx_outcome_row_idx,
+        });
+    }
+
+    pub(crate) fn resolve_all(
+        &mut self,
+        scenario: &Scenario,
+        ev_id_to_idx: &HashMap<u32, usize>,
+        audience: Option<&ScopedAudienceIndex>,
+        per_node_rx_attr: &mut [RxByteAttribution],
+        mut trace: Option<&mut SimTraceCollector>,
+    ) {
+        if self.pending_tx.is_empty() && self.pending_rx.is_empty() {
+            return;
+        }
+        type ResolvedBundle = (Vec<u16>, Vec<(u16, u16, Option<usize>)>, u16);
+        let mut resolved: Vec<Option<ResolvedBundle>> = Vec::with_capacity(self.bundles.len());
+        for rec in &self.bundles {
+            let total = rec.total_chunks as usize;
+            let mut complete = true;
+            let mut raw = Vec::new();
+            let mut offsets = Vec::with_capacity(total + 1);
+            offsets.push(0u16);
+            for slot in rec.chunks.iter().take(total) {
+                let Some(part) = slot.as_ref() else {
+                    complete = false;
+                    break;
+                };
+                raw.extend_from_slice(part);
+                let Ok(off) = u16::try_from(raw.len()) else {
+                    complete = false;
+                    break;
+                };
+                offsets.push(off);
+            }
+            if !complete {
+                resolved.push(None);
+                continue;
+            }
+            let raw_len = raw.len();
+            let Some(raw_len_u16) = u16::try_from(raw_len).ok() else {
+                resolved.push(None);
+                continue;
+            };
+            let Some(spans) = parse_databundle_raw_spans(&raw, ev_id_to_idx) else {
+                resolved.push(None);
+                continue;
+            };
+            resolved.push(Some((offsets, spans, raw_len_u16)));
+        }
+
+        for ptx in self.pending_tx.drain(..) {
+            let Some(Some((offsets, spans, _))) = resolved.get(ptx.bundle_rec_id) else {
+                continue;
+            };
+            let ci = ptx.chunk_idx as usize;
+            let (c_start, c_end) = (offsets[ci], offsets[ci + 1]);
+            let carries_relayed = spans.iter().any(|&(s, e, ev_opt)| {
+                c_end.min(e) > c_start.max(s)
+                    && ev_opt
+                        .is_some_and(|ev_idx| scenario.events[ev_idx].origin_idx != ptx.src_idx)
+            });
+            if carries_relayed && ptx.src_idx < per_node_rx_attr.len() {
+                per_node_rx_attr[ptx.src_idx].forwarding_relays = per_node_rx_attr[ptx.src_idx]
+                    .forwarding_relays
+                    .saturating_add(1);
+            }
+        }
+
+        let mut mapped_spans: Vec<ChunkItemSpan> = Vec::with_capacity(24);
+        for prx in self.pending_rx.drain(..) {
+            let (attr, item_cnt) = match (resolved.get(prx.bundle_rec_id), audience) {
+                (Some(Some((offsets, spans, raw_len_u16))), Some(aud)) => {
+                    let ci = prx.chunk_idx as usize;
+                    let (c_start, c_end) = (offsets[ci], offsets[ci + 1]);
+                    if spans.is_empty() {
+                        (attribute_frame_bytes(prx.frame_bytes, 0, 0, 0, true), 0u16)
+                    } else {
+                        mapped_spans.clear();
+                        let mut overlap_cnt = 0u16;
+                        for &(s, e, ev_opt) in spans {
+                            if c_end.min(e) > c_start.max(s) {
+                                overlap_cnt = overlap_cnt.saturating_add(1);
+                            }
+                            let disp = match ev_opt {
+                                None => ChunkItemDisposition::Unknown,
+                                Some(ev_idx) => {
+                                    match aud.events()[ev_idx].recipients().get(prx.rx_idx).copied()
+                                    {
+                                        Some(
+                                            RecipientDisposition::Eligible
+                                            | RecipientDisposition::PreJoinBacklog,
+                                        ) => ChunkItemDisposition::Relevant,
+                                        _ => ChunkItemDisposition::Irrelevant,
+                                    }
+                                }
+                            };
+                            mapped_spans.push(ChunkItemSpan {
+                                start: s,
+                                end: e,
+                                disposition: disp,
+                            });
+                        }
+                        let a = attribute_chunk_byte_window(
+                            prx.frame_bytes,
+                            c_start,
+                            c_end,
+                            *raw_len_u16,
+                            &mapped_spans,
+                        );
+                        (a, overlap_cnt)
+                    }
+                }
+                _ => (attribute_frame_bytes(prx.frame_bytes, 0, 0, 0, false), 0u16),
+            };
+            if prx.rx_idx < per_node_rx_attr.len() {
+                per_node_rx_attr[prx.rx_idx] = per_node_rx_attr[prx.rx_idx].merge(attr);
+            }
+            if let (Some(row_idx), Some(t)) = (prx.rx_outcome_row_idx, trace.as_deref_mut()) {
+                if let Some(row) = t.rx_outcomes.get_mut(row_idx) {
+                    row.attribution_kind = attr.category_label().to_string();
+                    row.relevant_bytes = attr.relevant_app_bytes;
+                    row.irrelevant_bytes = attr.irrelevant_app_bytes;
+                    row.mixed_overhead_bytes = attr.mixed_frame_overhead_bytes;
+                    row.control_bytes = attr.control_bytes;
+                    row.unknown_bytes = attr.unknown_bytes;
+                    row.bundle_item_count = item_cnt;
+                }
+            }
+        }
+        self.air_tx_map.clear();
+        self.active.clear();
+        self.bundles.clear();
+    }
+}
+
 /// Collects full post-hoc simulation trace tables for Parquet export.
 #[derive(Clone, Debug, Default)]
 pub struct SimTraceCollector {
@@ -494,109 +866,14 @@ impl SimTraceCollector {
                             }
                             &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..]
                         };
-                        if raw.len() < 7 {
-                            return is_unknown_out(false);
-                        }
-                        let cnt = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-                        let pad = raw[6] as usize;
-                        if cnt == 0 {
+                        let Some(spans) = parse_databundle_raw_spans(raw, ev_id_to_idx) else {
+                            return is_unknown_out(relayed);
+                        };
+                        if spans.is_empty() {
                             return is_control_out(false);
                         }
-                        let mut pos = 7usize;
-                        let mut parsed = 0usize;
-                        if pad == BUNDLE_PAD_RECORD_V1 as usize {
-                            let mut prev_scope_id: Option<u32> = None;
-                            let mut prev_ts_delta_ms: Option<u32> = None;
-                            while parsed < cnt && parsed < 24 && pos + 5 <= raw.len() {
-                                let item_start = pos;
-                                let eid = u32::from_le_bytes([
-                                    raw[pos],
-                                    raw[pos + 1],
-                                    raw[pos + 2],
-                                    raw[pos + 3],
-                                ]);
-                                let entry_kind = raw[pos + 4];
-                                pos += 5;
-                                match entry_kind {
-                                    0 => {
-                                        if pos + 9 > raw.len() {
-                                            break;
-                                        }
-                                        pos += 9;
-                                    }
-                                    1..=4 => {
-                                        let is_compact = entry_kind >= 3;
-                                        let Ok((idx, used)) = (if is_compact {
-                                            RecordIndex::decode_compact(
-                                                &raw[pos..],
-                                                prev_scope_id,
-                                                prev_ts_delta_ms,
-                                                &RustCryptoProvider,
-                                            )
-                                        } else {
-                                            RecordIndex::decode(&raw[pos..])
-                                        }) else {
-                                            break;
-                                        };
-                                        pos += used;
-                                        prev_scope_id = Some(idx.scope_id);
-                                        prev_ts_delta_ms = Some(idx.ts_delta_ms);
-                                        if entry_kind == 1 || entry_kind == 3 {
-                                            let blen = idx.body_len as usize;
-                                            if pos + blen > raw.len() {
-                                                break;
-                                            }
-                                            pos += blen;
-                                        }
-                                    }
-                                    _ => break,
-                                }
-                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
-                                parsed += 1;
-                            }
-                        } else if pad == BUNDLE_PAD_COMPACT_V1 as usize {
-                            let mut prev_eid = 0u32;
-                            while parsed < cnt && parsed < 24 && pos < raw.len() {
-                                let item_start = pos;
-                                let Ok((eid_zz, u1)) = decode_varint_u32(&raw[pos..]) else {
-                                    break;
-                                };
-                                let p1 = pos + u1;
-                                let Ok((_ts_zz, u2)) = decode_varint_u32(&raw[p1..]) else {
-                                    break;
-                                };
-                                let p2 = p1 + u2;
-                                if p2 >= raw.len() {
-                                    break;
-                                }
-                                let is_backref = (raw[p2] & 0x80) != 0;
-                                let next_pos = if is_backref { p2 + 2 } else { p2 + 5 };
-                                if next_pos > raw.len() {
-                                    break;
-                                }
-                                let delta = ((eid_zz >> 1) as i32) ^ -((eid_zz & 1) as i32);
-                                let eid = prev_eid.wrapping_add(delta as u32);
-                                prev_eid = eid;
-                                pos = next_pos;
-                                add_ev(ev_id_to_idx.get(&eid).copied(), (pos - item_start) as u64);
-                                parsed += 1;
-                            }
-                        } else {
-                            let stride = 4usize.saturating_add(pad);
-                            while parsed < cnt && parsed < 24 && pos + stride <= raw.len() {
-                                let eid = u32::from_le_bytes([
-                                    raw[pos],
-                                    raw[pos + 1],
-                                    raw[pos + 2],
-                                    raw[pos + 3],
-                                ]);
-                                pos += stride;
-                                add_ev(ev_id_to_idx.get(&eid).copied(), stride as u64);
-                                parsed += 1;
-                            }
-                        }
-                        if parsed != cnt {
-                            return is_unknown_out(relayed);
+                        for (item_start, item_end, ev_opt) in spans {
+                            add_ev(ev_opt, u64::from(item_end - item_start));
                         }
                     }
                     _ => return is_unknown_out(false),

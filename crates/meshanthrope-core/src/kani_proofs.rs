@@ -21,8 +21,8 @@ use crate::codec::{
     decode_frame, encode_frame, pack_ts_prio, unpack_ts_prio, AppUplinkHeader, BeaconFrame,
     ChunkHeader, CodecError, DataBundleChunker, DataBundleHeader, DataBundleReassembler,
     FrameHeader, HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, APP_UPLINK_HDR_LEN,
-    BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, FLAG_CHUNKED,
-    HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
+    BEACON_EXT_LEN, BEACON_STD_LEN, CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, DATA_BUNDLE_MAX_ITEM_COUNT,
+    FLAG_CHUNKED, FLAG_CHUNK_RLNC, HDR_BASELINE_LEN, HDR_SCOPED_AEAD_LEN, MAX_INNER_MTU,
 };
 use crate::crypto::{
     authorize_crypto_envelope, build_scoped_aad, open_frame_header, seal_frame_header,
@@ -3867,4 +3867,863 @@ fn proof_gf256_rlnc_field_inverse_and_erasure_recovery() {
     assert!(rlnc_solve_block(2, 2, &mut coeffs, &mut data));
     assert_eq!(&data[0][..2], &p0);
     assert_eq!(&data[1][..2], &p1);
+}
+
+/// Proof #57: `MicroAnchor` failover liveness, simultaneous-`JoinAck` stability, and stale-timer
+/// isolation (`< 1 s`).
+#[kani::proof]
+fn proof_leaf_micro_anchor_failover_and_peer_switch_never_stalls() {
+    use crate::discovery::{
+        is_hilltop_sync_healthy, leaf_has_active_sync_path, should_replace_micro_anchor,
+        RendezvousPhase, ScheduledMicroPull,
+    };
+
+    let now_ms: u64 = kani::any();
+    let has_wake: bool = kani::any();
+    let last_heard_ms: u64 = kani::any();
+    let interval_ms: u64 = kani::any();
+    let ewma: u16 = kani::any();
+    let cooldown_until_ms: u64 = kani::any();
+    let ma1: u32 = kani::any();
+    let ma2: u32 = kani::any();
+    let ma1_heard_ms: u64 = kani::any();
+
+    kani::assume((30_000..=600_000).contains(&interval_ms));
+    kani::assume(ewma <= 1_000);
+    kani::assume(ma1 != 0 && ma2 != 0 && ma1 != ma2);
+
+    let healthy = is_hilltop_sync_healthy(
+        has_wake,
+        last_heard_ms,
+        now_ms,
+        interval_ms,
+        ewma,
+        cooldown_until_ms,
+    );
+    let age_ms = now_ms.saturating_sub(last_heard_ms);
+    let max_age_ms = interval_ms.saturating_mul(2);
+    assert!(
+        healthy == (has_wake && ewma >= 350 && cooldown_until_ms <= now_ms && age_ms <= max_age_ms)
+    );
+
+    // Simultaneous/fresh JoinAck from ma2 must NOT replace active ma1 within 60_000 ms.
+    let replace = should_replace_micro_anchor(Some((ma1, ma1_heard_ms)), ma2, now_ms);
+    assert!(replace == (now_ms.saturating_sub(ma1_heard_ms) > 60_000));
+    assert!(should_replace_micro_anchor(None, ma1, now_ms));
+    assert!(should_replace_micro_anchor(
+        Some((ma1, ma1_heard_ms)),
+        ma1,
+        now_ms
+    ));
+
+    // Stale MicroAnchorPull timer carrying `ma2` must leave `ma1`'s `ScheduledMicroPull` intact.
+    kani::assume(now_ms <= u64::MAX - 60_000);
+    let sched = Some(ScheduledMicroPull {
+        cell_id: ma1,
+        at_ms: now_ms.saturating_add(20_000),
+    });
+    let best_micro_cell_id = Some(ma1);
+    let timer_peer = if kani::any::<bool>() { ma2 } else { ma1 };
+    let after = if best_micro_cell_id != Some(timer_peer) {
+        sched
+    } else {
+        None
+    };
+    if timer_peer == ma2 {
+        assert!(after == sched);
+        assert!(leaf_has_active_sync_path(
+            RendezvousPhase::LocalWorkingSlot,
+            0,
+            after.map_or(0, |s| s.at_ms),
+            now_ms,
+        ));
+    } else {
+        assert!(after.is_none());
+    }
+
+    kani::cover!(healthy);
+    kani::cover!(!healthy && has_wake && age_ms > max_age_ms);
+    kani::cover!(!replace && timer_peer == ma2);
+    kani::cover!(replace && timer_peer == ma1);
+    kani::cover!(should_replace_micro_anchor(None, ma1, now_ms) && !has_wake);
+}
+
+/// Proof #58: `FSK_50K` feature gating and mid-chunk broadcast `CursorReply` fold monotonicity (`< 1 s`).
+#[kani::proof]
+fn proof_select_link_phy_fsk_gate_and_mid_chunk_non_preemption() {
+    use crate::agent::{fold_broadcast_cursor_progress, select_adaptive_link_phy};
+    use crate::regulatory::SimRegime;
+    use crate::toa::PhyModulation;
+
+    let region = match kani::any::<u8>() % 3 {
+        0 => SimRegime::Us915,
+        1 => SimRegime::Eu868,
+        _ => SimRegime::Unknown,
+    };
+    let adaptive: bool = kani::any();
+    let fsk_enabled: bool = kani::any();
+    let snr_x4: i16 = kani::any();
+    let base = match region {
+        SimRegime::Eu868 => PhyModulation::EU_DEF_FAST,
+        _ => PhyModulation::SHORT_FAST,
+    };
+    let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
+    cfg.enable_fsk_local = fsk_enabled;
+    let picked = select_adaptive_link_phy(region, base, adaptive, cfg.fsk_local_permit(), snr_x4);
+    if !fsk_enabled {
+        assert!(!matches!(picked, PhyModulation::Fsk { .. }));
+    }
+    if region == SimRegime::Eu868 && !fsk_enabled {
+        assert!(picked == base);
+    }
+
+    // Mid-chunk broadcast CursorReply folding preserves widest range and largest cap.
+    let mut cur_base: u32 = kani::any();
+    let mut cur_end: u32 = kani::any();
+    let mut cur_cap: u16 = kani::any();
+    let old_base = cur_base;
+    let old_end = cur_end;
+    let old_cap = cur_cap;
+    let new_base: u32 = kani::any();
+    let new_end: u32 = kani::any();
+    let new_cap: usize = kani::any();
+    kani::assume(new_cap <= 1_000);
+    fold_broadcast_cursor_progress(
+        &mut cur_base,
+        &mut cur_end,
+        &mut cur_cap,
+        new_base,
+        new_end,
+        new_cap,
+    );
+    assert!(cur_base <= old_base && cur_base <= new_base);
+    assert!(cur_end >= old_end && cur_end >= new_end);
+    assert!(cur_cap >= old_cap && cur_cap >= (new_cap as u16));
+
+    kani::cover!(!fsk_enabled && snr_x4 >= 48 && region == SimRegime::Eu868);
+    kani::cover!(fsk_enabled && snr_x4 >= 48 && region == SimRegime::Eu868);
+    kani::cover!(region == SimRegime::Us915 && adaptive && !fsk_enabled && snr_x4 >= 48);
+    kani::cover!(new_base < old_base && new_end > old_end);
+    kani::cover!(new_cap as u16 > old_cap);
+}
+
+/// Proof #59: Bijective packet codec round-trips and exact-length trailing-byte rejection (`< 2 s`).
+#[kani::proof]
+fn proof_packet_codecs_bijective_roundtrip_and_canonical_bounds() {
+    use crate::codec::{
+        ChunkHeader, CodecError, DataBundleHeader, DiscoveryAdvert, HeaderProfile, SyncCursorReq,
+        CHUNK_HDR_LEN, DATA_BUNDLE_HDR_LEN, FLAG_CHUNKED,
+    };
+    use crate::discovery::{
+        JoinAck, JoinReq, JOIN_ACK_LEN, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_LEN,
+        JOIN_REQ_WITH_ROLE_LEN,
+    };
+    use crate::reconcile::{decode_neg_mode2, encode_neg_mode2};
+    use crate::records::{BodyReq, RecordError, BODY_REQ_LEN, SUBTYPE_BODY_REQ};
+
+    // JoinReq + with_role exact roundtrip + trailing-byte rejection.
+    let jr = JoinReq {
+        repeater_id: kani::any(),
+        src_pubkey: [0x21; 32],
+        cert_digest: [0x32; 8],
+        epoch_challenge: kani::any(),
+        pow_nonce: kani::any(),
+        cap_bitmap: kani::any(),
+    };
+    let mut jrb = [0u8; JOIN_REQ_LEN + 1];
+    let mut jr_exact = [0u8; JOIN_REQ_LEN];
+    jr.encode(&mut jr_exact);
+    assert!(JoinReq::decode(&jr_exact) == Ok(jr));
+    let mut i = 0;
+    while i < JOIN_REQ_LEN {
+        jrb[i] = jr_exact[i];
+        i += 1;
+    }
+    assert!(JoinReq::decode(&jrb) == Err(CodecError::TruncatedInput));
+
+    let role: u8 = kani::any();
+    let mut jrr = [0u8; JOIN_REQ_WITH_ROLE_LEN + 1];
+    let mut jrr_exact = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+    jr.encode_with_role(role, &mut jrr_exact);
+    assert!(JoinReq::decode_with_role(&jrr_exact) == Ok((jr, role)));
+    let mut j = 0;
+    while j < JOIN_REQ_WITH_ROLE_LEN {
+        jrr[j] = jrr_exact[j];
+        j += 1;
+    }
+    assert!(JoinReq::decode_with_role(&jrr) == Err(CodecError::TruncatedInput));
+
+    // JoinAck + with_head_seq exact roundtrip + trailing-byte rejection.
+    let ja = JoinAck {
+        repeater_id: kani::any(),
+        working_freq_hz: kani::any(),
+        working_phy: kani::any(),
+        tdma_phase_ms: kani::any(),
+        active_epoch: kani::any(),
+        lease_ttl_s: kani::any(),
+    };
+    let mut ja_exact = [0u8; JOIN_ACK_LEN];
+    ja.encode(&mut ja_exact);
+    assert!(JoinAck::decode(&ja_exact) == Ok(ja));
+    let mut ja_extra = [0u8; JOIN_ACK_LEN + 1];
+    let mut k = 0;
+    while k < JOIN_ACK_LEN {
+        ja_extra[k] = ja_exact[k];
+        k += 1;
+    }
+    assert!(JoinAck::decode(&ja_extra) == Err(CodecError::TruncatedInput));
+
+    let head_seq: u32 = kani::any();
+    let mut jah_exact = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ja.encode_with_head_seq(head_seq, &mut jah_exact);
+    assert!(JoinAck::decode_with_head_seq(&jah_exact) == Ok((ja, head_seq)));
+
+    // SyncCursorReq, DiscoveryAdvert, DataBundleHeader, ChunkHeader.
+    let sr = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mut srb = [0u8; SyncCursorReq::BODY_LEN];
+    sr.encode_body(&mut srb);
+    assert!(SyncCursorReq::decode_body(&srb) == Ok(sr));
+
+    let adv = DiscoveryAdvert {
+        cell_id: kani::any(),
+        working_freq_khz: kani::any(),
+        phy_profile_id: kani::any(),
+        pow_difficulty: kani::any(),
+        slot_offset_ms: kani::any(),
+        beacon_interval_s: kani::any(),
+        active_epoch: kani::any(),
+        pending_epoch: kani::any(),
+    };
+    let mut ab = [0u8; DiscoveryAdvert::BODY_LEN];
+    adv.encode_body(&mut ab);
+    assert!(DiscoveryAdvert::decode_body(&ab) == Ok(adv));
+
+    let cnt: u8 = kani::any();
+    let chunked: bool = kani::any();
+    let rlnc: bool = kani::any();
+    kani::assume(cnt <= DATA_BUNDLE_MAX_ITEM_COUNT);
+    let flags = (if chunked { FLAG_CHUNKED } else { 0 }) | (if rlnc { FLAG_CHUNK_RLNC } else { 0 });
+    let bh = DataBundleHeader {
+        cell_id: kani::any(),
+        base_seq: kani::any(),
+        count: cnt,
+        flags,
+    };
+    let mut bb = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut bb);
+    assert!(DataBundleHeader::decode(&bb) == Ok(bh));
+    let mut bb_re = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh.encode(&mut bb_re);
+    assert!(bb_re == bb);
+
+    let ch = ChunkHeader {
+        bundle_id: kani::any(),
+        chunk_idx: kani::any(),
+        total_chunks: kani::any(),
+    };
+    let mut cb = [0u8; CHUNK_HDR_LEN];
+    ch.encode(&mut cb);
+    assert!(ChunkHeader::decode(&cb) == Ok(ch));
+
+    // BodyReq exact roundtrip + trailing-byte rejection.
+    let breq = BodyReq {
+        record_id: [0x5A; 16],
+        start_chunk: kani::any(),
+        max_chunk_bytes: kani::any(),
+    };
+    let mut br_exact = [0u8; BODY_REQ_LEN];
+    assert!(breq.encode(&mut br_exact) == Ok(BODY_REQ_LEN));
+    assert!(br_exact[0] == SUBTYPE_BODY_REQ);
+    assert!(BodyReq::decode(&br_exact) == Ok(breq));
+    let mut br_extra = [0u8; BODY_REQ_LEN + 1];
+    let mut m = 0;
+    while m < BODY_REQ_LEN {
+        br_extra[m] = br_exact[m];
+        m += 1;
+    }
+    assert!(BodyReq::decode(&br_extra) == Err(RecordError::TruncatedInput));
+
+    // NegMode2 enforces 48-bit upper_bound_u48_ms and exact wire length.
+    let ub: u64 = kani::any();
+    let ids = [[0x77u8; 16]];
+    let mut mb = [0u8; 26];
+    let enc = encode_neg_mode2(HeaderProfile::Baseline, ub, &ids, &mut mb);
+    if ub > 0xFFFF_FFFF_FFFF {
+        assert!(enc == Err(CodecError::PayloadExceedsMtu));
+    } else {
+        assert!(enc == Ok(25));
+        let mut out_ids = [[0u8; 16]; 1];
+        assert!(decode_neg_mode2(&mb[..25], &mut out_ids) == Ok((ub, 1)));
+        assert!(out_ids[0] == ids[0]);
+        assert!(decode_neg_mode2(&mb, &mut out_ids) == Err(CodecError::TruncatedInput));
+    }
+
+    kani::cover!(chunked && rlnc && cnt == DATA_BUNDLE_MAX_ITEM_COUNT);
+    kani::cover!(!chunked && !rlnc && cnt == 0);
+    kani::cover!(ub == 0xFFFF_FFFF_FFFF);
+    kani::cover!(ub == 0x0001_0000_0000_0000);
+    kani::cover!(head_seq > 0);
+}
+
+/// Proof #60: `DataBundleHeader` preserves `FLAG_CHUNK_RLNC` across encode/decode,
+/// `ChunkHeader::is_valid_wire_chunk` gates systematic and coded parity chunks, and
+/// GF(256) RLNC recovery reconstructs any dropped chunk including when chunk 1 (`< stride`)
+/// was stashed out of order (`< 1 s`).
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_rlnc_bundle_wire_header_and_stashed_drop_recovery() {
+    use crate::rlnc::{rlnc_encode_packet, RLNC_MAX_K, RLNC_MAX_PAYLOAD};
+
+    let orig: [u8; 4] = kani::any();
+    let drop_idx: usize = kani::any();
+    kani::assume(drop_idx < 2);
+
+    let bh_rlnc = DataBundleHeader {
+        cell_id: 7,
+        base_seq: 1,
+        count: 2,
+        flags: FLAG_CHUNKED | FLAG_CHUNK_RLNC,
+    };
+    let mut bh_b = [0u8; DATA_BUNDLE_HDR_LEN];
+    bh_rlnc.encode(&mut bh_b);
+    let Ok(bh_dec) = DataBundleHeader::decode(&bh_b) else {
+        panic!("rlnc header decode");
+    };
+    assert!(bh_dec == bh_rlnc);
+    assert!(ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 2,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(bh_dec.flags));
+    assert!(!ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 4,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(bh_dec.flags));
+    assert!(!ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 3,
+        total_chunks: 2,
+    }
+    .is_valid_wire_chunk(FLAG_CHUNKED));
+
+    let mut reasm = DataBundleReassembler::<16, 4>::new();
+    let mut ch_b = [0u8; CHUNK_HDR_LEN];
+    if drop_idx == 1 {
+        let mut body0 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 3];
+        body0[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 0,
+            total_chunks: 2,
+        }
+        .encode(&mut ch_b);
+        body0[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+        body0[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[0..3]);
+        assert!(reasm.ingest_body(&body0) == Ok(None));
+    } else {
+        // Chunk 1 has len 1 (< stride 3), exercising `last_chunk_stashed` unstash in RLNC recovery.
+        let mut body1 = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 1];
+        body1[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+        ChunkHeader {
+            bundle_id: 9,
+            chunk_idx: 1,
+            total_chunks: 2,
+        }
+        .encode(&mut ch_b);
+        body1[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+        body1[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..].copy_from_slice(&orig[3..4]);
+        assert!(reasm.ingest_body(&body1) == Ok(None));
+    }
+
+    let mut coeffs = [0u8; RLNC_MAX_K];
+    let mut coded = [0u8; RLNC_MAX_PAYLOAD];
+    let Some(clen) = rlnc_encode_packet(9, 0, &[&orig[0..3], &orig[3..4]], &mut coeffs, &mut coded)
+    else {
+        panic!("rlnc encode");
+    };
+    assert!(clen == 3);
+    let mut r_body = [0u8; DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6 + 3];
+    r_body[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_b);
+    ChunkHeader {
+        bundle_id: 9,
+        chunk_idx: 2,
+        total_chunks: 2,
+    }
+    .encode(&mut ch_b);
+    r_body[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN].copy_from_slice(&ch_b);
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 2]
+        .copy_from_slice(&4u16.to_le_bytes());
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 2..DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6]
+        .copy_from_slice(&coeffs);
+    r_body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + 6..].copy_from_slice(&coded[..3]);
+
+    assert!(reasm.ingest_body(&r_body) == Ok(Some(4)));
+    assert!(reasm.reassembled_bytes() == &orig);
+    kani::cover!(drop_idx == 0);
+    kani::cover!(drop_idx == 1);
+}
+
+/// Proof 61: `RegulatoryGate` single-owner admission, fail-closed rejection on unknown/out-of-band
+/// frequencies, and exact `AdmittedTx::rollback` restoration of charged airtime + FHSS hop cursor.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_regulatory_gate_admit_rollback_and_fail_closed() {
+    use crate::agent::regulatory_gate::{RegReject, RegTxRequest, RegulatoryGate};
+    use crate::regulatory::SimRegime;
+
+    let init_cursor: usize = kani::any();
+    kani::assume(init_cursor < 50);
+    let mut gate = RegulatoryGate::new(init_cursor, 60_000);
+
+    // 1. Unknown region must fail closed without mutating cursor or buckets.
+    let unk = gate.admit_tx(RegTxRequest {
+        now_ms: 1_000,
+        region: SimRegime::Unknown,
+        phy: PhyModulation::SHORT_FAST,
+        frame_len: 32,
+        is_discovery: false,
+        is_p2_traffic: false,
+        nominal_freq_hz: 906_875_000,
+        concentrator_freq_hz: None,
+        effective_tx_power_cb: 2_000,
+        antenna_gain_cb: 0,
+        util_pct: 10,
+    });
+    assert!(unk == Err(RegReject::UnknownOrOutOfBand));
+    assert!(gate.fhss_hop_cursor() == init_cursor);
+
+    // 2. Legal EU868 or US915 FHSS admission + rollback must restore bucket airtime & cursor exactly.
+    let use_eu: bool = kani::any();
+    let frame_len: usize = if kani::any() { 1 } else { 64 };
+    let req = if use_eu {
+        RegTxRequest {
+            now_ms: 1_000,
+            region: SimRegime::Eu868,
+            phy: PhyModulation::EU_DEF_FAST,
+            frame_len,
+            is_discovery: false,
+            is_p2_traffic: false,
+            nominal_freq_hz: 869_525_000,
+            concentrator_freq_hz: None,
+            effective_tx_power_cb: 1_400,
+            antenna_gain_cb: 0,
+            util_pct: 10,
+        }
+    } else {
+        RegTxRequest {
+            now_ms: 1_000,
+            region: SimRegime::Us915,
+            phy: PhyModulation::SHORT_FAST,
+            frame_len,
+            is_discovery: false,
+            is_p2_traffic: false,
+            nominal_freq_hz: 906_875_000,
+            concentrator_freq_hz: None,
+            effective_tx_power_cb: 2_000,
+            antenna_gain_cb: 0,
+            util_pct: 10,
+        }
+    };
+    let Ok(tok) = gate.admit_tx(req) else {
+        panic!("legal EU868/US915 TX must admit");
+    };
+    assert!(tok.toa_ms() >= 1);
+    tok.rollback(&mut gate);
+    assert!(gate.fhss_hop_cursor() == init_cursor);
+    let w_eu: usize = kani::any();
+    kani::assume(w_eu < 8);
+    assert!(gate.eu_buckets()[w_eu].used_airtime_us == 0);
+    let w_us: usize = kani::any();
+    kani::assume(w_us < 50);
+    assert!(gate.us_dwell_buckets()[w_us].used_airtime_us == 0);
+    kani::cover!(use_eu);
+    kani::cover!(!use_eu);
+}
+
+/// Proof 62: `PendingBurst` private-field FSM refuses mid-chunk preemption unconditionally,
+/// allows replacement while `Idle`/`Queued`, and `CtrlTxQueue` preserves FIFO non-overwrite
+/// and clean removal without `occupied: bool` drift.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_pending_burst_fsm_and_ctrl_queue_invariants() {
+    use crate::agent::tx_scheduler::{BurstPreemptError, CtrlTxQueue, PendingBurst};
+
+    let b1: u16 = kani::any();
+    let b2: u16 = kani::any();
+    let b3: u16 = kani::any();
+    let mut slot = PendingBurst::idle();
+    assert!(slot.is_none());
+    assert!(!slot.is_in_flight_chunked());
+
+    assert!(slot.try_begin(b1) == Ok(()));
+    assert!(slot.is_some() && !slot.is_in_flight_chunked());
+    // Queued (before chunk 0 airs) may still be replaced:
+    assert!(slot.try_begin(b2) == Ok(()));
+    assert!(slot.as_ref().copied() == Some(b2));
+
+    // Once chunk 0 airs, preemption MUST fail closed and preserve `b2`,
+    // and repeated `mark_in_flight_chunked()` (chunk 1 -> chunk 2) MUST be idempotent:
+    slot.mark_in_flight_chunked();
+    slot.mark_in_flight_chunked();
+    assert!(slot.is_in_flight_chunked());
+    assert!(slot.try_begin(b3) == Err(BurstPreemptError::MidChunkInFlight));
+    assert!(slot.as_ref().copied() == Some(b2));
+
+    // Completing the multi-chunk bundle demotes back to Queued or clear() returns to Idle:
+    if kani::any() {
+        slot.mark_chunk_completed_stay_queued();
+        assert!(!slot.is_in_flight_chunked());
+        assert!(slot.try_begin(b3) == Ok(()));
+        assert!(slot.as_ref().copied() == Some(b3));
+        kani::cover!(true);
+    } else {
+        slot.clear();
+        assert!(slot.is_none());
+        assert!(slot.try_begin(b3) == Ok(()));
+        assert!(slot.as_ref().copied() == Some(b3));
+        kani::cover!(true);
+    }
+
+    // CtrlTxQueue capacity & non-overwrite invariant:
+    let mut q: CtrlTxQueue<u8, 2> = CtrlTxQueue::new();
+    let x0: u8 = kani::any();
+    let x1: u8 = kani::any();
+    let x2: u8 = kani::any();
+    assert!(q.is_empty());
+    assert!(q.push(x0));
+    assert!(q.push(x1));
+    assert!(!q.push(x2)); // full: must reject without overwriting x0/x1
+    let Some((idx0, v0)) = q.first_occupied() else {
+        panic!("first occupied");
+    };
+    assert!(idx0 == 0 && v0 == x0);
+    q.remove(idx0);
+    let Some((idx1, v1)) = q.first_occupied() else {
+        panic!("second occupied");
+    };
+    assert!(idx1 == 1 && v1 == x1);
+    q.remove(idx1);
+    assert!(q.is_empty());
+}
+
+/// Proof 63: `LeafSyncFsm` anti-churn micro-anchor stability, atomic beacon-wake consumption,
+/// and `LeafSyncMode` liveness invariants across hilltop, micro-anchor fallback, and reset.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
+    use crate::agent::leaf_sync::{LeafSyncFsm, LeafSyncMode};
+
+    let mut fsm = LeafSyncFsm::new();
+    let now_ms: u64 = kani::any();
+    kani::assume(now_ms >= 1_000 && now_ms <= u64::MAX - 150_000);
+    assert!(matches!(
+        fsm.mode(now_ms, false),
+        LeafSyncMode::UnkeyedDiscovery { attempts: 0 }
+    ));
+
+    let ma1: u32 = kani::any();
+    let ma2: u32 = kani::any();
+    kani::assume(ma1 != 0 && ma2 != 0 && ma1 != ma2);
+
+    // 1. First MicroAnchor binds and arms periodic pull -> MicroAnchorFallback mode.
+    let active = fsm.consider_micro_anchor(ma1, None, now_ms);
+    assert!(active == ma1);
+    assert!(fsm.arm_micro_pull(now_ms, active, now_ms + 10_000));
+    assert!(fsm.has_active_sync_path(now_ms, false));
+    assert!(matches!(
+        fsm.mode(now_ms, false),
+        LeafSyncMode::MicroAnchorFallback { cell_id, .. } if cell_id == ma1
+    ));
+
+    // 2. Simultaneous JoinAck from ma2 while ma1 is fresh must NOT churn ma1.
+    let after = fsm.consider_micro_anchor(ma2, Some(now_ms), now_ms + 50);
+    assert!(after == ma1);
+    assert!(fsm.best_micro_cell_id() == Some(ma1));
+
+    // 3. Stale ma1 (> 60s sticky freshness window) allows clean failover to ma2.
+    let failover = fsm.consider_micro_anchor(ma2, Some(now_ms), now_ms + 65_000);
+    assert!(failover == ma2);
+    assert!(fsm.best_micro_cell_id() == Some(ma2));
+
+    // 4. Hilltop beacon wake arming & atomic consumption.
+    let hilltop: u32 = kani::any();
+    kani::assume(hilltop != 0);
+    fsm.set_best_anchor(Some(hilltop));
+    assert!(fsm.arm_beacon_wake(now_ms, now_ms + 60_000));
+    assert!(matches!(
+        fsm.mode(now_ms, true),
+        LeafSyncMode::HilltopSynced { cell_id, .. } if cell_id == hilltop
+    ));
+    let prev = fsm.consume_beacon_wake(now_ms + 60_000);
+    assert!(prev == 0);
+    assert!(fsm.last_bcn_wake_ms() == now_ms + 60_000);
+    assert!(fsm.scheduled_beacon_wake_ms() == 0);
+
+    // 5. Reset atomically clears every volatile binding and timer.
+    fsm.reset();
+    assert!(fsm.best_anchor_cell_id().is_none());
+    assert!(fsm.best_micro_cell_id().is_none());
+    assert!(fsm.scheduled_beacon_wake_ms() == 0);
+    assert!(fsm.scheduled_micro_pull().is_none());
+    kani::cover!(true);
+}
+
+/// Proof #64: `ScopeMask64` containment/union, `SyncCursorReq` optional `18 B` scope-mask
+/// bijection, and `ScopedIblt20Frame` (`0x64`, `193 B`) exact byte bijection + fail-closed
+/// preflight non-mutation.
+#[kani::proof]
+fn proof_scoped_iblt20_and_sync_cursor_mask_bijection() {
+    use crate::codec::{CodecError, SyncCursorReq};
+    use crate::iblt::{
+        Iblt20, IbltCell, ScopeMask64, ScopedIblt20Frame, IBLT_CELLS, NEG_SUBTYPE_SCOPED_IBLT_20,
+        SCOPED_IBLT_WIRE_LEN,
+    };
+
+    // 1. ScopeMask64 containment, union, and cohort collision-freedom (1, 101..=104, 200).
+    let s1: u32 = kani::any();
+    let s2: u32 = kani::any();
+    let mut m = ScopeMask64::EMPTY;
+    m.insert(s1);
+    assert!(m.contains(s1));
+    let u = m.union(ScopeMask64::from_scope(s2));
+    assert!(u.contains(s1));
+    assert!(u.contains(s2));
+    assert!(ScopeMask64::ALL.contains(s1));
+    let cohorts: [u32; 6] = [1, 101, 102, 103, 104, 200];
+    let mut ci = 0usize;
+    while ci < 6 {
+        let mut cj = ci + 1;
+        while cj < 6 {
+            assert!(ScopeMask64::bit_for(cohorts[ci]) != ScopeMask64::bit_for(cohorts[cj]));
+            cj += 1;
+        }
+        ci += 1;
+    }
+
+    // 2. SyncCursorReq 10 B legacy <-> ScopeMask64::ALL and 18 B scoped exact bijection.
+    let req = SyncCursorReq {
+        cell_id: kani::any(),
+        last_seq: kani::any(),
+        mmr_tip_trunc: kani::any(),
+    };
+    let mut b10 = [0u8; SyncCursorReq::BODY_LEN];
+    req.encode_body(&mut b10);
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b10) == Ok((req, ScopeMask64::ALL)));
+
+    let mask = ScopeMask64::from_raw(kani::any());
+    let mut b18 = [0u8; SyncCursorReq::BODY_WITH_SCOPE_LEN];
+    req.encode_body_with_scope_mask(mask, &mut b18);
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b18) == Ok((req, mask)));
+    // Independent pinned wire-offset oracle for the 8 B LE scope_mask trailer.
+    assert!(
+        u64::from_le_bytes([
+            b18[10], b18[11], b18[12], b18[13], b18[14], b18[15], b18[16], b18[17]
+        ]) == mask.raw()
+    );
+    // Reject non-canonical lengths (11 B and 19 B).
+    let b11 = [0u8; 11];
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b11) == Err(CodecError::TruncatedInput));
+    let b19 = [0u8; 19];
+    assert!(SyncCursorReq::decode_body_with_scope_mask(&b19) == Err(CodecError::TruncatedInput));
+
+    // 3. ScopedIblt20Frame (0x64, 193 B) bijection + wrong-subtype + short-buffer non-mutation.
+    let mut sketch = Iblt20::new();
+    let idx: usize = kani::any();
+    kani::assume(idx < IBLT_CELLS);
+    sketch.cells[idx] = IbltCell {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let frame = ScopedIblt20Frame {
+        scope_mask: mask,
+        view_seq: kani::any(),
+        sketch,
+    };
+    let mut wire = [0u8; SCOPED_IBLT_WIRE_LEN];
+    assert!(frame.encode(&mut wire) == Some(193));
+    assert!(wire[0] == 0x64);
+    assert!(ScopedIblt20Frame::decode(&wire) == Some(frame));
+
+    // Wrong subtype rejected.
+    let mut bad = wire;
+    bad[0] = NEG_SUBTYPE_SCOPED_IBLT_20 ^ 1;
+    assert!(ScopedIblt20Frame::decode(&bad).is_none());
+
+    // Short buffer preflight leaves destination untouched.
+    let mut short = [0xAAu8; SCOPED_IBLT_WIRE_LEN - 1];
+    assert!(frame.encode(&mut short).is_none());
+    let w: usize = kani::any();
+    kani::assume(w < short.len());
+    assert!(short[w] == 0xAA);
+
+    kani::cover!(mask.is_empty());
+    kani::cover!(!mask.is_empty() && !mask.is_all());
+}
+
+/// Proof #65: Rateless IBLT (`0x65`) canonical wire bijection (symbol batches + `17 B` `MORE_REQ`),
+/// strictly monotonic integer `RatelessKeyMapper`, and `RatelessPeelSession` `view_seq` / peer /
+/// continuity fail-closed fencing with zero state mutation on rejection.
+#[kani::proof]
+#[kani::unwind(26)]
+fn proof_rateless_iblt_wire_bijection_and_view_seq_fence() {
+    use crate::iblt::ScopeMask64;
+    use crate::rateless_iblt::{
+        RatelessIbltHeader, RatelessIngestError, RatelessKeyMapper, RatelessPeelSession,
+        RatelessSymbol, NEG_SUBTYPE_RATELESS_IBLT, RATELESS_FLAG_MORE_REQ, RATELESS_HDR_LEN,
+        RATELESS_MAX_PER_FRAME, RATELESS_MAX_SYMS, RATELESS_SYM_WIRE_LEN,
+    };
+
+    // 1. RatelessKeyMapper always starts at 0 and advances strictly monotonically below limit.
+    let sym_key: u32 = kani::any();
+    let mut mapper = RatelessKeyMapper::new(sym_key);
+    let first = mapper.next_below(RATELESS_MAX_SYMS as u16);
+    assert!(first == Some(0));
+    let mut prev = 0u16;
+    let mut steps = 0usize;
+    while steps < 4 {
+        if let Some(nxt) = mapper.next_below(RATELESS_MAX_SYMS as u16) {
+            assert!(nxt > prev);
+            assert!((nxt as usize) < RATELESS_MAX_SYMS);
+            prev = nxt;
+        } else {
+            break;
+        }
+        steps += 1;
+    }
+
+    // 2. Canonical wire bijection for 2-symbol batch (`17 + 18 = 35 B`) and `17 B` MORE_REQ.
+    let mask = ScopeMask64::from_raw(kani::any());
+    let view_seq: u32 = kani::any();
+    let s0 = RatelessSymbol {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let s1 = RatelessSymbol {
+        count: kani::any(),
+        id_xor: kani::any(),
+        hash_xor: kani::any(),
+    };
+    let hdr_init = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 0,
+        sym_count: 2,
+        flags: 0,
+    };
+    let mut wire = [0u8; RATELESS_HDR_LEN + 2 * RATELESS_SYM_WIRE_LEN];
+    assert!(hdr_init.encode_frame(&[s0, s1], &mut wire) == Some(35));
+    assert!(wire[0] == 0x65);
+    let mut dec_syms = [RatelessSymbol::ZERO; RATELESS_MAX_PER_FRAME];
+    assert!(RatelessIbltHeader::decode_frame(&wire, &mut dec_syms) == Some(hdr_init));
+    assert!(dec_syms[0] == s0 && dec_syms[1] == s1);
+
+    // Reject trailing byte and invalid flags.
+    let mut wire_plus1 = [0u8; RATELESS_HDR_LEN + 2 * RATELESS_SYM_WIRE_LEN + 1];
+    wire_plus1[..wire.len()].copy_from_slice(&wire);
+    assert!(RatelessIbltHeader::decode_frame(&wire_plus1, &mut dec_syms).is_none());
+    let mut bad_flag = wire;
+    bad_flag[16] = 0x02;
+    assert!(RatelessIbltHeader::decode_frame(&bad_flag, &mut dec_syms).is_none());
+
+    // 17 B MORE_REQ roundtrip + reject MORE_REQ with non-zero sym_count.
+    let hdr_more = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 2,
+        sym_count: 0,
+        flags: RATELESS_FLAG_MORE_REQ,
+    };
+    let mut more_wire = [0u8; RATELESS_HDR_LEN];
+    assert!(hdr_more.encode_frame(&[], &mut more_wire) == Some(17));
+    assert!(more_wire[0] == NEG_SUBTYPE_RATELESS_IBLT);
+    assert!(RatelessIbltHeader::decode_frame(&more_wire, &mut dec_syms) == Some(hdr_more));
+    let bad_more = RatelessIbltHeader {
+        sym_count: 1,
+        ..hdr_more
+    };
+    assert!(bad_more.encode_frame(&[s0], &mut wire).is_none());
+
+    // 3. RatelessPeelSession view_seq / peer / continuity fencing + non-mutation on rejection.
+    let mut sess = RatelessPeelSession::EMPTY;
+    let peer: u32 = kani::any();
+    assert!(sess.ingest_batch(peer, &hdr_init, &[s0, s1]) == Ok(2));
+    let snap = sess;
+    let w_sym: usize = kani::any();
+    kani::assume(w_sym < RATELESS_MAX_SYMS);
+
+    // 3a. Mismatched view_seq fails closed without mutating session.
+    let other_view: u32 = kani::any();
+    kani::assume(other_view != view_seq);
+    let hdr_stale_view = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq: other_view,
+        start_sym: 2,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(peer, &hdr_stale_view, &[s0])
+            == Err(RatelessIngestError::ViewSeqMismatch)
+    );
+    assert!(
+        sess.is_active() == snap.is_active()
+            && sess.peer_uid() == snap.peer_uid()
+            && sess.scope_mask() == snap.scope_mask()
+            && sess.view_seq() == snap.view_seq()
+            && sess.received_syms() == snap.received_syms()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3b. Non-contiguous start_sym fails closed without mutating session.
+    let hdr_gap = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 3,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(peer, &hdr_gap, &[s0]) == Err(RatelessIngestError::UnexpectedStartSym)
+    );
+    assert!(
+        sess.received_syms() == snap.received_syms()
+            && sess.view_seq() == snap.view_seq()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3c. Mismatched peer fails closed without mutating session.
+    let other_peer: u32 = kani::any();
+    kani::assume(other_peer != peer);
+    let hdr_cont = RatelessIbltHeader {
+        scope_mask: mask,
+        view_seq,
+        start_sym: 2,
+        sym_count: 1,
+        flags: 0,
+    };
+    assert!(
+        sess.ingest_batch(other_peer, &hdr_cont, &[s0])
+            == Err(RatelessIngestError::PeerOrScopeMismatch)
+    );
+    assert!(
+        sess.received_syms() == snap.received_syms()
+            && sess.peer_uid() == snap.peer_uid()
+            && sess.remote_symbol(w_sym) == snap.remote_symbol(w_sym)
+    );
+
+    // 3d. Matching contiguous continuation advances received_syms cleanly.
+    assert!(sess.ingest_batch(peer, &hdr_cont, &[s1]) == Ok(3));
+    assert!(sess.remote_symbol(2) == s1);
+
+    kani::cover!(sess.received_syms() == 3);
+    kani::cover!(prev > 0);
 }

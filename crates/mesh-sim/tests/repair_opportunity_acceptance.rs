@@ -815,3 +815,78 @@ fn anchor_feedback_and_databundle_entry_kind_regressions() {
     assert_eq!(final_rep.disjoint_feedback_actionable_pairs, 0);
     assert_eq!(final_rep.rejections.unknown_feedback, 1);
 }
+
+#[test]
+fn repair_observer_reassembles_two_chunk_databundle_and_credits_feedback_on_completion() {
+    use meshanthrope_core::codec::{ChunkHeader, CHUNK_HDR_LEN, FLAG_CHUNKED};
+
+    let scenario = Scenario {
+        duration_ms: 60_000,
+        nodes: vec![
+            make_node(0, NodeRole::RepeaterHilltop),
+            make_node(1, NodeRole::HandheldOutdoor),
+        ],
+        events: vec![make_event(10, 1_000, 1, None, AppPriority::P1, 40)],
+        roadways: Vec::new(),
+    };
+    let mut obs = RepairOpportunityObserver::new(
+        ProtocolKind::AnchorBeaconed,
+        &scenario,
+        None,
+        RepairObserverConfig::default(),
+    );
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1u32.to_le_bytes()); // batch_end_seq
+    raw.extend_from_slice(&1u16.to_le_bytes()); // cnt = 1
+    raw.push(0xFE); // BUNDLE_PAD_RECORD_V1
+    raw.extend_from_slice(&10u32.to_le_bytes());
+    raw.push(1); // full RecordIndex + inline body
+    let mut ri = RecordIndex::EMPTY;
+    ri.record_id = [0xAA; 16];
+    ri.body_len = 40;
+    let mut rbuf = [0u8; 48];
+    let rlen = ri.encode(&mut rbuf).unwrap();
+    raw.extend_from_slice(&rbuf[..rlen]);
+    raw.extend_from_slice(&[0x77; 40]);
+
+    let stride = 50usize;
+    let make_chunk = |ci: u8, slice: &[u8]| -> Vec<u8> {
+        let mut body = Vec::with_capacity(DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN + slice.len());
+        let mut bh = [0u8; DATA_BUNDLE_HDR_LEN];
+        DataBundleHeader {
+            cell_id: 1,
+            base_seq: 0,
+            count: 1,
+            flags: FLAG_CHUNKED,
+        }
+        .encode(&mut bh);
+        let mut ch = [0u8; CHUNK_HDR_LEN];
+        ChunkHeader {
+            bundle_id: 77,
+            chunk_idx: ci,
+            total_chunks: 2,
+        }
+        .encode(&mut ch);
+        body.extend_from_slice(&bh);
+        body.extend_from_slice(&ch);
+        body.extend_from_slice(slice);
+        encode_anchor_frame(MsgType::DataBundle, 0x1000, 0xFFFF_FFFF, &body)
+    };
+    let c0 = make_chunk(0, &raw[..stride]);
+    let c1 = make_chunk(1, &raw[stride..]);
+    let phy = PhyModulation::SHORT_FAST;
+    let freq = RegionConfig::Us915.default_freq_hz();
+
+    obs.observe_tx_frame(0, 2_000, phy, freq, &c0, vec![1]);
+    obs.observe_tx_frame(0, 2_200, phy, freq, &c1, vec![1]);
+    let after_tx = obs.build_report();
+    assert_eq!(after_tx.omitted_frames_unparseable, 0);
+    assert_eq!(after_tx.omitted_multi_item_frames, 2);
+    assert_eq!(after_tx.feedback_has_entries, 0);
+
+    obs.observe_rx_frame(0, 1, &c0);
+    assert_eq!(obs.build_report().feedback_has_entries, 0);
+    obs.observe_rx_frame(0, 1, &c1);
+    assert_eq!(obs.build_report().feedback_has_entries, 1);
+}

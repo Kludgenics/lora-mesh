@@ -16,7 +16,10 @@ class ScopedRecordsFormalSyncTests(unittest.TestCase):
 
     def test_rejects_missing_invariant_in_inv_all(self) -> None:
         src = sync.SCOPED_RECORDS_QUINT.read_text(encoding="utf-8")
-        mutated = src.replace("    inv_telemetry_req_resp_correlated\n", "")
+        mutated = src.replace("    inv_telemetry_req_resp_correlated,\n", "").replace(
+            "    inv_telemetry_req_resp_correlated\n", ""
+        )
+        self.assertNotEqual(mutated, src)
         with tempfile.TemporaryDirectory() as td:
             qnt = Path(td) / "scoped_records.qnt"
             qnt.write_text(mutated, encoding="utf-8")

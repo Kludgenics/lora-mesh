@@ -129,6 +129,7 @@ impl DtnQueueItem {
 }
 
 /// Fixed-capacity priority-ordered DTN queue (`P0 > P1 > P2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtnPriorityQueue<const CAP: usize> {
     items: [DtnQueueItem; CAP],
 }

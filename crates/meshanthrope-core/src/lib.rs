@@ -21,6 +21,7 @@ pub mod identity;
 pub mod mailbox;
 pub mod persistence;
 pub mod power;
+pub mod rateless_iblt;
 pub mod reconcile;
 pub mod records;
 pub mod regulatory;

@@ -2869,3 +2869,253 @@ fn proof_xor_savings_no_double_counting_and_monotonic_overhead() {
     kani::cover!(saw_overlap_reject);
     kani::cover!(saw_cap_reject);
 }
+
+/// Proof 24: Multi-chunk `DataBundle` byte-window attribution (`attribute_chunk_byte_window`)
+/// guarantees strict 5-bucket conservation, fail-closed invalid/overlapping span handling,
+/// preamble-only overhead classification, and exact byte-overlap agreement with an independent
+/// widened `u64` oracle.
+#[kani::proof]
+#[kani::unwind(4)]
+fn proof_chunk_byte_window_attribution_conservation_and_bounds() {
+    use crate::metrics::{attribute_chunk_byte_window, ChunkItemDisposition, ChunkItemSpan};
+
+    let frame_bytes: u8 = kani::any();
+    let chunk_start: u16 = kani::any();
+    let chunk_end: u16 = kani::any();
+    let raw_total_len: u16 = kani::any();
+    kani::assume(raw_total_len <= 512);
+    kani::assume(chunk_start <= 512 && chunk_end <= 512);
+
+    let d0 = match kani::any::<u8>() % 3 {
+        0 => ChunkItemDisposition::Relevant,
+        1 => ChunkItemDisposition::Irrelevant,
+        _ => ChunkItemDisposition::Unknown,
+    };
+    let d1 = match kani::any::<u8>() % 3 {
+        0 => ChunkItemDisposition::Relevant,
+        1 => ChunkItemDisposition::Irrelevant,
+        _ => ChunkItemDisposition::Unknown,
+    };
+    let s0_start: u16 = kani::any();
+    let s0_end: u16 = kani::any();
+    let s1_start: u16 = kani::any();
+    let s1_end: u16 = kani::any();
+    kani::assume(s0_start <= 512 && s0_end <= 512);
+    kani::assume(s1_start <= 512 && s1_end <= 512);
+
+    let spans = [
+        ChunkItemSpan {
+            start: s0_start,
+            end: s0_end,
+            disposition: d0,
+        },
+        ChunkItemSpan {
+            start: s1_start,
+            end: s1_end,
+            disposition: d1,
+        },
+    ];
+
+    let fb = u64::from(frame_bytes);
+    let attr = attribute_chunk_byte_window(fb, chunk_start, chunk_end, raw_total_len, &spans);
+    assert!(attr.is_conserved(fb));
+    assert!(attr.forwarding_relays == 0);
+
+    let bad_chunk = chunk_start >= chunk_end
+        || chunk_end > raw_total_len
+        || u64::from(chunk_end - chunk_start) > fb;
+    let bad_spans = s0_start >= s0_end
+        || s0_end > raw_total_len
+        || s1_start >= s1_end
+        || s1_end > raw_total_len
+        || s1_start < s0_end;
+
+    if bad_chunk || bad_spans {
+        assert!(attr.unknown_bytes == fb);
+        assert!(attr.relevant_app_bytes == 0);
+        assert!(attr.irrelevant_app_bytes == 0);
+        assert!(attr.mixed_frame_overhead_bytes == 0);
+        assert!(attr.control_bytes == 0);
+    } else {
+        // Independent widened overlap calculation.
+        let mut exp_rel = 0u64;
+        let mut exp_irrel = 0u64;
+        let mut exp_unk = 0u64;
+        let c_lo = u64::from(chunk_start);
+        let c_hi = u64::from(chunk_end);
+        let mut idx = 0usize;
+        while idx < 2 {
+            let sp = spans[idx];
+            let lo = if c_lo > u64::from(sp.start) {
+                c_lo
+            } else {
+                u64::from(sp.start)
+            };
+            let hi = if c_hi < u64::from(sp.end) {
+                c_hi
+            } else {
+                u64::from(sp.end)
+            };
+            if hi > lo {
+                let ov = hi - lo;
+                match sp.disposition {
+                    ChunkItemDisposition::Relevant => exp_rel += ov,
+                    ChunkItemDisposition::Irrelevant => exp_irrel += ov,
+                    ChunkItemDisposition::Unknown => exp_unk += ov,
+                }
+            }
+            idx += 1;
+        }
+        let exp_sum = exp_rel + exp_irrel + exp_unk;
+        assert!(exp_sum <= fb);
+        if exp_sum == 0 {
+            assert!(attr.mixed_frame_overhead_bytes == fb);
+            assert!(attr.unknown_bytes == 0);
+            assert!(attr.relevant_app_bytes == 0);
+            assert!(attr.irrelevant_app_bytes == 0);
+        } else {
+            assert!(attr.relevant_app_bytes == exp_rel);
+            assert!(attr.irrelevant_app_bytes == exp_irrel);
+            assert!(attr.unknown_bytes == exp_unk);
+            assert!(attr.mixed_frame_overhead_bytes == fb - exp_sum);
+        }
+        assert!(attr.control_bytes == 0);
+    }
+
+    // Cover witnesses for every key branch and edge case.
+    kani::cover!(bad_chunk && fb > 0);
+    kani::cover!(!bad_chunk && s1_start < s0_end && s0_start < s0_end && s1_start < s1_end);
+    kani::cover!(
+        !bad_chunk
+            && !bad_spans
+            && s0_start < chunk_end
+            && s0_end > chunk_end
+            && attr.relevant_app_bytes > 0
+    );
+    kani::cover!(
+        !bad_chunk
+            && !bad_spans
+            && attr.relevant_app_bytes > 0
+            && attr.irrelevant_app_bytes > 0
+            && attr.mixed_frame_overhead_bytes > 0
+    );
+    kani::cover!(
+        !bad_chunk
+            && !bad_spans
+            && chunk_start == 0
+            && chunk_end == 7
+            && s0_start >= 7
+            && attr.mixed_frame_overhead_bytes == fb
+            && fb > 0
+    );
+}
+
+/// Proof 25: Offline-window-scoped catch-up (`new_frozen_with_window`,
+/// `merge_freeze_update_with_window`, `is_unread_unexpired_msg_target_since`) excludes
+/// pre-absence unupdated keys/messages, requires catch-up iff an offline update is not
+/// already satisfied, and matches the legacy `offline_since_ms == 0` path identically.
+#[kani::proof]
+fn proof_offline_window_catchup_excludes_pre_absence_unupdated_keys() {
+    use crate::catchup::{
+        is_unread_unexpired_msg_target, is_unread_unexpired_msg_target_since, StateCatchUpSlot,
+    };
+    use crate::{is_same_effective_version, is_version_newer_or_equal, VersionStamp};
+
+    let offline_since_ms: u64 = kani::any();
+    let open_ms: u64 = kani::any();
+    let horizon_ms: u64 = kani::any();
+    kani::assume(offline_since_ms <= open_ms && open_ms <= horizon_ms);
+
+    let t1: u64 = kani::any();
+    let t2: u64 = kani::any();
+    kani::assume(t1 <= open_ms && t1 < horizon_ms);
+    kani::assume(t2 <= open_ms && t2 < horizon_ms);
+
+    let s1 = VersionStamp {
+        record_version: if kani::any() {
+            Some(u16::from(kani::any::<u8>()))
+        } else {
+            None
+        },
+        tx_time_ms: t1,
+        ev_order: 1,
+    };
+    let s2 = VersionStamp {
+        record_version: if kani::any() {
+            Some(u16::from(kani::any::<u8>()))
+        } else {
+            None
+        },
+        tx_time_ms: t2,
+        ev_order: 2,
+    };
+    let rx1: bool = kani::any();
+    let rx2: bool = kani::any();
+
+    let mut slot =
+        StateCatchUpSlot::new_frozen_with_window(7, s1, rx1.then_some(s1), offline_since_ms);
+    slot.merge_freeze_update_with_window(s2, rx2, offline_since_ms);
+
+    let expected_updated = t1 >= offline_since_ms || t2 >= offline_since_ms;
+    let expected_target = if is_version_newer_or_equal(s2, s1) {
+        s2
+    } else {
+        s1
+    };
+    let expected_rx = match (rx1, rx2) {
+        (false, false) => None,
+        (true, false) => Some(s1),
+        (false, true) => Some(s2),
+        (true, true) => Some(if is_version_newer_or_equal(s2, s1) {
+            s2
+        } else {
+            s1
+        }),
+    };
+    let expected_sat = match expected_rx {
+        Some(best) => {
+            is_same_effective_version(best, expected_target)
+                || is_version_newer_or_equal(best, expected_target)
+        }
+        None => false,
+    };
+
+    assert!(slot.updated_during_offline == expected_updated);
+    assert!(slot.needs_catchup == (expected_updated && !expected_sat));
+    assert!(slot.resolved == !slot.needs_catchup);
+    if !expected_updated {
+        assert!(!slot.needs_catchup && slot.resolved);
+    }
+
+    // Backwards compatibility when offline_since_ms == 0.
+    let mut legacy = StateCatchUpSlot::new_frozen(7, s1, rx1.then_some(s1));
+    legacy.merge_freeze_update(s2, rx2);
+    let mut zero_win = StateCatchUpSlot::new_frozen_with_window(7, s1, rx1.then_some(s1), 0);
+    zero_win.merge_freeze_update_with_window(s2, rx2, 0);
+    assert!(legacy == zero_win);
+
+    // Message target window predicate.
+    let msg_tx: u64 = kani::any();
+    let msg_exp: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+    let msg_rx: bool = kani::any();
+    let scoped = is_unread_unexpired_msg_target_since(
+        msg_tx,
+        msg_exp,
+        msg_rx,
+        offline_since_ms,
+        open_ms,
+        horizon_ms,
+    );
+    let base = is_unread_unexpired_msg_target(msg_tx, msg_exp, msg_rx, open_ms, horizon_ms);
+    assert!(scoped == (msg_tx >= offline_since_ms && base));
+    assert!(
+        is_unread_unexpired_msg_target_since(msg_tx, msg_exp, msg_rx, 0, open_ms, horizon_ms)
+            == base
+    );
+
+    kani::cover!(!expected_updated && !expected_sat && !slot.needs_catchup);
+    kani::cover!(t1 < offline_since_ms && t2 >= offline_since_ms && slot.needs_catchup);
+    kani::cover!(expected_updated && expected_sat && !slot.needs_catchup);
+    kani::cover!(msg_tx < offline_since_ms && base && !scoped);
+    kani::cover!(scoped);
+}

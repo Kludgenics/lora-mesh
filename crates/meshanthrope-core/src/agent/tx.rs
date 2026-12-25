@@ -1,24 +1,44 @@
+use super::regulatory_gate::RegTxRequest;
 use super::*;
-
-/// Authoritative fail-closed sub-band / FHSS channel resolver for `transmit_mtu_frame`.
-///
-/// Never silently defaults `None` to `0`: any out-of-band or off-grid frequency returns `None`
-/// so `transmit_mtu_frame` blocks the transmission before reaching the radio driver.
-#[inline]
-pub(crate) fn resolve_tx_subband_or_ch(
-    region: SimRegime,
-    bw_khz: u32,
-    num_fhss: u8,
-    freq_hz: u32,
-) -> Option<usize> {
-    subband_or_ch_for_freq(region, bw_khz, num_fhss, freq_hz)
-}
 
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
     AnchorBeaconedAgent<W, H, R>
 {
+    /// Transmit immediately using a compile-time [`TxIdlePermit`] proving `!tx_active()`.
+    /// Never touches `ctrl_queue`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_transmit_frame(
+    pub(super) fn try_transmit_immediate_frame(
+        &mut self,
+        _idle_permit: TxIdlePermit,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        dst_uid: Option<u32>,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> Result<TxReceipt, TxRejectReason> {
+        debug_assert!(!self.radio.tx_active());
+        self.try_transmit_no_queue(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            class,
+            dst_uid,
+            frame_bytes,
+            out,
+        )
+    }
+
+    /// Attempt to transmit immediately without falling back to `ctrl_queue`.
+    ///
+    /// Use for callers that own their own retry timer or coalescing queue
+    /// (`handle_record_tx`, `handle_app_tx`, `serve_sync_cursor_req` single-chunk replies)
+    /// so a busy radio (`TxRejectReason::RadioBusy`) never duplicates frames into `ctrl_queue`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_no_queue(
         &mut self,
         now_ms: u64,
         phy_token: PhyLeaseToken,
@@ -28,8 +48,44 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         dst_uid: Option<u32>,
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
-    ) -> Result<TxReceipt, TxError> {
-        let frame = MtuFrame::new(frame_bytes).map_err(|()| TxError::Blocked)?;
+    ) -> Result<TxReceipt, TxRejectReason> {
+        let frame = MtuFrame::new(frame_bytes).map_err(|()| TxRejectReason::InvalidFrame)?;
+        match self.transmit_mtu_frame(
+            now_ms,
+            phy_token,
+            is_discovery,
+            is_p2_traffic,
+            TxPurpose::Traffic(class),
+            dst_uid.map(NodeUid),
+            frame,
+            false,
+            out,
+        ) {
+            TxSubmitOutcome::Sent(receipt) => Ok(receipt),
+            TxSubmitOutcome::QueuedCtrl => Err(TxRejectReason::RadioBusy),
+            TxSubmitOutcome::Rejected(reason) => Err(reason),
+        }
+    }
+
+    /// Transmit immediately if idle, or enqueue into `ctrl_queue` if `tx_active == true`.
+    ///
+    /// Returns [`TxSubmitOutcome`] so callers explicitly distinguish `Sent`, `QueuedCtrl`,
+    /// and `Rejected` and never schedule duplicate retries for a `QueuedCtrl` frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_or_queue_ctrl(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        is_discovery: bool,
+        is_p2_traffic: bool,
+        class: TxTrafficClass,
+        dst_uid: Option<u32>,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
+        let Ok(frame) = MtuFrame::new(frame_bytes) else {
+            return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
+        };
         self.transmit_mtu_frame(
             now_ms,
             phy_token,
@@ -38,6 +94,46 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TxPurpose::Traffic(class),
             dst_uid.map(NodeUid),
             frame,
+            true,
+            out,
+        )
+    }
+
+    /// Transmit a `SyncCursorReq` immediately or queue it into `ctrl_queue`, carrying the
+    /// `TxPurpose::CursorSync` obligation so `pending_cursor_tx` and `CursorSyncTimeout`
+    /// are armed identically at the moment the frame hits the air (immediate OR deferred).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_transmit_or_queue_cursor_sync(
+        &mut self,
+        now_ms: u64,
+        phy_token: PhyLeaseToken,
+        peer_uid: u32,
+        peer_cell_id: u32,
+        known_seq: u32,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+        frame_bytes: &[u8],
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
+        let Ok(frame) = MtuFrame::new(frame_bytes) else {
+            return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
+        };
+        self.transmit_mtu_frame(
+            now_ms,
+            phy_token,
+            false,
+            false,
+            TxPurpose::CursorSync {
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+            },
+            Some(NodeUid(peer_uid)),
+            frame,
+            true,
             out,
         )
     }
@@ -58,6 +154,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 TxPurpose::Beacon { broadcast_base_seq },
                 None,
                 frame,
+                true,
                 out,
             );
         }
@@ -73,8 +170,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         purpose: TxPurpose,
         dst_uid: Option<NodeUid>,
         frame: MtuFrame<'_>,
+        queue_if_busy: bool,
         out: &mut dyn OutputSink,
-    ) -> Result<TxReceipt, TxError> {
+    ) -> TxSubmitOutcome {
         let phy = match (phy_token, is_discovery) {
             (PhyLeaseToken::Base, false) => Some(self.cfg.base_phy),
             (PhyLeaseToken::Pull { peer, .. }, false) if dst_uid == Some(peer) => {
@@ -98,100 +196,39 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let Some(phy) = phy else {
             self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
-            return Err(TxError::Blocked);
+            return TxSubmitOutcome::Rejected(TxRejectReason::PhyLeaseRejected);
         };
         let frame_bytes = frame.0;
         let len = frame_bytes.len();
         if self.radio.tx_active() {
-            self.enqueue_ctrl_tx(
+            if !queue_if_busy {
+                return TxSubmitOutcome::Rejected(TxRejectReason::RadioBusy);
+            }
+            return if self.enqueue_ctrl_tx(
                 frame,
                 phy_token,
                 is_discovery,
                 is_p2_traffic,
                 purpose,
                 dst_uid,
-            );
-            return Err(TxError::Blocked);
+            ) {
+                TxSubmitOutcome::QueuedCtrl
+            } else {
+                TxSubmitOutcome::Rejected(TxRejectReason::CtrlQueueFull)
+            };
         }
 
-        let bw_khz = phy.bw_khz();
-        let num_fhss = legal_fhss_channels_for_phy(self.cfg.region, phy);
         let concentrator_freq = match phy_token {
             PhyLeaseToken::ConcentratorUplink { freq_hz, .. }
             | PhyLeaseToken::ConcentratorRx1 { freq_hz, .. } => Some(freq_hz),
             _ => None,
         };
-        let nominal_freq = if let Some(cf) = concentrator_freq {
-            cf
-        } else if is_discovery {
+        let nominal_freq = if is_discovery {
             self.cfg.discovery_freq_hz
         } else {
             self.cfg.working_freq_hz
         };
 
-        let hop_cursor_before_tx = self.fhss_hop_cursor;
-        let (subband_or_ch, phys_freq_hz) = if self.cfg.region == SimRegime::Unknown
-            || !is_freq_in_regional_band(self.cfg.region, bw_khz as u32, nominal_freq)
-        {
-            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-            if self.cfg.is_spammer {
-                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-            }
-            return Err(TxError::Blocked);
-        } else if let Some(cf) = concentrator_freq {
-            let Some(idx) = resolve_tx_subband_or_ch(
-                self.cfg.region,
-                bw_khz as u32,
-                if self.cfg.region == SimRegime::Eu868 {
-                    1
-                } else {
-                    num_fhss
-                },
-                cf,
-            ) else {
-                self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-                if self.cfg.is_spammer {
-                    self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                }
-                return Err(TxError::Blocked);
-            };
-            (idx, cf)
-        } else {
-            match self.cfg.region {
-                SimRegime::Eu868 => {
-                    let Some(sb) =
-                        resolve_tx_subband_or_ch(SimRegime::Eu868, bw_khz as u32, 1, nominal_freq)
-                    else {
-                        self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-                        if self.cfg.is_spammer {
-                            self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                        }
-                        return Err(TxError::Blocked);
-                    };
-                    (sb, nominal_freq)
-                }
-                SimRegime::Us915 => {
-                    let (ch, hop_freq) = select_tx_channel(
-                        SimRegime::Us915,
-                        is_discovery,
-                        bw_khz as u32,
-                        num_fhss,
-                        self.fhss_hop_cursor,
-                    );
-                    if num_fhss > 1 && bw_khz < 500 {
-                        self.fhss_hop_cursor = self.fhss_hop_cursor.wrapping_add(1);
-                    }
-                    (ch, hop_freq)
-                }
-                SimRegime::Unknown => {
-                    self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-                    return Err(TxError::Blocked);
-                }
-            }
-        };
-
-        let toa_us = phy_toa_us(phy, len);
-        let toa_ms = toa_us.div_ceil(1_000).max(1);
         let configured_power = Centibel(self.cfg.tx_power_cb);
         let antenna_gain = Centibel(self.cfg.antenna_gain_cb);
         let eff_power = if self.cfg.region == SimRegime::Eu868
@@ -207,48 +244,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             configured_power
         };
 
-        // Lazy O(1) per-channel bucket decay before check_tx_legal
-        match self.cfg.region {
-            SimRegime::Eu868 if subband_or_ch < 8 => {
-                let prev = self.eu_last_update_ms[subband_or_ch];
-                if now_ms > prev {
-                    self.eu_buckets[subband_or_ch].advance_time_ms(now_ms - prev);
-                    self.eu_last_update_ms[subband_or_ch] = now_ms;
-                }
-            }
-            SimRegime::Us915 if subband_or_ch < 50 => {
-                let prev = self.us_dwell_last_update_ms[subband_or_ch];
-                if now_ms > prev {
-                    self.us_dwell_buckets[subband_or_ch].advance_time_ms(now_ms - prev);
-                    self.us_dwell_last_update_ms[subband_or_ch] = now_ms;
-                }
-            }
-            _ => {}
-        }
-
-        if check_tx_legal(
-            self.cfg.region,
-            phys_freq_hz,
-            subband_or_ch,
-            num_fhss as u16,
-            bw_khz,
-            toa_us,
-            eff_power.0,
-            antenna_gain.0,
-            self.util_pct,
+        let admitted = match self.reg.admit_tx(RegTxRequest {
+            now_ms,
+            region: self.cfg.region,
+            phy,
+            frame_len: len,
+            is_discovery,
             is_p2_traffic,
-            &mut self.eu_buckets,
-            &mut self.us_dwell_buckets,
-        )
-        .is_err()
-        {
-            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-            if self.cfg.is_spammer {
-                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+            nominal_freq_hz: nominal_freq,
+            concentrator_freq_hz: concentrator_freq,
+            effective_tx_power_cb: eff_power.0,
+            antenna_gain_cb: antenna_gain.0,
+            util_pct: self.util_pct,
+        }) {
+            Ok(tok) => tok,
+            Err(_) => {
+                self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+                if self.cfg.is_spammer {
+                    self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
+                }
+                return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
             }
-            return Err(TxError::Blocked);
-        }
+        };
 
+        let phys_freq_hz = admitted.phys_freq_hz();
+        let toa_ms = admitted.toa_ms();
         let mut bytes = [0u8; MAX_INNER_MTU];
         bytes[..len].copy_from_slice(frame_bytes);
         let tx_id = self.next_tx_id;
@@ -259,19 +279,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             bytes,
             len,
         }) {
-            // The successful legal gate charged exactly one bucket for EU868 or FHSS.
-            let charged_bucket = match self.cfg.region {
-                SimRegime::Eu868 => self.eu_buckets.get_mut(subband_or_ch),
-                SimRegime::Us915 if bw_khz < 500 => self.us_dwell_buckets.get_mut(subband_or_ch),
-                _ => None,
-            };
-            if let Some(bucket) = charged_bucket {
-                bucket.used_airtime_us -= toa_us;
-            }
-            self.fhss_hop_cursor = hop_cursor_before_tx;
+            admitted.rollback(&mut self.reg);
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
-            return Err(TxError::OutputRejected);
+            return TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected);
         }
+        admitted.commit();
 
         if !self.is_always_on()
             && matches!(
@@ -301,6 +313,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         at_ms: now_ms.saturating_add(toa_ms).saturating_add(80),
                     }),
                 )
+            }
+            TxPurpose::CursorSync {
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+            } => {
+                if let Some(a_idx) = self.find_anchor_idx(CellId(peer_cell_id)) {
+                    self.tracked_anchors[a_idx].pending_cursor_tx = Some(tx_id);
+                    self.tracked_anchors[a_idx].pending_cursor_start_seq = known_seq;
+                    self.tracked_anchors[a_idx].pending_cursor_target_seq = target_seq;
+                }
+                let timeout_ms = if is_micro_anchor_pull {
+                    1_200
+                } else if self.cfg.enable_cell_tdma {
+                    1_800
+                } else {
+                    1_200
+                };
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(timeout_ms),
+                    timer_id: TimerId::CursorSyncTimeout {
+                        peer_cell: CellId(peer_cell_id),
+                        request_tx: tx_id,
+                        attempt,
+                    },
+                });
+                if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
+                    let _ = self.open_rx_listen(
+                        now_ms,
+                        self.cfg.working_freq_hz,
+                        self.cfg.base_phy,
+                        now_ms.saturating_add(toa_ms).saturating_add(timeout_ms),
+                        false,
+                        out,
+                    );
+                }
+                (TxTrafficClass::ControlSync, None)
             }
         };
         let then_listen = match phy_token {
@@ -336,7 +387,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.record_airtime_for_util(now_ms, toa_ms);
         }
 
-        Ok(TxReceipt { tx_id, toa_ms })
+        TxSubmitOutcome::Sent(TxReceipt { tx_id, toa_ms })
     }
 
     fn enqueue_ctrl_tx(
@@ -347,28 +398,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_p2: bool,
         purpose: TxPurpose,
         dst_uid: Option<NodeUid>,
-    ) {
+    ) -> bool {
         let frame_bytes = frame.0;
-        let mut i = 0;
-        while i < self.radio.ctrl_queue.len() {
-            if !self.radio.ctrl_queue[i].occupied {
-                let mut bytes = [0u8; MAX_INNER_MTU];
-                bytes[..frame_bytes.len()].copy_from_slice(frame_bytes);
-                self.radio.ctrl_queue[i] = QueuedCtrlTx {
-                    occupied: true,
-                    len: frame_bytes.len() as u8,
-                    phy_token,
-                    is_discovery,
-                    is_p2,
-                    purpose,
-                    dst_uid,
-                    bytes,
-                };
-                return;
-            }
-            i += 1;
+        let mut bytes = [0u8; MAX_INNER_MTU];
+        bytes[..frame_bytes.len()].copy_from_slice(frame_bytes);
+        if self.radio.ctrl_queue.push(QueuedCtrlTx {
+            len: frame_bytes.len() as u8,
+            phy_token,
+            is_discovery,
+            is_p2,
+            purpose,
+            dst_uid,
+            bytes,
+        }) {
+            return true;
         }
         self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
+        false
     }
 
     pub(super) fn pump_queues(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
@@ -376,28 +422,55 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         // 1. Control queue first
-        let mut i = 0;
-        while i < self.radio.ctrl_queue.len() {
-            if self.radio.ctrl_queue[i].occupied {
-                let item = self.radio.ctrl_queue[i];
-                let len = item.len as usize;
-                let frame = MtuFrame(&item.bytes[..len]);
-                let result = self.transmit_mtu_frame(
-                    now_ms,
-                    item.phy_token,
-                    item.is_discovery,
-                    item.is_p2,
-                    item.purpose,
-                    item.dst_uid,
-                    frame,
-                    out,
-                );
-                if !matches!(result, Err(TxError::OutputRejected)) {
-                    self.radio.ctrl_queue[i].occupied = false;
+        if let Some((idx, item)) = self.radio.ctrl_queue.first_occupied() {
+            let len = item.len as usize;
+            let frame = MtuFrame(&item.bytes[..len]);
+            let result = self.transmit_mtu_frame(
+                now_ms,
+                item.phy_token,
+                item.is_discovery,
+                item.is_p2,
+                item.purpose,
+                item.dst_uid,
+                frame,
+                false,
+                out,
+            );
+            if !matches!(
+                result,
+                TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
+            ) {
+                self.radio.ctrl_queue.remove(idx);
+                if matches!(result, TxSubmitOutcome::Rejected(_)) {
+                    if let TxPurpose::CursorSync {
+                        peer_cell_id,
+                        attempt,
+                        is_micro_anchor_pull,
+                        ..
+                    } = item.purpose
+                    {
+                        if attempt < self.cfg.uplink_retry_limit {
+                            let retry_timer = if is_micro_anchor_pull {
+                                TimerId::MicroAnchorPull {
+                                    peer_cell: CellId(peer_cell_id),
+                                    attempt: attempt + 1,
+                                    periodic: false,
+                                }
+                            } else {
+                                TimerId::LeafCursorSync {
+                                    peer_cell: CellId(peer_cell_id),
+                                    attempt: attempt + 1,
+                                }
+                            };
+                            let _ = out.push(NodeOutput::SetTimer {
+                                at_ms: now_ms.saturating_add(800),
+                                timer_id: retry_timer,
+                            });
+                        }
+                    }
                 }
-                return;
             }
-            i += 1;
+            return;
         }
         // 2. Active DataBundle burst
         if self.radio.pending_burst.is_some() {
@@ -414,12 +487,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             pow_nonce: 0,
             cap_bitmap: 0x0F,
         };
-        let pow_bits = required_pow_bits(self.util_pct);
-        #[cfg(kani)]
-        const POW_SOLVE_MAX_ITERS: u32 = 4;
-        #[cfg(not(kani))]
-        const POW_SOLVE_MAX_ITERS: u32 = 4_096;
-        let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
+        if !self.cfg.skip_join_pow {
+            let pow_bits = required_pow_bits(self.util_pct);
+            #[cfg(kani)]
+            const POW_SOLVE_MAX_ITERS: u32 = 4;
+            #[cfg(not(kani))]
+            const POW_SOLVE_MAX_ITERS: u32 = 4_096;
+            let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
+        }
 
         let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
         req.encode_with_role(self.cfg.role as u8, &mut body);
@@ -439,7 +514,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-            let _ = self.try_transmit_frame(
+            let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
                 PhyLeaseToken::Discovery,
                 true,
@@ -521,13 +596,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 self.util_pct
             };
-        let dtn_before_tx = self.dtn_bucket;
-        if !self.dtn_bucket.admit(priority, toa_ms, effective_util) {
+        let Some(dtn_res) = self.reg.admit_dtn(priority, toa_ms, effective_util) else {
             if self.cfg.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
             return;
-        }
+        };
 
         let is_direct_p2p = dst.is_some_and(|dst_uid| {
             self.lookup_neighbor_snr_x4(dst_uid, now_ms)
@@ -570,17 +644,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 inline_slice,
                 &mut p2p_body[hdr_off..max_body_payload],
             ) else {
-                self.dtn_bucket = dtn_before_tx;
+                dtn_res.rollback(&mut self.reg);
                 return;
             };
             let total_body = hdr_off + rec_len;
             if use_scoped_aead {
                 let Some(key) = self.lookup_scope_key(index.scope_id) else {
-                    self.dtn_bucket = dtn_before_tx;
+                    dtn_res.rollback(&mut self.reg);
                     return;
                 };
                 let Ok(nonce) = self.nonce_guard.next_wire_nonce() else {
-                    self.dtn_bucket = dtn_before_tx;
+                    dtn_res.rollback(&mut self.reg);
                     return;
                 };
                 let hdr = FrameHeader {
@@ -601,7 +675,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &mut frame,
                     &self.crypto,
                 ) else {
-                    self.dtn_bucket = dtn_before_tx;
+                    dtn_res.rollback(&mut self.reg);
                     return;
                 };
                 (flen, d_uid)
@@ -621,7 +695,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &p2p_body[..total_body],
                     &mut frame,
                 ) else {
-                    self.dtn_bucket = dtn_before_tx;
+                    dtn_res.rollback(&mut self.reg);
                     return;
                 };
                 (flen, d_uid)
@@ -655,7 +729,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             };
             let Ok(rec_len) = encode_inline_record(&index, inline_slice, &mut up_body[hdr_off..])
             else {
-                self.dtn_bucket = dtn_before_tx;
+                dtn_res.rollback(&mut self.reg);
                 return;
             };
             let flags_suite = if !self.is_infra_role() {
@@ -678,7 +752,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 &up_body[..hdr_off + rec_len],
                 &mut frame,
             ) else {
-                self.dtn_bucket = dtn_before_tx;
+                dtn_res.rollback(&mut self.reg);
                 return;
             };
             (flen, target_uid)
@@ -747,7 +821,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 out,
             );
         }
-        let tx_result = self.try_transmit_frame(
+        let tx_result = self.try_transmit_no_queue(
             now_ms,
             uplink_tok,
             false,
@@ -757,12 +831,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..tx_len],
             out,
         );
-        if matches!(tx_result, Err(TxError::OutputRejected)) {
-            self.dtn_bucket = dtn_before_tx;
+        if matches!(tx_result, Err(TxRejectReason::OutputRejected)) {
+            dtn_res.rollback(&mut self.reg);
             return;
         }
-        if matches!(tx_result, Err(TxError::Blocked)) {
-            self.dtn_bucket = dtn_before_tx;
+        if tx_result.is_err() {
+            dtn_res.rollback(&mut self.reg);
             if attempt < self.cfg.uplink_retry_limit {
                 let next_attempt = attempt.saturating_add(1);
                 let backoff =
@@ -784,6 +858,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             return;
         }
+        dtn_res.commit();
         if let Ok(TxReceipt {
             toa_ms: actual_toa, ..
         }) = tx_result
@@ -875,14 +950,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 self.util_pct
             };
-        let dtn_before_tx = self.dtn_bucket;
-        if !self.dtn_bucket.admit(priority, toa_ms, effective_util) {
+        let Some(dtn_res) = self.reg.admit_dtn(priority, toa_ms, effective_util) else {
             if self.cfg.is_spammer {
                 self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             } else if priority == Priority::P2Backfill
                 && self
-                    .dtn_queue
-                    .enqueue(priority, toa_ms as u16, event_id, now_ms)
+                    .reg
+                    .enqueue_dtn(priority, toa_ms as u16, event_id, now_ms)
             {
                 self.store_deferred_item(event_id, priority, dst, is_pli, payload);
                 let _ = out.push(NodeOutput::SetTimer {
@@ -891,7 +965,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 });
             }
             return;
-        }
+        };
 
         // DirectP2p eligibility check
         let is_direct_p2p = dst.is_some_and(|dst_uid| {
@@ -1003,22 +1077,57 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             PhyLeaseToken::Base
         };
-        let tx_result = self.try_transmit_frame(
-            now_ms,
-            uplink_tok,
-            false,
-            priority == Priority::P2Backfill,
-            class,
-            dst_opt,
-            &frame[..tx_len],
-            out,
-        );
-        if matches!(tx_result, Err(TxError::OutputRejected)) {
-            self.dtn_bucket = dtn_before_tx;
+        let will_retry_on_busy = !self.is_infra_role()
+            && !self.cfg.is_spammer
+            && self.cfg.enable_uplink_ack
+            && !is_direct_p2p
+            && matches!(priority, Priority::P0Sos | Priority::P1Standard)
+            && attempt < self.cfg.uplink_retry_limit;
+        let tx_outcome = if will_retry_on_busy {
+            match self.try_transmit_no_queue(
+                now_ms,
+                uplink_tok,
+                false,
+                priority == Priority::P2Backfill,
+                class,
+                dst_opt,
+                &frame[..tx_len],
+                out,
+            ) {
+                Ok(receipt) => TxSubmitOutcome::Sent(receipt),
+                Err(reason) => TxSubmitOutcome::Rejected(reason),
+            }
+        } else {
+            self.try_transmit_or_queue_ctrl(
+                now_ms,
+                uplink_tok,
+                false,
+                priority == Priority::P2Backfill,
+                class,
+                dst_opt,
+                &frame[..tx_len],
+                out,
+            )
+        };
+        if matches!(
+            tx_outcome,
+            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
+        ) {
+            dtn_res.rollback(&mut self.reg);
+        } else {
+            dtn_res.commit();
         }
-        if let Ok(TxReceipt {
+        if let TxSubmitOutcome::QueuedCtrl = tx_outcome {
+            // Frame is queued in ctrl_queue for automatic TX on TxDone; commit local
+            // delivery and infra MMR recording so no originated message is lost.
+            self.emit_app_deliver_once(event_id, out);
+            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+                let ts_d = (now_ms as u32).min(MAX_EPOCH_TS_DELTA_MS.saturating_sub(1));
+                self.record_item_in_mmr(event_id, self.cfg.node_uid, ts_d, priority, is_pli);
+            }
+        } else if let TxSubmitOutcome::Sent(TxReceipt {
             toa_ms: actual_toa, ..
-        }) = tx_result
+        }) = tx_outcome
         {
             self.emit_app_deliver_once(event_id, out);
             if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
@@ -1309,7 +1418,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
         {
-            let _ = self.try_transmit_frame(
+            let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
                 rx1_token,
                 false,

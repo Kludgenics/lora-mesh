@@ -16,6 +16,123 @@ pub const IBLT_WIRE_LEN: usize = IBLT_CELLS * 9;
 /// Maximum differing IDs returned per side from `peel()`.
 pub const IBLT_MAX_DIFF: usize = 16;
 
+/// Wire subtype byte for scope-filtered 20-cell IBLT frames (`NEG_SUBTYPE_SCOPED_IBLT_20`).
+pub const NEG_SUBTYPE_SCOPED_IBLT_20: u8 = 0x64;
+
+/// Wire length of `ScopedIblt20Frame` (`1 B subtype + 8 B scope_mask + 4 B view_seq + 180 B Iblt20 = 193 B <= 209 B`).
+pub const SCOPED_IBLT_WIRE_LEN: usize = 1 + 8 + 4 + IBLT_WIRE_LEN;
+
+/// 64-bit compact scope-interest bitmask (`8 B` on wire) for scope-filtered
+/// set reconciliation (`Iblt20` / `RatelessIblt`) and anchor downlink filtering.
+///
+/// Bit assignment uses `1u64 << (scope_id & 63)`, which is O(1), collision-free for
+/// `0..64` as well as cohort scope IDs (`1`, `101..=104`, `200`), and branchless.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeMask64(u64);
+
+impl ScopeMask64 {
+    /// Matches every scope ID (default for unfiltered / legacy nodes).
+    pub const ALL: Self = Self(u64::MAX);
+    /// Matches no scope IDs.
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub const fn from_raw(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn bit_for(scope_id: u32) -> u64 {
+        1u64 << (scope_id & 63)
+    }
+
+    #[inline]
+    pub const fn from_scope(scope_id: u32) -> Self {
+        Self(Self::bit_for(scope_id))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, scope_id: u32) {
+        self.0 |= Self::bit_for(scope_id);
+    }
+
+    #[inline]
+    pub const fn contains(self, scope_id: u32) -> bool {
+        (self.0 & Self::bit_for(scope_id)) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn is_all(self) -> bool {
+        self.0 == u64::MAX
+    }
+}
+
+impl Default for ScopeMask64 {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Wire body for a scope-filtered 1-RTT 20-cell IBLT reconciliation frame (`193 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopedIblt20Frame {
+    pub scope_mask: ScopeMask64,
+    pub view_seq: u32,
+    pub sketch: Iblt20,
+}
+
+impl ScopedIblt20Frame {
+    /// Encode into exactly `SCOPED_IBLT_WIRE_LEN` (`193`) bytes.
+    /// Preflights buffer length before mutating `dst`.
+    pub fn encode(&self, dst: &mut [u8]) -> Option<usize> {
+        if dst.len() < SCOPED_IBLT_WIRE_LEN {
+            return None;
+        }
+        dst[0] = NEG_SUBTYPE_SCOPED_IBLT_20;
+        dst[1..9].copy_from_slice(&self.scope_mask.raw().to_le_bytes());
+        dst[9..13].copy_from_slice(&self.view_seq.to_le_bytes());
+        let _ = self.sketch.encode(&mut dst[13..SCOPED_IBLT_WIRE_LEN])?;
+        Some(SCOPED_IBLT_WIRE_LEN)
+    }
+
+    /// Decode from exactly `SCOPED_IBLT_WIRE_LEN` (`193`) bytes.
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != SCOPED_IBLT_WIRE_LEN || src[0] != NEG_SUBTYPE_SCOPED_IBLT_20 {
+            return None;
+        }
+        let scope_mask = ScopeMask64::from_raw(u64::from_le_bytes([
+            src[1], src[2], src[3], src[4], src[5], src[6], src[7], src[8],
+        ]));
+        let view_seq = u32::from_le_bytes([src[9], src[10], src[11], src[12]]);
+        let sketch = Iblt20::decode(&src[13..SCOPED_IBLT_WIRE_LEN])?;
+        Some(Self {
+            scope_mask,
+            view_seq,
+            sketch,
+        })
+    }
+}
+
 /// Single IBLT cell (`9 B` on wire: `count: i8`, `id_xor: u32`, `hash_xor: u32`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IbltCell {
@@ -151,9 +268,9 @@ impl Iblt20 {
         Some(IBLT_WIRE_LEN)
     }
 
-    /// Decode from at least `IBLT_WIRE_LEN` (`180`) bytes.
+    /// Decode from exactly `IBLT_WIRE_LEN` (`180`) bytes.
     pub fn decode(src: &[u8]) -> Option<Self> {
-        if src.len() < IBLT_WIRE_LEN {
+        if src.len() != IBLT_WIRE_LEN {
             return None;
         }
         let mut out = Self::EMPTY;

@@ -128,9 +128,9 @@ impl StateBucketDigest16 {
         Ok(STATE_DIGEST_WIRE_LEN)
     }
 
-    /// Decode from `128 B`.
+    /// Decode from exactly `128 B`.
     pub fn decode(buf: &[u8]) -> Result<Self, AppError> {
-        if buf.len() < STATE_DIGEST_WIRE_LEN {
+        if buf.len() != STATE_DIGEST_WIRE_LEN {
             return Err(AppError::TruncatedInput);
         }
         let mut buckets = [0u64; STATE_DIGEST_BUCKETS];

@@ -83,12 +83,14 @@ pub const fn compute_packed_batch_end_seq(
 pub struct CoalesceWindow {
     seqs: [u32; 16],
     len: u8,
+    scope_mask: crate::iblt::ScopeMask64,
 }
 
 impl CoalesceWindow {
     pub const EMPTY: Self = Self {
         seqs: [0; 16],
         len: 0,
+        scope_mask: crate::iblt::ScopeMask64::EMPTY,
     };
 
     pub const fn is_empty(&self) -> bool {
@@ -97,12 +99,27 @@ impl CoalesceWindow {
 
     pub fn clear(&mut self) {
         self.len = 0;
+        self.scope_mask = crate::iblt::ScopeMask64::EMPTY;
     }
 
-    /// Record a requested cursor into the bounded 16-slot window.
+    pub const fn scope_mask(&self) -> crate::iblt::ScopeMask64 {
+        if self.scope_mask.is_empty() {
+            crate::iblt::ScopeMask64::ALL
+        } else {
+            self.scope_mask
+        }
+    }
+
+    /// Record a requested cursor into the bounded 16-slot window (unfiltered scope).
+    pub fn record(&mut self, seq: u32) {
+        self.record_with_scope(seq, crate::iblt::ScopeMask64::ALL);
+    }
+
+    /// Record a requested cursor together with the leaf's subscribed `ScopeMask64`.
     /// If full, replaces the oldest (smallest) entry when the incoming cursor is newer so
     /// live requests are never crowded out by old stragglers.
-    pub fn record(&mut self, seq: u32) {
+    pub fn record_with_scope(&mut self, seq: u32, scope_mask: crate::iblt::ScopeMask64) {
+        self.scope_mask = self.scope_mask.union(scope_mask);
         if (self.len as usize) < self.seqs.len() {
             self.seqs[self.len as usize] = seq;
             self.len += 1;
@@ -385,6 +402,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
+    pub(super) fn item_scope_id(&self, event_id: u32) -> u32 {
+        let meta = self.lookup_item_meta(event_id);
+        meta.record_id
+            .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.scope_id))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn effective_cell_scope_mask(&self) -> crate::iblt::ScopeMask64 {
+        if !self.cfg.enable_scoped_sync || self.cell_scope_mask.is_empty() {
+            crate::iblt::ScopeMask64::ALL
+        } else {
+            self.cell_scope_mask
+        }
+    }
+
     pub(super) fn send_sync_cursor_req(
         &mut self,
         now_ms: u64,
@@ -447,14 +479,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             mmr_tip_trunc,
         };
         let mut req_buf = [0u8; MAX_INNER_MTU];
-        let Ok(req_len) = req.encode_full(
-            self.cfg.node_uid,
-            peer_uid,
-            self.active_epoch,
-            flags_suite,
-            &mut req_buf,
-        ) else {
-            return;
+        let req_len = if self.cfg.enable_scoped_sync {
+            let Ok(l) = req.encode_full_with_scope_mask(
+                self.cfg.local_scope_mask,
+                self.cfg.node_uid,
+                peer_uid,
+                self.active_epoch,
+                flags_suite,
+                &mut req_buf,
+            ) else {
+                return;
+            };
+            l
+        } else {
+            let Ok(l) = req.encode_full(
+                self.cfg.node_uid,
+                peer_uid,
+                self.active_epoch,
+                flags_suite,
+                &mut req_buf,
+            ) else {
+                return;
+            };
+            l
         };
 
         let rx_ready = if self.is_always_on() {
@@ -492,55 +539,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         };
         let sent = if rx_ready {
-            self.try_transmit_frame(
+            self.try_transmit_or_queue_cursor_sync(
                 now_ms,
                 phy_token,
-                false,
-                false,
-                TxTrafficClass::ControlSync,
-                Some(peer_uid),
+                peer_uid,
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
                 &req_buf[..req_len],
                 out,
             )
         } else {
-            Err(TxError::Blocked)
+            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
         };
-        if let Ok(receipt) = sent {
-            self.tracked_anchors[anchor_idx].pending_cursor_tx = Some(receipt.tx_id);
-            self.tracked_anchors[anchor_idx].pending_cursor_start_seq = known_seq;
-            self.tracked_anchors[anchor_idx].pending_cursor_target_seq = target_seq;
-            let timeout_ms = if is_micro_anchor_pull {
-                1_200
-            } else if self.cfg.enable_cell_tdma {
-                1_800
-            } else {
-                1_200
-            };
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(timeout_ms),
-                timer_id: TimerId::CursorSyncTimeout {
-                    peer_cell: CellId(peer_cell_id),
-                    request_tx: receipt.tx_id,
-                    attempt,
-                },
-            });
-        } else if attempt < self.cfg.uplink_retry_limit {
-            let retry_timer = if is_micro_anchor_pull {
-                TimerId::MicroAnchorPull {
-                    peer_cell: CellId(peer_cell_id),
-                    attempt: attempt + 1,
-                    periodic: false,
-                }
-            } else {
-                TimerId::LeafCursorSync {
-                    peer_cell: CellId(peer_cell_id),
-                    attempt: attempt + 1,
-                }
-            };
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(800),
-                timer_id: retry_timer,
-            });
+        match sent {
+            TxSubmitOutcome::Sent(_) | TxSubmitOutcome::QueuedCtrl => {
+                // `TxPurpose::CursorSync` carries the `pending_cursor_tx` + `CursorSyncTimeout`
+                // obligation identically on immediate TX and deferred `pump_queues` TX.
+            }
+            TxSubmitOutcome::Rejected(_) if attempt < self.cfg.uplink_retry_limit => {
+                let retry_timer = if is_micro_anchor_pull {
+                    TimerId::MicroAnchorPull {
+                        peer_cell: CellId(peer_cell_id),
+                        attempt: attempt + 1,
+                        periodic: false,
+                    }
+                } else {
+                    TimerId::LeafCursorSync {
+                        peer_cell: CellId(peer_cell_id),
+                        attempt: attempt + 1,
+                    }
+                };
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(800),
+                    timer_id: retry_timer,
+                });
+            }
+            TxSubmitOutcome::Rejected(_) => {}
         }
     }
 
@@ -554,19 +591,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         dst_uid: u32,
         phy_token: PhyLeaseToken,
         is_micro_anchor_pull: bool,
+        scope_mask: crate::iblt::ScopeMask64,
         out: &mut dyn OutputSink,
     ) -> bool {
-        self.begin_burst(
-            dst_uid,
-            phy_token,
-            false,
-            is_micro_anchor_pull,
-            BurstProgress::CursorReply {
-                cur_base_seq: base_seq,
-                target_end_seq: end_seq.max(self.mmr.head_seq),
-                remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
-            },
-        );
+        if self
+            .begin_burst(
+                dst_uid,
+                phy_token,
+                false,
+                is_micro_anchor_pull,
+                BurstProgress::CursorReply {
+                    cur_base_seq: base_seq,
+                    target_end_seq: end_seq.max(self.mmr.head_seq),
+                    remaining_cap: burst_cap.min(u16::MAX as usize) as u16,
+                    scope_mask,
+                },
+            )
+            .is_none()
+        {
+            return false;
+        }
         self.pump_burst_frame(now_ms, out)
     }
 
@@ -726,12 +770,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &self,
         base: u32,
         take_cap: usize,
+        scope_mask: crate::iblt::ScopeMask64,
     ) -> Result<CollectedCursorReply, ()> {
+        let filter_scopes = self.cfg.enable_scoped_sync && !scope_mask.is_all();
         let mut sync_buf = [SyncItem::EMPTY; 24];
         let mut eids = [0u32; 24];
         let mut seqs = [0u32; 24];
         let mut collected = 0usize;
         let mut total_avail = 0usize;
+        let mut last_scanned_seq = base;
         let mut effective_base = base;
         let mut is_sparse_fallback = false;
 
@@ -741,6 +788,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let mut i = 0;
                 while i < cnt {
                     let item_seq = base.wrapping_add(i as u32 + 1);
+                    last_scanned_seq = item_seq;
                     let eid = u32::from_le_bytes([
                         sync_buf[i].id[0],
                         sync_buf[i].id[1],
@@ -748,7 +796,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         sync_buf[i].id[3],
                     ]);
                     let meta = self.lookup_item_meta(eid);
-                    if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 {
+                    let in_scope = !filter_scopes || scope_mask.contains(self.item_scope_id(eid));
+                    if (meta.priority_flags & ITEM_FLAG_SUPERSEDED) == 0 && in_scope {
                         eids[collected] = eid;
                         seqs[collected] = item_seq;
                         collected += 1;
@@ -773,12 +822,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let rel = item_seq.wrapping_sub(base);
                     if rel > 0 && rel <= mmr_len as u32 && self.item_meta[slot].occupied {
                         total_avail += 1;
-                        if collected < take_cap
-                            && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
-                        {
-                            eids[collected] = self.item_meta[slot].event_id;
-                            seqs[collected] = item_seq;
-                            collected += 1;
+                        let eid = self.item_meta[slot].event_id;
+                        let in_scope =
+                            !filter_scopes || scope_mask.contains(self.item_scope_id(eid));
+                        if collected < take_cap {
+                            last_scanned_seq = item_seq;
+                            if (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                                && in_scope
+                            {
+                                eids[collected] = eid;
+                                seqs[collected] = item_seq;
+                                collected += 1;
+                            }
                         }
                     }
                     k += 1;
@@ -802,10 +857,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             while k < mmr_len && collected < take_cap && W > 0 {
                 let slot = ((oldest_idx + k as u64) % (W as u64)) as usize;
                 let item_seq = head_seq.wrapping_sub((mmr_len - 1 - k) as u32);
+                last_scanned_seq = item_seq;
+                let eid = self.item_meta[slot].event_id;
+                let in_scope = !filter_scopes || scope_mask.contains(self.item_scope_id(eid));
                 if self.item_meta[slot].occupied
                     && (self.item_meta[slot].priority_flags & ITEM_FLAG_SUPERSEDED) == 0
+                    && in_scope
                 {
-                    eids[collected] = self.item_meta[slot].event_id;
+                    eids[collected] = eid;
                     seqs[collected] = item_seq;
                     collected += 1;
                 }
@@ -819,14 +878,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         let batch_end_seq = if collected > 0 {
-            let last_s = seqs[collected - 1];
+            let last_s = seqs[collected - 1].max(last_scanned_seq);
             if total_avail < take_cap && self.mmr.head_seq > last_s {
                 self.mmr.head_seq
             } else {
                 last_s.max(effective_base)
             }
         } else {
-            self.mmr.head_seq
+            last_scanned_seq.max(effective_base).max(self.mmr.head_seq)
         };
         Ok(CollectedCursorReply {
             eids,
@@ -839,7 +898,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn prepare_next_burst_chunk(&mut self) -> bool {
-        let Some(burst) = self.radio.pending_burst else {
+        let Some(burst) = self.radio.pending_burst.as_ref().copied() else {
             return false;
         };
         let max_per = self.cfg.bundle_max_items_per_frame.clamp(4, 24);
@@ -849,7 +908,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let pos_usize = pos as usize;
                 let total = count as usize;
                 if pos_usize >= total {
-                    self.radio.pending_burst = None;
+                    self.radio.pending_burst.clear();
                     return false;
                 }
                 let take = (total - pos_usize).min(max_per);
@@ -860,7 +919,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 payload[0..4].copy_from_slice(&is_final.to_le_bytes());
                 let chunk =
                     self.build_prepared_chunk(0, packed as u8, payload, plen, is_final == 1, false);
-                if let Some(active) = &mut self.radio.pending_burst {
+                if let Some(active) = self.radio.pending_burst.as_mut() {
                     match active.progress {
                         BurstProgress::NegentropyPush { pos: ref mut p, .. }
                         | BurstProgress::StateSync { pos: ref mut p, .. } => {
@@ -875,10 +934,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             BurstProgress::CursorReply {
                 cur_base_seq: base,
                 remaining_cap,
+                scope_mask,
                 ..
             } => {
                 if remaining_cap == 0 {
-                    self.radio.pending_burst = None;
+                    self.radio.pending_burst.clear();
                     return false;
                 }
                 let take_cap = max_per.min(remaining_cap as usize);
@@ -889,9 +949,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     effective_base,
                     batch_end_seq,
                     is_sparse_fallback: chunk_sf,
-                }) = self.collect_cursor_reply_eids(base, take_cap)
+                }) = self.collect_cursor_reply_eids(base, take_cap, scope_mask)
                 else {
-                    self.radio.pending_burst = None;
+                    self.radio.pending_burst.clear();
                     return false;
                 };
                 let (mut payload, plen, packed) =
@@ -913,7 +973,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     at_head,
                     chunk_sf,
                 );
-                if let Some(active) = &mut self.radio.pending_burst {
+                if let Some(active) = self.radio.pending_burst.as_mut() {
                     if let BurstProgress::CursorReply {
                         cur_base_seq: ref mut b,
                         remaining_cap: ref mut c,
@@ -972,20 +1032,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn pump_burst_frame(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
-        let Some(burst) = self.radio.pending_burst else {
+        let Some(tx_idle) = self.try_mint_tx_idle_permit() else {
+            return false;
+        };
+        let Some(burst) = self.radio.pending_burst.as_ref().copied() else {
             return false;
         };
         if matches!(burst.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(now_ms))
             || matches!(burst.phy_token, PhyLeaseToken::ScheduledBackbone { .. } if !self.is_backbone_window_active(now_ms))
         {
-            self.radio.pending_burst = None;
+            self.radio.pending_burst.clear();
             self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
             return false;
         }
         if burst.chunk.is_none() && !self.prepare_next_burst_chunk() {
             return false;
         }
-        let Some(burst) = self.radio.pending_burst else {
+        let Some(burst) = self.radio.pending_burst.as_ref().copied() else {
             return false;
         };
         let Some(chunk) = burst.chunk else {
@@ -1125,7 +1188,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
         else {
-            self.radio.pending_burst = None;
+            self.radio.pending_burst.clear();
             return false;
         };
 
@@ -1134,7 +1197,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(burst.dst_uid)
         };
-        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_frame(
+        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_immediate_frame(
+            tx_idle,
             now_ms,
             burst.phy_token,
             false,
@@ -1145,8 +1209,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             out,
         ) {
             let mut keep_running = true;
+            let mut chunk_still_in_flight = false;
             let burst_id = burst.id;
-            if let Some(active) = &mut self.radio.pending_burst {
+            if let Some(active) = self.radio.pending_burst.as_mut() {
                 if let PhyLeaseToken::Peer(lease) = &mut active.phy_token {
                     lease.extend_after_chunk(now_ms.saturating_add(toa_ms));
                 }
@@ -1173,6 +1238,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                                 ..
                             } => remaining_cap > 0 && cur_base_seq < target_end_seq,
                         };
+                    } else {
+                        chunk_still_in_flight = true;
                     }
                 }
             }
@@ -1181,7 +1248,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     && burst.dst_uid == u32::MAX
                     && matches!(burst.progress, BurstProgress::CursorReply { .. })
                     && !self.state_plane.is_empty();
-                self.radio.pending_burst = None;
+                self.radio.pending_burst.clear();
                 if chain_state_sync {
                     if let Some(next_id) = self.enqueue_state_sync_burst(false) {
                         let _ = out.push(NodeOutput::SetTimer {
@@ -1191,6 +1258,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                 }
             } else {
+                if chunk_still_in_flight {
+                    self.radio.pending_burst.mark_in_flight_chunked();
+                } else {
+                    self.radio.pending_burst.mark_chunk_completed_stay_queued();
+                }
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(toa_ms).saturating_add(8),
                     timer_id: TimerId::BurstPump { burst: burst_id },
@@ -1206,7 +1278,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     /// the leaf's best anchor advertised `FLAG_BEACON_CONCENTRATOR` (SX1302/SX1303 multi-channel
     /// multi-SF RX bank). Falls back to `PhyLeaseToken::Base` for single-radio anchors.
     pub(super) fn negotiated_concentrator_uplink_token(&self, salt: u32) -> PhyLeaseToken {
-        let Some(best_cid) = self.best_anchor_cell_id else {
+        let Some(best_cid) = self.leaf_sync.best_anchor_cell_id() else {
             return PhyLeaseToken::Base;
         };
         let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) else {
@@ -1362,10 +1434,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.backbone_window_until_ms = 0;
         if matches!(
-            self.radio.pending_burst.map(|b| b.phy_token),
+            self.radio.pending_burst.as_ref().map(|b| b.phy_token),
             Some(PhyLeaseToken::ScheduledBackbone { .. })
         ) {
-            self.radio.pending_burst = None;
+            self.radio.pending_burst.clear();
         }
         let resume_until = self.cfg.sim_duration_ms.max(now_ms.saturating_add(300_000));
         self.open_rx_listen(
@@ -1425,8 +1497,118 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 count: count as u8,
                 pos: 0,
             },
-        );
-        self.radio.pending_burst.map(|b| b.id)
+        )
+    }
+
+    pub(super) fn send_single_item_bundle_now_or_coalesce(
+        &mut self,
+        now_ms: u64,
+        seq: u32,
+        dst_uid: u32,
+        phy_token: PhyLeaseToken,
+        out: &mut dyn OutputSink,
+    ) {
+        if self.radio.pending_burst.is_none() {
+            let _ = self.start_bundle_burst(
+                now_ms,
+                seq.saturating_sub(1),
+                seq,
+                1,
+                dst_uid,
+                phy_token,
+                false,
+                crate::iblt::ScopeMask64::ALL,
+                out,
+            );
+            return;
+        }
+        let base_seq = seq.saturating_sub(1);
+        if !self.radio.tx_active() {
+            if let Ok(CollectedCursorReply {
+                eids,
+                seqs,
+                collected,
+                effective_base,
+                batch_end_seq,
+                is_sparse_fallback,
+            }) = self.collect_cursor_reply_eids(base_seq, 1, crate::iblt::ScopeMask64::ALL)
+            {
+                let (mut payload, plen, packed) =
+                    self.pack_burst_items(batch_end_seq, &eids[..collected]);
+                let actual_end_seq =
+                    compute_packed_batch_end_seq(&seqs, collected, packed, batch_end_seq);
+                payload[0..4].copy_from_slice(&actual_end_seq.to_le_bytes());
+                let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+                let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
+                let max_single = max_body - overhead;
+                if plen <= max_single {
+                    let mut body = [0u8; MAX_INNER_MTU];
+                    let bh = DataBundleHeader {
+                        cell_id: self.cell_id.0,
+                        base_seq: effective_base,
+                        count: packed as u8,
+                        flags: 0,
+                    };
+                    let mut bh_bytes = [0u8; crate::codec::DATA_BUNDLE_HDR_LEN];
+                    bh.encode(&mut bh_bytes);
+                    body[0..crate::codec::DATA_BUNDLE_HDR_LEN].copy_from_slice(&bh_bytes);
+                    let body_len = crate::codec::DATA_BUNDLE_HDR_LEN + plen;
+                    body[crate::codec::DATA_BUNDLE_HDR_LEN..body_len]
+                        .copy_from_slice(&payload[..plen]);
+                    let mut flags_suite = 0x01u8;
+                    if is_sparse_fallback {
+                        flags_suite |= FLAG_BUNDLE_SPARSE_FALLBACK;
+                    }
+                    if actual_end_seq >= self.mmr.head_seq {
+                        flags_suite |= FLAG_BUNDLE_AT_HEAD;
+                    }
+                    let hdr = FrameHeader {
+                        msg_type: MsgType::DataBundle as u8,
+                        proto_ver: 1,
+                        src_node: self.cfg.node_uid,
+                        dst_node: dst_uid,
+                        epoch: self.active_epoch,
+                        flags_suite,
+                        scope_id: None,
+                    };
+                    let mut frame = [0u8; MAX_INNER_MTU];
+                    if let Ok(flen) =
+                        encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
+                    {
+                        let dst_opt = if dst_uid == u32::MAX {
+                            None
+                        } else {
+                            Some(dst_uid)
+                        };
+                        if self
+                            .try_transmit_no_queue(
+                                now_ms,
+                                phy_token,
+                                false,
+                                false,
+                                TxTrafficClass::P1,
+                                dst_opt,
+                                &frame[..flen],
+                                out,
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(phy_token, PhyLeaseToken::Base) {
+            let was_empty = self.radio.pending_coalesce.is_empty();
+            self.radio.pending_coalesce.record(base_seq);
+            if was_empty {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(120),
+                    timer_id: TimerId::FlushCoalescedSync,
+                });
+            }
+        }
     }
 
     pub(super) fn on_post_beacon_broadcast(
@@ -1448,6 +1630,47 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             return;
         }
+        if self.has_mid_chunk_burst(now_ms) {
+            let cell_mask = self.effective_cell_scope_mask();
+            if let Some(active) = self.radio.pending_burst.as_mut() {
+                if active.dst_uid == u32::MAX && matches!(active.phy_token, PhyLeaseToken::Base) {
+                    if let BurstProgress::CursorReply {
+                        cur_base_seq,
+                        target_end_seq,
+                        remaining_cap,
+                        scope_mask,
+                    } = &mut active.progress
+                    {
+                        fold_broadcast_cursor_progress(
+                            cur_base_seq,
+                            target_end_seq,
+                            remaining_cap,
+                            base_seq,
+                            end_seq,
+                            self.cfg.bundle_burst_cap,
+                        );
+                        *scope_mask = scope_mask.union(cell_mask);
+                        crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
+                        self.radio.last_bcast_base = self.radio.last_bcast_base.min(base_seq);
+                        self.radio.last_bcast_end = self.radio.last_bcast_end.max(end_seq);
+                        let new_head = self.bcast_hist[0].max(end_seq);
+                        self.bcast_hist.rotate_right(1);
+                        self.bcast_hist[0] = new_head;
+                        return;
+                    }
+                }
+            }
+            let was_empty = self.radio.pending_coalesce.is_empty();
+            self.radio.pending_coalesce.record(base_seq);
+            if was_empty {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(120),
+                    timer_id: TimerId::FlushCoalescedSync,
+                });
+            }
+            return;
+        }
+        let bcast_scope = self.effective_cell_scope_mask();
         let started = self.start_bundle_burst(
             now_ms,
             base_seq,
@@ -1456,6 +1679,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             u32::MAX,
             PhyLeaseToken::Base,
             false,
+            bcast_scope,
             out,
         );
         let new_head = if started {
@@ -1491,6 +1715,38 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             return;
         }
+        if self.has_mid_chunk_burst(now_ms) {
+            if let Some(active) = self.radio.pending_burst.as_mut() {
+                if active.dst_uid == u32::MAX && matches!(active.phy_token, PhyLeaseToken::Base) {
+                    if let BurstProgress::CursorReply {
+                        cur_base_seq,
+                        target_end_seq,
+                        remaining_cap,
+                        scope_mask,
+                    } = &mut active.progress
+                    {
+                        fold_broadcast_cursor_progress(
+                            cur_base_seq,
+                            target_end_seq,
+                            remaining_cap,
+                            base_seq,
+                            head,
+                            self.cfg.bundle_burst_cap,
+                        );
+                        *scope_mask = scope_mask.union(win.scope_mask());
+                        self.radio.last_bcast_base = self.radio.last_bcast_base.min(base_seq);
+                        self.radio.last_bcast_end = self.radio.last_bcast_end.max(head);
+                        return;
+                    }
+                }
+            }
+            self.radio.pending_coalesce = win;
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(120),
+                timer_id: TimerId::FlushCoalescedSync,
+            });
+            return;
+        }
         // Broadcast (`u32::MAX`) so every leaf coalesced into this window clears
         // `pending_cursor_tx` and rewards `uplink_ewma` (and saves 4 wire bytes).
         if self.start_bundle_burst(
@@ -1501,6 +1757,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             u32::MAX,
             PhyLeaseToken::Base,
             false,
+            win.scope_mask(),
             out,
         ) {
             self.radio.last_bcast_base = base_seq;
@@ -1565,7 +1822,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let target_uid = self.neighbors[t_idx].uid;
         let peer_fp = self.neighbors[t_idx].peer_neg_fp;
-        if self.cfg.enable_iblt_sync {
+        if self.cfg.enable_scoped_sync && self.cfg.enable_rateless_iblt {
+            let mask = self.effective_cell_scope_mask();
+            self.send_rateless_iblt_batch(
+                now_ms,
+                target_uid,
+                mask,
+                0,
+                crate::rateless_iblt::RATELESS_INIT_SYMS,
+                out,
+            );
+        } else if self.cfg.enable_scoped_sync && self.cfg.enable_iblt_sync {
+            let mask = self.effective_cell_scope_mask();
+            self.send_scoped_iblt_sync_frame(now_ms, target_uid, mask, out);
+        } else if self.cfg.enable_iblt_sync {
             self.send_iblt_sync_frame(now_ms, target_uid, out);
         } else {
             let lo_ts = self.neg.oldest_ts_delta_ms();
@@ -1581,7 +1851,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     /// Build a 20-cell IBLT sketch over all live `event_id`s currently in `self.neg`.
     pub(super) fn build_local_iblt20(&self) -> crate::iblt::Iblt20 {
+        self.build_scoped_iblt20(crate::iblt::ScopeMask64::ALL)
+    }
+
+    /// Build a 20-cell IBLT sketch over live `event_id`s in `self.neg` matching `scope_mask`.
+    pub(super) fn build_scoped_iblt20(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+    ) -> crate::iblt::Iblt20 {
         let mut iblt = crate::iblt::Iblt20::new();
+        let filter = !scope_mask.is_all();
         let items = self.neg.as_slice();
         let mut i = 0;
         while i < items.len() {
@@ -1591,10 +1870,183 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 items[i].id[2],
                 items[i].id[3],
             ]);
-            iblt.insert(eid);
+            if !filter || scope_mask.contains(self.item_scope_id(eid)) {
+                iblt.insert(eid);
+            }
             i += 1;
         }
         iblt
+    }
+
+    /// Send a scope-filtered 1-RTT 20-cell IBLT sketch (`0x64`, `193 B` body) to a peer anchor.
+    pub(super) fn send_scoped_iblt_sync_frame(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        scope_mask: crate::iblt::ScopeMask64,
+        out: &mut dyn OutputSink,
+    ) {
+        let frame_body = crate::iblt::ScopedIblt20Frame {
+            scope_mask,
+            view_seq: self.mmr.head_seq,
+            sketch: self.build_scoped_iblt20(scope_mask),
+        };
+        let mut body = [0u8; crate::iblt::SCOPED_IBLT_WIRE_LEN];
+        let Some(blen) = frame_body.encode(&mut body) else {
+            return;
+        };
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite: FLAG_NEG_INTER_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
+            let tok = self.active_inter_anchor_phy_token(now_ms);
+            let _ = self.try_transmit_or_queue_ctrl(
+                now_ms,
+                tok,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(dst_uid),
+                &frame[..len],
+                out,
+            );
+        }
+    }
+
+    /// Build a slice of Rateless IBLT symbols `[start_sym, start_sym + count)` over `self.neg`
+    /// items matching `scope_mask`.
+    pub(super) fn fill_scoped_rateless_symbols(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        start_sym: u16,
+        dst: &mut [crate::rateless_iblt::RatelessSymbol],
+    ) {
+        let filter = !scope_mask.is_all();
+        let items = self.neg.as_slice();
+        let mut i = 0;
+        while i < items.len() {
+            let eid = u32::from_le_bytes([
+                items[i].id[0],
+                items[i].id[1],
+                items[i].id[2],
+                items[i].id[3],
+            ]);
+            if !filter || scope_mask.contains(self.item_scope_id(eid)) {
+                crate::rateless_iblt::apply_key_to_symbol_range(eid, 1, start_sym, dst);
+            }
+            i += 1;
+        }
+    }
+
+    /// Send a scope-filtered Rateless IBLT symbol batch (`0x65`, `89 B` initial / `125 B` step).
+    pub(super) fn send_rateless_iblt_batch(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        scope_mask: crate::iblt::ScopeMask64,
+        start_sym: u16,
+        count: usize,
+        out: &mut dyn OutputSink,
+    ) {
+        let cap_left = crate::rateless_iblt::RATELESS_MAX_SYMS.saturating_sub(start_sym as usize);
+        let sym_count = count
+            .min(crate::rateless_iblt::RATELESS_MAX_PER_FRAME)
+            .min(cap_left);
+        if sym_count == 0 {
+            return;
+        }
+        let mut syms = [crate::rateless_iblt::RatelessSymbol::ZERO;
+            crate::rateless_iblt::RATELESS_MAX_PER_FRAME];
+        self.fill_scoped_rateless_symbols(scope_mask, start_sym, &mut syms[..sym_count]);
+        let rhdr = crate::rateless_iblt::RatelessIbltHeader {
+            scope_mask,
+            view_seq: self.mmr.head_seq,
+            start_sym,
+            sym_count: sym_count as u8,
+            flags: 0,
+        };
+        let mut body = [0u8; crate::rateless_iblt::RATELESS_HDR_LEN
+            + crate::rateless_iblt::RATELESS_MAX_PER_FRAME
+                * crate::rateless_iblt::RATELESS_SYM_WIRE_LEN];
+        let Some(blen) = rhdr.encode_frame(&syms[..sym_count], &mut body) else {
+            return;
+        };
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite: FLAG_NEG_INTER_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
+            let tok = self.active_inter_anchor_phy_token(now_ms);
+            let _ = self.try_transmit_or_queue_ctrl(
+                now_ms,
+                tok,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(dst_uid),
+                &frame[..len],
+                out,
+            );
+        }
+    }
+
+    /// Send a `17 B` `RATELESS_FLAG_MORE_REQ` continuation request to stream the next batch.
+    pub(super) fn send_rateless_more_req(
+        &mut self,
+        now_ms: u64,
+        dst_uid: u32,
+        scope_mask: crate::iblt::ScopeMask64,
+        view_seq: u32,
+        next_start_sym: u16,
+        out: &mut dyn OutputSink,
+    ) {
+        let rhdr = crate::rateless_iblt::RatelessIbltHeader {
+            scope_mask,
+            view_seq,
+            start_sym: next_start_sym,
+            sym_count: 0,
+            flags: crate::rateless_iblt::RATELESS_FLAG_MORE_REQ,
+        };
+        let mut body = [0u8; crate::rateless_iblt::RATELESS_HDR_LEN];
+        let Some(blen) = rhdr.encode_frame(&[], &mut body) else {
+            return;
+        };
+        let hdr = FrameHeader {
+            msg_type: MsgType::NegSyncFrame as u8,
+            proto_ver: 1,
+            src_node: self.cfg.node_uid,
+            dst_node: dst_uid,
+            epoch: self.active_epoch,
+            flags_suite: FLAG_NEG_INTER_ANCHOR,
+            scope_id: None,
+        };
+        let mut frame = [0u8; MAX_INNER_MTU];
+        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
+            let tok = self.active_inter_anchor_phy_token(now_ms);
+            let _ = self.try_transmit_or_queue_ctrl(
+                now_ms,
+                tok,
+                false,
+                false,
+                TxTrafficClass::ControlSync,
+                Some(dst_uid),
+                &frame[..len],
+                out,
+            );
+        }
     }
 
     /// Send a 1-RTT 20-cell IBLT sketch (`185 B` body) to a peer hilltop anchor.
@@ -1623,7 +2075,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let tok = self.active_inter_anchor_phy_token(now_ms);
-            let _ = self.try_transmit_frame(
+            let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
                 tok,
                 false,
@@ -1827,7 +2279,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 PhyLeaseToken::Base
             };
-            let _ = self.try_transmit_frame(
+            let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,
                 phy_token,
                 false,

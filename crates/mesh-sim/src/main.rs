@@ -4,21 +4,25 @@
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
 use clap::{Parser, Subcommand};
+use mesh_sim::causal_sleep::{UserAction, UserActionKind, UserActionSchedule, TWO_HOUR_ABSENCE_MS};
 use mesh_sim::cohorts::{build_cohort_scenario, CohortScenarioOptions, SpatialPreset};
-use mesh_sim::loss_diagnostics::{
-    compute_pair_loss_report, PairedControlsReport, ProtocolControlResult,
-};
+use mesh_sim::loss_diagnostics::{PairedControlsReport, ProtocolControlResult};
 use mesh_sim::protocols::{
-    precompute_scenario, run_anchor_batch_precomputed, run_execution_plans, run_head_to_head,
-    run_head_to_head_with_audience, run_head_to_head_with_traces,
-    run_head_to_head_with_traces_and_audience, run_protocol, ExecutionPlan, ProtocolKind,
-    RoleTuningProfileSet, SimConfig,
+    precompute_scenario, run_anchor_batch_precomputed, run_execution_plans,
+    run_head_to_head_with_campaign_options, run_protocol, ExecutionPlan, HeadToHeadCampaignOptions,
+    ProtocolKind, RoleTuningProfileSet, ScenarioDigests, SimConfig,
 };
 use mesh_sim::radio::{PhyPreset, RegionConfig};
+use mesh_sim::repair_observer::{
+    RepairObserverConfig, BASELINE_MODE_FILTERED_UNCODED, BASELINE_MODE_UNCODED,
+};
+use mesh_sim::scoped_scoring::{AudienceMetadata, UserCohort};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::trace_replay::{load_scoped_replay_scenario, ReplayConfig};
-use mesh_sim::workload::{build_realistic_scenario, build_scenario, ScenarioOptions};
+use mesh_sim::workload::{
+    build_realistic_scenario, build_scenario, NodeRole, Scenario, ScenarioOptions,
+};
 use mesh_sim_scoring::{
     validate_benchmark_generator_flags, BenchmarkGeneratorFlags, GeneratorMode,
 };
@@ -117,6 +121,21 @@ enum Commands {
         /// Write a compact paired-control JSON report (digests, thread schedule, spatial centers, `PairLossReport`).
         #[arg(long)]
         controls_out_json: Option<PathBuf>,
+        /// Override all non-Anchor/non-Spammer leaf scope memberships to `SCOPE_PUBLIC = 1` (`Public uniform` control, `Plan §3`).
+        #[arg(long, default_value_t = false)]
+        public_only: bool,
+        /// Attach the strictly passive `MA-45` two-record XOR repair opportunity observer.
+        #[arg(long, default_value_t = false)]
+        repair_observer: bool,
+        /// Baseline mode label recorded by `--repair-observer` (`uncoded|filtered_uncoded`, `Plan §6`).
+        #[arg(long, default_value = BASELINE_MODE_UNCODED)]
+        baseline_mode: String,
+        /// Run `MA-46` two-hour causal absence (`7_200 s` offline + `30 min` app open) vs. always-awake control.
+        #[arg(long, default_value_t = false)]
+        causal_absence_2h: bool,
+        /// Optional git revision label written into JSON manifests (defaults to `git rev-parse --short HEAD`).
+        #[arg(long)]
+        revision: Option<String>,
         #[arg(long, default_value_t = false)]
         fsk_local: bool,
         #[arg(long, default_value_t = false)]
@@ -149,6 +168,15 @@ enum Commands {
         /// Opt-in GF(256) RLNC coded parity chunks on multi-chunk `DataBundle` broadcasts.
         #[arg(long, default_value_t = false)]
         rlnc_broadcast: bool,
+        /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink, and scoped `Iblt20` (`0x64`).
+        #[arg(long, default_value_t = false)]
+        scoped_sync: bool,
+        /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`) on top of `--scoped-sync`.
+        #[arg(long, default_value_t = false)]
+        rateless_iblt: bool,
+        /// Rapid-iteration mode: run only `AnchorBeaconed` (skip `ManagedFlooding` and `MeshCore`).
+        #[arg(long, default_value_t = false)]
+        only_anchor: bool,
         /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slots.
         #[arg(long, default_value_t = false)]
         graph_color_beacons: bool,
@@ -238,6 +266,10 @@ struct BatchCandidate {
     #[serde(default)]
     enable_rlnc_broadcast: bool,
     #[serde(default)]
+    enable_scoped_sync: bool,
+    #[serde(default)]
+    enable_rateless_iblt: bool,
+    #[serde(default)]
     enable_graph_color_beacons: bool,
     profiles: RoleTuningProfileSet,
 }
@@ -279,6 +311,109 @@ fn parse_phy(s: &str) -> PhyPreset {
         "fsk_50k" => PhyPreset::Fsk50k,
         _ => PhyPreset::ShortFast,
     }
+}
+
+fn validate_baseline_mode(mode: &str) -> Result<&'static str, &'static str> {
+    match mode {
+        BASELINE_MODE_UNCODED => Ok(BASELINE_MODE_UNCODED),
+        BASELINE_MODE_FILTERED_UNCODED => Ok(BASELINE_MODE_FILTERED_UNCODED),
+        _ => Err("unknown --baseline-mode; expected uncoded|filtered_uncoded"),
+    }
+}
+
+fn resolve_git_commit(explicit: Option<&str>) -> Option<String> {
+    if let Some(rev) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(rev.to_string());
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn build_two_hour_absence_schedule(
+    scenario: &Scenario,
+    audience: Option<&AudienceMetadata>,
+) -> Result<(UserActionSchedule, Vec<usize>), &'static str> {
+    if scenario.duration_ms <= TWO_HOUR_ABSENCE_MS {
+        return Err("--causal-absence-2h requires --duration-s > 7200 (recommended 10800)");
+    }
+    let slack_ms = scenario.duration_ms - TWO_HOUR_ABSENCE_MS;
+    let absence_start_ms = 600_000.min(slack_ms / 4);
+    let open_ms = absence_start_ms.saturating_add(TWO_HOUR_ABSENCE_MS);
+    let remaining_ms = scenario.duration_ms.saturating_sub(open_ms);
+    if remaining_ms == 0 {
+        return Err("--causal-absence-2h requires post-absence observation time");
+    }
+    let open_duration_ms = 1_800_000.min(remaining_ms);
+    let close_ms = open_ms.saturating_add(open_duration_ms);
+
+    let eligible = |idx: usize| -> bool {
+        scenario.nodes.get(idx).is_some_and(|nd| {
+            !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+                && !nd.is_micro_anchor
+                && nd.join_time_ms <= absence_start_ms
+        })
+    };
+    let mut selected: Vec<usize> = Vec::new();
+    if let Some(aud) = audience {
+        for wanted in [
+            UserCohort::CivicPublic,
+            UserCohort::TacticalSquad(1),
+            UserCohort::QuietSensor,
+        ] {
+            if let Some(idx) = aud
+                .node_cohorts()
+                .iter()
+                .enumerate()
+                .find_map(|(i, &c)| (c == wanted && eligible(i)).then_some(i))
+            {
+                if !selected.contains(&idx) {
+                    selected.push(idx);
+                }
+            }
+        }
+    }
+    if selected.is_empty() {
+        if let Some(idx) = (0..scenario.nodes.len()).find(|&i| eligible(i)) {
+            selected.push(idx);
+        } else {
+            return Err("--causal-absence-2h found no joined eligible leaf node");
+        }
+    }
+
+    let mut actions = Vec::with_capacity(selected.len() * 3);
+    for &node_idx in &selected {
+        actions.push(UserAction {
+            node_idx,
+            at_ms: absence_start_ms,
+            kind: UserActionKind::AbsenceWindow {
+                duration_ms: TWO_HOUR_ABSENCE_MS,
+            },
+        });
+        actions.push(UserAction {
+            node_idx,
+            at_ms: open_ms,
+            kind: UserActionKind::LocalAppOpen {
+                duration_ms: open_duration_ms,
+            },
+        });
+        actions.push(UserAction {
+            node_idx,
+            at_ms: close_ms,
+            kind: UserActionKind::CloseApp,
+        });
+    }
+    Ok((
+        UserActionSchedule::new(actions, std::collections::BTreeMap::new(), Some(1_800_000)),
+        selected,
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -400,6 +535,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_p2_maps,
             pair_loss,
             controls_out_json,
+            public_only,
+            repair_observer,
+            baseline_mode,
+            causal_absence_2h,
+            revision,
             fsk_local,
             no_fsk_local,
             cad_wake,
@@ -414,6 +554,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             concentrator_pct,
             iblt_sync,
             rlnc_broadcast,
+            scoped_sync,
+            rateless_iblt,
+            only_anchor,
             graph_color_beacons,
             terrain,
         } => {
@@ -435,6 +578,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 has_trace: trace.is_some() || trace_replay.is_some(),
             })
             .map_err(|err| err.message())?;
+            let parsed_baseline_mode = validate_baseline_mode(&baseline_mode)?;
             if controls_out_json.is_some()
                 && !matches!(
                     generator_mode,
@@ -446,6 +590,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
+            if public_only
+                && !matches!(
+                    generator_mode,
+                    GeneratorMode::Cohorts | GeneratorMode::CohortsUniform
+                )
+                && trace_replay.is_none()
+            {
+                return Err(
+                    "--public-only requires --cohorts, --cohorts-burst, --cohorts-uniform, or --trace-replay"
+                        .into(),
+                );
+            }
+            if causal_absence_2h && duration_s <= TWO_HOUR_ABSENCE_MS / 1_000 {
+                return Err(
+                    "--causal-absence-2h requires --duration-s > 7200 (recommended 10800)".into(),
+                );
+            }
+            let git_commit = resolve_git_commit(revision.as_deref());
             let terrain = match terrain.to_ascii_lowercase().as_str() {
                 "hill" | "procedural" | "procedural_hill_country" => {
                     TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48)
@@ -492,6 +654,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 enable_iblt_sync: iblt_sync,
                 enable_rlnc_broadcast: rlnc_broadcast,
+                enable_scoped_sync: scoped_sync || rateless_iblt,
+                enable_rateless_iblt: rateless_iblt,
                 enable_graph_color_beacons: graph_color_beacons,
                 beacon_interval_s,
                 profiles,
@@ -567,42 +731,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 build_scenario(&terrain, &opts, trace.as_deref())
             };
-            let audience_opt = cohort_bundle
-                .as_ref()
-                .map(|b| &b.audience)
-                .or_else(|| replay_bundle.as_ref().map(|(_, a)| a));
-            let need_traces = parquet_dir.is_some() || pair_loss || controls_out_json.is_some();
-            let (mut result, traces) = match (need_traces, audience_opt) {
-                (true, Some(aud)) => {
-                    let (res, tr) = run_head_to_head_with_traces_and_audience(
-                        &terrain,
-                        &scenario,
-                        &cfg,
-                        aud,
-                        &[],
-                    );
-                    (res, Some(tr))
-                }
-                (true, None) => {
-                    let (res, tr) = run_head_to_head_with_traces(&terrain, &scenario, &cfg);
-                    (res, Some(tr))
-                }
-                (false, Some(aud)) => (
-                    run_head_to_head_with_audience(&terrain, &scenario, &cfg, aud, &[]),
-                    None,
-                ),
-                (false, None) => (run_head_to_head(&terrain, &scenario, &cfg), None),
+            let public_only_audience = if public_only {
+                cohort_bundle
+                    .as_ref()
+                    .map(|b| b.audience.to_public_only())
+                    .or_else(|| replay_bundle.as_ref().map(|(_, a)| a.to_public_only()))
+            } else {
+                None
             };
-            let pair_loss_reports = if let (true, Some(tr_ref)) =
-                (pair_loss || controls_out_json.is_some(), traces.as_ref())
-            {
-                let reps: Vec<_> = tr_ref
+            let audience_opt = public_only_audience
+                .as_ref()
+                .or_else(|| cohort_bundle.as_ref().map(|b| &b.audience))
+                .or_else(|| replay_bundle.as_ref().map(|(_, a)| a));
+            if public_only {
+                println!("Audience override: public_only=true (all non-anchor/non-spammer leaves subscribed strictly to SCOPE_PUBLIC=1)");
+            }
+            let scenario_digests = cohort_bundle.as_ref().map(|b| ScenarioDigests {
+                exogenous: b.meta.exogenous_digest.clone(),
+                inventory: b.meta.inventory_digest.clone(),
+                workload: b.meta.workload_digest.clone(),
+            });
+            let absence_schedule = if causal_absence_2h {
+                let (sched, nodes) = build_two_hour_absence_schedule(&scenario, audience_opt)?;
+                println!(
+                    "Causal 2h absence schedule: nodes={nodes:?}, absence_ms={TWO_HOUR_ABSENCE_MS}, duration_ms={}",
+                    scenario.duration_ms
+                );
+                Some(sched)
+            } else {
+                None
+            };
+            let repair_cfg = repair_observer
+                .then(|| RepairObserverConfig::default().with_baseline_mode(parsed_baseline_mode));
+            let need_traces = parquet_dir.is_some();
+            let need_pair_loss = pair_loss || controls_out_json.is_some();
+            let (mut result, traces) = run_head_to_head_with_campaign_options(
+                &terrain,
+                &scenario,
+                &cfg,
+                &HeadToHeadCampaignOptions {
+                    audience: audience_opt,
+                    sample_ticks_ms: &[],
+                    collect_traces: need_traces,
+                    collect_pair_loss: need_pair_loss,
+                    repair_observer_cfg: repair_cfg.as_ref(),
+                    schedule: absence_schedule.as_ref(),
+                    compare_awake_control: causal_absence_2h,
+                    only_anchor,
+                },
+            );
+            result.seed = Some(seed);
+            result.terrain_source = Some(terrain.source);
+            result.git_commit = git_commit.clone();
+            result.scenario_digests = scenario_digests.clone();
+            result.public_only = public_only.then_some(true);
+            result.baseline_mode = repair_observer.then(|| parsed_baseline_mode.to_string());
+            result.causal_absence_2h = causal_absence_2h.then_some(true);
+            let pair_loss_reports = if need_pair_loss {
+                let reps: Vec<_> = result
+                    .runs
                     .iter()
-                    .map(|(proto, tr)| compute_pair_loss_report(*proto, tr, audience_opt))
+                    .filter_map(|run| run.pair_loss.clone())
                     .collect();
-                for (run, rep) in result.runs.iter_mut().zip(reps.iter()) {
-                    run.pair_loss = Some(rep.clone());
-                }
                 Some(reps)
             } else {
                 None
@@ -610,7 +800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!(
                 "=== LoRa Mesh 3-Protocol Head-to-Head Benchmark (200 nodes, {}s, {:?}, {:?}, terrain={:?}) ===",
-                duration_s, cfg.region, cfg.phy, terrain.source
+                scenario.duration_ms / 1_000, cfg.region, cfg.phy, terrain.source
             );
             println!(
                 "{:<30} | {:>6} | {:>6} | {:>7} | {:>7} | {:>7} | {:>16} | {:>7} | {:>8} | {:>9} | {:>6}",
@@ -667,6 +857,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         summary: run.summary.clone(),
                         scoped_score: run.scoped_score.clone(),
                         pair_loss: rep.clone(),
+                        catchup_report: run.catchup_report.clone(),
+                        repair_opportunities: run.repair_opportunities.clone(),
                     })
                     .collect();
                 let report = PairedControlsReport {
@@ -675,6 +867,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     region: cfg.region,
                     phy: cfg.phy,
                     terrain_source: terrain.source,
+                    git_commit: git_commit.clone(),
+                    scenario_digests: scenario_digests.clone(),
+                    public_only: public_only.then_some(true),
+                    baseline_mode: repair_observer.then(|| parsed_baseline_mode.to_string()),
+                    causal_absence_2h: causal_absence_2h.then_some(true),
+                    control_summaries: result.control_summaries.clone(),
+                    iblt_profile_enabled: cfg.enable_iblt_sync
+                        || cfg.profiles.anchor_always_on.enable_iblt_sync,
                     cohort_meta: bundle.meta.clone(),
                     protocol_results,
                 };
@@ -777,6 +977,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         concentrator_anchor_pct: 0,
                         enable_iblt_sync: c.enable_iblt_sync,
                         enable_rlnc_broadcast: c.enable_rlnc_broadcast,
+                        enable_scoped_sync: c.enable_scoped_sync || c.enable_rateless_iblt,
+                        enable_rateless_iblt: c.enable_rateless_iblt,
                         enable_graph_color_beacons: c.enable_graph_color_beacons,
                         enable_uplink_ack: c.enable_uplink_ack,
                         enable_adaptive_phy: c.enable_adaptive_phy,
@@ -829,6 +1031,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_sim::protocols::run_head_to_head;
+
+    #[test]
+    fn two_hour_absence_schedule_selects_cohorts_and_rejects_short_horizon() {
+        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 48, 48);
+        let short_bundle = build_cohort_scenario(
+            &terrain,
+            &CohortScenarioOptions {
+                duration_s: 3_600,
+                seed: 42,
+                ..CohortScenarioOptions::default()
+            },
+        )
+        .expect("short cohort bundle");
+        assert!(build_two_hour_absence_schedule(
+            &short_bundle.scenario,
+            Some(&short_bundle.audience)
+        )
+        .is_err());
+
+        let long_bundle = build_cohort_scenario(
+            &terrain,
+            &CohortScenarioOptions {
+                duration_s: 10_800,
+                seed: 42,
+                ..CohortScenarioOptions::default()
+            },
+        )
+        .expect("long cohort bundle");
+        let (sched, nodes) =
+            build_two_hour_absence_schedule(&long_bundle.scenario, Some(&long_bundle.audience))
+                .expect("valid 2h absence schedule");
+        assert_eq!(nodes.len(), 3);
+        let cohorts: Vec<UserCohort> = nodes
+            .iter()
+            .map(|&i| long_bundle.audience.node_cohorts()[i])
+            .collect();
+        assert_eq!(
+            cohorts,
+            vec![
+                UserCohort::CivicPublic,
+                UserCohort::TacticalSquad(1),
+                UserCohort::QuietSensor
+            ]
+        );
+        assert_eq!(sched.actions().len(), 9);
+        assert_eq!(sched.app_opens().count(), 3);
+        for &(_, open_ms, dur_ms) in &sched.app_opens().collect::<Vec<_>>() {
+            assert_eq!(open_ms, 600_000 + TWO_HOUR_ABSENCE_MS);
+            assert_eq!(dur_ms, 1_800_000);
+        }
+    }
 
     #[test]
     fn head_to_head_benchmark_runs_and_anchor_zero_legal_violations() {

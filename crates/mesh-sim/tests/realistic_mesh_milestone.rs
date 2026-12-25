@@ -1576,7 +1576,7 @@ fn realistic_200node_austin_all_five_user_goals() {
                 .any(|b| b.post_key == 101 && b.version == 2)
                 && buf[..cnt]
                     .iter()
-                    .any(|b| b.post_key == 102 && b.tombstone && b.version == 2)
+                    .any(|b| b.post_key == 102 && b.is_tombstone() && b.version == 2)
         })
         .expect("at least one non-author leaf must converge to v2 edit + v2 tombstone");
     {
@@ -1601,7 +1601,7 @@ fn realistic_200node_austin_all_five_user_goals() {
             .iter()
             .find(|b| b.post_key == 102)
             .expect("bulletin 102 tombstone present");
-        assert!(b102.tombstone);
+        assert!(b102.is_tombstone());
         assert_eq!(b102.version, 2);
     }
 

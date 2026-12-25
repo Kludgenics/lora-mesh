@@ -19,9 +19,10 @@ pub mod replay;
 
 pub use catchup::{
     catchup_p95_ms, is_strictly_superseded, is_unread_unexpired_msg_target,
-    summarize_catchup_sessions, CatchUpProgress, CatchUpSession, CatchUpSummary, CausalSleepGate,
-    CausalSleepState, MsgCatchUpSlot, SleepGateDecision, SleepTarget, StateCatchUpEvent,
-    StateCatchUpSlot, WakeTrigger, ABSENCE_SCENARIO_DURATION_MS, TWO_HOUR_ABSENCE_MS,
+    is_unread_unexpired_msg_target_since, summarize_catchup_sessions, CatchUpProgress,
+    CatchUpSession, CatchUpSummary, CausalSleepGate, CausalSleepState, MsgCatchUpSlot,
+    SleepGateDecision, SleepTarget, StateCatchUpEvent, StateCatchUpSlot, WakeTrigger,
+    ABSENCE_SCENARIO_DURATION_MS, TWO_HOUR_ABSENCE_MS,
 };
 
 pub use cohorts::{
@@ -41,11 +42,12 @@ pub use loss_controls::{
     BURST_TURN_GAP_MIN_MS,
 };
 pub use metrics::{
-    attribute_frame_bytes, ceil_half, is_chat_deadline_event, median_u64_pair,
-    rx_energy_mah_per_useful_byte, sorted_median_f64, sorted_p95_f64, squad_ttc50_rank,
-    summarize_squad_ttc50, ttc50_reached_rank, worst_squad_delivery_pct, ChatDeadlineCounts,
-    ChatDeadlineWindow, CohortEnergyStats, RxByteAttribution, SquadTtc50Summary, CHAT_DEADLINES_MS,
-    CHAT_DEADLINE_15S_MS, CHAT_DEADLINE_30S_MS, CHAT_DEADLINE_5S_MS, ENERGY_MODEL_LIMITATIONS_NOTE,
+    attribute_chunk_byte_window, attribute_frame_bytes, ceil_half, is_chat_deadline_event,
+    median_u64_pair, rx_energy_mah_per_useful_byte, sorted_median_f64, sorted_p95_f64,
+    squad_ttc50_rank, summarize_squad_ttc50, ttc50_reached_rank, worst_squad_delivery_pct,
+    ChatDeadlineCounts, ChatDeadlineWindow, ChunkItemDisposition, ChunkItemSpan, CohortEnergyStats,
+    RxByteAttribution, SquadTtc50Summary, CHAT_DEADLINES_MS, CHAT_DEADLINE_15S_MS,
+    CHAT_DEADLINE_30S_MS, CHAT_DEADLINE_5S_MS, ENERGY_MODEL_LIMITATIONS_NOTE,
 };
 pub use repair_opportunity::{
     can_claim_disjoint_pair, classify_two_record_opportunity, coded_frame_len_bytes,

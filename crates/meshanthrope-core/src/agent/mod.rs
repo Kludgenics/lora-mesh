@@ -10,10 +10,18 @@
 
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
+pub mod leaf_sync;
 pub mod radio_power;
+pub mod regulatory_gate;
+pub mod tx_scheduler;
+pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PowerEvalContext, RadioController,
     RadioPowerState, RadioTransitionError, RxKind, RxWindow,
+};
+pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
+pub use tx_scheduler::{
+    BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
 };
 /// Maximum Negentropy Mode-1 split depth before Mode-2 ID-list exchange.
 pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
@@ -21,6 +29,8 @@ pub const NEG_MODE1_MAX_DEPTH: u8 = 3;
 /// so one-way `miss_cnt > 0` requests are never starved, while strictly terminating).
 pub const NEG_MODE2_MAX_DEPTH: u8 = 4;
 
+#[cfg(kani)]
+pub(crate) use regulatory_gate::resolve_tx_subband_or_ch;
 pub use sync::{
     coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
     SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
@@ -28,8 +38,6 @@ pub use sync::{
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
-#[cfg(kani)]
-pub(crate) use tx::resolve_tx_subband_or_ch;
 
 use crate::boards::BoardTarget;
 use crate::codec::{
@@ -42,10 +50,11 @@ use crate::crypto::{
 };
 use crate::discovery::{
     drift_guard_ms, required_pow_bits, solve_join_pow, verify_join_pow, JoinAck,
-    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, SignedDiscoveryAdvert,
-    JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN, SIGNED_DISCOVERY_ADVERT_LEN,
+    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, ScheduledMicroPull,
+    SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN,
+    SIGNED_DISCOVERY_ADVERT_LEN,
 };
-use crate::dtn::{AirtimeBucket, DtnPriorityQueue, Priority, P2_UTIL_SUPPRESS_PCT};
+use crate::dtn::{Priority, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{
     CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole,
 };
@@ -65,18 +74,29 @@ use crate::records::{
     ScopedRecordStore, StorePolicy, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, RECORD_FLAG_INLINE_BODY,
     SUBTYPE_BODY_CHUNK, SUBTYPE_BODY_REQ, SUBTYPE_RECORD_INLINE,
 };
-use crate::regulatory::{
-    check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
-    legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
-    SimRegime,
-};
+use crate::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
 use crate::rtc_margin::{
     ClockSource, Confidence, Coverage, LocalGroupSchedule, RtcEstimate, RtcMarginEstimator,
     RtcPolicy, DEFAULT_OBSERVE_MAX_GAP_MS,
 };
 use crate::state_plane::{LatestStateSlot, LatestStateTable};
-use crate::toa::{phy_toa_ms_ceil, phy_toa_us, BandwidthKhz, PhyModulation, SpreadingFactor};
+use crate::toa::{phy_toa_ms_ceil, BandwidthKhz, PhyModulation, SpreadingFactor};
 use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
+
+/// Named key-table entry replacing raw `(u32, [u8; 32], bool)` tuples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeySlot {
+    id: u32,
+    key: [u8; 32],
+}
+
+// Compile-time cross-module wire & timing contracts (AGENTS.md §5.8).
+const _: () = assert!(
+    SINGLE_FRAME_BUNDLE_PAYLOAD_MAX + crate::codec::DATA_BUNDLE_HDR_LEN
+        <= crate::codec::HeaderProfile::Baseline.max_payload()
+);
+const _: () = assert!(MAX_SLOTTED_BEACON_GUARD_MS <= 2_500);
+const _: () = assert!(crate::codec::DATA_BUNDLE_MAX_ITEM_COUNT == 0x3F);
 
 pub const DEFAULT_AGENT_OUT_CAP: usize = 16;
 pub const MAX_TRACKED_ANCHORS: usize = 16;
@@ -116,6 +136,110 @@ const MAX_SCOPE_KEYS: usize = 4;
 const MAX_PEER_PUBKEYS: usize = 4;
 const MAX_PENDING_BODY_FETCHES: usize = 8;
 const MAX_LOCAL_GROUPS: usize = 2;
+/// Maximum one-sided guard band (ms) for slotted hilltop beacon wakes.
+/// Bounds uncalibrated RC fallback (`70,000 ppm`) so leaves never hold multi-second continuous RX
+/// while giving `CalibratedRc` (`5,000 ppm`, `702 ms` at `70 s`) full lock headroom.
+pub const MAX_SLOTTED_BEACON_GUARD_MS: u64 = 2_500;
+
+/// Move-only capability token proving the radio TX slot is currently idle (`!radio.tx_active()`).
+///
+/// Consumed by `try_transmit_immediate_frame` so multi-chunk `DataBundle` bursts can **never**
+/// fall back into `ctrl_queue` when busy (preventing duplicate chunk-0 transmissions at compile time).
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::TxIdlePermit;
+/// // Private field prevents forging a TX-idle permit without checking `radio.tx_active()`.
+/// let _forged = TxIdlePermit(());
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TxIdlePermit(());
+
+/// Move-only capability token proving `enable_fsk_local == true` in `AnchorAgentConfig`.
+///
+/// Required to select `PhyModulation::FSK_50K`, making unauthorized FSK emission a compile error.
+///
+/// ```compile_fail
+/// use meshanthrope_core::agent::FskLocalPermit;
+/// // Private field prevents forging an FSK permit when `enable_fsk_local == false`.
+/// let _forged = FskLocalPermit(());
+/// ```
+///
+/// ```
+/// use meshanthrope_core::agent::AnchorAgentConfig;
+/// use meshanthrope_core::reconcile::NodeRoleKind;
+/// let mut cfg = AnchorAgentConfig::default_eu868(1, 0, NodeRoleKind::HilltopAnchor);
+/// cfg.enable_fsk_local = false;
+/// assert!(cfg.fsk_local_permit().is_none());
+/// cfg.enable_fsk_local = true;
+/// assert!(cfg.fsk_local_permit().is_some());
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct FskLocalPermit(());
+
+/// Pure adaptive/local link PHY selection owner.
+/// Gates `PhyModulation::FSK_50K` strictly on a minted [`FskLocalPermit`] across all regions and modes.
+#[inline]
+pub(crate) fn select_adaptive_link_phy(
+    region: SimRegime,
+    base_phy: PhyModulation,
+    enable_adaptive_phy: bool,
+    fsk_permit: Option<FskLocalPermit>,
+    snr_db_x4: i16,
+) -> PhyModulation {
+    if !enable_adaptive_phy {
+        return if fsk_permit.is_some() && snr_db_x4 >= 48 {
+            PhyModulation::FSK_50K
+        } else {
+            base_phy
+        };
+    }
+    match region {
+        SimRegime::Us915 => {
+            if fsk_permit.is_some() && snr_db_x4 >= 48 {
+                PhyModulation::FSK_50K
+            } else if snr_db_x4 >= 4 {
+                PhyModulation::SHORT_TURBO
+            } else if snr_db_x4 >= -22 {
+                PhyModulation::SHORT_FAST
+            } else {
+                PhyModulation::SF8_250
+            }
+        }
+        SimRegime::Eu868 => {
+            if fsk_permit.is_some() && snr_db_x4 >= 48 {
+                PhyModulation::FSK_50K
+            } else {
+                base_phy
+            }
+        }
+        SimRegime::Unknown => base_phy,
+    }
+}
+
+/// Fold a new broadcast `CursorReply` request `(base_seq, end_seq, burst_cap)` into an active
+/// mid-chunk broadcast `CursorReply` without clearing or disturbing `chunk` (`idx > 0`).
+pub(crate) fn fold_broadcast_cursor_progress(
+    cur_base_seq: &mut u32,
+    target_end_seq: &mut u32,
+    remaining_cap: &mut u16,
+    base_seq: u32,
+    end_seq: u32,
+    burst_cap: usize,
+) {
+    if base_seq < *cur_base_seq {
+        *cur_base_seq = base_seq;
+    }
+    if end_seq > *target_end_seq {
+        *target_end_seq = end_seq;
+    }
+    let cap_u16 = burst_cap.min(u16::MAX as usize) as u16;
+    if cap_u16 > *remaining_cap {
+        *remaining_cap = cap_u16;
+    }
+}
+
 /// Maximum active-chat continuous `RxListen` hold window (`180_000` ms = 3 min).
 pub const MAX_ACTIVE_CHAT_HOLD_MS: u64 = 180_000;
 /// Single source of truth for `> INLINE_BODY_MAX_LEN` `BODY_REQ` / `BODY_CHUNK` timing.
@@ -336,15 +460,9 @@ pub enum NodeOutput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TxReceipt {
-    tx_id: TxId,
-    toa_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxError {
-    Blocked,
-    OutputRejected,
+pub struct TxReceipt {
+    pub tx_id: TxId,
+    pub toa_ms: u64,
 }
 
 pub trait OutputSink {
@@ -558,9 +676,23 @@ pub struct AnchorAgentConfig {
     /// Opt-in GF(256) Random Linear Network Coding (RLNC) coded parity chunks on multi-chunk
     /// `DataBundle` broadcasts (`total_chunks in 2..=4`). Default: `false`.
     pub enable_rlnc_broadcast: bool,
+    /// Phase 0A: Opt-in scope-filtered `SyncCursorReq`, anchor downlink `DataBundle`s, and
+    /// scope-filtered inter-anchor `Iblt20` (`0x64`) / Rateless IBLT (`0x65`). Default: `false`.
+    pub enable_scoped_sync: bool,
+    /// Phase 0A Arm B: Opt-in integer-only Rateless IBLT (`0x65`, `8`-symbol `89 B` initial
+    /// batch + `12`-symbol streaming continuation fenced by `view_seq`) when `enable_scoped_sync`
+    /// is enabled. Default: `false`.
+    pub enable_rateless_iblt: bool,
+    /// Subscribed `ScopeMask64` for this node (leaves propagate this in `SyncCursorReq` when
+    /// `enable_scoped_sync == true`; anchors default to `ScopeMask64::ALL` and learn cell demand
+    /// dynamically over RF).
+    pub local_scope_mask: crate::iblt::ScopeMask64,
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
+    /// Simulator-only CPU speedup: skip `JoinReq` Hashcash PoW solving/verification.
+    /// Defaults to `false` (mandatory real PoW on firmware and in security/Kani proofs).
+    pub skip_join_pow: bool,
 }
 
 impl AnchorAgentConfig {
@@ -639,7 +771,19 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_scoped_sync: false,
+            enable_rateless_iblt: false,
+            local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
+            skip_join_pow: false,
+        }
+    }
+
+    pub const fn fsk_local_permit(&self) -> Option<FskLocalPermit> {
+        if self.enable_fsk_local {
+            Some(FskLocalPermit(()))
+        } else {
+            None
         }
     }
 
@@ -701,7 +845,11 @@ impl AnchorAgentConfig {
             enable_xor_fec: false,
             enable_iblt_sync: false,
             enable_rlnc_broadcast: false,
+            enable_scoped_sync: false,
+            enable_rateless_iblt: false,
+            local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
+            skip_join_pow: false,
         }
     }
 }
@@ -1025,7 +1173,18 @@ impl<'a> MtuFrame<'a> {
 #[derive(Clone, Copy)]
 enum TxPurpose {
     Traffic(TxTrafficClass),
-    Beacon { broadcast_base_seq: Option<u32> },
+    Beacon {
+        broadcast_base_seq: Option<u32>,
+    },
+    /// Carries the cursor-sync timeout/tracking obligation across both immediate TX
+    /// and deferred `ctrl_queue` TX so queued requests never lose `CursorSyncTimeout`.
+    CursorSync {
+        peer_cell_id: u32,
+        known_seq: u32,
+        target_seq: u32,
+        attempt: u8,
+        is_micro_anchor_pull: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1042,7 +1201,6 @@ enum PostBeaconState {
 
 #[derive(Clone, Copy)]
 struct QueuedCtrlTx {
-    occupied: bool,
     len: u8,
     phy_token: PhyLeaseToken,
     is_discovery: bool,
@@ -1053,8 +1211,8 @@ struct QueuedCtrlTx {
 }
 
 impl QueuedCtrlTx {
+    #[cfg(any(test, kani))]
     const EMPTY: Self = Self {
-        occupied: false,
         len: 0,
         phy_token: PhyLeaseToken::Base,
         is_discovery: false,
@@ -1071,6 +1229,7 @@ enum BurstProgress {
         cur_base_seq: u32,
         target_end_seq: u32,
         remaining_cap: u16,
+        scope_mask: crate::iblt::ScopeMask64,
     },
     NegentropyPush {
         eids: [u32; 24],
@@ -1246,8 +1405,8 @@ impl CadWakeCooldown {
 struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     discovery_until_ms: Option<u64>,
-    ctrl_queue: [QueuedCtrlTx; 4],
-    pending_burst: Option<ActiveBurst>,
+    ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
+    pending_burst: PendingBurst<ActiveBurst>,
     pending_coalesce: CoalesceWindow,
     last_bcast_base: u32,
     last_bcast_end: u32,
@@ -1265,8 +1424,8 @@ impl VolatileRadioState {
         Self {
             ctrl: RadioController::new_sleep_with_power(power_state),
             discovery_until_ms: None,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
-            pending_burst: None,
+            ctrl_queue: CtrlTxQueue::new(),
+            pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1291,8 +1450,8 @@ impl VolatileRadioState {
                 until_ms,
             ),
             discovery_until_ms: None,
-            ctrl_queue: [QueuedCtrlTx::EMPTY; 4],
-            pending_burst: None,
+            ctrl_queue: CtrlTxQueue::new(),
+            pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1359,6 +1518,40 @@ impl Centibel {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SharedScratch {
+    Body([u8; MAX_INNER_MTU]),
+    Rateless(crate::rateless_iblt::RatelessPeelSession),
+}
+
+impl SharedScratch {
+    const EMPTY: Self = Self::Body([0u8; MAX_INNER_MTU]);
+
+    fn body_mut(&mut self) -> &mut [u8; MAX_INNER_MTU] {
+        if !matches!(self, Self::Body(_)) {
+            *self = Self::Body([0u8; MAX_INNER_MTU]);
+        }
+        match self {
+            Self::Body(b) => b,
+            Self::Rateless(_) => unreachable!(),
+        }
+    }
+
+    fn clear_body(&mut self) {
+        *self = Self::Body([0u8; MAX_INNER_MTU]);
+    }
+
+    fn rateless_mut(&mut self) -> &mut crate::rateless_iblt::RatelessPeelSession {
+        if !matches!(self, Self::Rateless(_)) {
+            *self = Self::Rateless(crate::rateless_iblt::RatelessPeelSession::EMPTY);
+        }
+        match self {
+            Self::Rateless(r) => r,
+            Self::Body(_) => unreachable!(),
+        }
+    }
+}
+
 pub struct AnchorBeaconedAgent<
     const W: usize,
     H: CryptoHash + CryptoVerifier + AeadCipher,
@@ -1369,15 +1562,8 @@ pub struct AnchorBeaconedAgent<
     cell_id: CellId,
     active_epoch: u16,
     now_ms: u64,
-    eu_last_update_ms: [u64; 8],
-    us_dwell_last_update_ms: [u64; 50],
-    last_dtn_refill_ms: u64,
     last_sync_ms: u64,
-    eu_buckets: [AirtimeTokenBucket; 8],
-    us_dwell_buckets: [AirtimeTokenBucket; 50],
-    fhss_hop_cursor: usize,
-    dtn_bucket: AirtimeBucket,
-    dtn_queue: DtnPriorityQueue<16>,
+    reg: RegulatoryGate,
     deferred_items: [PendingUplink; 8],
     mmr: MmrLog<W>,
     neg: NegentropyStore<W>,
@@ -1386,12 +1572,12 @@ pub struct AnchorBeaconedAgent<
     state_rr_bucket: u8,
     record_store: ScopedRecordStore<W, R>,
     pending_body_fetches: [PendingBodyFetch; MAX_PENDING_BODY_FETCHES],
-    active_body_buf: [u8; MAX_INNER_MTU],
+    scratch: SharedScratch,
     active_chat_until_ms: Option<u64>,
     local_groups: [LocalGroupSchedule; MAX_LOCAL_GROUPS],
     rtc_estimator: RtcMarginEstimator,
-    scope_keys: [(u32, [u8; 32], bool); MAX_SCOPE_KEYS],
-    peer_pubkeys: [(u32, [u8; 32], bool); MAX_PEER_PUBKEYS],
+    scope_keys: [Option<KeySlot>; MAX_SCOPE_KEYS],
+    peer_pubkeys: [Option<KeySlot>; MAX_PEER_PUBKEYS],
     require_signed_discovery: bool,
     nonce_guard: RebootNonceGuard,
     rx_replay: ReplayWindow,
@@ -1416,8 +1602,7 @@ pub struct AnchorBeaconedAgent<
     forced_util_pct: Option<u8>,
     util_pct: u8,
     tracked_anchors: [TrackedAnchor; MAX_TRACKED_ANCHORS],
-    best_anchor_cell_id: Option<u32>,
-    best_micro_cell_id: Option<u32>,
+    leaf_sync: LeafSyncFsm,
     micro_upstream_cell_id: Option<u32>,
     micro_policy: Option<MicroAnchorProxyPolicy>,
     neighbors: [NeighborEntry; MAX_NEIGHBORS],
@@ -1428,14 +1613,12 @@ pub struct AnchorBeaconedAgent<
     next_beacon_seq: u16,
     next_bundle_id: u16,
     next_beacon_at_ms: u64,
-    scheduled_beacon_wake_ms: u64,
-    last_bcn_wake_ms: u64,
-    disc_attempts: u8,
     inter_anchor_rr: usize,
     last_inter_anchor_sync_ms: u64,
     concentrator_adr_tier: u8,
     concentrator_adr_backoff_2db: u8,
     last_ma_sync_sched_ms: u64,
+    cell_scope_mask: crate::iblt::ScopeMask64,
     last_telemetry: Option<TxTelemetry>,
     stats: AgentStats,
 }
@@ -1455,19 +1638,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 post_beacon: None,
             },
         );
-        self.radio.ctrl_queue[0] = QueuedCtrlTx {
-            occupied: true,
+        self.radio.ctrl_queue.clear();
+        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
             len,
             ..QueuedCtrlTx::EMPTY
-        };
+        });
     }
 
     #[cfg(kani)]
     pub(crate) fn seed_queued_beacon_for_proof(&mut self, base_seq: u32) {
         self.seed_queued_tx_for_proof(16);
-        self.radio.ctrl_queue[0].purpose = TxPurpose::Beacon {
-            broadcast_base_seq: Some(base_seq),
-        };
+        self.radio.ctrl_queue.clear();
+        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
+            len: 16,
+            purpose: TxPurpose::Beacon {
+                broadcast_base_seq: Some(base_seq),
+            },
+            ..QueuedCtrlTx::EMPTY
+        });
     }
 
     #[cfg(kani)]
@@ -1502,15 +1690,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             cell_id: CellId(1),
             active_epoch: 1,
             now_ms: 0,
-            eu_last_update_ms: [0u64; 8],
-            us_dwell_last_update_ms: [0u64; 50],
-            last_dtn_refill_ms: 0,
             last_sync_ms: 0,
-            eu_buckets: default_eu868_buckets(),
-            us_dwell_buckets: default_us915_dwell_buckets(),
-            fhss_hop_cursor: 0,
-            dtn_bucket: AirtimeBucket::new(60_000),
-            dtn_queue: DtnPriorityQueue::new(),
+            reg: RegulatoryGate::new(0, 60_000),
             deferred_items: [PendingUplink::EMPTY; 8],
             mmr: MmrLog::new(1),
             neg: NegentropyStore::new(),
@@ -1519,15 +1700,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            active_body_buf: [0u8; MAX_INNER_MTU],
+            scratch: SharedScratch::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
                 coverage: Coverage::P99,
                 confidence: Confidence::C95,
             }),
-            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
-            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            scope_keys: [None; MAX_SCOPE_KEYS],
+            peer_pubkeys: [None; MAX_PEER_PUBKEYS],
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
@@ -1552,8 +1733,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             forced_util_pct: None,
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
-            best_anchor_cell_id: None,
-            best_micro_cell_id: None,
+            leaf_sync: LeafSyncFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -1564,14 +1744,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
-            scheduled_beacon_wake_ms: 0,
-            last_bcn_wake_ms: 0,
-            disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
+            cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1610,15 +1788,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             cell_id: CellId(cell_id),
             active_epoch: 1,
             now_ms: 0,
-            eu_last_update_ms: [0u64; 8],
-            us_dwell_last_update_ms: [0u64; 50],
-            last_dtn_refill_ms: 0,
             last_sync_ms: 0,
-            eu_buckets: default_eu868_buckets(),
-            us_dwell_buckets: default_us915_dwell_buckets(),
-            fhss_hop_cursor: init_hop_cursor,
-            dtn_bucket: AirtimeBucket::new(dtn_cap),
-            dtn_queue: DtnPriorityQueue::new(),
+            reg: RegulatoryGate::new(init_hop_cursor, dtn_cap),
             deferred_items: [PendingUplink::EMPTY; 8],
             mmr: MmrLog::new(cell_id),
             neg: NegentropyStore::new(),
@@ -1627,15 +1798,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
             pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            active_body_buf: [0u8; MAX_INNER_MTU],
+            scratch: SharedScratch::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
                 coverage: Coverage::P99,
                 confidence: Confidence::C95,
             }),
-            scope_keys: [(0, [0u8; 32], false); MAX_SCOPE_KEYS],
-            peer_pubkeys: [(0, [0u8; 32], false); MAX_PEER_PUBKEYS],
+            scope_keys: [None; MAX_SCOPE_KEYS],
+            peer_pubkeys: [None; MAX_PEER_PUBKEYS],
             require_signed_discovery: false,
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
@@ -1660,8 +1831,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             forced_util_pct: None,
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
-            best_anchor_cell_id: None,
-            best_micro_cell_id: None,
+            leaf_sync: LeafSyncFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -1672,14 +1842,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             next_beacon_seq: 1,
             next_bundle_id: 1,
             next_beacon_at_ms: 0,
-            scheduled_beacon_wake_ms: 0,
-            last_bcn_wake_ms: 0,
-            disc_attempts: 0,
             inter_anchor_rr: 0,
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
             last_ma_sync_sched_ms: 0,
+            cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
             stats: AgentStats::new(),
         }
@@ -1718,19 +1886,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.cell_id = CellId(cell_id);
         self.active_epoch = 1;
         self.now_ms = 0;
-        self.eu_last_update_ms = [0u64; 8];
-        self.us_dwell_last_update_ms = [0u64; 50];
-        self.last_dtn_refill_ms = 0;
         self.last_sync_ms = 0;
-        self.eu_buckets = default_eu868_buckets();
-        self.us_dwell_buckets = default_us915_dwell_buckets();
-        self.fhss_hop_cursor = init_hop_cursor;
-        self.dtn_bucket = AirtimeBucket::new(dtn_cap);
-        self.dtn_queue = DtnPriorityQueue::new();
+        self.reg.reset(init_hop_cursor, dtn_cap);
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
         self.backbone_window_until_ms = 0;
         self.mmr = MmrLog::new(cell_id);
@@ -1738,12 +1900,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.item_meta = [CompactItemMeta::EMPTY; W];
         self.record_store.clear();
         self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.scratch = SharedScratch::EMPTY;
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
-        self.scope_keys = [(0, [0u8; 32], false); MAX_SCOPE_KEYS];
-        self.peer_pubkeys = [(0, [0u8; 32], false); MAX_PEER_PUBKEYS];
+        self.scope_keys = [None; MAX_SCOPE_KEYS];
+        self.peer_pubkeys = [None; MAX_PEER_PUBKEYS];
         self.require_signed_discovery = false;
         self.nonce_guard = RebootNonceGuard::new(1);
         self.rx_replay = ReplayWindow::new();
@@ -1763,11 +1925,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.forced_util_pct = None;
         self.util_pct = 0;
         self.tracked_anchors = [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS];
-        self.best_anchor_cell_id = None;
-        self.best_micro_cell_id = None;
-        self.scheduled_beacon_wake_ms = 0;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset();
         self.micro_upstream_cell_id = None;
         self.micro_policy = None;
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
@@ -1778,14 +1936,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_beacon_seq = 1;
         self.next_bundle_id = 1;
         self.next_beacon_at_ms = 0;
-        self.scheduled_beacon_wake_ms = 0;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
         self.inter_anchor_rr = 0;
         self.last_inter_anchor_sync_ms = 0;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
         self.last_ma_sync_sched_ms = 0;
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.last_telemetry = None;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
@@ -1904,11 +2060,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.rendezvous.force_discovery_reset();
         self.rendezvous.phase = rec.next_phase;
         self.ulp_cache = RtcBeaconCache::EMPTY;
-        self.best_anchor_cell_id = None;
-        self.best_micro_cell_id = None;
-        self.scheduled_beacon_wake_ms = 0;
-        self.last_bcn_wake_ms = 0;
-        self.disc_attempts = 0;
+        self.leaf_sync.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
         self.pending_uplinks = [PendingUplink::EMPTY; 8];
@@ -1921,11 +2073,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             anchor.sync_retry_count = 0;
             anchor.pending_batches = [(0, 0); 8];
         }
-        self.dtn_queue = DtnPriorityQueue::new();
+        self.reg.clear_dtn_queue();
         self.deferred_items = [PendingUplink::EMPTY; 8];
         self.state_plane.clear();
         self.state_rr_bucket = 0;
         self.cell_interest_bloom = RecipientBloom64::new();
+        self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
         self.backbone_window_until_ms = 0;
         let mut r = 0;
@@ -1939,7 +2092,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
         self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.active_body_buf = [0u8; MAX_INNER_MTU];
+        self.scratch = SharedScratch::EMPTY;
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
@@ -2130,16 +2283,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub fn register_scope_key(&mut self, scope_id: u32, key: [u8; 32]) -> bool {
         let mut i = 0;
         while i < MAX_SCOPE_KEYS {
-            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
-                self.scope_keys[i].1 = key;
-                return true;
+            if let Some(slot) = &mut self.scope_keys[i] {
+                if slot.id == scope_id {
+                    slot.key = key;
+                    return true;
+                }
             }
             i += 1;
         }
         let mut j = 0;
         while j < MAX_SCOPE_KEYS {
-            if !self.scope_keys[j].2 {
-                self.scope_keys[j] = (scope_id, key, true);
+            if self.scope_keys[j].is_none() {
+                self.scope_keys[j] = Some(KeySlot { id: scope_id, key });
                 return true;
             }
             j += 1;
@@ -2150,8 +2305,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn lookup_scope_key(&self, scope_id: u32) -> Option<[u8; 32]> {
         let mut i = 0;
         while i < MAX_SCOPE_KEYS {
-            if self.scope_keys[i].2 && self.scope_keys[i].0 == scope_id {
-                return Some(self.scope_keys[i].1);
+            if let Some(slot) = self.scope_keys[i] {
+                if slot.id == scope_id {
+                    return Some(slot.key);
+                }
             }
             i += 1;
         }
@@ -2162,16 +2319,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub fn register_peer_pubkey(&mut self, peer_uid: u32, pubkey: [u8; 32]) -> bool {
         let mut i = 0;
         while i < MAX_PEER_PUBKEYS {
-            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
-                self.peer_pubkeys[i].1 = pubkey;
-                return true;
+            if let Some(slot) = &mut self.peer_pubkeys[i] {
+                if slot.id == peer_uid {
+                    slot.key = pubkey;
+                    return true;
+                }
             }
             i += 1;
         }
         let mut j = 0;
         while j < MAX_PEER_PUBKEYS {
-            if !self.peer_pubkeys[j].2 {
-                self.peer_pubkeys[j] = (peer_uid, pubkey, true);
+            if self.peer_pubkeys[j].is_none() {
+                self.peer_pubkeys[j] = Some(KeySlot {
+                    id: peer_uid,
+                    key: pubkey,
+                });
                 return true;
             }
             j += 1;
@@ -2182,8 +2344,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     pub(super) fn lookup_peer_pubkey(&self, peer_uid: u32) -> Option<[u8; 32]> {
         let mut i = 0;
         while i < MAX_PEER_PUBKEYS {
-            if self.peer_pubkeys[i].2 && self.peer_pubkeys[i].0 == peer_uid {
-                return Some(self.peer_pubkeys[i].1);
+            if let Some(slot) = self.peer_pubkeys[i] {
+                if slot.id == peer_uid {
+                    return Some(slot.key);
+                }
             }
             i += 1;
         }
@@ -2239,7 +2403,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(dst_uid)
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -2249,7 +2413,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..len],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     /// Enable or disable fail-closed Ed25519 signature verification on `SignedDiscoveryAdvert`.
@@ -2280,7 +2444,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
             return false;
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Discovery,
             true,
@@ -2290,7 +2454,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..len],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     /// Request a record's body chunks (`BODY_REQ`) from `peer_uid` over `DirectP2p`.
@@ -2335,7 +2499,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         else {
             return false;
         };
-        self.try_transmit_frame(
+        self.try_transmit_or_queue_ctrl(
             now_ms,
             PhyLeaseToken::Base,
             false,
@@ -2345,7 +2509,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &frame[..flen],
             out,
         )
-        .is_ok()
+        .is_sent()
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
@@ -2359,10 +2523,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_inter_anchor: bool,
         is_micro_anchor_pull: bool,
         progress: BurstProgress,
-    ) -> BurstId {
+    ) -> Option<BurstId> {
+        // Evict any expired Peer/Backbone lease burst before checking `InFlightChunked`
+        // so an expired leased burst can never permanently wedge `pending_burst`.
+        if let Some(existing) = self.radio.pending_burst.as_ref() {
+            let expired = matches!(existing.phy_token, PhyLeaseToken::Peer(lease) if !lease.is_live(self.now_ms))
+                || matches!(existing.phy_token, PhyLeaseToken::ScheduledBackbone { .. } if !self.is_backbone_window_active(self.now_ms));
+            if expired {
+                self.radio.pending_burst.clear();
+            }
+        }
         let id = self.next_burst_id;
-        self.next_burst_id = BurstId(id.0.wrapping_add(1));
-        self.radio.pending_burst = Some(ActiveBurst {
+        let burst = ActiveBurst {
             id,
             dst_uid,
             phy_token,
@@ -2370,8 +2542,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             is_micro_anchor_pull,
             progress,
             chunk: None,
-        });
-        id
+        };
+        if self.radio.pending_burst.try_begin(burst).is_err() {
+            return None;
+        }
+        self.next_burst_id = BurstId(id.0.wrapping_add(1));
+        Some(id)
     }
 
     pub const fn radio_mode(&self) -> RadioMode {
@@ -2473,15 +2649,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn best_anchor_id(&self) -> Option<u32> {
-        self.best_anchor_cell_id
+        self.leaf_sync.best_anchor_cell_id()
     }
 
     pub fn best_micro_anchor_id(&self) -> Option<u32> {
-        self.best_micro_cell_id
+        self.leaf_sync.best_micro_cell_id()
     }
 
     pub fn best_upstream_id(&self) -> Option<u32> {
-        self.best_anchor_cell_id.or(self.best_micro_cell_id)
+        self.leaf_sync.primary_cell_id()
     }
 
     pub fn uplink_ewma_permille(&self, peer_cell_id: u32) -> u16 {
@@ -2568,7 +2744,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.is_always_on() || elapsed_s == 0 {
             return false;
         }
-        let ppm = self.effective_xtal_ppm(now_ms);
+        let ppm = self.effective_sleep_clock_ppm(now_ms);
         let guard_ms = drift_guard_ms(ppm, self.cfg.beacon_interval_s.max(1) as u32);
         self.rendezvous.max_guard_ms = guard_ms.max(crate::discovery::DEFAULT_MAX_GUARD_MS);
         self.rendezvous.advance_crystal_drift(elapsed_s, ppm);
@@ -2608,15 +2784,41 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn effective_xtal_ppm(&self, now_ms: u64) -> u32 {
-        let phase_ms = (now_ms % 86_400_000) as u32;
-        let half = 43_200_000u32;
-        let temp_delta = if phase_ms <= half {
-            (phase_ms.saturating_mul(10)) / half
-        } else {
-            ((86_400_000u32 - phase_ms).saturating_mul(10)) / half
+    fn effective_sleep_clock_ppm(&self, now_ms: u64) -> u32 {
+        match self.effective_clock_source() {
+            ClockSource::Xtal32k { ppm } => {
+                let phase_ms = (now_ms % 86_400_000) as u32;
+                let half = 43_200_000u32;
+                let temp_delta = if phase_ms <= half {
+                    (phase_ms.saturating_mul(10)) / half
+                } else {
+                    ((86_400_000u32 - phase_ms).saturating_mul(10)) / half
+                };
+                let base = if matches!(self.cfg.clock_source, ClockSource::Xtal32k { .. }) {
+                    self.cfg.xtal_ppm.clamp(20, 50)
+                } else {
+                    ppm.clamp(20, 100)
+                };
+                base.saturating_add(temp_delta)
+            }
+            ClockSource::CalibratedRc { .. } | ClockSource::UncalibratedRc => {
+                self.effective_clock_source().effective_ppm()
+            }
+        }
+    }
+
+    fn has_mid_chunk_burst(&self, now_ms: u64) -> bool {
+        if !self.radio.pending_burst.is_in_flight_chunked() {
+            return false;
+        }
+        let Some(burst) = self.radio.pending_burst.as_ref() else {
+            return false;
         };
-        self.cfg.xtal_ppm.clamp(20, 50).saturating_add(temp_delta)
+        match burst.phy_token {
+            PhyLeaseToken::Peer(lease) => lease.is_live(now_ms),
+            PhyLeaseToken::ScheduledBackbone { .. } => self.is_backbone_window_active(now_ms),
+            _ => true,
+        }
     }
 
     fn advance_time(&mut self, now_ms: u64) {
@@ -2624,11 +2826,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         self.now_ms = now_ms;
-        if now_ms > self.last_dtn_refill_ms {
-            let delta = (now_ms - self.last_dtn_refill_ms) as u32;
-            self.last_dtn_refill_ms = now_ms;
-            self.dtn_bucket.refill(delta / 2);
-        }
+        self.reg.refill_dtn(now_ms);
         let cur_s = now_ms / 1_000;
         if cur_s > self.last_airtime_sec {
             let gap = cur_s - self.last_airtime_sec;
@@ -2906,12 +3104,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .disc_dwell_ms
             .clamp(100, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
+        let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
         // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker than
         // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC). Alternate odd attempts onto
         // `working_freq_hz` so distant rooftops/indoor leaves never strand at 0% PDR.
         let use_working_fallback = self.cfg.region == SimRegime::Eu868
             && self.cfg.discovery_freq_hz != self.cfg.working_freq_hz
-            && (self.disc_attempts % 2 == 1);
+            && is_odd_attempt;
         let (scan_freq, scan_phy) = if use_working_fallback {
             (self.cfg.working_freq_hz, self.cfg.base_phy)
         } else {
@@ -2933,9 +3132,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         // Schedule jittered follow-up discovery retry if still unkeyed after dwell
-        self.disc_attempts = self.disc_attempts.saturating_add(1);
-        let backoff =
-            4_000u64.saturating_add((self.disc_attempts.min(5) as u64).saturating_mul(3_000));
+        let backoff = 4_000u64.saturating_add((attempts_after.min(5) as u64).saturating_mul(3_000));
         let jitter =
             ((self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31)) % 4_500;
         let retry_at = until.saturating_add(backoff).saturating_add(jitter);
@@ -3001,7 +3198,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut k = 0;
         while k < MAX_TRACKED_ANCHORS {
             let cid = self.tracked_anchors[k].cell_id;
-            if Some(cid) != self.best_anchor_cell_id && Some(cid) != self.best_micro_cell_id {
+            if Some(cid) != self.leaf_sync.best_anchor_cell_id()
+                && Some(cid) != self.leaf_sync.best_micro_cell_id()
+            {
                 let better = match victim {
                     None => true,
                     Some(v) => {
@@ -3127,35 +3326,22 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         None
     }
 
+    pub(super) fn try_mint_tx_idle_permit(&self) -> Option<TxIdlePermit> {
+        if self.radio.tx_active() {
+            None
+        } else {
+            Some(TxIdlePermit(()))
+        }
+    }
+
     fn select_link_phy(&self, SnrQuarterDb(snr_db_x4): SnrQuarterDb) -> PhyModulation {
-        if !self.cfg.enable_adaptive_phy {
-            return if self.cfg.enable_fsk_local && snr_db_x4 >= 48 {
-                PhyModulation::FSK_50K
-            } else {
-                self.cfg.base_phy
-            };
-        }
-        match self.cfg.region {
-            SimRegime::Us915 => {
-                if snr_db_x4 >= 48 {
-                    PhyModulation::FSK_50K
-                } else if snr_db_x4 >= 4 {
-                    PhyModulation::SHORT_TURBO
-                } else if snr_db_x4 >= -22 {
-                    PhyModulation::SHORT_FAST
-                } else {
-                    PhyModulation::SF8_250
-                }
-            }
-            SimRegime::Eu868 => {
-                if snr_db_x4 >= 48 {
-                    PhyModulation::FSK_50K
-                } else {
-                    self.cfg.base_phy
-                }
-            }
-            SimRegime::Unknown => self.cfg.base_phy,
-        }
+        select_adaptive_link_phy(
+            self.cfg.region,
+            self.cfg.base_phy,
+            self.cfg.enable_adaptive_phy,
+            self.cfg.fsk_local_permit(),
+            snr_db_x4,
+        )
     }
 
     fn anchor_score_x4(SnrQuarterDb(snr_db_x4): SnrQuarterDb, ewma_permille: u16) -> i32 {
@@ -3194,7 +3380,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn failover_from_alligator(&mut self, failed_cell_id: u32, now_ms: u64) {
-        if self.best_anchor_cell_id == Some(failed_cell_id) {
+        if self.leaf_sync.best_anchor_cell_id() == Some(failed_cell_id) {
             let mut best_cand: Option<(u32, i32)> = None;
             let mut i = 0;
             while i < MAX_TRACKED_ANCHORS {
@@ -3213,10 +3399,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 i += 1;
             }
             if let Some((cid, _)) = best_cand {
-                self.best_anchor_cell_id = Some(cid);
+                self.leaf_sync.set_best_anchor(Some(cid));
                 self.ulp_cache.cell_id = cid;
-            } else if self.best_micro_cell_id.is_some() {
-                self.best_anchor_cell_id = None;
+            } else if self.leaf_sync.best_micro_cell_id().is_some() {
+                self.leaf_sync.set_best_anchor(None);
             }
         }
         if self.cfg.role == NodeRoleKind::MicroAnchor
@@ -3254,7 +3440,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn best_healthy_anchor_uid(&self, now_ms: u64) -> u32 {
-        if let Some(cid) = self.best_anchor_cell_id {
+        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
             if let Some(idx) = self.find_anchor_idx(CellId(cid)) {
                 let a = &self.tracked_anchors[idx];
                 if a.alligator_cooldown_until_ms <= now_ms && a.uplink_ewma_permille >= 350 {
@@ -3282,7 +3468,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if let Some((uid, _)) = best_hilltop {
             return uid;
         }
-        if let Some(mcid) = self.best_micro_cell_id {
+        if let Some(mcid) = self.leaf_sync.best_micro_cell_id() {
             if let Some(idx) = self.find_anchor_idx(CellId(mcid)) {
                 return self.tracked_anchors[idx].peer_uid;
             }

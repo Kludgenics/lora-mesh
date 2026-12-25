@@ -405,7 +405,7 @@ fn board_encrypted_opacity_tamper_and_convergence() {
     assert_eq!(ba, 1);
     assert_eq!(bb, 1);
     assert_eq!(bul_a[0], bul_b[0]);
-    assert!(bul_a[0].tombstone);
+    assert!(bul_a[0].is_tombstone());
 }
 
 #[test]

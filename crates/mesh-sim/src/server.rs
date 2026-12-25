@@ -114,6 +114,8 @@ pub fn serve_web(
                         concentrator_anchor_pct: 0,
                         enable_iblt_sync: false,
                         enable_rlnc_broadcast: false,
+                        enable_scoped_sync: false,
+                        enable_rateless_iblt: false,
                         enable_graph_color_beacons: false,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
