@@ -86,15 +86,37 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
 
     assert!(rx_rows > 0 && rx_rows == summary.rx_outcomes_rows);
     assert_eq!(rx_cols, 23);
+    let rx_received_cnt = trace
+        .rx_outcomes
+        .iter()
+        .filter(|r| r.outcome == "Received")
+        .count();
+    let rx_non_received_cnt = trace
+        .rx_outcomes
+        .iter()
+        .filter(|r| r.outcome != "Received")
+        .count();
+    let rx_decoded_cnt = trace
+        .rx_outcomes
+        .iter()
+        .filter(|r| r.rx_decode_outcome == "accepted" && r.rx_wire_intent.is_some())
+        .count();
+    assert!(
+        rx_received_cnt > 0 && rx_decoded_cnt == rx_received_cnt && rx_non_received_cnt > 0,
+        "rx_outcomes.parquet must have non-vacuous Received+decoded ({rx_decoded_cnt}/{rx_received_cnt}) and non-Received ({rx_non_received_cnt}) rows"
+    );
     assert!(
         trace.rx_outcomes.iter().all(|r| {
-            if r.outcome == "Delivered" {
-                r.rx_decode_outcome == "accepted" && r.rx_wire_intent.is_some()
+            if r.outcome == "Received" {
+                r.rx_decode_outcome == "accepted"
+                    && r.rx_wire_intent
+                        .as_deref()
+                        .is_some_and(|s| s != "Malformed" && s != "Unsupported" && s != "Opaque")
             } else {
                 r.rx_decode_outcome == "unavailable" && r.rx_wire_intent.is_none()
             }
         }),
-        "rx_outcomes.parquet must only expose rx_wire_intent when physically Delivered"
+        "rx_outcomes.parquet must only expose rx_wire_intent when physically Received"
     );
 
     assert!(deliv_rows > 0 && deliv_rows == summary.deliveries_rows);

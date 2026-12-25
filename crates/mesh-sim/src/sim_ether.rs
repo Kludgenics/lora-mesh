@@ -1897,7 +1897,27 @@ impl<'a> SimEther<'a> {
                             continue;
                         }
                         let rx_busy = self.node_timing[rx].half_duplex_rx_busy(&tx);
-                        let outcome_str = match evaluate_reception_flat_mw(
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        enum PhysicalRxOutcome {
+                            Received,
+                            Collision,
+                            HalfDuplexTx,
+                            PerLoss,
+                        }
+                        impl PhysicalRxOutcome {
+                            const fn as_str(self) -> &'static str {
+                                match self {
+                                    Self::Received => "Received",
+                                    Self::Collision => "Collision",
+                                    Self::HalfDuplexTx => "HalfDuplexTx",
+                                    Self::PerLoss => "PerLoss",
+                                }
+                            }
+                            const fn is_received(self) -> bool {
+                                matches!(self, Self::Received)
+                            }
+                        }
+                        let rx_outcome = match evaluate_reception_flat_mw(
                             &tx,
                             rx,
                             rx_busy,
@@ -1914,7 +1934,7 @@ impl<'a> SimEther<'a> {
                                 self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, true);
                                 deliveries.push((rx, rx_snr));
                                 rx_deliv_cnt += 1;
-                                "Received"
+                                PhysicalRxOutcome::Received
                             }
                             Err("co_sf_collision") | Err("inter_sf_collision") => {
                                 self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
@@ -1924,7 +1944,7 @@ impl<'a> SimEther<'a> {
                                 if let Some(t) = self.trace.as_deref_mut() {
                                     t.per_node_collisions[rx] += 1;
                                 }
-                                "Collision"
+                                PhysicalRxOutcome::Collision
                             }
                             Err("half_duplex_deaf") | Err("half_duplex_tx") => {
                                 self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
@@ -1932,16 +1952,17 @@ impl<'a> SimEther<'a> {
                                 if let Some(t) = self.trace.as_deref_mut() {
                                     t.per_node_half_duplex_misses[rx] += 1;
                                 }
-                                "HalfDuplexTx"
+                                PhysicalRxOutcome::HalfDuplexTx
                             }
                             Err(_) => {
                                 self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
                                 rx_per_cnt += 1;
-                                "PerLoss"
+                                PhysicalRxOutcome::PerLoss
                             }
                         };
+                        let outcome_str = rx_outcome.as_str();
                         let pending_chunk =
-                            if outcome_str == "Received" && !self.per_node_rx_attr.is_empty() {
+                            if rx_outcome.is_received() && !self.per_node_rx_attr.is_empty() {
                                 self.tx_chunk_tracker.lookup_air_tx(tx.tx_id)
                             } else {
                                 None
@@ -1985,7 +2006,7 @@ impl<'a> SimEther<'a> {
                             };
                             let (rx_intent_opt, rx_decode_str) =
                                 SimTraceCollector::decode_rx_wire_semantics(
-                                    outcome_str == "Delivered",
+                                    rx_outcome.is_received(),
                                     self.node_protocols[rx] == ProtocolKind::AnchorBeaconed,
                                     &bytes,
                                 );

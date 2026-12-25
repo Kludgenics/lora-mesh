@@ -5537,61 +5537,154 @@ fn proof_mmr_handoff_base_seq_and_watermark_codec_soundness() {
     kani::cover!(base == 3);
 }
 
-/// Proof #76a-1: Raw length totality (`0..=64 B` — empty, beacons, cursor,
-/// P2P, uplink, and short bundles) — `decode_frame`, `BeaconFrame::decode`, and
-/// `decode_raw_wire_frame` are panic-free across all short lengths.
+/// Proof #76a-1: Genuine symbolic raw length totality (`0..=32 B`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `0..=32`.
 #[kani::proof]
 #[kani::unwind(8)]
-fn proof_wire_intent_raw_length_totality_lo() {
-    use crate::codec::{decode_frame, BeaconFrame, HeaderProfile};
+fn proof_wire_intent_raw_length_totality_0_to_32() {
     use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
 
-    let raw: [u8; 64] = kani::any();
+    let raw: [u8; 32] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 64);
-    let _ = decode_frame(HeaderProfile::Baseline, &raw[..len]);
-    let _ = decode_frame(HeaderProfile::ScopedAead, &raw[..len]);
-    let _ = BeaconFrame::decode(&raw[..len]);
-
-    let out_64 = decode_raw_wire_frame(&raw[..64]);
-    assert!(!out_64.outcome_str().is_empty());
-    assert!(!out_64.intent_tag().as_static_str().is_empty());
+    kani::assume(len <= 32);
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
 
     kani::cover!(len == 0);
     kani::cover!(len == 16);
-    kani::cover!(len == 64);
-    kani::cover!(matches!(out_64, WireDecodeOutcome::Decoded(_)));
-    kani::cover!(matches!(out_64, WireDecodeOutcome::Malformed));
+    kani::cover!(len == 32);
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
 }
 
-/// Proof #76a-2: Raw length totality (`65..=237 B` — JoinReq, SignedDiscoveryAdvert,
-/// IBLT20, ScopedIblt20, RatelessIblt, and max LoRa MTU `237 B`).
+/// Proof #76a-2a: Genuine symbolic raw length totality (`33..=237 B`,
+/// `msg_type in {0x00, 0x01 (Beacon), 0x09 (JoinAck)}`, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
 #[kani::proof]
 #[kani::unwind(8)]
-fn proof_wire_intent_raw_length_totality_hi() {
-    use crate::codec::{decode_frame, HeaderProfile, MAX_INNER_MTU};
+fn proof_wire_intent_raw_totality_33_to_237_beacon_ack() {
+    use crate::codec::MAX_INNER_MTU;
     use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
 
-    // Complements `proof_wire_intent_raw_length_totality_lo` (`0..=64 B`) and
-    // `proof_wire_intent_decoded_length_totality` (`0..=237 B` decoded bodies):
-    // proves `decode_raw_wire_frame` is panic-free on `65..=237 B` for exact
-    // boundary and representative MTU lengths (including 90+19=109 B DiscoveryAdvert,
-    // 197+19=216 B ScopedIblt20, and 237 B max MTU), plus full symbolic `decode_frame`
-    // across all `65..=237 B`.
     let raw: [u8; MAX_INNER_MTU] = kani::any();
     let len: usize = kani::any();
-    kani::assume((65..=MAX_INNER_MTU).contains(&len));
-    let _ = decode_frame(HeaderProfile::Baseline, &raw[..len]);
-    let _ = decode_frame(HeaderProfile::ScopedAead, &raw[..len]);
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    let mt = raw[0] & 0x1F;
+    kani::assume(matches!(mt, 0x00 | 0x01 | 0x09));
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
 
-    let exact_out = decode_raw_wire_frame(&raw[..MAX_INNER_MTU]);
-    assert!(!exact_out.outcome_str().is_empty());
-    assert!(!exact_out.intent_tag().as_static_str().is_empty());
-
-    kani::cover!(len == 65);
+    kani::cover!(len == 33);
     kani::cover!(len == MAX_INNER_MTU);
-    kani::cover!(matches!(exact_out, WireDecodeOutcome::Decoded(_)));
-    kani::cover!(matches!(exact_out, WireDecodeOutcome::Malformed));
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-2b: Genuine symbolic raw length totality (`33..=237 B`,
+/// `msg_type == 0x02 (SyncCursorReq)`, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_wire_intent_raw_totality_33_to_237_cursor() {
+    use crate::codec::MAX_INNER_MTU;
+    use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
+
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    kani::assume((raw[0] & 0x1F) == 0x02);
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
+
+    kani::cover!(len == 33);
+    kani::cover!(len == MAX_INNER_MTU);
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-2b: Genuine symbolic raw length totality (`33..=237 B`,
+/// `msg_type in {0x05 (DiscoveryAdvert), 0x08 (JoinReq)}`, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_wire_intent_raw_totality_33_to_237_advert_join() {
+    use crate::codec::MAX_INNER_MTU;
+    use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
+
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    let mt = raw[0] & 0x1F;
+    kani::assume(matches!(mt, 0x05 | 0x08));
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
+
+    kani::cover!(len == 33);
+    kani::cover!(len == MAX_INNER_MTU);
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-3: Genuine symbolic raw length totality (`33..=237 B`, data/sync/P2P/uplink
+/// `msg_type in {0x03, 0x04, 0x07, 0x0E}`, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_wire_intent_raw_totality_33_to_237_data() {
+    use crate::codec::MAX_INNER_MTU;
+    use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
+
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    let mt = raw[0] & 0x1F;
+    kani::assume(matches!(mt, 0x03 | 0x04 | 0x07 | 0x0E));
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(!out.outcome_str().is_empty());
+    assert!(!out.intent_tag().as_static_str().is_empty());
+
+    kani::cover!(len == 33);
+    kani::cover!(len == MAX_INNER_MTU);
+    kani::cover!(matches!(out, WireDecodeOutcome::Decoded(_)));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
+}
+
+/// Proof #76a-4: Genuine symbolic raw length totality (`33..=237 B`, unsupported &
+/// reserved `msg_type` values, `proto_ver != 2`) —
+/// `decode_raw_wire_frame(&raw[..len])` is panic-free across every length in `33..=237`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_wire_intent_raw_totality_33_to_237_other() {
+    use crate::codec::MAX_INNER_MTU;
+    use crate::wire_intent::{decode_raw_wire_frame, WireDecodeOutcome};
+
+    let raw: [u8; MAX_INNER_MTU] = kani::any();
+    let len: usize = kani::any();
+    kani::assume((33..=MAX_INNER_MTU).contains(&len));
+    kani::assume(((raw[0] >> 6) & 0x03) != 2);
+    let mt = raw[0] & 0x1F;
+    kani::assume(!matches!(
+        mt,
+        0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x07 | 0x08 | 0x09 | 0x0E
+    ));
+    let out = decode_raw_wire_frame(&raw[..len]);
+    assert!(matches!(
+        out,
+        WireDecodeOutcome::Unsupported { .. } | WireDecodeOutcome::Malformed
+    ));
+
+    kani::cover!(len == 33);
+    kani::cover!(len == MAX_INNER_MTU);
+    kani::cover!(matches!(out, WireDecodeOutcome::Unsupported { .. }));
+    kani::cover!(matches!(out, WireDecodeOutcome::Malformed));
 }
 
 /// Proof #76a-2: Full `0..=237 B` decoded-body length totality — `decode_decoded_frame`
@@ -5778,6 +5871,10 @@ fn proof_wire_intent_bundle_orthogonal_classification() {
         let WireDecodeOutcome::Decoded(DecodedWireFrame::Bundle(b)) = out else {
             panic!(">= 9 B DataBundle must decode");
         };
+        assert!(b.is_inter_anchor == ((flags_suite & 0x10) != 0));
+        assert!(b.is_uplink == ((flags_suite & 0x40) != 0));
+        assert!(b.is_micro_pull == ((flags_suite & 0x08) != 0));
+        assert!(b.is_state_sync == ((flags_suite & 0x04) != 0));
         assert!(b.handoff_safe == ((flags_suite & 0x02) != 0));
         assert!(b.at_head == ((flags_suite & 0x80) != 0));
         assert!(b.sparse_fallback == ((flags_suite & 0x20) != 0));

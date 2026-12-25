@@ -106,12 +106,17 @@ pub struct DecodedCursorPull {
     pub form: CursorReqForm,
 }
 
-/// Validated, single-pass decoded `DataBundle` preserving all orthogonal dimensions.
+/// Validated, single-pass decoded `DataBundle` preserving all independent wire flags
+/// and orthogonal dimensions (so coexisting flags never lose protocol semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedBundle<'a> {
     pub header: DataBundleHeader,
     pub purpose: BundlePurpose,
     pub coding: BundleCodingMode,
+    pub is_inter_anchor: bool,
+    pub is_uplink: bool,
+    pub is_micro_pull: bool,
+    pub is_state_sync: bool,
     pub handoff_safe: bool,
     pub at_head: bool,
     pub sparse_fallback: bool,
@@ -505,16 +510,20 @@ fn decode_data_bundle<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcom
         (true, true) => BundleCodingMode::ChunkedRlnc,
         (false, true) => BundleCodingMode::SackCodedRepair,
     };
+    let is_inter_anchor = (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0;
+    let is_uplink = (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0;
+    let is_micro_pull = (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0;
+    let is_state_sync = (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0;
     let handoff_safe = (hdr.flags_suite & FLAG_BUNDLE_HANDOFF_SAFE) != 0;
     let at_head = (hdr.flags_suite & FLAG_BUNDLE_AT_HEAD) != 0;
     let sparse_fallback = (hdr.flags_suite & FLAG_BUNDLE_SPARSE_FALLBACK) != 0;
-    let purpose = if (hdr.flags_suite & FLAG_BUNDLE_INTER_ANCHOR) != 0 {
+    let purpose = if is_inter_anchor {
         BundlePurpose::InterAnchor
-    } else if (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0 {
+    } else if is_uplink {
         BundlePurpose::Uplink
-    } else if (hdr.flags_suite & FLAG_BUNDLE_MICRO_ANCHOR_PULL) != 0 {
+    } else if is_micro_pull {
         BundlePurpose::MicroAnchorPullReply
-    } else if (hdr.flags_suite & FLAG_BUNDLE_STATE_SYNC) != 0 {
+    } else if is_state_sync {
         BundlePurpose::PostBeaconStateSync
     } else if hdr.dst_node == u32::MAX && !handoff_safe {
         BundlePurpose::PostBeaconDelta
@@ -525,6 +534,10 @@ fn decode_data_bundle<'a>(hdr: &FrameHeader, body: &'a [u8]) -> WireDecodeOutcom
         header,
         purpose,
         coding,
+        is_inter_anchor,
+        is_uplink,
+        is_micro_pull,
+        is_state_sync,
         handoff_safe,
         at_head,
         sparse_fallback,

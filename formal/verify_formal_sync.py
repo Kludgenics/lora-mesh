@@ -1196,8 +1196,12 @@ def check_wire_intent_coverage() -> list[str]:
 
     # 6. Required Kani harnesses for wire_intent totality, validation, isolation & encoder parity.
     for harness in (
-        "proof_wire_intent_raw_length_totality_lo",
-        "proof_wire_intent_raw_length_totality_hi",
+        "proof_wire_intent_raw_length_totality_0_to_32",
+        "proof_wire_intent_raw_totality_33_to_237_beacon_ack",
+        "proof_wire_intent_raw_totality_33_to_237_cursor",
+        "proof_wire_intent_raw_totality_33_to_237_advert_join",
+        "proof_wire_intent_raw_totality_33_to_237_data",
+        "proof_wire_intent_raw_totality_33_to_237_other",
         "proof_wire_intent_decoded_length_totality",
         "proof_wire_intent_cursor_classification",
         "proof_wire_intent_direct_p2p_subtype_validation",

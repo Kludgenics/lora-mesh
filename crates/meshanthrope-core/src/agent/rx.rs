@@ -1089,11 +1089,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let is_target = hdr.dst_node == self.cfg.node_uid;
         let is_broadcast = hdr.dst_node == u32::MAX;
         let is_handoff_safe = decoded.handoff_safe;
-        let is_state_sync = decoded.purpose == BundlePurpose::PostBeaconStateSync;
-        let is_inter_anchor = decoded.purpose == BundlePurpose::InterAnchor;
-        let is_micro_pull = decoded.purpose == BundlePurpose::MicroAnchorPullReply;
+        let is_state_sync = decoded.is_state_sync;
+        let is_inter_anchor = decoded.is_inter_anchor;
+        let is_micro_pull = decoded.is_micro_pull;
         let is_sparse_fallback = decoded.sparse_fallback;
-        let is_uplink = decoded.purpose == BundlePurpose::Uplink;
+        let is_uplink = decoded.is_uplink;
         let at_head = decoded.at_head;
 
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);

@@ -119,9 +119,9 @@ pub const FLAG_BEACON_CONCENTRATOR: u8 = 0x02;
 pub const APP_PAYLOAD_PLI_PREFIX: &[u8; 4] = b"PLI\x01";
 
 use crate::wire_intent::{
-    decode_decoded_frame, BundlePurpose, DecodedBundle, DecodedCursorPull, DecodedDirectData,
-    DecodedJoinAck, DecodedJoinRequest, DecodedLinkAck, DecodedNegSync, DecodedWireFrame,
-    WireDecodeOutcome, DIRECT_P2P_SUBTYPE_DATA, DIRECT_P2P_SUBTYPE_LINK_ACK, FLAG_BUNDLE_AT_HEAD,
+    decode_decoded_frame, DecodedBundle, DecodedCursorPull, DecodedDirectData, DecodedJoinAck,
+    DecodedJoinRequest, DecodedLinkAck, DecodedNegSync, DecodedWireFrame, WireDecodeOutcome,
+    DIRECT_P2P_SUBTYPE_DATA, DIRECT_P2P_SUBTYPE_LINK_ACK, FLAG_BUNDLE_AT_HEAD,
     FLAG_BUNDLE_HANDOFF_SAFE, FLAG_BUNDLE_INTER_ANCHOR, FLAG_BUNDLE_MICRO_ANCHOR_PULL,
     FLAG_BUNDLE_SPARSE_FALLBACK, FLAG_BUNDLE_STATE_SYNC, FLAG_BUNDLE_UPLINK, FLAG_NEG_FERRY,
     FLAG_NEG_INTER_ANCHOR, FLAG_SYNC_MICRO_ANCHOR_PULL, FLAG_SYNC_SENDER_MICRO_ANCHOR,
