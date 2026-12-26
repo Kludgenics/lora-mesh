@@ -1048,61 +1048,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
 
-        // Single-frame DataBundles (unchunked or total_chunks == 1) bypass reassembler slots
-        let single_chunk_raw: Option<(&[u8], u16)> = if (bh.flags & crate::codec::FLAG_CHUNKED) == 0
-        {
-            Some((&body[crate::codec::DATA_BUNDLE_HDR_LEN..], 0))
-        } else {
-            let Ok(ch) =
-                crate::codec::ChunkHeader::decode(&body[crate::codec::DATA_BUNDLE_HDR_LEN..])
-            else {
-                return;
-            };
-            let Some(wire_chunk) = ch.classify(bh.flags) else {
-                return;
-            };
-            match wire_chunk {
-                crate::codec::WireChunk::Systematic { total: 1, .. } => Some((
-                    &body[crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN..],
-                    ch.bundle_id,
-                )),
-                crate::codec::WireChunk::Systematic { .. }
-                | crate::codec::WireChunk::XorParity { .. }
-                | crate::codec::WireChunk::RlncCoded { .. } => None,
-            }
-        };
-
-        let raw: &[u8] = if let Some((direct, _)) = single_chunk_raw {
-            direct
-        } else {
-            // Find or allocate reassembler slot (bounded MAX_ACTIVE_REASSEMBLERS = 4)
-            let Ok(ch) =
-                crate::codec::ChunkHeader::decode(&body[crate::codec::DATA_BUNDLE_HDR_LEN..])
-            else {
-                return;
-            };
-            match self.body_transfer.ingest_bundle_chunk(
-                now_ms,
-                hdr.src_node,
-                ch.bundle_id,
-                ch.chunk_idx,
-                ch.total_chunks,
-                body,
-            ) {
-                ReasmIngestOutcome::OrphanParityRejected | ReasmIngestOutcome::NeedMoreChunks => {
-                    if leased_response {
-                        self.refresh_rx_lease(now_ms, phy, out);
-                    }
-                    return;
+        let raw: &[u8] = match body_fetch::resolve_data_bundle_payload(
+            &mut self.body_transfer,
+            now_ms,
+            hdr.src_node,
+            &bh,
+            body,
+        ) {
+            body_fetch::BundleReasmResolution::Ready(bytes) => bytes,
+            body_fetch::BundleReasmResolution::RefreshLeaseAndWait => {
+                if leased_response {
+                    self.refresh_rx_lease(now_ms, phy, out);
                 }
-                ReasmIngestOutcome::ProtectedTableFull | ReasmIngestOutcome::Error => return,
-                ReasmIngestOutcome::Completed { slot_idx, .. } => {
-                    let Some(bytes) = self.body_transfer.reasm_bytes(slot_idx) else {
-                        return;
-                    };
-                    bytes
-                }
+                return;
             }
+            body_fetch::BundleReasmResolution::Drop => return,
         };
 
         // Unpack items strictly from wire bytes
@@ -2199,65 +2159,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-        if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
+        let ctx = self.body_fetch_ctx();
+        let mut frame = [0u8; MAX_INNER_MTU];
+        let Some(enc) = body_fetch::encode_body_chunk_response(
+            &ctx,
+            hdr,
+            req,
+            &mut self.record_store,
+            &mut frame,
+        ) else {
             return;
-        }
-        // Serve from local LRU cache (bumps recency so hot records stay pinned).
-        let phy_max_chunk = self.body_chunk_max_bytes();
-        if let Some((_idx, stored_body)) = self.record_store.get_lru(&req.record_id) {
-            let max_chunk = (req.max_chunk_bytes as usize)
-                .min(phy_max_chunk)
-                .clamp(32, 192);
-            let Ok(total_chunks) = BodyChunk::total_chunks_for(stored_body.len(), max_chunk) else {
-                return;
-            };
-            let Some(chunk_data) = BodyChunk::chunk_slice(stored_body, req.start_chunk, max_chunk)
-            else {
-                return;
-            };
-            let chunk_hdr = BodyChunk {
-                record_id: req.record_id,
-                chunk_idx: req.start_chunk,
-                total_chunks,
-                total_body_len: stored_body.len() as u16,
-            };
-            let mut p2p_body = [0u8; MAX_INNER_MTU];
-            let Ok(blen) = chunk_hdr.encode_with_data(chunk_data, &mut p2p_body) else {
-                return;
-            };
-            let resp_hdr = FrameHeader {
-                msg_type: MsgType::DirectP2p as u8,
-                proto_ver: PROTO_VER_BASELINE,
-                src_node: self.cfg.node_uid,
-                dst_node: hdr.src_node,
-                epoch: self.active_epoch,
-                flags_suite: 0x01,
-                scope_id: None,
-            };
-            let mut frame = [0u8; MAX_INNER_MTU];
-            if let Ok(flen) = encode_frame(
-                HeaderProfile::Baseline,
-                &resp_hdr,
-                &p2p_body[..blen],
-                &mut frame,
-            ) {
-                let post_tx_rx =
-                    if !self.is_always_on() && req.start_chunk.saturating_add(1) < total_chunks {
-                        PostTxRxIntent::fixed(self.cfg.working_freq_hz, self.cfg.base_phy, 2_000)
-                    } else {
-                        PostTxRxIntent::PreservePrior
-                    };
-                if let Ok(ready) = ReadyTxFrame::new(
-                    PhyLeaseToken::Base,
-                    TxTrafficClass::ControlSync,
-                    Some(hdr.src_node),
-                    post_tx_rx,
-                    &frame[..flen],
-                ) {
-                    let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
-                }
-            }
-        }
+        };
+        let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+        body_fetch::submit_body_chunk_response(
+            hdr.src_node,
+            enc.post_tx_rx,
+            &frame[..enc.len],
+            &mut sink,
+        );
     }
 
     fn on_rx_link_ack(
@@ -2478,16 +2397,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             index,
             self.cfg.node_uid,
             priority,
-            |uid| ch.find_idx_by_uid(uid).is_some(),
+            |uid| ch.is_tracked_peer_uid(uid),
         );
     }
 
     pub(super) fn pump_next_body_fetch(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        let node_uid = self.cfg.node_uid;
+        let is_always_on = self.is_always_on();
         loop {
             let store = &self.record_store;
             match self
                 .body_transfer
-                .next_fetch_to_request(now_ms, self.cfg.node_uid, |rid| store.contains(rid))
+                .next_fetch_to_request(now_ms, node_uid, |rid| store.contains(rid))
             {
                 BodyPumpAction::Idle | BodyPumpAction::WaitInFlight => return,
                 BodyPumpAction::ExpiredMissing { index } => {
@@ -2498,34 +2419,36 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     peer_uid,
                     record_id,
                 } => {
-                    if self.request_record_body(now_ms, peer_uid, record_id, 0, out) {
-                        self.body_transfer.mark_fetch_in_flight(slot_idx, now_ms);
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
-                            timer_id: TimerId::BodyFetchTimeout {
-                                slot_idx: slot_idx as u8,
-                            },
-                        });
-                    } else if !self.is_always_on()
-                        && self.body_transfer.is_body_req_hold_exhausted(now_ms)
+                    let sent = self.request_record_body(now_ms, peer_uid, record_id, 0, out);
+                    let mut sink = join::OutputSinkActionAdapter::new(
+                        out,
+                        now_ms,
+                        self.util_pct,
+                        self.radio.tx_active(),
+                    );
+                    if body_fetch::on_body_pump_tx_result(
+                        slot_idx,
+                        sent,
+                        is_always_on,
+                        &mut self.body_transfer,
+                        &mut sink,
+                    ) == body_fetch::BodyPumpOutcome::FinishRxListen
+                        && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
                     {
-                        // Battery BODY_REQ hold budget exhausted for this epoch: do not spin
-                        // an 80 ms timer pinning the radio awake (`AGENTS.md` §5.9).
-                        if self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary) {
-                            self.finish_rx_listen(now_ms, out);
-                        }
-                    } else {
-                        // Radio busy / output rejected: do not burn a retry slot; retry promptly once clear.
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(80),
-                            timer_id: TimerId::BodyFetchTimeout {
-                                slot_idx: MAX_PENDING_BODY_FETCHES as u8,
-                            },
-                        });
+                        self.finish_rx_listen(now_ms, out);
                     }
                     return;
                 }
             }
+        }
+    }
+
+    fn maybe_finish_idle_body_fetch_rx(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if !self.is_always_on()
+            && !self.body_transfer.has_pending_fetches()
+            && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
+        {
+            self.finish_rx_listen(now_ms, out);
         }
     }
 
@@ -2535,19 +2458,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         slot_idx: usize,
         out: &mut dyn OutputSink,
     ) {
-        if let Some(missing_idx) =
-            self.body_transfer
-                .on_fetch_timeout(now_ms, slot_idx, BODY_FETCH_MAX_RETRIES)
-        {
-            let _ = out.push(NodeOutput::RecordBodyMissing { index: missing_idx });
-        }
+        let mut sink =
+            join::OutputSinkActionAdapter::new(out, now_ms, self.util_pct, self.radio.tx_active());
+        body_fetch::on_timer_body_fetch_timeout(
+            now_ms,
+            slot_idx,
+            &mut self.body_transfer,
+            &mut sink,
+        );
         self.pump_next_body_fetch(now_ms, out);
-        if !self.is_always_on()
-            && !self.body_transfer.has_pending_fetches()
-            && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
-        {
-            self.finish_rx_listen(now_ms, out);
-        }
+        self.maybe_finish_idle_body_fetch_rx(now_ms, out);
     }
 
     fn on_rx_body_chunk(
@@ -2559,12 +2479,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         chunk_data: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        match self
-            .body_transfer
-            .on_rx_body_chunk(now_ms, chunk, chunk_data)
-        {
-            BodyChunkOutcome::Ignored | BodyChunkOutcome::AcceptedPartial => {}
-            BodyChunkOutcome::RequestNextChunk {
+        let mut body_copy = [0u8; MAX_RECORD_BODY_BYTES];
+        let sender_tier = self.join_admission.lookup_tier(sender_uid);
+        let plan = body_fetch::handle_rx_body_chunk(
+            body_fetch::RxBodyChunkCtx {
+                is_infra_role: self.is_infra_role(),
+                enable_uplink_ack: self.cfg.enable_uplink_ack,
+                enable_tpc: self.cfg.enable_tpc,
+                is_concentrator: self.cfg.is_concentrator,
+                now_ms,
+                snr_db_x4,
+                sender_tier,
+            },
+            chunk,
+            chunk_data,
+            &mut self.body_transfer,
+            &mut self.record_store,
+            &mut body_copy,
+        );
+        match plan {
+            body_fetch::RxBodyChunkPlan::Ignored => {}
+            body_fetch::RxBodyChunkPlan::RequestNextChunk {
                 slot_idx,
                 record_id,
                 next_chunk,
@@ -2577,71 +2512,52 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     },
                 });
             }
-            BodyChunkOutcome::Completed { slot_idx, .. } => {
-                let mut body_copy = [0u8; MAX_RECORD_BODY_BYTES];
-                let Some((event_id, index, total_len)) = self
-                    .body_transfer
-                    .take_completed_body(slot_idx, &mut body_copy)
-                else {
-                    return;
-                };
-                let policy = if index.is_latest_wins() {
-                    StorePolicy::LatestWins
-                } else {
-                    StorePolicy::AppendOnly
-                };
-                let prio = if index.is_priority_p0() {
-                    Priority::P0Sos
-                } else {
-                    Priority::P1Standard
-                };
-                let trusted = if self.join_admission.lookup_tier(sender_uid) == RepTier::Allowlisted
-                {
-                    Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
-                } else {
-                    None
-                };
-                let tier = record_retention_tier(prio, &index, trusted);
-                let _ = self
-                    .record_store
-                    .insert(index, &body_copy[..total_len], policy, tier);
-                if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
-                    let last_seq = self.record_item_in_mmr_with_record(
-                        event_id,
-                        index.origin_uid,
-                        index.ts_delta_ms,
-                        prio,
-                        false,
-                        Some(index.record_id),
-                    );
-                    if self.is_infra_role() && self.cfg.enable_uplink_ack {
-                        let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
-                            encode_single_radio_tpc_snr_byte(snr_db_x4)
-                        } else {
-                            0
-                        };
-                        self.send_link_ack(
-                            now_ms,
-                            sender_uid,
-                            event_id,
-                            last_seq,
-                            false,
-                            PhyLeaseToken::Base,
-                            adr_tpc,
-                            out,
-                        );
-                    }
-                }
-                self.emit_record_deliver(event_id, index, &body_copy[..total_len], out);
-                // Advance stop-and-wait pipeline to the next queued body fetch (if any).
-                self.pump_next_body_fetch(now_ms, out);
-                if !self.is_always_on()
-                    && !self.body_transfer.has_pending_fetches()
-                    && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
-                {
-                    self.finish_rx_listen(now_ms, out);
-                }
+            body_fetch::RxBodyChunkPlan::Completed { meta, ack_adr_tpc } => {
+                self.finish_completed_body_chunk(
+                    now_ms,
+                    sender_uid,
+                    meta,
+                    ack_adr_tpc,
+                    &body_copy[..meta.total_len],
+                    out,
+                );
             }
         }
+    }
+
+    fn finish_completed_body_chunk(
+        &mut self,
+        now_ms: u64,
+        sender_uid: u32,
+        meta: body_fetch::CompletedBodyMeta,
+        ack_adr_tpc: Option<u8>,
+        body: &[u8],
+        out: &mut dyn OutputSink,
+    ) {
+        if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+            let last_seq = self.record_item_in_mmr_with_record(
+                meta.event_id,
+                meta.index.origin_uid,
+                meta.index.ts_delta_ms,
+                meta.prio,
+                false,
+                Some(meta.index.record_id),
+            );
+            if let Some(adr_tpc) = ack_adr_tpc {
+                self.send_link_ack(
+                    now_ms,
+                    sender_uid,
+                    meta.event_id,
+                    last_seq,
+                    false,
+                    PhyLeaseToken::Base,
+                    adr_tpc,
+                    out,
+                );
+            }
+        }
+        self.emit_record_deliver(meta.event_id, meta.index, body, out);
+        self.pump_next_body_fetch(now_ms, out);
+        self.maybe_finish_idle_body_fetch_rx(now_ms, out);
     }
 }

@@ -1039,15 +1039,15 @@ def check_cursor_handoff_conformance() -> list[str]:
             errs.append(f"Missing required Slice 5a Kani harness `{harness}` in kani_proofs.rs")
 
     # MA-61 Slice 5b: BodyTransferFsm, ActiveUplinkState, typed builders, & 5 anti-DoS Kani proofs.
-    body_transfer_path = CORE_DIR / "agent" / "body_transfer.rs"
+    body_transfer_path = CORE_DIR / "agent" / "body_fetch.rs"
     if not body_transfer_path.exists():
         errs.append(f"Missing BodyTransferFsm owner module {body_transfer_path}")
     else:
         bt_src = body_transfer_path.read_text(encoding="utf-8")
         if "pub struct BodyTransferFsm" not in bt_src:
-            errs.append("body_transfer.rs missing `pub struct BodyTransferFsm`")
+            errs.append("body_fetch.rs missing `pub struct BodyTransferFsm`")
         if re.search(r"^\s*(?:pub\s+)?occupied\s*:\s*bool", bt_src, re.MULTILINE):
-            errs.append("Forbidden `occupied: bool` sidecar found in body_transfer.rs")
+            errs.append("Forbidden `occupied: bool` sidecar found in body_fetch.rs")
     if "struct SharedScratch" in agent_mod_src or "enum SharedScratch" in agent_mod_src:
         errs.append("Superseded `SharedScratch` must remain deleted in agent/mod.rs")
 

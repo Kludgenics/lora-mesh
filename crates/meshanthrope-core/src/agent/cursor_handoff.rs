@@ -1138,6 +1138,11 @@ impl CursorHandoffOwner {
         Some((a.cell_id, a.is_concentrator))
     }
 
+    /// Tell-Don't-Ask check: returns `true` iff `uid` is tracked as any anchor peer.
+    pub fn is_tracked_peer_uid(&self, uid: u32) -> bool {
+        self.find_idx_by_uid(uid).is_some()
+    }
+
     /// Tell-Don't-Ask check: returns `true` iff `uid` is tracked as a non-micro hilltop anchor.
     pub fn is_tracked_hilltop_uid(&self, uid: u32) -> bool {
         self.find_idx_by_uid(uid)

@@ -8,7 +8,7 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
-pub mod body_transfer;
+pub mod body_fetch;
 pub mod cursor_handoff;
 pub mod join;
 #[cfg(any(kani, test))]
@@ -21,7 +21,7 @@ pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
 pub mod uplink;
-pub use body_transfer::{
+pub use body_fetch::{
     ActiveReassembler, BodyChunkOutcome, BodyFetchStage, BodyPumpAction, BodyTransferFsm,
     LeaseRenewOutcome, PendingBodyFetch, ReasmIngestOutcome, RxPhyLease, BODY_FETCH_MAX_RETRIES,
     BODY_FETCH_RX_LISTEN_MS, BODY_FETCH_TIMEOUT_MS, BODY_REQ_HOLD_EPOCH_MS,
@@ -115,7 +115,7 @@ use crate::reconcile::{
 };
 use crate::records::{
     BodyChunk, BodyReq, BundleEntry, RecordEnvelope, RecordIndex, ScopedRecordStore, StorePolicy,
-    BODY_CHUNK_HDR_LEN, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, MAX_RECORD_BODY_BYTES,
+    BODY_CHUNK_HDR_LEN, INLINE_BODY_MAX_LEN, MAX_RECORD_BODY_BYTES,
 };
 use crate::regulatory::{
     legal_fhss_channels_for_phy, phy_max_frame_bytes, select_tx_channel, SimRegime,
@@ -2911,6 +2911,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             .is_sent()
     }
 
+    pub(super) fn body_fetch_ctx(&self) -> body_fetch::BodyFetchCtx {
+        body_fetch::BodyFetchCtx {
+            node_uid: self.cfg.node_uid,
+            active_epoch: self.active_epoch,
+            working_freq_hz: self.cfg.working_freq_hz,
+            base_phy: self.cfg.base_phy,
+            is_always_on: self.is_always_on(),
+            body_chunk_max_bytes: self.body_chunk_max_bytes(),
+        }
+    }
+
     /// Request a record's body chunks (`BODY_REQ`) from `peer_uid` over `DirectP2p`.
     pub fn request_record_body(
         &mut self,
@@ -2920,55 +2931,33 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         start_chunk: u8,
         out: &mut dyn OutputSink,
     ) -> bool {
-        let req = BodyReq {
+        let ctx = self.body_fetch_ctx();
+        let tx = body_fetch::BodyReqTx {
+            peer_uid,
             record_id,
             start_chunk,
-            max_chunk_bytes: self.body_chunk_max_bytes() as u16,
-        };
-        let mut body = [0u8; BODY_REQ_LEN];
-        let Ok(blen) = req.encode(&mut body) else {
-            return false;
-        };
-        let hdr = FrameHeader {
-            msg_type: MsgType::DirectP2p as u8,
-            proto_ver: PROTO_VER_BASELINE,
-            src_node: self.cfg.node_uid,
-            dst_node: peer_uid,
-            epoch: self.active_epoch,
-            flags_suite: 0x01,
-            scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
-        let Ok(flen) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame)
-        else {
-            return false;
-        };
-        let (planned_hold_ms, post_tx_rx) = if !self.is_always_on() {
-            let Some(hold_ms) =
-                self.body_transfer
-                    .plan_body_req_rx_hold(now_ms, BODY_FETCH_RX_LISTEN_MS, false)
-            else {
-                return false;
-            };
-            (
-                Some(hold_ms),
-                PostTxRxIntent::fixed(self.cfg.working_freq_hz, self.cfg.base_phy, hold_ms),
-            )
-        } else {
-            (None, PostTxRxIntent::PreservePrior)
-        };
-        let Ok(ready) = ReadyTxFrame::new(
-            PhyLeaseToken::Base,
-            TxTrafficClass::ControlSync,
-            Some(peer_uid),
-            post_tx_rx,
-            &frame[..flen],
+        let Some(enc) = body_fetch::encode_body_req_frame(
+            &ctx,
+            tx,
+            now_ms,
+            &mut self.body_transfer,
+            &mut frame,
         ) else {
             return false;
         };
-        let sent = self.try_transmit_no_queue(now_ms, ready, out).is_ok();
+        let sent = {
+            let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+            body_fetch::submit_body_req_frame(
+                peer_uid,
+                enc.post_tx_rx,
+                &frame[..enc.len],
+                &mut sink,
+            )
+        };
         if sent {
-            if let Some(hold_ms) = planned_hold_ms {
+            if let Some(hold_ms) = enc.planned_hold_ms {
                 self.body_transfer.commit_body_req_rx_hold(hold_ms);
             }
         }

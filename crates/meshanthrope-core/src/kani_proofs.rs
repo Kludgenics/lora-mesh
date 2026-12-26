@@ -9348,7 +9348,7 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_body_transfer_p2_anti_starvation() {
-    use crate::agent::body_transfer::BodyTransferFsm;
+    use crate::agent::body_fetch::BodyTransferFsm;
     use crate::dtn::Priority;
     use crate::records::{RecordIndex, RECORD_FLAG_PRIORITY_P0};
 
@@ -9423,7 +9423,7 @@ fn proof_body_transfer_p2_anti_starvation() {
     );
     assert!(matches!(
         empty_res,
-        crate::agent::body_transfer::BodyChunkOutcome::Ignored
+        crate::agent::body_fetch::BodyChunkOutcome::Ignored
     ));
     let spoof_short_res = fsm.on_rx_body_chunk(
         1_060,
@@ -9437,15 +9437,15 @@ fn proof_body_transfer_p2_anti_starvation() {
     );
     assert!(matches!(
         spoof_short_res,
-        crate::agent::body_transfer::BodyChunkOutcome::Ignored
+        crate::agent::body_fetch::BodyChunkOutcome::Ignored
     ));
     kani::cover!(
         matches!(
             empty_res,
-            crate::agent::body_transfer::BodyChunkOutcome::Ignored
+            crate::agent::body_fetch::BodyChunkOutcome::Ignored
         ) && matches!(
             spoof_short_res,
-            crate::agent::body_transfer::BodyChunkOutcome::Ignored
+            crate::agent::body_fetch::BodyChunkOutcome::Ignored
         ),
         "0-byte and spoofed 1-byte/1-chunk claims on 512 B fetch rejected"
     );
@@ -9456,9 +9456,7 @@ fn proof_body_transfer_p2_anti_starvation() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_body_transfer_no_scratch_crosstalk_and_p2_isolation() {
-    use crate::agent::body_transfer::{
-        BodyChunkOutcome, BodyTransferFsm, MAX_PENDING_BODY_FETCHES,
-    };
+    use crate::agent::body_fetch::{BodyChunkOutcome, BodyTransferFsm, MAX_PENDING_BODY_FETCHES};
     use crate::dtn::Priority;
     use crate::records::{BodyChunk, RecordIndex, MAX_RECORD_BODY_BYTES, RECORD_FLAG_PRIORITY_P0};
 
@@ -9613,7 +9611,7 @@ fn proof_body_transfer_no_scratch_crosstalk_and_p2_isolation() {
 #[kani::unwind(10)]
 #[kani::solver(kissat)]
 fn proof_reasm_slot_anti_thrash_and_rx_lease_hard_ceiling() {
-    use crate::agent::body_transfer::{
+    use crate::agent::body_fetch::{
         BodyTransferFsm, LeaseRenewOutcome, ReasmIngestOutcome, BODY_REQ_HOLD_EPOCH_MS,
         MAX_ACTIVE_REASSEMBLERS, MAX_BATTERY_BODY_FETCH_HOLD_PER_EPOCH_MS,
         MAX_BATTERY_RX_LEASE_HOLD_MS, REASM_PROTECT_WINDOW_MS,

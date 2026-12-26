@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use meshanthrope_core::agent::body_transfer::{
+use meshanthrope_core::agent::body_fetch::{
     BodyChunkOutcome, BodyFetchStage, BodyTransferFsm, LeaseRenewOutcome, BODY_FETCH_TIMEOUT_MS,
 };
 use meshanthrope_core::agent::NodeUid;

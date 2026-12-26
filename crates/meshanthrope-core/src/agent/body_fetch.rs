@@ -555,7 +555,33 @@ impl BodyTransferFsm {
     ///   can never starve `P0Sos` or addressed `P1Standard` fetches.
     /// - Prefers always-on tracked anchors over sleeping leaf advertisers.
     /// - Lets higher-priority incoming records evict the lowest-priority `Queued` slot when full.
-    #[allow(clippy::too_many_arguments)]
+    fn find_or_evict_fetch_slot(&self, index: &RecordIndex, local_node_uid: u32) -> Option<usize> {
+        let mut j = 0;
+        while j < MAX_PENDING_BODY_FETCHES {
+            if self.fetches[j].is_none() {
+                return Some(j);
+            }
+            j += 1;
+        }
+        let new_prio = body_fetch_priority(index, local_node_uid);
+        let mut best_victim: Option<(usize, u8)> = None;
+        let mut k = 0;
+        while k < MAX_PENDING_BODY_FETCHES {
+            let Some(slot) = &self.fetches[k] else {
+                k += 1;
+                continue;
+            };
+            if matches!(slot.stage, BodyFetchStage::Queued { .. }) {
+                let vprio = body_fetch_priority(&slot.index, local_node_uid);
+                if vprio < new_prio && best_victim.is_none_or(|(_, bp)| vprio < bp) {
+                    best_victim = Some((k, vprio));
+                }
+            }
+            k += 1;
+        }
+        best_victim.map(|(k, _)| k)
+    }
+
     pub fn enqueue_fetch(
         &mut self,
         peer_uid: u32,
@@ -569,18 +595,20 @@ impl BodyTransferFsm {
         let mut occupied_count = 0usize;
         let mut i = 0;
         while i < MAX_PENDING_BODY_FETCHES {
-            if let Some(slot) = &mut self.fetches[i] {
-                occupied_count += 1;
-                if record_id_eq(&slot.index.record_id, &index.record_id) {
-                    let cur_is_anchor = is_peer_anchor(slot.peer_uid);
-                    let is_queued = matches!(slot.stage, BodyFetchStage::Queued { .. });
-                    if (new_is_anchor && !cur_is_anchor)
-                        || (is_queued && (!cur_is_anchor || new_is_anchor))
-                    {
-                        slot.peer_uid = peer_uid;
-                    }
-                    return true;
+            let Some(slot) = &mut self.fetches[i] else {
+                i += 1;
+                continue;
+            };
+            occupied_count += 1;
+            if record_id_eq(&slot.index.record_id, &index.record_id) {
+                let cur_is_anchor = is_peer_anchor(slot.peer_uid);
+                let is_queued = matches!(slot.stage, BodyFetchStage::Queued { .. });
+                if (new_is_anchor && !cur_is_anchor)
+                    || (is_queued && (!cur_is_anchor || new_is_anchor))
+                {
+                    slot.peer_uid = peer_uid;
                 }
+                return true;
             }
             i += 1;
         }
@@ -590,36 +618,7 @@ impl BodyTransferFsm {
         if priority == Priority::P2Backfill && !is_addressed_to_me && occupied_count >= p2_cap {
             return false;
         }
-
-        let mut target_slot: Option<usize> = None;
-        let mut j = 0;
-        while j < MAX_PENDING_BODY_FETCHES {
-            if self.fetches[j].is_none() {
-                target_slot = Some(j);
-                break;
-            }
-            j += 1;
-        }
-
-        if target_slot.is_none() {
-            let new_prio = body_fetch_priority(&index, local_node_uid);
-            let mut best_victim: Option<(usize, u8)> = None;
-            let mut k = 0;
-            while k < MAX_PENDING_BODY_FETCHES {
-                if let Some(slot) = &self.fetches[k] {
-                    if matches!(slot.stage, BodyFetchStage::Queued { .. }) {
-                        let vprio = body_fetch_priority(&slot.index, local_node_uid);
-                        if vprio < new_prio && best_victim.is_none_or(|(_, bp)| vprio < bp) {
-                            best_victim = Some((k, vprio));
-                        }
-                    }
-                }
-                k += 1;
-            }
-            target_slot = best_victim.map(|(k, _)| k);
-        }
-
-        let Some(slot_idx) = target_slot else {
+        let Some(slot_idx) = self.find_or_evict_fetch_slot(&index, local_node_uid) else {
             return false;
         };
         let total_len = (index.body_len as usize).min(MAX_RECORD_BODY_BYTES) as u16;
@@ -648,65 +647,74 @@ impl BodyTransferFsm {
     ) -> BodyPumpAction {
         let mut i = 0;
         while i < MAX_PENDING_BODY_FETCHES {
-            if let Some(slot) = &mut self.fetches[i] {
-                if let BodyFetchStage::InFlight {
-                    requested_at_ms,
+            let Some(slot) = &mut self.fetches[i] else {
+                i += 1;
+                continue;
+            };
+            let BodyFetchStage::InFlight {
+                requested_at_ms,
+                received_mask,
+                total_chunks,
+                total_len,
+            } = slot.stage
+            else {
+                i += 1;
+                continue;
+            };
+            if now_ms.saturating_sub(requested_at_ms) < BODY_FETCH_TIMEOUT_MS {
+                return BodyPumpAction::WaitInFlight;
+            }
+            if slot.retries < BODY_FETCH_MAX_RETRIES {
+                slot.retries = slot.retries.saturating_add(1);
+                slot.stage = BodyFetchStage::Queued {
                     received_mask,
                     total_chunks,
                     total_len,
-                } = slot.stage
-                {
-                    if now_ms.saturating_sub(requested_at_ms) < BODY_FETCH_TIMEOUT_MS {
-                        return BodyPumpAction::WaitInFlight;
-                    }
-                    if slot.retries < BODY_FETCH_MAX_RETRIES {
-                        slot.retries = slot.retries.saturating_add(1);
-                        slot.stage = BodyFetchStage::Queued {
-                            received_mask,
-                            total_chunks,
-                            total_len,
-                        };
-                    } else {
-                        let peer_uid = slot.peer_uid;
-                        let missing_idx = slot.index;
-                        self.fetches[i] = None;
-                        self.release_rx_lease_if_peer(peer_uid);
-                        return BodyPumpAction::ExpiredMissing { index: missing_idx };
-                    }
-                }
+                };
+                i += 1;
+                continue;
             }
-            i += 1;
+            let peer_uid = slot.peer_uid;
+            let missing_idx = slot.index;
+            self.fetches[i] = None;
+            self.release_rx_lease_if_peer(peer_uid);
+            return BodyPumpAction::ExpiredMissing { index: missing_idx };
         }
 
         let mut best_slot: Option<(usize, u8)> = None;
         let mut j = 0;
         while j < MAX_PENDING_BODY_FETCHES {
-            if let Some(slot) = &self.fetches[j] {
-                if matches!(slot.stage, BodyFetchStage::Queued { .. }) {
-                    if is_already_stored(&slot.index.record_id) {
-                        self.fetches[j] = None;
-                        j += 1;
-                        continue;
-                    }
-                    let prio = body_fetch_priority(&slot.index, local_node_uid);
-                    if best_slot.is_none_or(|(_, bp)| prio > bp) {
-                        best_slot = Some((j, prio));
-                    }
-                }
+            let Some(slot) = &self.fetches[j] else {
+                j += 1;
+                continue;
+            };
+            if !matches!(slot.stage, BodyFetchStage::Queued { .. }) {
+                j += 1;
+                continue;
+            }
+            if is_already_stored(&slot.index.record_id) {
+                self.fetches[j] = None;
+                j += 1;
+                continue;
+            }
+            let prio = body_fetch_priority(&slot.index, local_node_uid);
+            if best_slot.is_none_or(|(_, bp)| prio > bp) {
+                best_slot = Some((j, prio));
             }
             j += 1;
         }
 
-        if let Some((slot_idx, _)) = best_slot {
-            if let Some(slot) = &self.fetches[slot_idx] {
-                return BodyPumpAction::ReadyToRequest {
-                    slot_idx,
-                    peer_uid: slot.peer_uid,
-                    record_id: slot.index.record_id,
-                };
-            }
+        let Some((slot_idx, _)) = best_slot else {
+            return BodyPumpAction::Idle;
+        };
+        let Some(slot) = &self.fetches[slot_idx] else {
+            return BodyPumpAction::Idle;
+        };
+        BodyPumpAction::ReadyToRequest {
+            slot_idx,
+            peer_uid: slot.peer_uid,
+            record_id: slot.index.record_id,
         }
-        BodyPumpAction::Idle
     }
 
     /// Commit `InFlight` transition for `slot_idx` strictly after `BODY_REQ` was accepted.
@@ -787,24 +795,15 @@ impl BodyTransferFsm {
     ///   fetch, and exact per-chunk byte length (`192` for non-final chunks, `total_body_len -
     ///   chunk_idx * 192` for the final chunk) so spoofed short/1-chunk frames can never
     ///   prematurely complete a record or poison `EventSeenBitmap` (`AGENTS.md` §5.9.3).
-    /// - Releases any matching `active_rx_lease` upon terminal completion.
-    /// - Supports full `MAX_RECORD_BODY_BYTES = 512 B` reassembly (zero `237 B` truncation).
-    pub fn on_rx_body_chunk(
-        &mut self,
-        now_ms: u64,
-        chunk: BodyChunk,
-        chunk_data: &[u8],
-    ) -> BodyChunkOutcome {
+    fn validate_wire_body_chunk(chunk: BodyChunk, chunk_data: &[u8]) -> Option<(usize, usize)> {
         let total_body_len = chunk.total_body_len as usize;
         if chunk.total_chunks == 0
             || chunk.total_chunks > 8
             || chunk.chunk_idx >= chunk.total_chunks
             || total_body_len > MAX_RECORD_BODY_BYTES
         {
-            return BodyChunkOutcome::Ignored;
+            return None;
         }
-        // Exact division-free equivalent of `BodyChunk::total_chunks_for(total_body_len, 192)`
-        // for `total_body_len <= MAX_RECORD_BODY_BYTES (512)`.
         let expected_chunks: u8 = if total_body_len <= 192 {
             1
         } else if total_body_len <= 384 {
@@ -813,11 +812,11 @@ impl BodyTransferFsm {
             3
         };
         if chunk.total_chunks != expected_chunks {
-            return BodyChunkOutcome::Ignored;
+            return None;
         }
         let offset = (chunk.chunk_idx as usize).saturating_mul(192);
         if offset > total_body_len || offset > MAX_RECORD_BODY_BYTES {
-            return BodyChunkOutcome::Ignored;
+            return None;
         }
         let expected_len = if chunk.chunk_idx + 1 < chunk.total_chunks {
             192usize
@@ -825,33 +824,44 @@ impl BodyTransferFsm {
             total_body_len.saturating_sub(offset)
         };
         if chunk_data.len() != expected_len || (total_body_len > 0 && chunk_data.is_empty()) {
-            return BodyChunkOutcome::Ignored;
+            return None;
         }
+        Some((offset, expected_len))
+    }
 
+    /// - Releases any matching `active_rx_lease` upon terminal completion.
+    /// - Supports full `MAX_RECORD_BODY_BYTES = 512 B` reassembly (zero `237 B` truncation).
+    pub fn on_rx_body_chunk(
+        &mut self,
+        now_ms: u64,
+        chunk: BodyChunk,
+        chunk_data: &[u8],
+    ) -> BodyChunkOutcome {
+        let Some((offset, expected_len)) = Self::validate_wire_body_chunk(chunk, chunk_data) else {
+            return BodyChunkOutcome::Ignored;
+        };
+        let total_body_len = chunk.total_body_len as usize;
         let mut found: Option<usize> = None;
         let mut i = 0;
         while i < MAX_PENDING_BODY_FETCHES {
-            if let Some(slot) = &self.fetches[i] {
-                if matches!(slot.stage, BodyFetchStage::InFlight { .. })
+            if self.fetches[i].as_ref().is_some_and(|slot| {
+                matches!(slot.stage, BodyFetchStage::InFlight { .. })
                     && record_id_eq(&slot.index.record_id, &chunk.record_id)
-                {
-                    found = Some(i);
-                    break;
-                }
+            }) {
+                found = Some(i);
+                break;
             }
             i += 1;
         }
         let Some(slot_idx) = found else {
             return BodyChunkOutcome::Ignored;
         };
-
         let Some(slot) = &mut self.fetches[slot_idx] else {
             return BodyChunkOutcome::Ignored;
         };
         if slot.index.body_len > 0 && chunk.total_body_len != slot.index.body_len {
             return BodyChunkOutcome::Ignored;
         }
-
         let BodyFetchStage::InFlight {
             ref mut requested_at_ms,
             ref mut received_mask,
@@ -864,11 +874,9 @@ impl BodyTransferFsm {
         if *total_chunks != 0 && *total_chunks != chunk.total_chunks {
             return BodyChunkOutcome::Ignored;
         }
-
         if expected_len > 0 {
             slot.body[offset..offset + expected_len].copy_from_slice(chunk_data);
         }
-
         *received_mask |= 1u8 << chunk.chunk_idx;
         *total_chunks = chunk.total_chunks;
         *total_len = total_body_len as u16;
@@ -893,7 +901,6 @@ impl BodyTransferFsm {
                 total_len,
             };
         }
-
         if chunk.chunk_idx + 1 < chunk.total_chunks {
             let req_at = *requested_at_ms;
             *requested_at_ms = now_ms;
@@ -953,35 +960,34 @@ impl BodyTransferFsm {
 
         let mut i = 0;
         while i < MAX_ACTIVE_REASSEMBLERS {
-            match &self.reassemblers[i] {
-                Some(slot) => {
-                    if slot.bundle_id == bundle_id && slot.sender_uid == sender_uid {
-                        found = Some(i);
-                        break;
-                    }
-                    let is_complete =
-                        slot.total_chunks > 0 && slot.reasm.received_count() >= slot.total_chunks;
-                    if is_complete {
-                        if completed_victim.is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts) {
-                            completed_victim = Some((i, slot.last_used_ms));
-                        }
-                    } else if slot.reasm.received_count() < 2 {
-                        if single_chunk_victim
-                            .is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts)
-                        {
-                            single_chunk_victim = Some((i, slot.last_used_ms));
-                        }
-                    } else if now_ms.saturating_sub(slot.last_used_ms) >= REASM_PROTECT_WINDOW_MS
-                        && stale_multi_victim.is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts)
-                    {
-                        stale_multi_victim = Some((i, slot.last_used_ms));
-                    }
+            let Some(slot) = &self.reassemblers[i] else {
+                if free.is_none() {
+                    free = Some(i);
                 }
-                None => {
-                    if free.is_none() {
-                        free = Some(i);
-                    }
-                }
+                i += 1;
+                continue;
+            };
+            if slot.bundle_id == bundle_id && slot.sender_uid == sender_uid {
+                found = Some(i);
+                break;
+            }
+            let is_complete =
+                slot.total_chunks > 0 && slot.reasm.received_count() >= slot.total_chunks;
+            if is_complete
+                && completed_victim.is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts)
+            {
+                completed_victim = Some((i, slot.last_used_ms));
+            } else if !is_complete
+                && slot.reasm.received_count() < 2
+                && single_chunk_victim.is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts)
+            {
+                single_chunk_victim = Some((i, slot.last_used_ms));
+            } else if !is_complete
+                && slot.reasm.received_count() >= 2
+                && now_ms.saturating_sub(slot.last_used_ms) >= REASM_PROTECT_WINDOW_MS
+                && stale_multi_victim.is_none_or(|(_, best_ts)| slot.last_used_ms < best_ts)
+            {
+                stale_multi_victim = Some((i, slot.last_used_ms));
             }
             i += 1;
         }
@@ -1061,5 +1067,412 @@ impl BodyTransferFsm {
 impl Default for BodyTransferFsm {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer-2 Vertical Protocol-Action Handlers (narrow borrows + `ActionSink`)
+// Zero `&mut AnchorBeaconedAgent`, zero `.slot(...)` / `find_anchor_idx` reach-ins.
+// ---------------------------------------------------------------------------
+
+use crate::agent::radio_session::{ActionSink, TxAdmissionMode, TxRequest};
+use crate::agent::record_retention_tier;
+use crate::agent::{
+    PhyLeaseToken, PostTxRxIntent, ReadyTxFrame, TimerId, TxPurpose, TxTrafficClass,
+    PROTO_VER_BASELINE,
+};
+use crate::codec::{encode_frame, FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU};
+use crate::mailbox::RepTier;
+use crate::records::{BodyReq, ScopedRecordStore, StorePolicy, TrustedRecordWitness, BODY_REQ_LEN};
+
+/// Read-only context for `BODY_REQ` / `BODY_CHUNK` TX and RX actions.
+#[derive(Clone, Copy)]
+pub(crate) struct BodyFetchCtx {
+    pub node_uid: u32,
+    pub active_epoch: u16,
+    pub working_freq_hz: u32,
+    pub base_phy: PhyModulation,
+    pub is_always_on: bool,
+    pub body_chunk_max_bytes: usize,
+}
+
+/// Parameters for one outbound `BODY_REQ` frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BodyReqTx {
+    pub peer_uid: u32,
+    pub record_id: [u8; 16],
+    pub start_chunk: u8,
+}
+
+/// Prepared `BODY_REQ` wire frame metadata (bytes written into caller-supplied `frame_out`).
+#[derive(Clone, Copy)]
+pub(crate) struct EncodedBodyReq {
+    pub len: usize,
+    pub planned_hold_ms: Option<u64>,
+    pub post_tx_rx: PostTxRxIntent,
+}
+
+/// Encode a `BODY_REQ` frame and plan battery RX-hold budget without copying `BodyTransferFsm`.
+pub(crate) fn encode_body_req_frame(
+    ctx: &BodyFetchCtx,
+    tx: BodyReqTx,
+    now_ms: u64,
+    body_transfer: &mut BodyTransferFsm,
+    frame_out: &mut [u8; MAX_INNER_MTU],
+) -> Option<EncodedBodyReq> {
+    let req = BodyReq {
+        record_id: tx.record_id,
+        start_chunk: tx.start_chunk,
+        max_chunk_bytes: ctx.body_chunk_max_bytes as u16,
+    };
+    let mut body = [0u8; BODY_REQ_LEN];
+    let blen = req.encode(&mut body).ok()?;
+    let hdr = FrameHeader {
+        msg_type: MsgType::DirectP2p as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: ctx.node_uid,
+        dst_node: tx.peer_uid,
+        epoch: ctx.active_epoch,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let len = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], frame_out).ok()?;
+    let (planned_hold_ms, post_tx_rx) = if !ctx.is_always_on {
+        let hold_ms =
+            body_transfer.plan_body_req_rx_hold(now_ms, BODY_FETCH_RX_LISTEN_MS, false)?;
+        (
+            Some(hold_ms),
+            PostTxRxIntent::fixed(ctx.working_freq_hz, ctx.base_phy, hold_ms),
+        )
+    } else {
+        (None, PostTxRxIntent::PreservePrior)
+    };
+    Some(EncodedBodyReq {
+        len,
+        planned_hold_ms,
+        post_tx_rx,
+    })
+}
+
+/// Submit a prepared `BODY_REQ` frame via `ActionSink`.
+pub(crate) fn submit_body_req_frame(
+    peer_uid: u32,
+    post_tx_rx: PostTxRxIntent,
+    frame: &[u8],
+    sink: &mut impl ActionSink,
+) -> bool {
+    let Ok(ready) = ReadyTxFrame::new(
+        PhyLeaseToken::Base,
+        TxTrafficClass::ControlSync,
+        Some(peer_uid),
+        post_tx_rx,
+        frame,
+    ) else {
+        return false;
+    };
+    let req = TxRequest::new(
+        TxPurpose::Traffic(TxTrafficClass::ControlSync),
+        ready,
+        TxAdmissionMode::ImmediateOnly,
+    );
+    matches!(
+        sink.submit_tx(req, sink.now_ms()),
+        crate::agent::tx_scheduler::TxSubmitOutcome::Sent(_)
+    )
+}
+
+/// Prepared `BODY_CHUNK` response metadata (bytes written into caller-supplied `frame_out`).
+#[derive(Clone, Copy)]
+pub(crate) struct EncodedBodyChunkResp {
+    pub len: usize,
+    pub post_tx_rx: PostTxRxIntent,
+}
+
+/// Encode a `BODY_CHUNK` response from `record_store` without moving `ScopedRecordStore`.
+pub(crate) fn encode_body_chunk_response<const W: usize, const R: usize>(
+    ctx: &BodyFetchCtx,
+    hdr: &FrameHeader,
+    req: BodyReq,
+    record_store: &mut ScopedRecordStore<W, R>,
+    frame_out: &mut [u8; MAX_INNER_MTU],
+) -> Option<EncodedBodyChunkResp> {
+    if hdr.dst_node != ctx.node_uid && hdr.dst_node != u32::MAX {
+        return None;
+    }
+    let (_idx, stored_body) = record_store.get_lru(&req.record_id)?;
+    let max_chunk = (req.max_chunk_bytes as usize)
+        .min(ctx.body_chunk_max_bytes)
+        .clamp(32, 192);
+    let total_chunks = BodyChunk::total_chunks_for(stored_body.len(), max_chunk).ok()?;
+    let chunk_data = BodyChunk::chunk_slice(stored_body, req.start_chunk, max_chunk)?;
+    let chunk_hdr = BodyChunk {
+        record_id: req.record_id,
+        chunk_idx: req.start_chunk,
+        total_chunks,
+        total_body_len: stored_body.len() as u16,
+    };
+    let mut p2p_body = [0u8; MAX_INNER_MTU];
+    let blen = chunk_hdr.encode_with_data(chunk_data, &mut p2p_body).ok()?;
+    let resp_hdr = FrameHeader {
+        msg_type: MsgType::DirectP2p as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: ctx.node_uid,
+        dst_node: hdr.src_node,
+        epoch: ctx.active_epoch,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let len = encode_frame(
+        HeaderProfile::Baseline,
+        &resp_hdr,
+        &p2p_body[..blen],
+        frame_out,
+    )
+    .ok()?;
+    let post_tx_rx = if !ctx.is_always_on && req.start_chunk.saturating_add(1) < total_chunks {
+        PostTxRxIntent::fixed(ctx.working_freq_hz, ctx.base_phy, 2_000)
+    } else {
+        PostTxRxIntent::PreservePrior
+    };
+    Some(EncodedBodyChunkResp { len, post_tx_rx })
+}
+
+/// Submit a prepared `BODY_CHUNK` response frame via `ActionSink`.
+pub(crate) fn submit_body_chunk_response(
+    dst_uid: u32,
+    post_tx_rx: PostTxRxIntent,
+    frame: &[u8],
+    sink: &mut impl ActionSink,
+) {
+    let Ok(ready) = ReadyTxFrame::new(
+        PhyLeaseToken::Base,
+        TxTrafficClass::ControlSync,
+        Some(dst_uid),
+        post_tx_rx,
+        frame,
+    ) else {
+        return;
+    };
+    let tx_req = TxRequest::new(
+        TxPurpose::Traffic(TxTrafficClass::ControlSync),
+        ready,
+        TxAdmissionMode::QueueIfBusy,
+    );
+    let _ = sink.submit_tx(tx_req, sink.now_ms());
+}
+
+/// Result of pumping the pending body-fetch queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyPumpOutcome {
+    Done,
+    FinishRxListen,
+}
+
+/// Finalize one stop-and-wait body-fetch TX attempt using narrow borrows + `ActionSink`.
+pub(crate) fn on_body_pump_tx_result(
+    slot_idx: usize,
+    sent: bool,
+    is_always_on: bool,
+    body_transfer: &mut BodyTransferFsm,
+    sink: &mut impl ActionSink,
+) -> BodyPumpOutcome {
+    let now_ms = sink.now_ms();
+    if sent {
+        body_transfer.mark_fetch_in_flight(slot_idx, now_ms);
+        let _ = sink.set_timer(
+            now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
+            TimerId::BodyFetchTimeout {
+                slot_idx: slot_idx as u8,
+            },
+        );
+        return BodyPumpOutcome::Done;
+    }
+    if !is_always_on && body_transfer.is_body_req_hold_exhausted(now_ms) {
+        return BodyPumpOutcome::FinishRxListen;
+    }
+    let _ = sink.set_timer(
+        now_ms.saturating_add(80),
+        TimerId::BodyFetchTimeout {
+            slot_idx: MAX_PENDING_BODY_FETCHES as u8,
+        },
+    );
+    BodyPumpOutcome::Done
+}
+
+/// Completed multi-chunk body ready for MMR recording, optional `LINK_ACK`, and delivery.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompletedBodyMeta {
+    pub event_id: u32,
+    pub index: RecordIndex,
+    pub total_len: usize,
+    pub prio: Priority,
+}
+
+/// Store a completed `BODY_CHUNK` reassembly in `ScopedRecordStore` and return its metadata.
+pub(crate) fn store_completed_body<const W: usize, const R: usize>(
+    slot_idx: usize,
+    sender_tier: RepTier,
+    body_transfer: &mut BodyTransferFsm,
+    record_store: &mut ScopedRecordStore<W, R>,
+    body_copy: &mut [u8; MAX_RECORD_BODY_BYTES],
+) -> Option<CompletedBodyMeta> {
+    let (event_id, index, total_len) = body_transfer.take_completed_body(slot_idx, body_copy)?;
+    let policy = if index.is_latest_wins() {
+        StorePolicy::LatestWins
+    } else {
+        StorePolicy::AppendOnly
+    };
+    let prio = if index.is_priority_p0() {
+        Priority::P0Sos
+    } else {
+        Priority::P1Standard
+    };
+    let trusted =
+        (sender_tier == RepTier::Allowlisted).then(TrustedRecordWitness::mint_for_verified_source);
+    let tier = record_retention_tier(prio, &index, trusted);
+    let _ = record_store.insert(index, &body_copy[..total_len], policy, tier);
+    Some(CompletedBodyMeta {
+        event_id,
+        index,
+        total_len,
+        prio,
+    })
+}
+
+/// Resolution of a `DataBundle` frame's chunking/reassembly state.
+pub(crate) enum BundleReasmResolution<'a> {
+    Ready(&'a [u8]),
+    RefreshLeaseAndWait,
+    Drop,
+}
+
+/// Resolve a `DataBundle` payload (single-frame direct or multi-chunk reassembly) in `body_fetch.rs`.
+pub(crate) fn resolve_data_bundle_payload<'a>(
+    body_transfer: &'a mut BodyTransferFsm,
+    now_ms: u64,
+    sender_uid: u32,
+    bh: &crate::codec::DataBundleHeader,
+    body: &'a [u8],
+) -> BundleReasmResolution<'a> {
+    if (bh.flags & crate::codec::FLAG_CHUNKED) == 0 {
+        return BundleReasmResolution::Ready(&body[crate::codec::DATA_BUNDLE_HDR_LEN..]);
+    }
+    let Ok(ch) = crate::codec::ChunkHeader::decode(&body[crate::codec::DATA_BUNDLE_HDR_LEN..])
+    else {
+        return BundleReasmResolution::Drop;
+    };
+    let Some(wire_chunk) = ch.classify(bh.flags) else {
+        return BundleReasmResolution::Drop;
+    };
+    if matches!(
+        wire_chunk,
+        crate::codec::WireChunk::Systematic { total: 1, .. }
+    ) {
+        return BundleReasmResolution::Ready(
+            &body[crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN..],
+        );
+    }
+    match body_transfer.ingest_bundle_chunk(
+        now_ms,
+        sender_uid,
+        ch.bundle_id,
+        ch.chunk_idx,
+        ch.total_chunks,
+        body,
+    ) {
+        ReasmIngestOutcome::OrphanParityRejected | ReasmIngestOutcome::NeedMoreChunks => {
+            BundleReasmResolution::RefreshLeaseAndWait
+        }
+        ReasmIngestOutcome::ProtectedTableFull | ReasmIngestOutcome::Error => {
+            BundleReasmResolution::Drop
+        }
+        ReasmIngestOutcome::Completed { slot_idx, .. } => match body_transfer.reasm_bytes(slot_idx)
+        {
+            Some(bytes) => BundleReasmResolution::Ready(bytes),
+            None => BundleReasmResolution::Drop,
+        },
+    }
+}
+
+/// Narrow-borrow `TimerId::BodyFetchTimeout` handler.
+pub(crate) fn on_timer_body_fetch_timeout(
+    now_ms: u64,
+    slot_idx: usize,
+    body_transfer: &mut BodyTransferFsm,
+    sink: &mut impl ActionSink,
+) {
+    if let Some(missing_idx) =
+        body_transfer.on_fetch_timeout(now_ms, slot_idx, BODY_FETCH_MAX_RETRIES)
+    {
+        let _ =
+            sink.emit_output(crate::agent::NodeOutput::RecordBodyMissing { index: missing_idx });
+    }
+}
+
+/// Read-only parameters for `handle_rx_body_chunk`.
+#[derive(Clone, Copy)]
+pub(crate) struct RxBodyChunkCtx {
+    pub is_infra_role: bool,
+    pub enable_uplink_ack: bool,
+    pub enable_tpc: bool,
+    pub is_concentrator: bool,
+    pub now_ms: u64,
+    pub snr_db_x4: i16,
+    pub sender_tier: RepTier,
+}
+
+/// Post-`handle_rx_body_chunk` action plan for the thin caller glue in `rx.rs`.
+pub(crate) enum RxBodyChunkPlan {
+    Ignored,
+    RequestNextChunk {
+        slot_idx: usize,
+        record_id: [u8; 16],
+        next_chunk: u8,
+    },
+    Completed {
+        meta: CompletedBodyMeta,
+        ack_adr_tpc: Option<u8>,
+    },
+}
+
+/// Narrow-borrow `BODY_CHUNK` RX handler (zero `&mut AnchorBeaconedAgent`).
+pub(crate) fn handle_rx_body_chunk<const W: usize, const R: usize>(
+    ctx: RxBodyChunkCtx,
+    chunk: BodyChunk,
+    chunk_data: &[u8],
+    body_transfer: &mut BodyTransferFsm,
+    record_store: &mut ScopedRecordStore<W, R>,
+    body_copy: &mut [u8; MAX_RECORD_BODY_BYTES],
+) -> RxBodyChunkPlan {
+    match body_transfer.on_rx_body_chunk(ctx.now_ms, chunk, chunk_data) {
+        BodyChunkOutcome::Ignored | BodyChunkOutcome::AcceptedPartial => RxBodyChunkPlan::Ignored,
+        BodyChunkOutcome::RequestNextChunk {
+            slot_idx,
+            record_id,
+            next_chunk,
+        } => RxBodyChunkPlan::RequestNextChunk {
+            slot_idx,
+            record_id,
+            next_chunk,
+        },
+        BodyChunkOutcome::Completed { slot_idx, .. } => {
+            let Some(meta) = store_completed_body(
+                slot_idx,
+                ctx.sender_tier,
+                body_transfer,
+                record_store,
+                body_copy,
+            ) else {
+                return RxBodyChunkPlan::Ignored;
+            };
+            let ack_adr_tpc = (ctx.is_infra_role && ctx.enable_uplink_ack).then(|| {
+                if ctx.enable_tpc && !ctx.is_concentrator {
+                    crate::agent::link_tpc::encode_single_radio_tpc_snr_byte(ctx.snr_db_x4)
+                } else {
+                    0
+                }
+            });
+            RxBodyChunkPlan::Completed { meta, ack_adr_tpc }
+        }
     }
 }
