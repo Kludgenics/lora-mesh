@@ -8,8 +8,16 @@
 //! - Beacon wake consumption atomically updates `last_bcn_wake_ms` and clears `scheduled_beacon_wake_ms`.
 //! - `cold_boot()` / `reset()` atomically clears every volatile wake/peer field in one place.
 
+use super::{NodeOutput, OutputSink, TimerId};
 use crate::agent::sync_schedule::SingleFlightTimer;
 use crate::discovery::{should_replace_micro_anchor, ScheduledMicroPull};
+
+// A rejected timer is still owed to the driver, never logically armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanTimer {
+    Flight(SingleFlightTimer),
+    RetryAt(u64),
+}
 
 /// Authoritative high-level synchronization mode derived from [`LeafSyncFsm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +72,7 @@ pub struct LeafSyncFsm {
     best_anchor_cell_id: Option<u32>,
     best_micro_cell_id: Option<u32>,
     beacon_wake: SingleFlightTimer,
-    discovery_scan: SingleFlightTimer,
+    discovery_scan: ScanTimer,
     scheduled_micro_pull: Option<ScheduledMicroPull>,
     last_bcn_wake_ms: u64,
     mesh_sync_watermark_ms: u32,
@@ -77,7 +85,7 @@ impl LeafSyncFsm {
             best_anchor_cell_id: None,
             best_micro_cell_id: None,
             beacon_wake: SingleFlightTimer::new(),
-            discovery_scan: SingleFlightTimer::new(),
+            discovery_scan: ScanTimer::Flight(SingleFlightTimer::new()),
             scheduled_micro_pull: None,
             last_bcn_wake_ms: 0,
             mesh_sync_watermark_ms: 0,
@@ -93,7 +101,7 @@ impl LeafSyncFsm {
     /// Clear wake timers and discovery counter while preserving cached cell IDs (e.g., bootstrap).
     pub fn reset_wake_timers(&mut self) {
         self.beacon_wake.disarm();
-        self.discovery_scan.disarm();
+        self.discovery_scan = ScanTimer::Flight(SingleFlightTimer::new());
         self.scheduled_micro_pull = None;
         self.last_bcn_wake_ms = 0;
         self.disc_attempts = 0;
@@ -215,14 +223,45 @@ impl LeafSyncFsm {
         self.disc_attempts = 0;
     }
 
-    #[inline]
-    pub fn arm_discovery_scan_if_idle(&mut self, now_ms: u64, at_ms: u64) -> bool {
-        self.discovery_scan.try_arm_if_idle(now_ms, at_ms)
+    pub(crate) fn schedule_scan(
+        &mut self,
+        now_ms: u64,
+        at_ms: u64,
+        out: &mut dyn OutputSink,
+    ) -> bool {
+        if let ScanTimer::Flight(timer) = self.discovery_scan {
+            if timer.is_armed_after(now_ms) {
+                return true;
+            }
+        }
+        self.discovery_scan = ScanTimer::RetryAt(at_ms);
+        self.flush_scan(now_ms, out)
     }
 
-    #[inline]
-    pub fn on_discovery_scan_fired(&mut self, now_ms: u64) {
-        let _ = self.discovery_scan.try_fire(now_ms);
+    #[must_use]
+    pub(crate) fn flush_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) -> bool {
+        let ScanTimer::RetryAt(deadline) = self.discovery_scan else {
+            return true;
+        };
+        let at_ms = deadline.max(now_ms);
+        if !out.push(NodeOutput::SetTimer {
+            at_ms,
+            timer_id: TimerId::DiscoveryScan,
+        }) {
+            return false;
+        }
+        let mut timer = SingleFlightTimer::new();
+        timer.replace_arm(at_ms);
+        self.discovery_scan = ScanTimer::Flight(timer);
+        true
+    }
+
+    #[must_use]
+    pub fn on_discovery_scan_fired(&mut self, now_ms: u64) -> bool {
+        match &mut self.discovery_scan {
+            ScanTimer::Flight(timer) => timer.try_fire_or_unarmed(now_ms),
+            ScanTimer::RetryAt(_) => false,
+        }
     }
 
     #[inline]
@@ -326,13 +365,23 @@ impl LeafSyncFsm {
         self.scheduled_micro_pull = pull;
     }
 
+    // Both 254 and 255 are past all escalation and backoff thresholds. Fold
+    // subsequent attempts onto those two phases so parity never freezes.
+    pub(crate) const fn next_attempt(previous: u8) -> u8 {
+        if previous == u8::MAX {
+            previous - 1
+        } else {
+            previous + 1
+        }
+    }
+
     /// Enter a discovery scan: disarms any stale `scheduled_micro_pull` and `beacon_wake`,
     /// increments `disc_attempts`, and returns `(attempts_after, is_odd_attempt)`.
     pub fn begin_discovery_scan(&mut self) -> (u8, bool) {
         self.scheduled_micro_pull = None;
         self.beacon_wake.disarm();
         let is_odd = (self.disc_attempts % 2) == 1;
-        self.disc_attempts = self.disc_attempts.saturating_add(1);
+        self.disc_attempts = Self::next_attempt(self.disc_attempts);
         (self.disc_attempts, is_odd)
     }
 

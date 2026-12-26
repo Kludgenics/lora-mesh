@@ -737,17 +737,9 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
 
     let mut out_l = AgentOutputBuf::<16>::new();
 
-    // MicroAnchor opens EU868 868.1 MHz discovery window
-    ma.step(
-        NodeInput::Timer {
-            now_ms: 1_000,
-            timer_id: TimerId::DiscoveryBeaconTick,
-        },
-        &mut out_ma,
-    );
-
     // Attempts 1 (868.1 MHz) and 2 (869.525 MHz) are hilltop-only: MicroAnchor yields (0 JoinAck).
-    for (scan_t, exp_freq) in [(1_050u64, 868_100_000u32), (1_200u64, 869_525_000u32)] {
+    let mut scan_t = 1_050;
+    for exp_freq in [868_100_000u32, 869_525_000u32] {
         out_l.clear();
         leaf.step(
             NodeInput::Timer {
@@ -775,6 +767,17 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
                 }
             })
             .expect("initial hilltop-only JoinReq emitted");
+        let next = out_l
+            .iter()
+            .find_map(|o| match o {
+                NodeOutput::SetTimer {
+                    at_ms,
+                    timer_id: TimerId::DiscoveryScan,
+                } => Some(*at_ms),
+                _ => None,
+            })
+            .expect("follow-up scan scheduled");
+        assert!(next > scan_t + 70);
         complete_tx(&mut leaf, scan_t + 70, &mut out_l);
         out_ma.clear();
         ma.step(
@@ -802,13 +805,23 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
             )),
             "MicroAnchor must yield initial hilltop-only JoinReq on {exp_freq} Hz"
         );
+        scan_t = next;
     }
+
+    // MicroAnchor opens EU868 868.1 MHz discovery window
+    ma.step(
+        NodeInput::Timer {
+            now_ms: scan_t - 50,
+            timer_id: TimerId::DiscoveryBeaconTick,
+        },
+        &mut out_ma,
+    );
 
     // Attempt 3 (868.1 MHz) escalates with CAP_JOIN_NEEDS_MICRO_ANCHOR -> MicroAnchor answers!
     out_l.clear();
     leaf.step(
         NodeInput::Timer {
-            now_ms: 1_400,
+            now_ms: scan_t,
             timer_id: TimerId::DiscoveryScan,
         },
         &mut out_l,
@@ -829,14 +842,14 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         }
     }
     let (jreq_b, jreq_l) = join_req.expect("JoinReq emitted");
-    complete_tx(&mut leaf, 1_470, &mut out_l);
+    complete_tx(&mut leaf, scan_t + 70, &mut out_l);
 
     // MicroAnchor receives escalated EU868 JoinReq -> defers JoinAck (>= 580 ms) to yield
     // to any HilltopAnchor, then emits JoinAck on the exact same 868.1 MHz channel.
     out_ma.clear();
     ma.step(
         NodeInput::RadioRx {
-            now_ms: 1_470,
+            now_ms: scan_t + 70,
             freq_hz: 868_100_000,
             phy: PhyModulation::EU_DEF_FAST,
             rssi_dbm: -70,
@@ -862,7 +875,19 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
             None
         })
         .expect("MicroAnchor defers broadcast EU868 JoinAck");
-    assert!(ack_at_ms >= 1_470 + crate::discovery::MICRO_JOIN_ACK_MIN_DELAY_MS);
+    assert!(ack_at_ms >= scan_t + 70 + crate::discovery::MICRO_JOIN_ACK_MIN_DELAY_MS);
+    out_ma.clear();
+    ma.step(
+        NodeInput::Timer {
+            now_ms: ack_at_ms - 1,
+            timer_id: ack_timer,
+        },
+        &mut out_ma,
+    );
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 1);
+    assert!(!out_ma
+        .iter()
+        .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
     out_ma.clear();
     ma.step(
         NodeInput::Timer {
@@ -950,7 +975,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     // MicroAnchor receives SyncCursorReq -> replies with DataBundle on FSK_50K
     ma.step(
         NodeInput::Timer {
-            now_ms: 2_300,
+            now_ms: pull_ms,
             timer_id: TimerId::EndDiscoveryWindow {
                 until_ms: ma.radio.discovery_until_ms().unwrap(),
             },
@@ -960,7 +985,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     out_ma.clear();
     ma.step(
         NodeInput::RadioRx {
-            now_ms: 2_350,
+            now_ms: pull_ms + 80,
             freq_hz: 869_525_000,
             phy: PhyModulation::EU_DEF_FAST,
             rssi_dbm: -70,
@@ -985,7 +1010,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     out_l.clear();
     leaf.step(
         NodeInput::RadioRx {
-            now_ms: 2_380,
+            now_ms: pull_ms + 110,
             freq_hz: 869_525_000,
             phy: PhyModulation::FSK_50K,
             rssi_dbm: -70,
@@ -2571,7 +2596,7 @@ fn scoped_aead_opaque_anchor_and_join_pow_admission() {
     assert_eq!(anchor.join_admission.lookup_tier(20), RepTier::Unverified);
     complete_tx(&mut alice, 1_500, &mut out_al);
     out_al.clear();
-    alice.send_join_req_on_channel(1_600, 1, true, false, &mut out_al);
+    alice.send_join_req_on_channel(1_600, anchor.cfg.node_uid, true, false, &mut out_al);
     let (jbytes, jlen, jfreq, jphy) = out_al
         .iter()
         .find_map(|o| match o {
@@ -2916,6 +2941,19 @@ fn require_signed_discovery_fails_closed_for_unknown_peers() {
     );
     assert_eq!(leaf.stats.spam_rejected, 1);
     assert!(leaf.leaf_sync.best_anchor_cell_id().is_none());
+    let mut hill = make_agent(0x3300, 0, NodeRoleKind::HilltopAnchor, SimRegime::Us915);
+    hill.set_require_signed_discovery(true);
+    hill.step_radio_rx(
+        500,
+        906_875_000,
+        PhyModulation::SHORT_FAST,
+        -70,
+        28,
+        &frame[..len],
+        &mut out,
+    );
+    assert_eq!(hill.stats.spam_rejected, 1);
+    assert!(hill.lookup_neighbor_snr_x4(hdr.src_node, 500).is_none());
 }
 
 #[test]
@@ -5172,7 +5210,7 @@ fn pending_join_ack_tier_isolation_blocks_unverified_spray_and_preserves_pow_bac
         JoinAckScheduleDecision::Scheduled { slot_idx: 1, .. }
     ));
     assert_eq!(fsm.pending_ack_for(301).unwrap().tier, RepTier::Allowlisted);
-    assert!(fsm.take_due_join_ack(old_tok).is_none());
+    assert!(fsm.take_due_join_ack(old_tok, u64::MAX).is_none());
 
     // End-to-end AnchorBeaconedAgent test: 1 PoW-verified leaf + 4 zero-PoW sprays
     // under skip_join_pow = true must NEVER evict or overwrite the PoW-verified leaf!
@@ -5419,6 +5457,29 @@ fn pending_join_ack_hilltop_overhear_requires_matching_channel_and_fences_reset(
         1,
         "wrong-channel hilltop overhear must not cancel WorkingChannel pending JoinAck"
     );
+
+    // An unrelated channel must not alias WorkingChannel. A zero sender
+    // must never suppress a reply, even on the correct channel.
+    for (src_node, freq) in [(ahdr.src_node, 868_300_000), (0, ma_cfg.working_freq_hz)] {
+        let mut invalid = [0u8; MAX_INNER_MTU];
+        let n = encode_frame(
+            HeaderProfile::Baseline,
+            &FrameHeader { src_node, ..ahdr },
+            &abody,
+            &mut invalid,
+        )
+        .unwrap();
+        ma.step_radio_rx(
+            1_150,
+            freq,
+            ma_cfg.base_phy,
+            -70,
+            48,
+            &invalid[..n],
+            &mut out,
+        );
+        assert_eq!(ma.discovery_join().active_pending_ack_count(), 1);
+    }
 
     // Cold boot clears slot and bumps generation, fencing stale timer_id
     let gen_before = ma.discovery_join().next_ack_generation();
@@ -5916,6 +5977,23 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
     assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000);
     assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_known_head_seq, 1);
 
+    let unknown = JoinAck {
+        repeater_id: 77,
+        ..z_ack
+    };
+    unknown.encode_with_head_seq(99, &mut abody);
+    let n = encode_frame(HeaderProfile::Baseline, &zero_hdr, &abody, &mut frame).unwrap();
+    dual_leaf.step_radio_rx(
+        2_100,
+        sec_cfg.working_freq_hz,
+        sec_cfg.base_phy,
+        -40,
+        60,
+        &frame[..n],
+        &mut out,
+    );
+    assert!(dual_leaf.find_anchor_idx(CellId(77)).is_none());
+
     // 4. Authenticated SignedDiscoveryAdvert (Ed25519 verified) resolves peer_uid on beacon placeholder
     let mut auth_adv = SignedDiscoveryAdvert {
         repeater_id: 1,
@@ -5960,6 +6038,64 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
     assert_eq!(dual_leaf.tracked_anchors[a1_idx].peer_uid, 0xA001);
     assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 2_500);
     assert!(!dual_leaf.tracked_anchors[a1_idx].is_micro_anchor);
+}
+
+#[test]
+fn discovery_scan_survives_a_long_outage_without_losing_escalation() {
+    let mut fsm = LeafSyncFsm::new();
+    for n in 1..=520u16 {
+        let (phase, odd_before) = fsm.begin_discovery_scan();
+        let plan = DiscoveryJoinFsm::plan_leaf_scan(
+            SimRegime::Eu868,
+            869_525_000,
+            868_100_000,
+            PhyModulation::SHORT_FAST,
+            PhyModulation::EU_DEF_FAST,
+            1_400,
+            phase,
+            odd_before,
+            0,
+        );
+        assert_eq!(plan.is_discovery_ch, n % 2 == 1);
+        assert_eq!(plan.solicit_micro, n >= 3);
+        assert_eq!(
+            plan.retry_delay_ms,
+            plan.dwell_ms as u64 + 4000 + u64::from(n.min(5)) * 3000
+        );
+    }
+    fsm.reset_disc_attempts();
+    assert_eq!(fsm.begin_discovery_scan(), (1, false));
+}
+
+#[test]
+fn discovery_scan_retries_rejected_timer_and_ignores_early_callback() {
+    let mut leaf = make_agent(0x5010, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.bootstrap(0, &mut AgentOutputBuf::<0>::new());
+    assert_eq!(leaf.stats.radio_output_rejected, 1);
+    let mut out = AgentOutputBuf::<16>::new();
+    let scan = |now_ms| NodeInput::Timer {
+        now_ms,
+        timer_id: TimerId::DiscoveryScan,
+    };
+    leaf.step(scan(1), &mut out);
+    let at = out
+        .iter()
+        .find_map(|o| match o {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::DiscoveryScan,
+            } => Some(*at_ms),
+            _ => None,
+        })
+        .expect("rejected bootstrap timer retried on next input");
+    assert_eq!(leaf.leaf_sync.disc_attempts(), 0);
+    out.clear();
+    leaf.step(scan(at - 1), &mut out);
+    assert!(out.is_empty());
+    assert_eq!(leaf.leaf_sync.disc_attempts(), 0);
+    leaf.step(scan(at), &mut out);
+    assert_eq!(leaf.leaf_sync.disc_attempts(), 1);
+    assert!(out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
 }
 
 #[test]

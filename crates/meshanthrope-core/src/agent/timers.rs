@@ -67,8 +67,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TimerId::FlushCoalescedSync => self.on_flush_coalesced_sync(now_ms, out),
             TimerId::DiscoveryBeaconTick => self.on_discovery_beacon_tick(now_ms, out),
             TimerId::DiscoveryScan => {
-                self.leaf_sync.on_discovery_scan_fired(now_ms);
-                if !self.is_always_on()
+                if self.leaf_sync.on_discovery_scan_fired(now_ms)
+                    && !self.is_always_on()
                     && self.rendezvous.phase != RendezvousPhase::LocalWorkingSlot
                 {
                     self.start_discovery_scan(now_ms, out);
@@ -461,7 +461,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } => {
                 if let Some(pending) = self
                     .discovery_join
-                    .take_due_join_ack(JoinAckTimerToken::from_u64(arg))
+                    .take_due_join_ack(JoinAckTimerToken::from_u64(arg), now_ms)
                 {
                     self.emit_join_ack(now_ms, pending.dst_uid, pending.channel, out);
                 }

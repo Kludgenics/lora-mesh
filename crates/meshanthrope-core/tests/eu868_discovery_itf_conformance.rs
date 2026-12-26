@@ -230,6 +230,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
     let mut ht_ack_timer: [Option<(u64, TimerId)>; 2] = [None, None];
     let mut micro_ack_timer: Option<(u64, TimerId)> = None;
     let mut leaf_pending_tx: Option<TxId> = None;
+    let mut crossed_capped_backoff = false;
     let mut next_disc_scan_ms: u64 = 10_000;
 
     for (idx, st) in states.iter().enumerate() {
@@ -315,6 +316,15 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                     },
                     &mut out,
                 );
+                // Quint folds all mature odd/even attempts into phases five and six.
+                let attempts = leaf.discovery_scan_attempts();
+                let phase = if attempts > 6 {
+                    5 + (attempts - 5) % 2
+                } else {
+                    attempts
+                };
+                assert_eq!(phase, exp_scan_attempts, "step {idx}: retry phase");
+                crossed_capped_backoff |= attempts > 6;
                 let mut rx_freq = None;
                 let mut tx_frame = None;
                 for ev in out.iter() {
@@ -412,7 +422,8 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                     EU868_WORKING_FREQ_HZ,
                     EU868_DISCOVERY_FREQ_HZ,
                     *req_freq,
-                );
+                )
+                .expect("Quint join channel must be configured");
                 assert_eq!(
                     expected_channel.is_discovery(),
                     *req_freq == EU868_DISCOVERY_FREQ_HZ
@@ -515,7 +526,8 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                     EU868_WORKING_FREQ_HZ,
                     EU868_DISCOVERY_FREQ_HZ,
                     *req_freq,
-                );
+                )
+                .expect("Quint join channel must be configured");
                 let mut fsm_out = AgentOutputBuf::<16>::new();
                 let fsm_decision = ma_disc.schedule_join_ack_into_sink(
                     now_ms,
@@ -606,7 +618,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 };
                 let token = JoinAckTimerToken::from_u64(arg);
                 let taken = ht_disc[hilltop_idx]
-                    .take_due_join_ack(token)
+                    .take_due_join_ack(token, at_ms)
                     .expect("ht_disc must yield due JoinAck");
                 assert_eq!(taken.dst_uid, leaf_uid);
                 assert_eq!(
@@ -677,7 +689,8 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                     EU868_WORKING_FREQ_HZ,
                     EU868_DISCOVERY_FREQ_HZ,
                     *ack_freq,
-                );
+                )
+                .expect("Quint join channel must be configured");
                 // Feed Hilltop0's JoinAck to BOTH Hilltop1 and MicroAnchor, verify direct
                 // `suppress_on_hilltop_overhear` parity, then fire their deferred JoinAck
                 // timers and prove ZERO redundant JoinAcks are transmitted!
@@ -774,7 +787,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 };
                 let token = JoinAckTimerToken::from_u64(arg);
                 let taken = ma_disc
-                    .take_due_join_ack(token)
+                    .take_due_join_ack(token, at_ms)
                     .expect("ma_disc must yield due JoinAck");
                 assert_eq!(taken.dst_uid, leaf_uid);
                 assert_eq!(
@@ -915,4 +928,8 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
             }
         }
     }
+    assert!(
+        crossed_capped_backoff,
+        "trace must exercise the mature retry cycle"
+    );
 }

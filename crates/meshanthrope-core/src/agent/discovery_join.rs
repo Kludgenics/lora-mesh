@@ -38,14 +38,13 @@ impl JoinAckChannel {
         working_freq_hz: u32,
         discovery_freq_hz: u32,
         rx_freq_hz: u32,
-    ) -> Self {
-        if matches!(region, SimRegime::Eu868)
-            && discovery_freq_hz != working_freq_hz
-            && rx_freq_hz == discovery_freq_hz
-        {
-            Self::DiscoveryChannel
-        } else {
-            Self::WorkingChannel
+    ) -> Option<Self> {
+        match region {
+            SimRegime::Eu868 if rx_freq_hz == working_freq_hz => Some(Self::WorkingChannel),
+            SimRegime::Eu868 if rx_freq_hz == discovery_freq_hz => Some(Self::DiscoveryChannel),
+            // US915 hops within the logical working channel.
+            SimRegime::Us915 => Some(Self::WorkingChannel),
+            SimRegime::Eu868 | SimRegime::Unknown => None,
         }
     }
 
@@ -176,6 +175,11 @@ impl DiscoveryJoinFsm {
         self.pending_join_acks = [None; MAX_PENDING_JOIN_ACKS];
         self.discovery_beacon_timer.disarm();
         let _ = self.alloc_gen();
+    }
+
+    pub(crate) const fn accepts_join_request(dst: u32, target: u32, uid: u32, cell: u32) -> bool {
+        (dst == u32::MAX || dst == uid)
+            && (target == 0 || target == cell || (dst == uid && target == uid))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -398,14 +402,18 @@ impl DiscoveryJoinFsm {
         }
     }
 
-    pub fn take_due_join_ack(&mut self, token: JoinAckTimerToken) -> Option<PendingJoinAck> {
+    pub fn take_due_join_ack(
+        &mut self,
+        token: JoinAckTimerToken,
+        now_ms: u64,
+    ) -> Option<PendingJoinAck> {
         if token.gen == 0 {
             return None;
         }
         let mut i = 0usize;
         while i < MAX_PENDING_JOIN_ACKS {
             if let Some(p) = self.pending_join_acks[i] {
-                if p.dst_uid == token.dst_uid && p.gen == token.gen {
+                if p.dst_uid == token.dst_uid && p.gen == token.gen && now_ms >= p.fire_at_ms {
                     self.pending_join_acks[i] = None;
                     return Some(p);
                 }

@@ -7676,13 +7676,35 @@ fn proof_discovery_join_ack_queue_tier_isolation() {
     };
     assert!(fsm_dedup.pending_ack_for(55).is_some());
     assert!(tok2.gen != tok1.gen && tok2.gen != 0);
-    assert!(fsm_dedup.take_due_join_ack(tok1).is_none());
+    assert!(fsm_dedup.take_due_join_ack(tok1, u64::MAX).is_none());
     assert!(fsm_dedup
-        .take_due_join_ack(JoinAckTimerToken {
-            dst_uid: 55,
-            gen: 0
-        })
+        .take_due_join_ack(
+            JoinAckTimerToken {
+                dst_uid: 55,
+                gen: 0
+            },
+            u64::MAX
+        )
         .is_none());
+
+    let Some(pending) = fsm_dedup.pending_ack_for(55) else {
+        panic!("missing pending reply")
+    };
+    let mut due = fsm_dedup;
+    let now: u64 = kani::any();
+    if now < pending.fire_at_ms {
+        assert!(due.take_due_join_ack(tok2, now).is_none());
+        assert!(due == fsm_dedup);
+        assert!(due.take_due_join_ack(tok2, pending.fire_at_ms) == Some(pending));
+    } else {
+        assert!(due.take_due_join_ack(tok2, now) == Some(pending));
+    }
+    assert!(due.take_due_join_ack(tok2, u64::MAX).is_none());
+    kani::cover!(
+        now < pending.fire_at_ms,
+        "early callback preserved pending ACK"
+    );
+    kani::cover!(now == pending.fire_at_ms, "deadline consumes ACK");
 
     let wrong_ch = match ch2 {
         JoinAckChannel::DiscoveryChannel => JoinAckChannel::WorkingChannel,
@@ -7698,7 +7720,7 @@ fn proof_discovery_join_ack_queue_tier_isolation() {
     assert!(
         fsm_reset.next_ack_generation() != gen_pre_reset && fsm_reset.next_ack_generation() != 0
     );
-    assert!(fsm_reset.take_due_join_ack(tok2).is_none());
+    assert!(fsm_reset.take_due_join_ack(tok2, u64::MAX).is_none());
 
     // Explicit-target or US915 returns `Immediate` without mutating `pending_join_acks` or `next_ack_gen`
     let before_imm = fsm_dedup;
@@ -8016,9 +8038,15 @@ fn proof_discovery_join_fsm_scan_and_stagger_invariants() {
         JoinAckChannel::from_rx_freq(SimRegime::Eu868, 869_525_000, 868_100_000, 869_525_000);
     let ch_us =
         JoinAckChannel::from_rx_freq(SimRegime::Us915, 906_875_000, 906_875_000, 906_875_000);
-    assert!(ch_disc == JoinAckChannel::DiscoveryChannel && ch_disc.is_discovery());
-    assert!(ch_work == JoinAckChannel::WorkingChannel && !ch_work.is_discovery());
-    assert!(ch_us == JoinAckChannel::WorkingChannel);
+    assert!(
+        ch_disc == Some(JoinAckChannel::DiscoveryChannel)
+            && ch_disc.is_some_and(JoinAckChannel::is_discovery)
+    );
+    assert!(
+        ch_work == Some(JoinAckChannel::WorkingChannel)
+            && !ch_work.is_some_and(JoinAckChannel::is_discovery)
+    );
+    assert!(ch_us == Some(JoinAckChannel::WorkingChannel));
 
     kani::cover!(region == SimRegime::Eu868 && is_odd);
     kani::cover!(region == SimRegime::Eu868 && !is_odd);
@@ -8119,4 +8147,83 @@ fn proof_join_admission_table_tier_isolation() {
             kani::cover!(true);
         }
     }
+}
+
+/// A scan is submitted only after sink acceptance. Over an arbitrarily long
+/// outage its phase preserves the unbounded counter's parity and thresholds.
+#[kani::proof]
+fn proof_discovery_scan_retry_and_channel_isolation() {
+    use crate::agent::discovery_join::{DiscoveryJoinFsm, JoinAckChannel};
+    use crate::agent::{LeafSyncFsm, NodeOutput, OutputSink, TimerId};
+    use crate::regulatory::SimRegime;
+    struct Sink {
+        accept: bool,
+        emitted: Option<u64>,
+    }
+    impl OutputSink for Sink {
+        fn push(&mut self, output: NodeOutput) -> bool {
+            let NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::DiscoveryScan,
+            } = output
+            else {
+                panic!("unexpected output")
+            };
+            assert!(self.emitted.is_none());
+            if self.accept {
+                self.emitted = Some(at_ms);
+            }
+            self.accept
+        }
+    }
+    let before: u8 = kani::any();
+    let next = LeafSyncFsm::next_attempt(before);
+    let wide = before as u16 + 1;
+    assert!(next as u16 % 2 == wide % 2);
+    assert!(next.min(5) as u16 == wide.min(5));
+    kani::cover!(before == u8::MAX && next % 2 == 0, "scan past 255");
+
+    let mut leaf = LeafSyncFsm::new();
+    let mut sink = Sink {
+        accept: false,
+        emitted: None,
+    };
+    let deadline: u64 = kani::any();
+    let now: u64 = kani::any();
+    assert!(!leaf.schedule_scan(0, deadline, &mut sink));
+    assert!(!leaf.on_discovery_scan_fired(now));
+    sink.accept = true;
+    assert!(leaf.flush_scan(now, &mut sink));
+    assert!(sink.emitted == Some(deadline.max(now)));
+    assert!(leaf.flush_scan(now, &mut sink));
+    if now < deadline {
+        assert!(!leaf.on_discovery_scan_fired(now));
+    }
+    assert!(leaf.on_discovery_scan_fired(now.max(deadline)));
+    kani::cover!(now > deadline, "overdue retry");
+
+    let freq: u32 = kani::any();
+    let work: u32 = kani::any();
+    let disc: u32 = kani::any();
+    let ch = JoinAckChannel::from_rx_freq(SimRegime::Eu868, work, disc, freq);
+    assert!(ch.is_some() == (freq == work || freq == disc));
+    assert!((ch == Some(JoinAckChannel::WorkingChannel)) == (freq == work));
+    assert!((ch == Some(JoinAckChannel::DiscoveryChannel)) == (freq != work && freq == disc));
+    kani::cover!(ch.is_none(), "off-channel rejection");
+    let uid: u32 = kani::any();
+    let cell: u32 = kani::any();
+    let dst: u32 = kani::any();
+    let target: u32 = kani::any();
+    let accepted = DiscoveryJoinFsm::accepts_join_request(dst, target, uid, cell);
+    if accepted {
+        assert!(dst == uid || dst == u32::MAX);
+        assert!(target == 0 || target == cell || target == uid);
+    }
+    assert!(DiscoveryJoinFsm::accepts_join_request(uid, uid, uid, cell));
+    assert!(DiscoveryJoinFsm::accepts_join_request(
+        u32::MAX,
+        0,
+        uid,
+        cell
+    ));
 }

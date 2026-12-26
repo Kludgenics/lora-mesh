@@ -2414,12 +2414,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 .max(now_ms)
                 .saturating_add(200)
                 .saturating_add(jitter);
-            if self.leaf_sync.arm_discovery_scan_if_idle(now_ms, scan_at) {
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: scan_at,
-                    timer_id: TimerId::DiscoveryScan,
-                });
-            }
+            self.schedule_leaf_scan(now_ms, scan_at, out);
             if self.cfg.role == NodeRoleKind::MobileFerry {
                 let ferry_at = now_ms
                     .saturating_add(12_000)
@@ -2512,6 +2507,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     pub const fn phase(&self) -> RendezvousPhase {
         self.rendezvous.phase
+    }
+
+    /// Retry phase for diagnostics and the strict EU868 trace replay.
+    pub const fn discovery_scan_attempts(&self) -> u8 {
+        self.leaf_sync.disc_attempts()
     }
 
     pub const fn discovery_join(&self) -> &DiscoveryJoinFsm {
@@ -3548,13 +3548,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         // Schedule jittered follow-up discovery retry if still unkeyed after dwell
         let retry_at = now_ms.saturating_add(plan.retry_delay_ms);
-        if (retry_at < self.cfg.sim.sim_duration_ms || self.cfg.sim.sim_duration_ms == 0)
-            && self.leaf_sync.arm_discovery_scan_if_idle(now_ms, retry_at)
-        {
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: retry_at,
-                timer_id: TimerId::DiscoveryScan,
-            });
+        if retry_at < self.cfg.sim.sim_duration_ms || self.cfg.sim.sim_duration_ms == 0 {
+            self.schedule_leaf_scan(now_ms, retry_at, out);
+        }
+    }
+
+    fn schedule_leaf_scan(&mut self, now_ms: u64, at_ms: u64, out: &mut dyn OutputSink) {
+        if !self.leaf_sync.schedule_scan(now_ms, at_ms, out) {
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
+        }
+    }
+
+    fn retry_leaf_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
+        if !self.leaf_sync.flush_scan(now_ms, out) {
+            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
         }
     }
 
@@ -3948,6 +3955,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         self.uplinks.flush_obligations(out);
+        self.retry_leaf_scan(now_ms, out);
         self.advance_time(now_ms);
         self.handle_radio_rx(now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes, out);
     }
@@ -3964,6 +3972,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         self.uplinks.flush_obligations(out);
+        self.retry_leaf_scan(now_ms, out);
         self.advance_time(now_ms);
         self.handle_record_tx(now_ms, event_id, priority, dst, index, body, out);
     }
@@ -3976,6 +3985,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.uplinks.flush_obligations(out);
         match input {
             NodeInput::Timer { now_ms, timer_id } => {
+                self.retry_leaf_scan(now_ms, out);
                 self.advance_time(now_ms);
                 self.handle_timer(now_ms, timer_id, out);
             }
@@ -4000,6 +4010,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.step_radio_rx(now_ms, freq_hz, phy, rssi_dbm, snr_db_x4, bytes, out);
             }
             NodeInput::TxDone { now_ms, tx_id } => {
+                self.retry_leaf_scan(now_ms, out);
                 let now_s = now_ms / 1_000;
                 self.warm.reap_expired(self.rtc_valid, now_s);
                 let ctx = self.power_eval_context();
@@ -4038,6 +4049,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 freq_hz,
                 phy,
             } => {
+                self.retry_leaf_scan(now_ms, out);
                 if let Some(token) = self.radio.ctrl.try_mint_cad_wake_token(self.uses_cad_wor()) {
                     self.wake_from_cad(token, now_ms, freq_hz, phy, out);
                 }
@@ -4046,6 +4058,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms,
                 clock_source,
             } => {
+                self.retry_leaf_scan(now_ms, out);
                 self.advance_time(now_ms);
                 self.cfg.clock_source = clock_source;
                 if let ClockSource::Xtal32k { ppm } = clock_source {

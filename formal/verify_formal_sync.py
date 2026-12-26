@@ -942,6 +942,7 @@ def check_eu868_discovery_conformance(rust_src: str) -> list[str]:
     else:
         kani_src = kani_path.read_text(encoding="utf-8")
         for harness in (
+            "proof_discovery_scan_retry_and_channel_isolation",
             "proof_discovery_join_ack_queue_tier_isolation",
             "proof_discovery_join_fsm_scan_and_stagger_invariants",
             "proof_join_admission_table_tier_isolation",

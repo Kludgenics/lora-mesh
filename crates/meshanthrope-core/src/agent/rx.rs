@@ -576,8 +576,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         adv: SignedDiscoveryAdvert,
         out: &mut dyn OutputSink,
     ) {
-        if self.cfg.role == NodeRoleKind::HilltopAnchor {
-            self.record_neighbor(hdr.src_node, true, snr_db_x4, now_ms);
+        if hdr.src_node == 0 {
             return;
         }
         let authenticated_advert = match self.lookup_peer_pubkey(hdr.src_node) {
@@ -594,6 +593,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             None => false,
         };
+        if self.cfg.role == NodeRoleKind::HilltopAnchor {
+            self.record_neighbor(hdr.src_node, true, snr_db_x4, now_ms);
+            return;
+        }
         let is_ma = (adv.cap_bitmap & 0x02) != 0;
         if self.cfg.role == NodeRoleKind::MicroAnchor && is_ma {
             return; // Never chain MicroAnchor -> MicroAnchor
@@ -615,7 +618,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         };
         let slot_trusted_for_update = self.tracked_anchors[a_idx].is_micro_anchor == is_ma
-            && hdr.src_node != 0
             && (self.tracked_anchors[a_idx].peer_uid == 0
                 || self.tracked_anchors[a_idx].peer_uid == hdr.src_node);
         if !slot_trusted_for_update {
@@ -696,17 +698,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         decoded: DecodedJoinRequest,
         out: &mut dyn OutputSink,
     ) {
-        if !self.is_infra_role() {
+        if !self.is_infra_role() || hdr.src_node == 0 {
             return;
         }
-        if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
-            self.cell_interest_bloom.insert(hdr.src_node as u64);
-        }
+        let Some(channel) = JoinAckChannel::from_rx_freq(
+            self.cfg.region,
+            self.cfg.working_freq_hz,
+            self.cfg.discovery_freq_hz,
+            rx_freq_hz,
+        ) else {
+            return;
+        };
         let req = decoded.req;
         let sender_role = decoded.sender_role;
         let target_id = req.repeater_id;
-        if target_id != 0 && CellId(target_id) != self.cell_id && hdr.dst_node != self.cfg.node_uid
-        {
+        if !DiscoveryJoinFsm::accepts_join_request(
+            hdr.dst_node,
+            target_id,
+            self.cfg.node_uid,
+            self.cell_id.0,
+        ) {
             return;
         }
         // Enforce MicroAnchor never chains with another MicroAnchor!
@@ -739,6 +750,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             return;
         }
+        if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
+            self.cell_interest_bloom.insert(hdr.src_node as u64);
+        }
         let existing_tier = self.join_admission.lookup_tier(hdr.src_node);
         let ack_tier = existing_tier.max(if pow_verified {
             RepTier::PowBacked
@@ -758,12 +772,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // Reply on the EXACT frequency on which `JoinReq` arrived (`inv_join_freq_symmetry`),
         // staggered by SNR/role on EU868 so stronger HilltopAnchors win and MicroAnchors cancel
         // upon overhearing a HilltopAnchor JoinAck.
-        let channel = JoinAckChannel::from_rx_freq(
-            self.cfg.region,
-            self.cfg.working_freq_hz,
-            self.cfg.discovery_freq_hz,
-            rx_freq_hz,
-        );
         let req_sched = JoinAckScheduleRequest {
             region: self.cfg.region,
             role: self.cfg.role,
@@ -796,20 +804,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         decoded: DecodedJoinAck,
         out: &mut dyn OutputSink,
     ) {
+        if hdr.src_node == 0 {
+            return;
+        }
+        let Some(channel) = JoinAckChannel::from_rx_freq(
+            self.cfg.region,
+            self.cfg.working_freq_hz,
+            self.cfg.discovery_freq_hz,
+            rx_freq_hz,
+        ) else {
+            return;
+        };
         let is_ma = decoded.from_micro;
         if self.is_infra_role() {
             // Overhearing a HilltopAnchor's JoinAck cancels redundant pending JoinAcks
             // for the same leaf on the matching frequency (`stepMicroSuppressJoinAck` in `eu868_discovery.qnt`).
             if !is_ma {
-                let rx_channel = JoinAckChannel::from_rx_freq(
-                    self.cfg.region,
-                    self.cfg.working_freq_hz,
-                    self.cfg.discovery_freq_hz,
-                    rx_freq_hz,
-                );
                 let _ = self
                     .discovery_join
-                    .suppress_on_hilltop_overhear(hdr.dst_node, rx_channel);
+                    .suppress_on_hilltop_overhear(hdr.dst_node, channel);
             }
             return;
         }
@@ -834,7 +847,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         };
         let slot_trusted_for_update = self.tracked_anchors[a_idx].is_micro_anchor == is_ma
-            && hdr.src_node != 0
             && (self.tracked_anchors[a_idx].peer_uid == 0
                 || self.tracked_anchors[a_idx].peer_uid == hdr.src_node);
         if !slot_trusted_for_update {

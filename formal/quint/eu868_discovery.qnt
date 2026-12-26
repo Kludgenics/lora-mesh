@@ -102,20 +102,23 @@ module eu868_discovery {
     lastAction' = ActInit,
   }
 
+  // After backoff caps at five, only parity matters. Keep both mature phases
+  // reachable indefinitely, including the 6 -> 5 transition.
+  pure def nextScan(previous: int): int = if (previous == 6) 5 else previous + 1
+
   // Attempt 0 (`attempts' = 1`): hilltop-only on FREQ_DISC (`leafSolicitsMicro = false`).
   // Attempt 2 (`attempts' = 3`): escalates to `leafSolicitsMicro = true` for shadowed leaves.
   action stepLeafScanDisc = all {
     leafState == Unkeyed,
-    leafScanAttempts < 4,
     leafScanAttempts % 2 == 0,
     leafHilltopVisible' = leafHilltopVisible,
     leafMicroVisible' = leafMicroVisible,
     leafState' = leafState,
-    leafScanAttempts' = leafScanAttempts + 1,
+    leafScanAttempts' = nextScan(leafScanAttempts),
     leafListenFreq' = FREQ_DISC,
     leafSentJoinReq' = true,
     leafJoinReqFreq' = FREQ_DISC,
-    leafSolicitsMicro' = (leafScanAttempts + 1) >= 3,
+    leafSolicitsMicro' = (nextScan(leafScanAttempts)) >= 3,
     hilltop0PendingAckFreq' = 0,
     hilltop0DelayMs' = 0,
     hilltop1PendingAckFreq' = 0,
@@ -133,16 +136,15 @@ module eu868_discovery {
   // Attempt 3 (`attempts' = 4`): shadowed leaf escalates (`leafSolicitsMicro = true`) on FREQ_WORK.
   action stepLeafScanWork = all {
     leafState == Unkeyed,
-    leafScanAttempts < 4,
     leafScanAttempts % 2 == 1,
     leafHilltopVisible' = leafHilltopVisible,
     leafMicroVisible' = leafMicroVisible,
     leafState' = leafState,
-    leafScanAttempts' = leafScanAttempts + 1,
+    leafScanAttempts' = nextScan(leafScanAttempts),
     leafListenFreq' = FREQ_WORK,
     leafSentJoinReq' = true,
     leafJoinReqFreq' = FREQ_WORK,
-    leafSolicitsMicro' = (leafScanAttempts + 1) >= 3,
+    leafSolicitsMicro' = (nextScan(leafScanAttempts)) >= 3,
     hilltop0PendingAckFreq' = 0,
     hilltop0DelayMs' = 0,
     hilltop1PendingAckFreq' = 0,
@@ -425,7 +427,14 @@ module eu868_discovery {
     (leafState == Unkeyed and leafScanAttempts <= 2) implies
       (not(leafSolicitsMicro) and microPendingAckFreq == 0 and airAckRole != ROLE_MICRO)
 
+  val inv_scan_phase: bool = (leafState == Unkeyed and leafScanAttempts > 0) implies and {
+    leafScanAttempts <= 6,
+    leafListenFreq == (if (leafScanAttempts % 2 == 1) FREQ_DISC else FREQ_WORK),
+    leafSolicitsMicro == (leafScanAttempts >= 3),
+  }
+
   val inv_all = and(
+    inv_scan_phase,
     inv_join_freq_symmetry,
     inv_working_fallback_solicits_join,
     inv_staggered_join_ack_ordering,
@@ -440,7 +449,7 @@ module eu868_discovery {
   //   (2) Reset to LoS leaf that misses attempts 1-2, escalates on attempt 3/4 (`leafSolicitsMicro`),
   //       Hilltop0 beats MicroAnchor and MicroAnchor suppresses via overhear -> HilltopLocked;
   //   (3) Reset to shadowed leaf (`hilltopVisible = false`), misses attempts 1-2 (MicroAnchor silent!),
-  //       escalates on attempts 3-4 (`leafSolicitsMicro`), MicroAnchor replies on FREQ_WORK -> MicroLocked.
+  //       escalates on attempts 3-4 (`leafSolicitsMicro`), cycle twice at capped backoff, then join on FREQ_WORK.
   run witness_eu868_discovery_handoff = {
     init
       .then(stepLeafScanDisc)
@@ -461,6 +470,10 @@ module eu868_discovery {
       .then(stepMicroSuppressJoinAck)
       .then(stepLeafRxHilltopJoinAck)
       .then(stepResetLeaf(false))
+      .then(stepLeafScanDisc)
+      .then(stepLeafScanWork)
+      .then(stepLeafScanDisc)
+      .then(stepLeafScanWork)
       .then(stepLeafScanDisc)
       .then(stepLeafScanWork)
       .then(stepLeafScanDisc)
