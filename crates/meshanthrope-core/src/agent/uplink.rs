@@ -2278,7 +2278,7 @@ pub(crate) fn on_rx_app_uplink<const R: usize, const A: usize>(
     if is_hilltop && is_uplink {
         let tier = state.join_admission.lookup_tier(hdr.src_node);
         let is_p0 = super::u8_to_priority(up.prio_flags) == Priority::P0Sos;
-        if !crate::mailbox::insert_mailbox_generic(
+        if !super::direct_p2p::admit_mailbox_entry(
             state.mailbox,
             hdr.src_node,
             hdr.dst_node as u64,

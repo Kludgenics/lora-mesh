@@ -11,6 +11,7 @@
 pub mod beacon;
 pub mod body_fetch;
 pub mod cursor_handoff;
+pub mod direct_p2p;
 pub mod join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
@@ -100,7 +101,7 @@ use crate::discovery::{
 };
 use crate::dtn::Priority;
 use crate::identity::{CryptoHash, CryptoVerifier, DeviceId};
-use crate::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier};
+use crate::mailbox::{MailboxSlot, RecipientBloom64, RepTier};
 use crate::mission_sleep::{
     power_state_triggers_amnesia, resolve_mission_power_state, IdleSleepPolicy, MissionSleepInputs,
 };

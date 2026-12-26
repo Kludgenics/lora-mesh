@@ -1422,7 +1422,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             self.cfg.bundle_burst_cap,
                         );
                         *scope_mask = scope_mask.union(cell_mask);
-                        crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
+                        crate::agent::direct_p2p::drain_epoch_mailbox(&mut self.mailbox);
                         self.radio.last_bcast_base = self.radio.last_bcast_base.min(base_seq);
                         self.radio.last_bcast_end = self.radio.last_bcast_end.max(end_seq);
                         let new_head = self.bcast_hist[0].max(end_seq);
@@ -1456,7 +1456,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             out,
         );
         let new_head = if started {
-            crate::mailbox::drain_mailbox_epoch(&mut self.mailbox);
+            crate::agent::direct_p2p::drain_epoch_mailbox(&mut self.mailbox);
             self.radio.last_bcast_base = base_seq;
             self.radio.last_bcast_end = end_seq;
             self.radio.last_bcast_ms = now_ms;

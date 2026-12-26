@@ -897,13 +897,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     // -------------------------------------------------------------------------
 
     fn is_direct_p2p_eligible(&self, dst: Option<u32>, now_ms: u64) -> bool {
-        dst.is_some_and(|dst_uid| {
-            self.lookup_neighbor_snr_x4(dst_uid, now_ms)
-                .is_some_and(|snr| {
-                    snr >= demod_snr_x4(self.cfg.base_phy)
-                        .saturating_add(self.cfg.direct_p2p_snr_margin_db_x4.max(24))
-                })
-        })
+        let snr = dst.and_then(|dst_uid| self.lookup_neighbor_snr_x4(dst_uid, now_ms));
+        direct_p2p::is_direct_p2p_eligible(
+            snr,
+            self.cfg.base_phy,
+            self.cfg.direct_p2p_snr_margin_db_x4,
+        )
     }
 
     fn select_uplink_phy_token(

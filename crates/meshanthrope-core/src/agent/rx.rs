@@ -982,7 +982,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if is_hilltop && is_uplink && unpacked_cnt > 0 {
             let tier = self.join_admission.lookup_tier(hdr.src_node);
             let is_p0 = u8_to_priority(unpacked[0].priority_flags) == Priority::P0Sos;
-            if !insert_mailbox_generic(
+            if !direct_p2p::admit_mailbox_entry(
                 &mut self.mailbox,
                 hdr.src_node,
                 hdr.dst_node as u64,
@@ -1943,57 +1943,49 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-        if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
-            return;
-        }
-        let event_id = decoded.event_id;
-        let wire_prio = u8_to_priority(decoded.prio_flags);
-        let idx = decoded.index;
+        let ctx = direct_p2p::DirectP2pCtx {
+            node_uid: self.cfg.node_uid,
+            enable_tpc: self.cfg.enable_tpc,
+            is_concentrator: self.cfg.is_concentrator,
+        };
+        let sender_tier = self.join_admission.lookup_tier(hdr.src_node);
         let rec_body = decoded.record_body;
-        if !idx.is_tombstone() && rec_body.len() < idx.body_len as usize {
-            if !self.record_store.contains(&idx.record_id) {
-                let prio = if wire_prio == Priority::P2Backfill {
-                    Priority::P2Backfill
-                } else if wire_prio == Priority::P0Sos || idx.is_priority_p0() {
-                    Priority::P0Sos
-                } else {
-                    Priority::P1Standard
-                };
-                self.enqueue_pending_body_fetch(hdr.src_node, event_id, idx, prio);
+        match direct_p2p::on_rx_direct_data(
+            &ctx,
+            snr_db_x4,
+            hdr,
+            decoded,
+            sender_tier,
+            &mut self.record_store,
+        ) {
+            direct_p2p::DirectDataOutcome::Ignored => {}
+            direct_p2p::DirectDataOutcome::FetchBody {
+                src_node,
+                event_id,
+                index,
+                prio,
+            } => {
+                self.enqueue_pending_body_fetch(src_node, event_id, index, prio);
                 self.pump_next_body_fetch(now_ms, out);
             }
-            return;
+            direct_p2p::DirectDataOutcome::Delivered {
+                event_id,
+                index,
+                adr_tpc_byte,
+            } => {
+                self.emit_record_deliver(event_id, index, rec_body, out);
+                self.send_link_ack(
+                    now_ms,
+                    hdr.src_node,
+                    event_id,
+                    0,
+                    true,
+                    PhyLeaseToken::Base,
+                    adr_tpc_byte,
+                    out,
+                );
+            }
         }
-        let policy = if idx.is_latest_wins() {
-            StorePolicy::LatestWins
-        } else {
-            StorePolicy::AppendOnly
-        };
-        let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
-            || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
-        {
-            Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
-        } else {
-            None
-        };
-        let tier = record_retention_tier(wire_prio, &idx, trusted);
-        let _ = self.record_store.insert(idx, rec_body, policy, tier);
-        self.emit_record_deliver(event_id, idx, rec_body, out);
-        let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
-            encode_single_radio_tpc_snr_byte(snr_db_x4)
-        } else {
-            0
-        };
-        self.send_link_ack(
-            now_ms,
-            hdr.src_node,
-            event_id,
-            0,
-            true,
-            PhyLeaseToken::Base,
-            adr_tpc,
-            out,
-        );
     }
 
     fn on_rx_body_req(
