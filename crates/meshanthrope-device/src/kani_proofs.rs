@@ -1294,7 +1294,7 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
     use crate::clocks::{
         clamp_sleep_clock_ppm, plan_sleep_clocks, BoardClocks, LowFreqClockDiscovery,
         SleepClockState, XtalProbeOutcome, MAX_SLEEP_CLOCK_PPM, MIN_SLEEP_CLOCK_PPM,
-        RTC_CLOCK_RETENTION_WORDS,
+        RC_CAL_INTERVAL_MS, RTC_CLOCK_RETENTION_WORDS,
     };
     use crate::retention::{RetentionError, RtcBlockTag, RtcRetentionSlot};
 
@@ -1363,7 +1363,9 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
 
     let mut state = SleepClockState::from_plan(plan);
     let mut sched = WakeScheduler::<2>::new(4_000, 1_000);
-    assert!(state.sync_rc_cal_hook(&mut sched, 60_000, 800) == plan.needs_rc_calibration);
+    assert!(
+        state.sync_rc_cal_hook(&mut sched, RC_CAL_INTERVAL_MS, 800) == plan.needs_rc_calibration
+    );
 
     let period_q19: u32 = kani::any();
     let recorded = state.record_rc_cal(period_q19);
@@ -1615,4 +1617,104 @@ fn proof_rtc_allocator_storable_handles_and_deep_sleep_permit() {
         "headless board refuses unwakeable deep sleep permit"
     );
     kani::cover!(permit.is_ok(), "wakeable deep sleep permit minted");
+}
+
+/// Proof #18 (`MA-56`): Cross-crate `miser`/`meshanthrope-device` <-> `meshanthrope-core`
+/// clock-drift contract:
+/// 1. `RC_CAL_INTERVAL_MS (60_000) <= DEFAULT_OBSERVE_MAX_GAP_MS (65_000)` so consecutive
+///    RC-calibration observations at any `dt_ms in 1..=RC_CAL_INTERVAL_MS` (including `u32`
+///    timestamp wraparound) NEVER trigger `RtcMarginEstimator::observe_at` gap-reset, whereas
+///    `dt_ms == DEFAULT_OBSERVE_MAX_GAP_MS + 1` DOES reset `samples` back to `1`.
+/// 2. `SleepClockCoreExt::to_core_clock_source` maps `Xtal32k`, calibrated `InternalRc`, and
+///    uncalibrated `InternalRc` to their exact `ClockSource` variants with bounded `effective_ppm`.
+#[kani::proof]
+fn proof_rc_cal_interval_prevents_rtc_margin_gap_reset() {
+    use crate::clocks::{
+        plan_sleep_clocks, BoardClocks, LowFreqClockDiscovery, SleepClockCoreExt, SleepClockState,
+        XtalProbeOutcome, MAX_SLEEP_CLOCK_PPM, RC_CAL_INTERVAL_MS,
+    };
+    use meshanthrope_core::rtc_margin::{
+        ClockSource, Confidence, Coverage, RtcMarginEstimator, RtcPolicy,
+        DEFAULT_OBSERVE_MAX_GAP_MS, RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM,
+    };
+
+    // Independent pinned-literal contract oracle.
+    assert!(RC_CAL_INTERVAL_MS == 60_000);
+    assert!(DEFAULT_OBSERVE_MAX_GAP_MS == 65_000);
+    assert!(RC_CAL_INTERVAL_MS <= DEFAULT_OBSERVE_MAX_GAP_MS);
+
+    let t0: u32 = kani::any();
+    let dt_ms: u32 = kani::any();
+    kani::assume(dt_ms >= 1 && dt_ms <= DEFAULT_OBSERVE_MAX_GAP_MS + 1);
+
+    // Fixed Q19 period (0x0008_0000 = 524_288) with a small 630 ppm offset avoids symbolic division
+    // while exercising the full `observe_at` gap-reset boundary across arbitrary `t0`/`dt_ms`.
+    const P0: u32 = 524_288;
+    const P1: u32 = 524_618;
+    const P2: u32 = 524_298;
+
+    let mut est = RtcMarginEstimator::new(RtcPolicy {
+        coverage: Coverage::P99,
+        confidence: Confidence::C95,
+    });
+    let r1 = est.observe_at(t0, P0, P1, DEFAULT_OBSERVE_MAX_GAP_MS);
+    assert!(r1.samples == 1);
+
+    let t1 = t0.wrapping_add(dt_ms);
+    let r2 = est.observe_at(t1, P1, P2, DEFAULT_OBSERVE_MAX_GAP_MS);
+    if dt_ms <= RC_CAL_INTERVAL_MS {
+        // Within the RC_CAL_INTERVAL_MS hook cadence, gap-reset MUST NOT fire.
+        assert!(r2.samples == 2);
+    } else if dt_ms > DEFAULT_OBSERVE_MAX_GAP_MS {
+        // Exceeding DEFAULT_OBSERVE_MAX_GAP_MS MUST reset the estimator (samples restarts at 1).
+        assert!(r2.samples == 1);
+        assert!(r2.margin_ppm.is_none());
+    }
+
+    // Projection contract: Xtal32k vs InternalRc (calibrated vs uncalibrated).
+    let has_xtal: bool = kani::any();
+    let has_cal: bool = kani::any();
+    let margin_ppm: u32 = kani::any();
+    kani::assume(margin_ppm >= RC_CALIBRATED_FLOOR_PPM && margin_ppm < 10_000);
+    let clocks = BoardClocks {
+        lfclk: if has_xtal {
+            LowFreqClockDiscovery::ProbeExternalXtal32k {
+                xtal_accuracy_ppm: 30,
+                rc_accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
+            }
+        } else {
+            LowFreqClockDiscovery::InternalRcOnly {
+                accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
+            }
+        },
+        hf_xtal_ble_lp_fallback: false,
+    };
+    let probe = if has_xtal {
+        XtalProbeOutcome::Oscillating
+    } else {
+        XtalProbeOutcome::Skipped
+    };
+    let plan = plan_sleep_clocks(clocks, probe);
+    let mut state = SleepClockState::from_plan(plan);
+    let mut sched = WakeScheduler::<2>::new(4_000, 1_000);
+    assert!(state.sync_rc_cal_hook(&mut sched, RC_CAL_INTERVAL_MS, 800) == !has_xtal);
+    if !has_xtal && has_cal {
+        assert!(state.record_rc_cal(P1));
+    }
+    let cs = state.to_core_clock_source(if has_cal { Some(margin_ppm) } else { None });
+    if has_xtal {
+        assert!(cs == ClockSource::Xtal32k { ppm: 30 });
+        assert!(cs.effective_ppm() == 30);
+    } else if has_cal {
+        assert!(cs == ClockSource::CalibratedRc { margin_ppm });
+        assert!(cs.effective_ppm() < 10_000);
+    } else {
+        assert!(cs == ClockSource::UncalibratedRc);
+        assert!(cs.effective_ppm() == RC_STOCK_FALLBACK_PPM);
+    }
+
+    kani::cover!(dt_ms == RC_CAL_INTERVAL_MS && !has_xtal && has_cal);
+    kani::cover!(dt_ms == DEFAULT_OBSERVE_MAX_GAP_MS + 1);
+    kani::cover!(has_xtal);
+    kani::cover!(!has_xtal && !has_cal);
 }

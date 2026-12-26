@@ -120,7 +120,7 @@ use crate::rtc_margin::{
 };
 use crate::state_plane::{LatestStateSlot, LatestStateTable};
 use crate::toa::{phy_toa_ms_ceil, BandwidthKhz, PhyModulation, SpreadingFactor};
-use crate::ulp::{evaluate_ulp_beacon_check, RtcBeaconCache, UlpWakeDecision};
+use crate::ulp::{RtcBeaconCache, UlpWakeDecision};
 
 /// Named key-table entry replacing raw `(u32, [u8; 32], bool)` tuples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

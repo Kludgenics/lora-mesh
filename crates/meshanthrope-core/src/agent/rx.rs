@@ -289,18 +289,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         // Crystal/temp drift is evaluated once inside `on_beacon_tick` via
         // `evaluate_leaf_beacon_wake`; a physically received HilltopAnchor beacon
-        // always proceeds directly to ULP check and `record_beacon_lock`.
-
-        // ULP beacon fingerprint offload check
-        let drift_now = self.rendezvous.drift_accum_ms;
-        let guard_now = self.rendezvous.max_guard_ms;
-        let ulp_decision = evaluate_ulp_beacon_check(
+        // always runs ULP check + relock through `evaluate_leaf_rx_beacon_and_relock`.
+        let ulp_decision = self.rendezvous.evaluate_leaf_rx_beacon_and_relock(
             &mut self.ulp_cache,
             beacon,
             self.active_epoch,
             Some(self.cfg.node_uid as u64),
-            drift_now,
-            guard_now,
         );
         if matches!(ulp_decision, UlpWakeDecision::StayInLowPower) {
             self.stats.ulp_silent_skips = self.stats.ulp_silent_skips.saturating_add(1);

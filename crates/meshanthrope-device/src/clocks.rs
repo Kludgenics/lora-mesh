@@ -2,7 +2,7 @@
 //! re-exported from [`miser::clocks`], bridged to `meshanthrope_core` [`BoardTarget`] & [`ClockSource`].
 
 use meshanthrope_core::boards::BoardTarget;
-use meshanthrope_core::rtc_margin::ClockSource;
+use meshanthrope_core::rtc_margin::{ClockSource, DEFAULT_OBSERVE_MAX_GAP_MS};
 
 pub use miser::clocks::{
     clamp_sleep_clock_ppm, plan_sleep_clocks, BleIdleAction, BleIdlePolicy, BleSleepClockChoice,
@@ -10,6 +10,15 @@ pub use miser::clocks::{
     SleepClockPlan, SleepClockState, XtalProbeOutcome, MAX_SLEEP_CLOCK_PPM, MIN_SLEEP_CLOCK_PPM,
     RC_CAL_HOOK_ID, RTC_CLOCK_PAYLOAD_WORDS, RTC_CLOCK_RETENTION_WORDS,
 };
+
+/// Default RC-oscillator calibration hook period (`60 s`) for RC-only boards.
+///
+/// Must remain `<= meshanthrope_core::rtc_margin::DEFAULT_OBSERVE_MAX_GAP_MS` (`65 s`)
+/// so `RtcMarginEstimator::observe_at` never resets to `UncalibratedRc` (`70,000 ppm`)
+/// across long `70–85 s` beacon intervals (`MA-56`).
+pub const RC_CAL_INTERVAL_MS: u32 = 60_000;
+
+const _: () = assert!(RC_CAL_INTERVAL_MS <= DEFAULT_OBSERVE_MAX_GAP_MS);
 
 /// `meshanthrope-core` [`BoardTarget`] extension on [`CpuClockProfile`].
 pub trait CpuClockBoardExt {
@@ -76,7 +85,7 @@ mod tests {
 
         let mut sched = WakeScheduler::<4>::new(5_000, 1_000);
         let nrf_state = SleepClockState::from_plan(nrf_plan);
-        assert!(!nrf_state.sync_rc_cal_hook(&mut sched, 60_000, 800));
+        assert!(!nrf_state.sync_rc_cal_hook(&mut sched, RC_CAL_INTERVAL_MS, 800));
         assert_eq!(
             nrf_state.to_core_clock_source(None),
             ClockSource::Xtal32k { ppm: 30 }
@@ -89,7 +98,7 @@ mod tests {
         assert!(!esp_plan.uses_ext_xtal32k);
         assert!(esp_plan.needs_rc_calibration);
         let mut esp_state = SleepClockState::from_plan(esp_plan);
-        assert!(esp_state.sync_rc_cal_hook(&mut sched, 60_000, 800));
+        assert!(esp_state.sync_rc_cal_hook(&mut sched, RC_CAL_INTERVAL_MS, 800));
         assert_eq!(
             esp_state.to_core_clock_source(Some(6_000)),
             ClockSource::UncalibratedRc

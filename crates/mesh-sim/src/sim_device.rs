@@ -14,7 +14,8 @@ use meshanthrope_device::battery::BatterySamplerPolicy;
 use meshanthrope_device::cadence::BleCompanionController;
 use meshanthrope_device::clocks::{
     plan_sleep_clocks, BoardClocks, BoardClocksTargetExt, CpuClockBoardExt, CpuClockProfile,
-    SleepClockState, XtalProbeOutcome, RC_CAL_HOOK_ID, RTC_CLOCK_RETENTION_WORDS,
+    SleepClockState, XtalProbeOutcome, RC_CAL_HOOK_ID, RC_CAL_INTERVAL_MS,
+    RTC_CLOCK_RETENTION_WORDS,
 };
 use meshanthrope_device::radio_bridge::{DriverCommand, RadioBridge};
 use meshanthrope_device::retention::{RtcMarginRetention, RTC_MARGIN_RETENTION_WORDS};
@@ -34,7 +35,6 @@ const MCU_LOCAL_CRYPTO_BURST_US: u64 = 2_500;
 /// Sleep-exit/entry overhead (1 ms) when a quiet node must wake solely for overdue maintenance.
 const MCU_STANDALONE_WAKE_OVERHEAD_US: u64 = 1_000;
 
-const RC_CAL_INTERVAL_MS: u32 = 60_000;
 const BAT_OCV_INTERVAL_MS: u32 = 120_000;
 const HOUSEKEEPING_INTERVAL_MS: u32 = 60_000;
 
@@ -807,5 +807,119 @@ mod tests {
         );
         assert!(dev.rc_cal_runs >= 6);
         assert!(dev.standalone_wakes >= 4);
+    }
+
+    #[test]
+    fn rc_only_battery_leaves_hold_sub_1pct_guard_lock_and_zero_sync_loss_over_two_hours() {
+        use meshanthrope_core::agent::{
+            AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, TimerId,
+        };
+        use meshanthrope_core::codec::{BeaconFrame, BEACON_EXT_LEN};
+        use meshanthrope_core::discovery::RendezvousPhase;
+        use meshanthrope_core::reconcile::NodeRoleKind;
+        use meshanthrope_core::rtc_margin::ClockSource;
+        use meshanthrope_crypto::RustCryptoProvider;
+
+        for board in [BoardTarget::HeltecV3, BoardTarget::XiaoEsp32S3WioSx1262] {
+            let mut dev = SimDevice::new(board, false);
+            let mut cfg = AnchorAgentConfig::default_us915(0x5601, 1, NodeRoleKind::BatteryLeaf);
+            cfg.board = board;
+            cfg.beacon_interval_s = 75;
+            cfg.clock_source = dev.core_clock_source();
+            let working_freq_hz = cfg.working_freq_hz;
+            let base_phy = cfg.base_phy;
+            let mut leaf = AnchorBeaconedAgent::<16, _>::new(
+                cfg.into_validated().unwrap(),
+                RustCryptoProvider,
+            );
+            let mut out = AgentOutputBuf::<16>::new();
+            leaf.bootstrap(0, &mut out);
+
+            let send_bcn = |agent: &mut AnchorBeaconedAgent<16, RustCryptoProvider>,
+                            seq: u16,
+                            at_ms: u64,
+                            buf: &mut AgentOutputBuf<16>| {
+                let bcn = BeaconFrame {
+                    ver_flags: 0x10,
+                    cell_id: 0xA056,
+                    beacon_seq: seq,
+                    epoch: 1,
+                    util_pct: 5,
+                    active_cnt: seq,
+                    cell_state_fp: 0x5656_1234,
+                    mac_trunc: 0xA5A5_5A5A,
+                    ext_mailbox_bloom: None,
+                };
+                let mut raw = [0u8; BEACON_EXT_LEN];
+                let n = bcn.encode(&mut raw);
+                buf.clear();
+                agent.step(
+                    NodeInput::RadioRx {
+                        now_ms: at_ms,
+                        freq_hz: working_freq_hz,
+                        phy: base_phy,
+                        rssi_dbm: -72,
+                        snr_db_x4: 40,
+                        bytes: &raw[..n],
+                    },
+                    buf,
+                );
+            };
+
+            // Initial hilltop beacon lock at t = 1_000 ms.
+            send_bcn(&mut leaf, 1, 1_000, &mut out);
+            assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+
+            // Simulate 2 hours (96 x 75 s beacons = 7,200 s) with 60 s RC_CAL_HOOK_ID wakes.
+            let mut max_calibrated_ppm = 0u32;
+            let mut calibrated_epochs = 0u32;
+            for step_idx in 1..=96u64 {
+                let tick_ms = 1_000 + step_idx * 75_000;
+                dev.on_timer_fired(tick_ms);
+                if let Some(cs) = dev.take_clock_source_update() {
+                    out.clear();
+                    leaf.step(
+                        NodeInput::ClockSourceUpdated {
+                            now_ms: tick_ms,
+                            clock_source: cs,
+                        },
+                        &mut out,
+                    );
+                }
+                out.clear();
+                leaf.step(
+                    NodeInput::Timer {
+                        now_ms: tick_ms,
+                        timer_id: TimerId::BeaconTick,
+                    },
+                    &mut out,
+                );
+                assert_eq!(
+                    leaf.phase(),
+                    RendezvousPhase::LocalWorkingSlot,
+                    "{board:?} step {step_idx}: false SyncLostFallback on BeaconTick"
+                );
+                send_bcn(&mut leaf, (step_idx as u16) + 1, tick_ms + 40, &mut out);
+                assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+                if step_idx >= 5 {
+                    match leaf.effective_clock_source() {
+                        ClockSource::CalibratedRc { margin_ppm } => {
+                            calibrated_epochs += 1;
+                            max_calibrated_ppm = max_calibrated_ppm.max(margin_ppm);
+                            assert!(
+                                margin_ppm < 10_000,
+                                "{board:?} step {step_idx}: expected < 1% (< 10_000 ppm) calibrated guard, got {margin_ppm}"
+                            );
+                        }
+                        other => panic!(
+                            "{board:?} step {step_idx}: expected CalibratedRc after warmup, got {other:?}"
+                        ),
+                    }
+                }
+            }
+            assert_eq!(leaf.telemetry_stats().drift_sync_losses, 0);
+            assert_eq!(calibrated_epochs, 92);
+            assert!(max_calibrated_ppm > 0 && max_calibrated_ppm < 10_000);
+        }
     }
 }

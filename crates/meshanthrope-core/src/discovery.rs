@@ -543,6 +543,29 @@ impl RendezvousState {
             proactive_cursor_sync: missed_since_sync,
         }
     }
+
+    /// Authoritative production transition for a `BatteryLeaf` / `MobileFerry` receiving a
+    /// `HilltopAnchor` beacon (`on_rx_beacon`): evaluates ULP beacon offload against the
+    /// single-evaluated drift state (never re-charging crystal drift) and atomically relocks
+    /// `LocalWorkingSlot` (`drift_accum_ms = 0`, `missed_beacons = 0`).
+    pub fn evaluate_leaf_rx_beacon_and_relock(
+        &mut self,
+        ulp_cache: &mut crate::ulp::RtcBeaconCache,
+        beacon: &crate::codec::BeaconFrame,
+        active_epoch: u16,
+        node_uid: Option<u64>,
+    ) -> crate::ulp::UlpWakeDecision {
+        let decision = crate::ulp::evaluate_ulp_beacon_check(
+            ulp_cache,
+            beacon,
+            active_epoch,
+            node_uid,
+            self.drift_accum_ms,
+            self.max_guard_ms,
+        );
+        self.record_beacon_lock(beacon.cell_id, beacon.epoch.max(1));
+        decision
+    }
 }
 
 /// Active periodic `MicroAnchorPull` schedule bound to a specific `cell_id` so a stale

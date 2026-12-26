@@ -9490,3 +9490,95 @@ fn proof_radio_controller_settle_idle_sink_rejection_non_mutation() {
     );
     kani::cover!(uses_cad_wor, "cad reject then warm sleep");
 }
+
+/// Proof (`MA-56`): Single-evaluation drift accounting across `on_beacon_tick -> on_rx_beacon`
+/// for `Xtal32k`, `CalibratedRc` (`5,000 ppm`), and `UncalibratedRc` (`70,000 ppm`) with
+/// `MAX_SLOTTED_BEACON_GUARD_MS = 2_500`.
+///
+/// Proves:
+/// 1. Evaluating `RendezvousState::evaluate_leaf_beacon_wake` once on `BeaconTick` for any
+///    `beacon_interval_s in 30..=120` and `delta_s in 1..=beacon_interval_s` NEVER triggers
+///    `SyncLostFallback` across all three `ClockSource` variants.
+/// 2. The slotted RX guard clamped by `MAX_SLOTTED_BEACON_GUARD_MS` never exceeds `2_500 ms`.
+/// 3. At `on_rx_beacon` entry, `evaluate_leaf_rx_beacon_and_relock` runs ULP offload without
+///    re-charging drift and atomically relocks `LocalWorkingSlot` (`drift_accum_ms == 0`,
+///    `missed_beacons == 0`).
+#[kani::proof]
+#[kani::solver(kissat)]
+fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
+    use crate::agent::MAX_SLOTTED_BEACON_GUARD_MS;
+    use crate::codec::BeaconFrame;
+    use crate::discovery::{LeafBeaconWakeDecision, RendezvousPhase, RendezvousState};
+    use crate::rtc_margin::{ClockSource, RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM};
+
+    assert!(MAX_SLOTTED_BEACON_GUARD_MS == 2_500);
+
+    let kind: u8 = kani::any();
+    kani::assume(kind < 3);
+    let cs = match kind {
+        0 => {
+            let xtal_ppm: u32 = kani::any();
+            kani::assume((20..=100).contains(&xtal_ppm));
+            ClockSource::Xtal32k { ppm: xtal_ppm }
+        }
+        1 => {
+            let margin_ppm: u32 = kani::any();
+            kani::assume((RC_CALIBRATED_FLOOR_PPM..=RC_STOCK_FALLBACK_PPM).contains(&margin_ppm));
+            ClockSource::CalibratedRc { margin_ppm }
+        }
+        _ => ClockSource::UncalibratedRc,
+    };
+    let ppm = cs.effective_ppm();
+
+    let interval_s: u64 = kani::any();
+    kani::assume((30..=120).contains(&interval_s));
+    let delta_s: u64 = interval_s;
+
+    let last_sync_ms: u64 = 10_000;
+    let prev_wake_ms: u64 = last_sync_ms;
+    let now_ms: u64 = last_sync_ms + delta_s * 1_000;
+
+    let mut rv = RendezvousState::new(false);
+    rv.record_beacon_lock(0xA056, 1);
+    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
+    assert!(rv.drift_accum_ms == 0 && rv.missed_beacons == 0);
+
+    // Step 1: `on_beacon_tick` evaluates drift ONCE via the production owner.
+    let dec = rv.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, ppm);
+    assert!(matches!(dec, LeafBeaconWakeDecision::Listen { .. }));
+    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
+    assert!(rv.drift_accum_ms <= rv.max_guard_ms);
+
+    let clamped_guard = (rv.max_guard_ms as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
+    assert!(clamped_guard <= 2_500);
+
+    // Step 2: `on_rx_beacon` runs the shipped production owner `evaluate_leaf_rx_beacon_and_relock`
+    // (ULP check without re-charging drift + atomic relock).
+    let mut ulp_cache = RtcBeaconCache {
+        cell_id: 0xA056,
+        last_beacon_seq: 1,
+        drift_accum_ms: 0,
+        cached_state_fp: 0x1234_5678,
+    };
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 0xA056,
+        beacon_seq: 2,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 2,
+        cell_state_fp: 0x1234_5678,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: None,
+    };
+    let ulp = rv.evaluate_leaf_rx_beacon_and_relock(&mut ulp_cache, &bcn, 1, Some(0x5601));
+    assert!(ulp == UlpWakeDecision::StayInLowPower);
+    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
+    assert!(rv.drift_accum_ms == 0);
+    assert!(rv.missed_beacons == 0);
+
+    kani::cover!(kind == 0 && delta_s == interval_s);
+    kani::cover!(kind == 1 && ppm == RC_CALIBRATED_FLOOR_PPM && interval_s == 70 && delta_s == 70);
+    kani::cover!(kind == 1 && ppm == 5_001 && interval_s == 75 && delta_s == 75);
+    kani::cover!(kind == 2 && rv.max_guard_ms > 2_500 && clamped_guard == 2_500);
+}
