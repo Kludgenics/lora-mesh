@@ -353,11 +353,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms,
             phy_token,
             peer_uid,
-            peer_cell_id,
-            known_seq,
-            target_seq,
-            attempt,
-            is_micro_anchor_pull,
+            CursorSyncTxMeta {
+                peer_cell_id,
+                known_seq,
+                target_seq,
+                attempt,
+                is_micro_anchor_pull,
+            },
             &req_buf[..req_len],
             out,
         );

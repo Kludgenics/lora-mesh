@@ -16,6 +16,7 @@ pub(crate) mod kani_fixtures;
 pub mod leaf_sync;
 pub mod link_tpc;
 pub mod radio_power;
+pub mod radio_session;
 pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
@@ -53,6 +54,7 @@ pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PostTxRxPlan, PowerEvalContext,
     RadioController, RadioPowerState, RadioTransitionError, RxKind, RxWindow,
 };
+pub use radio_session::TxAdmissionMode;
 pub use regulatory_gate::{AdmittedTx, DtnReservation, RegReject, RegTxRequest, RegulatoryGate};
 pub use sync_schedule::{
     compute_lbt_backoff_ms, eu868_cell_home_freq_hz, is_ma_reply_in_cooldown,
@@ -1468,7 +1470,16 @@ impl<'a> ReadyTxFrame<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum TxPurpose {
+pub(crate) struct CursorSyncTxMeta {
+    pub peer_cell_id: u32,
+    pub known_seq: u32,
+    pub target_seq: u32,
+    pub attempt: u8,
+    pub is_micro_anchor_pull: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TxPurpose {
     Traffic(TxTrafficClass),
     Beacon {
         broadcast_base_seq: Option<u32>,
@@ -1476,13 +1487,7 @@ enum TxPurpose {
     LinkAck,
     /// Carries the cursor-sync timeout/tracking obligation across both immediate TX
     /// and deferred `ctrl_queue` TX so queued requests never lose `CursorSyncTimeout`.
-    CursorSync {
-        peer_cell_id: u32,
-        known_seq: u32,
-        target_seq: u32,
-        attempt: u8,
-        is_micro_anchor_pull: bool,
-    },
+    CursorSync(CursorSyncTxMeta),
 }
 
 impl TxPurpose {
@@ -2927,9 +2932,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         ) else {
             return false;
         };
-        let sent = self
-            .try_transmit_no_queue_with_rx(now_ms, ready, out)
-            .is_ok();
+        let sent = self.try_transmit_no_queue(now_ms, ready, out).is_ok();
         if sent {
             if let Some(hold_ms) = planned_hold_ms {
                 self.body_transfer.commit_body_req_rx_hold(hold_ms);
@@ -3923,7 +3926,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &mut self.ulp_cache,
                 );
                 let ctx = self.power_eval_context_at(now_ms);
-                let Some(completed) = self.radio.ctrl.complete_tx(now_ms, tx_id, ctx) else {
+                let Some(completed) = radio_session::RadioSession::complete_tx_done(
+                    &mut self.radio.ctrl,
+                    now_ms,
+                    tx_id,
+                    ctx,
+                ) else {
                     return;
                 };
                 self.advance_time(now_ms);

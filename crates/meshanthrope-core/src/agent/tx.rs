@@ -1,4 +1,7 @@
-use super::regulatory_gate::RegTxRequest;
+use super::radio_session::{
+    immediate_outcome_to_result, DeepSleepWakeCtx, EmitAttempt, RadioSession, TpcCommitPlan,
+    TxAdmissionMode, TxRequest,
+};
 use super::*;
 
 impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize>
@@ -17,75 +20,46 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.try_transmit_no_queue(now_ms, frame, out)
     }
 
-    /// Attempt to transmit immediately without falling back to `ctrl_queue`.
-    ///
-    /// Use for callers that own their own retry timer or coalescing queue
-    /// (`handle_record_tx`, `serve_sync_cursor_req` single-chunk replies)
-    /// so a busy radio (`TxRejectReason::RadioBusy`) never duplicates frames into `ctrl_queue`.
+    /// Attempt to transmit immediately without falling back to `ctrl_queue`, atomically
+    /// committing `frame.post_tx_rx()` inside `RadioController::commit_tx_started` upon acceptance.
     pub(super) fn try_transmit_no_queue(
         &mut self,
         now_ms: u64,
         frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> Result<TxReceipt, TxRejectReason> {
-        self.try_transmit_no_queue_with_rx(now_ms, frame, out)
-    }
-
-    /// Attempt to transmit immediately without falling back to `ctrl_queue`, atomically
-    /// committing `frame.post_tx_rx()` inside `RadioController::commit_tx_started` upon acceptance.
-    pub(super) fn try_transmit_no_queue_with_rx(
-        &mut self,
-        now_ms: u64,
-        frame: ReadyTxFrame<'_>,
-        out: &mut dyn OutputSink,
-    ) -> Result<TxReceipt, TxRejectReason> {
-        match self.transmit_mtu_frame(now_ms, TxPurpose::Traffic(frame.class()), frame, false, out)
-        {
-            TxSubmitOutcome::Sent(receipt) => Ok(receipt),
-            TxSubmitOutcome::QueuedCtrl => Err(TxRejectReason::RadioBusy),
-            TxSubmitOutcome::Rejected(reason) => Err(reason),
-        }
+        let req = TxRequest::new(
+            TxPurpose::Traffic(frame.class()),
+            frame,
+            TxAdmissionMode::ImmediateOnly,
+        );
+        immediate_outcome_to_result(self.transmit_tx_request(now_ms, req, out))
     }
 
     /// Transmit immediately if idle, or enqueue into `ctrl_queue` if `tx_active == true`.
-    ///
-    /// Returns [`TxSubmitOutcome`] so callers explicitly distinguish `Sent`, `QueuedCtrl`,
-    /// and `Rejected` and never schedule duplicate retries for a `QueuedCtrl` frame.
     pub(super) fn try_transmit_or_queue_ctrl(
         &mut self,
         now_ms: u64,
         frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
-        self.try_transmit_or_queue_ctrl_with(now_ms, TxPurpose::Traffic(frame.class()), frame, out)
-    }
-
-    /// Transmit immediately or enqueue into `ctrl_queue` with an explicit [`TxPurpose`],
-    /// preserving priority reservation and post-TX continuation.
-    pub(super) fn try_transmit_or_queue_ctrl_with(
-        &mut self,
-        now_ms: u64,
-        purpose: TxPurpose,
-        frame: ReadyTxFrame<'_>,
-        out: &mut dyn OutputSink,
-    ) -> TxSubmitOutcome {
-        self.transmit_mtu_frame(now_ms, purpose, frame, true, out)
+        let req = TxRequest::new(
+            TxPurpose::Traffic(frame.class()),
+            frame,
+            TxAdmissionMode::QueueIfBusy,
+        );
+        self.transmit_tx_request(now_ms, req, out)
     }
 
     /// Transmit a `SyncCursorReq` immediately or queue it into `ctrl_queue`, carrying the
     /// `TxPurpose::CursorSync` obligation so `pending_cursor_tx` and `CursorSyncTimeout`
     /// are armed identically at the moment the frame hits the air (immediate OR deferred).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_or_queue_cursor_sync(
         &mut self,
         now_ms: u64,
         phy_token: PhyLeaseToken,
         peer_uid: u32,
-        peer_cell_id: u32,
-        known_seq: u32,
-        target_seq: u32,
-        attempt: u8,
-        is_micro_anchor_pull: bool,
+        meta: CursorSyncTxMeta,
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
@@ -98,19 +72,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         ) else {
             return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
         };
-        self.transmit_mtu_frame(
-            now_ms,
-            TxPurpose::CursorSync {
-                peer_cell_id,
-                known_seq,
-                target_seq,
-                attempt,
-                is_micro_anchor_pull,
-            },
+        let req = TxRequest::new(
+            TxPurpose::CursorSync(meta),
             frame,
-            true,
-            out,
-        )
+            TxAdmissionMode::QueueIfBusy,
+        );
+        self.transmit_tx_request(now_ms, req, out)
     }
 
     pub(super) fn send_beacon_frame(
@@ -127,13 +94,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             PostTxRxIntent::PreservePrior,
             bytes,
         ) {
-            let _ = self.transmit_mtu_frame(
-                now_ms,
+            let req = TxRequest::new(
                 TxPurpose::Beacon { broadcast_base_seq },
                 frame,
-                true,
-                out,
+                TxAdmissionMode::QueueIfBusy,
             );
+            let _ = self.transmit_tx_request(now_ms, req, out);
         }
     }
 
@@ -152,322 +118,200 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn transmit_mtu_frame(
-        &mut self,
-        now_ms: u64,
-        purpose: TxPurpose,
-        frame: ReadyTxFrame<'_>,
-        queue_if_busy: bool,
-        out: &mut dyn OutputSink,
-    ) -> TxSubmitOutcome {
-        let phy_token = frame.phy_token();
-        let is_discovery = frame.is_discovery();
-        let is_p2_traffic = frame.is_p2_traffic();
-        let post_tx_rx = frame.post_tx_rx();
-        let dst_uid = frame.dst_uid();
-        let frame_bytes = frame.bytes();
-        let phy = match phy_token {
-            PhyLeaseToken::Base => Some(self.cfg.base_phy),
-            PhyLeaseToken::Pull { peer, .. } if dst_uid == Some(peer) => Some(self.cfg.base_phy),
-            PhyLeaseToken::Discovery => Some(self.discovery_phy()),
-            PhyLeaseToken::Peer(lease) => lease.authorized_phy(dst_uid, now_ms),
-            PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }
-                if self.cfg.role == NodeRoleKind::MicroAnchor
-                    && self.cfg.channel_plan.is_eu_ma_split_ch()
-                    && self.cfg.region == SimRegime::Eu868
-                    && self.cfg.base_phy.bw_khz() <= 125
-                    && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
-                        || freq_hz == EU868_MA_SPLIT_FREQ_B_HZ) =>
-            {
-                Some(self.cfg.base_phy)
-            }
-            PhyLeaseToken::ScheduledSyncHop { freq_hz }
-                if self.cfg.role == NodeRoleKind::HilltopAnchor
-                    && self.cfg.channel_plan.is_eu_h17_dual_cell()
-                    && self.cfg.region == SimRegime::Eu868
-                    && self.cfg.base_phy.bw_khz() <= 125
-                    && (freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
-                        || freq_hz == EU868_MA_SPLIT_FREQ_B_HZ) =>
-            {
-                Some(self.cfg.base_phy)
-            }
-            PhyLeaseToken::ScheduledBackbone { phy }
-                if self.cfg.enable_fast_backbone
-                    && self.cfg.role == NodeRoleKind::HilltopAnchor
-                    && self.is_backbone_window_active(now_ms)
-                    && phy == self.backbone_phy() =>
-            {
-                Some(phy)
-            }
-            PhyLeaseToken::ConcentratorUplink { phy, .. } => Some(phy),
-            PhyLeaseToken::ConcentratorRx1 { phy, .. } if self.cfg.is_concentrator => Some(phy),
-            _ => None,
-        };
-        let Some(phy) = phy else {
-            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
-            return TxSubmitOutcome::Rejected(TxRejectReason::PhyLeaseRejected);
-        };
+    fn check_phy_mtu(&mut self, phy: PhyModulation, frame_bytes: &[u8]) -> bool {
         let len = frame_bytes.len();
         let phy_cap = self.tx_mtu(phy);
-        // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate below.
-        if phy_cap > 0 && len > phy_cap {
-            // Never emit a frame that can never be legal on this PHY; surface it loudly.
-            self.stats.oversize_for_phy = self.stats.oversize_for_phy.saturating_add(1);
-            if let Some(&b0) = frame_bytes.first() {
-                let t = if matches!(len, BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
-                    && (b0 & 0xF0) == 0x10
-                    && BeaconFrame::decode(frame_bytes).is_ok()
-                {
-                    MsgType::Beacon as usize
-                } else {
-                    crate::codec::unpack_ver_type(b0).2 as usize
-                };
-                self.stats.oversize_by_msg_type[t] =
-                    self.stats.oversize_by_msg_type[t].saturating_add(1);
-            }
-            // An oversize frame is a legality block; `oversize_for_phy` is the detailed subset.
-            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-            return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
+        // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate.
+        if phy_cap == 0 || len <= phy_cap {
+            return true;
         }
-        if self.radio.tx_active() {
-            if !queue_if_busy {
-                return TxSubmitOutcome::Rejected(TxRejectReason::RadioBusy);
-            }
-            let mut bytes = [0u8; MAX_INNER_MTU];
-            bytes[..len].copy_from_slice(frame_bytes);
-            return if self.enqueue_ctrl_tx(QueuedCtrlTx {
-                len: len as u8,
-                phy_token,
-                purpose,
-                post_tx_rx,
-                dst_uid,
-                bytes,
-            }) {
-                TxSubmitOutcome::QueuedCtrl
+        self.stats.oversize_for_phy = self.stats.oversize_for_phy.saturating_add(1);
+        if let Some(&b0) = frame_bytes.first() {
+            let t = if matches!(len, BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
+                && (b0 & 0xF0) == 0x10
+                && BeaconFrame::decode(frame_bytes).is_ok()
+            {
+                MsgType::Beacon as usize
             } else {
-                TxSubmitOutcome::Rejected(TxRejectReason::CtrlQueueFull)
+                crate::codec::unpack_ver_type(b0).2 as usize
             };
+            self.stats.oversize_by_msg_type[t] =
+                self.stats.oversize_by_msg_type[t].saturating_add(1);
         }
+        self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+        false
+    }
 
-        let concentrator_freq = match phy_token {
-            PhyLeaseToken::ConcentratorUplink { freq_hz, .. }
-            | PhyLeaseToken::ConcentratorRx1 { freq_hz, .. } => Some(freq_hz),
-            _ => None,
-        };
-        let nominal_freq = if is_discovery {
-            self.cfg.discovery_freq_hz
-        } else {
-            match phy_token {
-                PhyLeaseToken::Peer(lease) => lease.freq_hz(),
-                PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }
-                | PhyLeaseToken::ScheduledSyncHop { freq_hz } => freq_hz,
-                _ => self.cfg.working_freq_hz,
-            }
-        };
+    fn resolve_nominal_freq(&self, phy_token: PhyLeaseToken, is_discovery: bool) -> u32 {
+        if is_discovery {
+            return self.cfg.discovery_freq_hz;
+        }
+        match phy_token {
+            PhyLeaseToken::Peer(lease) => lease.freq_hz(),
+            PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }
+            | PhyLeaseToken::ScheduledSyncHop { freq_hz } => freq_hz,
+            _ => self.cfg.working_freq_hz,
+        }
+    }
 
+    fn resolve_tpc_tx_power(
+        &mut self,
+        phy_token: PhyLeaseToken,
+        phy: PhyModulation,
+        purpose: TxPurpose,
+        dst_uid: Option<NodeUid>,
+        frame_bytes: &[u8],
+        nominal_freq: u32,
+    ) -> (Centibel, Option<TpcCommitPlan>) {
+        let is_discovery = matches!(phy_token, PhyLeaseToken::Discovery);
         let configured_power = Centibel(self.cfg.tx_power_cb);
         let antenna_gain = Centibel(self.cfg.antenna_gain_cb);
-        #[derive(Clone, Copy)]
-        enum TpcCommit {
-            SafetyBypass,
-            Unicast,
-            SwitchAndUnicast { peer: u32, is_concentrator: bool },
+        let is_concentrator_uplink = matches!(
+            phy_token,
+            PhyLeaseToken::ConcentratorUplink { .. } | PhyLeaseToken::ConcentratorRx1 { .. }
+        );
+        if self.cfg.region == SimRegime::Eu868 && (is_discovery || is_concentrator_uplink) {
+            return (configured_power.eu868_discovery_power(antenna_gain), None);
         }
-        let mut tpc_commit: Option<TpcCommit> = None;
-        let eff_power = if self.cfg.region == SimRegime::Eu868
-            && (is_discovery || concentrator_freq.is_some())
-        {
-            configured_power.eu868_discovery_power(antenna_gain)
-        } else if matches!(phy_token, PhyLeaseToken::ConcentratorUplink { .. })
+        if matches!(phy_token, PhyLeaseToken::ConcentratorUplink { .. })
             && self.concentrator_adr_backoff_2db > 0
         {
             let backoff_cb = (self.concentrator_adr_backoff_2db.min(10) as i32) * 200;
-            Centibel(configured_power.0.saturating_sub(backoff_cb).max(200))
-        } else if self.cfg.enable_tpc {
-            let subband_reg_max_cb = crate::regulatory::max_legal_conducted_power_cb(
-                self.cfg.region,
-                nominal_freq,
-                phy,
-                antenna_gain.0,
+            return (
+                Centibel(configured_power.0.saturating_sub(backoff_cb).max(200)),
+                None,
             );
-            let _ = self.link_tpc.update_reg_ceiling(subband_reg_max_cb);
-            let subband_full_cb = self
+        }
+        if !self.cfg.enable_tpc {
+            return (configured_power, None);
+        }
+
+        let subband_reg_max_cb = crate::regulatory::max_legal_conducted_power_cb(
+            self.cfg.region,
+            nominal_freq,
+            phy,
+            antenna_gain.0,
+        );
+        let _ = self.link_tpc.update_reg_ceiling(subband_reg_max_cb);
+        let subband_full_cb = self
+            .link_tpc
+            .config()
+            .full_legal_power_cb_for(subband_reg_max_cb);
+        let is_safety_bypass = is_discovery
+            || dst_uid.is_none()
+            || dst_uid == Some(NodeUid(u32::MAX))
+            || matches!(
+                purpose,
+                TxPurpose::Beacon { .. }
+                    | TxPurpose::Traffic(
+                        TxTrafficClass::Beacon | TxTrafficClass::Discovery | TxTrafficClass::P0
+                    )
+            );
+        if is_safety_bypass {
+            return (
+                Centibel(subband_full_cb as i32),
+                Some(TpcCommitPlan::SafetyBypass),
+            );
+        }
+        let is_fast_leased_phy = matches!(phy_token, PhyLeaseToken::Peer(_))
+            && phy != self.cfg.base_phy
+            && self.link_tpc.adr_tier() != TPC_ADR_TIER_FAST
+            && !self.link_tpc.lease_override_active();
+        let is_concentrator_token = matches!(
+            phy_token,
+            PhyLeaseToken::ConcentratorUplink { .. }
+                | PhyLeaseToken::ConcentratorRx1 { .. }
+                | PhyLeaseToken::ScheduledBackbone { .. }
+        );
+        if is_fast_leased_phy || is_concentrator_token {
+            return (Centibel(subband_full_cb as i32), None);
+        }
+        let Some(NodeUid(dst)) = dst_uid else {
+            return (Centibel(subband_full_cb as i32), None);
+        };
+        self.resolve_tpc_peer_plan(dst, frame_bytes, subband_full_cb)
+    }
+
+    fn resolve_tpc_peer_plan(
+        &self,
+        dst: u32,
+        frame_bytes: &[u8],
+        subband_full_cb: i16,
+    ) -> (Centibel, Option<TpcCommitPlan>) {
+        let (expects_link_ack, is_direct_data) =
+            match crate::wire_intent::decode_raw_wire_frame(frame_bytes) {
+                WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(up)) => (
+                    self.cfg.enable_uplink_ack
+                        && !self.is_infra_role()
+                        && matches!(u8_to_priority(up.header.prio_flags), Priority::P1Standard),
+                    false,
+                ),
+                WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(_)) => (true, true),
+                _ => (false, false),
+            };
+        if dst == self.link_tpc.active_peer() {
+            let commit = expects_link_ack.then_some(TpcCommitPlan::Unicast);
+            let pwr = self
                 .link_tpc
-                .config()
-                .full_legal_power_cb_for(subband_reg_max_cb);
-            let is_safety_bypass = is_discovery
-                || dst_uid.is_none()
-                || dst_uid == Some(NodeUid(u32::MAX))
-                || matches!(
-                    purpose,
-                    TxPurpose::Beacon { .. }
-                        | TxPurpose::Traffic(
-                            TxTrafficClass::Beacon | TxTrafficClass::Discovery | TxTrafficClass::P0
-                        )
-                );
-            let is_fast_leased_phy = matches!(phy_token, PhyLeaseToken::Peer(_))
-                && phy != self.cfg.base_phy
-                && self.link_tpc.adr_tier() != TPC_ADR_TIER_FAST
-                && !self.link_tpc.lease_override_active();
-            let is_concentrator_token = matches!(
-                phy_token,
-                PhyLeaseToken::ConcentratorUplink { .. }
-                    | PhyLeaseToken::ConcentratorRx1 { .. }
-                    | PhyLeaseToken::ScheduledBackbone { .. }
-            );
-            if is_safety_bypass {
-                tpc_commit = Some(TpcCommit::SafetyBypass);
-                Centibel(subband_full_cb as i32)
-            } else if is_fast_leased_phy || is_concentrator_token {
-                // Fast leased PHYs (ShortTurbo/FSK_50K) must not inherit base_phy stepped-down
-                // power unless ADR_TIER_FAST or an explicit PhyLease power override is active.
-                Centibel(subband_full_cb as i32)
-            } else if let Some(NodeUid(dst)) = dst_uid {
-                let (expects_link_ack, is_direct_data) =
-                    match crate::wire_intent::decode_raw_wire_frame(frame_bytes) {
-                        WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(up)) => (
-                            self.cfg.enable_uplink_ack
-                                && !self.is_infra_role()
-                                && matches!(
-                                    u8_to_priority(up.header.prio_flags),
-                                    Priority::P1Standard
-                                ),
-                            false,
-                        ),
-                        WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(_)) => (true, true),
-                        _ => (false, false),
-                    };
-                let anchor_idx = self.find_anchor_idx_by_uid(dst);
-                let is_concentrator = anchor_idx
-                    .and_then(|i| self.cursor_handoff.slot(i))
-                    .is_some_and(|a| a.is_concentrator);
-                let preferred_upstream_cell = match self.cfg.role {
-                    NodeRoleKind::MicroAnchor => self.micro_upstream_cell_id,
-                    _ => self.leaf_sync.primary_cell_id(),
-                };
-                let is_preferred_upstream = anchor_idx
-                    .and_then(|i| self.cursor_handoff.slot(i))
-                    .is_some_and(|a| preferred_upstream_cell == Some(a.cell_id));
-                if dst == self.link_tpc.active_peer() {
-                    if expects_link_ack {
-                        tpc_commit = Some(TpcCommit::Unicast);
-                    }
-                    let pwr = self
-                        .link_tpc
-                        .effective_tx_power_cb(TxPowerClass::Unicast)
-                        .min(subband_full_cb);
-                    Centibel(pwr as i32)
-                } else if expects_link_ack
-                    && (self.link_tpc.active_peer() == 0
-                        || is_preferred_upstream
-                        || (is_direct_data && preferred_upstream_cell.is_none()))
-                {
-                    tpc_commit = Some(TpcCommit::SwitchAndUnicast {
-                        peer: dst,
-                        is_concentrator,
-                    });
-                    Centibel(subband_full_cb as i32)
-                } else {
-                    Centibel(subband_full_cb as i32)
-                }
-            } else {
-                Centibel(subband_full_cb as i32)
-            }
-        } else {
-            configured_power
-        };
-
-        let waking_from_amnesia = !self.is_always_on()
-            && crate::mission_sleep::power_state_triggers_amnesia(self.power_state());
-        let retained_before = if waking_from_amnesia {
-            self.reg.in_deep_sleep_retained().copied()
-        } else {
-            None
-        };
-        if waking_from_amnesia && !self.rtc_valid {
-            self.reg.wake_from_deep_sleep(now_ms, false);
+                .effective_tx_power_cb(TxPowerClass::Unicast)
+                .min(subband_full_cb);
+            return (Centibel(pwr as i32), commit);
         }
-
-        let admitted = match self.reg.admit_tx(RegTxRequest {
-            now_ms,
-            region: self.cfg.region,
-            phy,
-            frame_len: len,
-            is_discovery,
-            is_p2_traffic,
-            nominal_freq_hz: nominal_freq,
-            concentrator_freq_hz: concentrator_freq,
-            effective_tx_power_cb: eff_power.0,
-            antenna_gain_cb: antenna_gain.0,
-            util_pct: self.util_pct,
-        }) {
-            Ok(tok) => tok,
-            Err(_) => {
-                if let Some(ledger) = retained_before {
-                    self.reg.restore_deep_sleep_retained(
-                        ledger,
-                        self.cfg.node_idx as usize,
-                        self.regional_dtn_cap(),
-                    );
-                }
-                self.link_tpc.reject_tx_attempt();
-                self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
-                if self.cfg.sim.is_spammer {
-                    self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                }
-                return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
-            }
+        let anchor_info = self.cursor_handoff.anchor_cell_and_concentrator_by_uid(dst);
+        let is_concentrator = anchor_info.is_some_and(|(_, is_conc)| is_conc);
+        let preferred_upstream_cell = match self.cfg.role {
+            NodeRoleKind::MicroAnchor => self.micro_upstream_cell_id,
+            _ => self.leaf_sync.primary_cell_id(),
         };
-
-        let phys_freq_hz = admitted.phys_freq_hz();
-        let tx_power_cb = admitted.tx_power_cb();
-        let toa_ms = admitted.toa_ms();
-        let mut bytes = [0u8; MAX_INNER_MTU];
-        bytes[..len].copy_from_slice(frame_bytes);
-        let tx_id = self.next_tx_id;
-        if !out.push(NodeOutput::RadioTx {
-            tx_id,
-            freq_hz: phys_freq_hz,
-            phy,
-            tx_power_cb,
-            bytes,
-            len,
-        }) {
-            admitted.rollback(&mut self.reg);
-            if let Some(ledger) = retained_before {
-                self.reg.restore_deep_sleep_retained(
-                    ledger,
-                    self.cfg.node_idx as usize,
-                    self.regional_dtn_cap(),
-                );
-            }
-            self.link_tpc.reject_tx_attempt();
-            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
-            return TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected);
-        }
-        admitted.commit();
-
-        if waking_from_amnesia {
-            self.restore_on_deep_sleep_wake(now_ms, retained_before.is_none(), true);
-        }
-        if let Some(commit) = tpc_commit {
-            match commit {
-                TpcCommit::SafetyBypass => {
-                    let _ = self.link_tpc.commit_safety_bypass_tx();
-                }
-                TpcCommit::Unicast => {
-                    let _ = self.link_tpc.commit_unicast_tx();
-                }
-                TpcCommit::SwitchAndUnicast {
-                    peer,
+        let is_preferred_upstream =
+            anchor_info.is_some_and(|(cell_id, _)| preferred_upstream_cell == Some(cell_id));
+        if expects_link_ack
+            && (self.link_tpc.active_peer() == 0
+                || is_preferred_upstream
+                || (is_direct_data && preferred_upstream_cell.is_none()))
+        {
+            return (
+                Centibel(subband_full_cb as i32),
+                Some(TpcCommitPlan::SwitchAndUnicast {
+                    peer: dst,
                     is_concentrator,
-                } => {
-                    let _ = self.link_tpc.switch_peer(peer, is_concentrator);
-                    let _ = self.link_tpc.commit_unicast_tx();
-                }
+                }),
+            );
+        }
+        (Centibel(subband_full_cb as i32), None)
+    }
+
+    fn apply_tpc_commit(&mut self, commit: Option<TpcCommitPlan>) {
+        let Some(plan) = commit else { return };
+        match plan {
+            TpcCommitPlan::SafetyBypass => {
+                let _ = self.link_tpc.commit_safety_bypass_tx();
+            }
+            TpcCommitPlan::Unicast => {
+                let _ = self.link_tpc.commit_unicast_tx();
+            }
+            TpcCommitPlan::SwitchAndUnicast {
+                peer,
+                is_concentrator,
+            } => {
+                let _ = self.link_tpc.switch_peer(peer, is_concentrator);
+                let _ = self.link_tpc.commit_unicast_tx();
             }
         }
-        let (class, post_beacon, post_tx_plan) = match purpose {
+    }
+
+    fn build_post_tx_disposition(
+        &mut self,
+        now_ms: u64,
+        emitted: super::radio_session::AdmittedEmit,
+        phy_token: PhyLeaseToken,
+        purpose: TxPurpose,
+        post_tx_rx: PostTxRxIntent,
+        out: &mut dyn OutputSink,
+    ) -> (TxTrafficClass, Option<PostBeaconPlan>, PostTxRxPlan<()>) {
+        let toa_ms = emitted.toa_ms;
+        let tx_id = emitted.tx_id;
+        match purpose {
             TxPurpose::Traffic(class) => {
                 let plan = match post_tx_rx.target_until_ms(now_ms, toa_ms) {
                     Some((freq_hz, rx_phy, until_ms)) => {
@@ -489,193 +333,339 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TxPurpose::Beacon { broadcast_base_seq } => {
                 self.beacons_emitted = self.beacons_emitted.saturating_add(1);
                 self.next_beacon_seq = self.next_beacon_seq.wrapping_add(1);
+                let post_beacon = broadcast_base_seq.map(|base_seq| PostBeaconPlan {
+                    beacon_tx: tx_id,
+                    base_seq,
+                    at_ms: now_ms.saturating_add(toa_ms).saturating_add(80),
+                });
                 (
                     TxTrafficClass::Beacon,
-                    broadcast_base_seq.map(|base_seq| PostBeaconPlan {
-                        beacon_tx: tx_id,
-                        base_seq,
-                        at_ms: now_ms.saturating_add(toa_ms).saturating_add(80),
-                    }),
+                    post_beacon,
                     PostTxRxPlan::PreservePrior,
                 )
             }
-            TxPurpose::CursorSync {
-                peer_cell_id,
-                known_seq,
-                target_seq,
-                attempt,
-                is_micro_anchor_pull,
-            } => {
-                let beacon_ctx = self.cursor_handoff.on_cursor_sync_tx_committed(
-                    peer_cell_id,
-                    tx_id,
-                    known_seq,
-                    target_seq,
-                );
-                let wait_plan = plan_leaf_cursor_wait(
-                    self.cfg.coalesce_schedule,
-                    !is_micro_anchor_pull && self.cfg.enable_cell_tdma,
-                    now_ms,
-                    toa_ms,
-                    beacon_ctx.0,
-                    beacon_ctx.1,
-                    beacon_ctx.2,
-                    self.cfg.beacon_interval_s,
-                    self.cfg.region,
-                    self.cfg.sync_schedule_tuning(),
-                );
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: wait_plan.timeout_at_ms,
-                    timer_id: TimerId::CursorSyncTimeout {
-                        peer_cell: CellId(peer_cell_id),
-                        request_tx: tx_id,
-                        attempt,
-                    },
-                });
-                let plan = if !self.is_always_on() && matches!(phy_token, PhyLeaseToken::Base) {
-                    let non_tdma_until =
-                        (is_micro_anchor_pull || !self.cfg.enable_cell_tdma).then(|| {
-                            let rx_win_ms: u64 = if is_micro_anchor_pull { 550 } else { 1_500 };
-                            now_ms.saturating_add(rx_win_ms)
-                        });
-                    let slot_until = match wait_plan.rx_plan {
-                        LeafRxPlan::StayAwakeUntil(rx_until) => Some(rx_until),
-                        LeafRxPlan::SleepAndWakeAt { wake_at_ms, .. } => {
-                            let _ = out.push(NodeOutput::SetTimer {
-                                at_ms: wake_at_ms,
-                                timer_id: TimerId::SyncSlotWake { wake_at_ms },
-                            });
-                            None
-                        }
-                        LeafRxPlan::SleepUntilNextBeacon => None,
-                    };
-                    let eff_until = match (non_tdma_until, slot_until) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(u), None) | (None, Some(u)) => Some(u),
-                        (None, None) => None,
-                    };
-                    match eff_until {
-                        Some(until_ms) => self.make_open_or_extend_plan(
-                            self.cfg.working_freq_hz,
-                            self.cfg.base_phy,
-                            until_ms,
-                        ),
-                        None => PostTxRxPlan::PreservePrior,
-                    }
-                } else {
-                    PostTxRxPlan::PreservePrior
-                };
+            TxPurpose::CursorSync(meta) => {
+                let plan = self.commit_cursor_sync_tx(now_ms, emitted, phy_token, meta, out);
                 (TxTrafficClass::ControlSync, None, plan)
             }
+        }
+    }
+
+    fn commit_cursor_sync_tx(
+        &mut self,
+        now_ms: u64,
+        emitted: super::radio_session::AdmittedEmit,
+        phy_token: PhyLeaseToken,
+        meta: CursorSyncTxMeta,
+        out: &mut dyn OutputSink,
+    ) -> PostTxRxPlan<()> {
+        let beacon_ctx = self.cursor_handoff.on_cursor_sync_tx_committed(
+            meta.peer_cell_id,
+            emitted.tx_id,
+            meta.known_seq,
+            meta.target_seq,
+        );
+        let wait_plan = plan_leaf_cursor_wait(
+            self.cfg.coalesce_schedule,
+            !meta.is_micro_anchor_pull && self.cfg.enable_cell_tdma,
+            now_ms,
+            emitted.toa_ms,
+            beacon_ctx.0,
+            beacon_ctx.1,
+            beacon_ctx.2,
+            self.cfg.beacon_interval_s,
+            self.cfg.region,
+            self.cfg.sync_schedule_tuning(),
+        );
+        let _ = out.push(NodeOutput::SetTimer {
+            at_ms: wait_plan.timeout_at_ms,
+            timer_id: TimerId::CursorSyncTimeout {
+                peer_cell: CellId(meta.peer_cell_id),
+                request_tx: emitted.tx_id,
+                attempt: meta.attempt,
+            },
+        });
+        if self.is_always_on() || !matches!(phy_token, PhyLeaseToken::Base) {
+            return PostTxRxPlan::PreservePrior;
+        }
+        let non_tdma_until = (meta.is_micro_anchor_pull || !self.cfg.enable_cell_tdma).then(|| {
+            let rx_win_ms: u64 = if meta.is_micro_anchor_pull {
+                550
+            } else {
+                1_500
+            };
+            now_ms.saturating_add(rx_win_ms)
+        });
+        let slot_until = match wait_plan.rx_plan {
+            LeafRxPlan::StayAwakeUntil(rx_until) => Some(rx_until),
+            LeafRxPlan::SleepAndWakeAt { wake_at_ms, .. } => {
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: wake_at_ms,
+                    timer_id: TimerId::SyncSlotWake { wake_at_ms },
+                });
+                None
+            }
+            LeafRxPlan::SleepUntilNextBeacon => None,
         };
-        let then_listen = match phy_token {
+        let eff_until = match (non_tdma_until, slot_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(u), None) | (None, Some(u)) => Some(u),
+            (None, None) => None,
+        };
+        match eff_until {
+            Some(until_ms) => {
+                self.make_open_or_extend_plan(self.cfg.working_freq_hz, self.cfg.base_phy, until_ms)
+            }
+            None => PostTxRxPlan::PreservePrior,
+        }
+    }
+
+    fn build_then_listen_lease(
+        &self,
+        now_ms: u64,
+        toa_ms: u64,
+        phy_token: PhyLeaseToken,
+    ) -> Option<RxPhyLease> {
+        let start = now_ms.saturating_add(toa_ms);
+        let hard_ceiling_ms = if !self.is_always_on() {
+            start.saturating_add(MAX_BATTERY_RX_LEASE_HOLD_MS)
+        } else {
+            u64::MAX
+        };
+        match phy_token {
             PhyLeaseToken::Pull {
                 peer,
                 reply_phy,
                 reply_freq_hz,
-            } => {
-                let start = now_ms.saturating_add(toa_ms);
-                let dur = lease_window_ms(reply_phy);
-                Some(RxPhyLease {
-                    freq_hz: reply_freq_hz,
-                    phy: reply_phy,
-                    peer,
-                    started_at_ms: start,
-                    until_ms: start.saturating_add(dur),
-                    hard_ceiling_ms: if !self.is_always_on() {
-                        start.saturating_add(MAX_BATTERY_RX_LEASE_HOLD_MS)
-                    } else {
-                        u64::MAX
-                    },
-                })
-            }
-            PhyLeaseToken::ScheduledSyncHop { freq_hz } => {
-                let start = now_ms.saturating_add(toa_ms);
-                Some(RxPhyLease {
-                    freq_hz,
-                    phy: self.cfg.base_phy,
-                    peer: NodeUid(u32::MAX),
-                    started_at_ms: start,
-                    until_ms: start.saturating_add(1_600),
-                    hard_ceiling_ms: if !self.is_always_on() {
-                        start.saturating_add(MAX_BATTERY_RX_LEASE_HOLD_MS)
-                    } else {
-                        u64::MAX
-                    },
-                })
-            }
+            } => Some(RxPhyLease {
+                freq_hz: reply_freq_hz,
+                phy: reply_phy,
+                peer,
+                started_at_ms: start,
+                until_ms: start.saturating_add(lease_window_ms(reply_phy)),
+                hard_ceiling_ms,
+            }),
+            PhyLeaseToken::ScheduledSyncHop { freq_hz } => Some(RxPhyLease {
+                freq_hz,
+                phy: self.cfg.base_phy,
+                peer: NodeUid(u32::MAX),
+                started_at_ms: start,
+                until_ms: start.saturating_add(1_600),
+                hard_ceiling_ms,
+            }),
             _ => None,
+        }
+    }
+
+    fn defer_ctrl_if_busy(
+        &mut self,
+        purpose: TxPurpose,
+        frame: &ReadyTxFrame<'_>,
+        mode: TxAdmissionMode,
+    ) -> TxSubmitOutcome {
+        if matches!(mode, TxAdmissionMode::ImmediateOnly) {
+            return TxSubmitOutcome::Rejected(TxRejectReason::RadioBusy);
+        }
+        let frame_bytes = frame.bytes();
+        let mut bytes = [0u8; MAX_INNER_MTU];
+        bytes[..frame_bytes.len()].copy_from_slice(frame_bytes);
+        let queued = QueuedCtrlTx {
+            len: frame_bytes.len() as u8,
+            phy_token: frame.phy_token(),
+            purpose,
+            post_tx_rx: frame.post_tx_rx(),
+            dst_uid: frame.dst_uid(),
+            bytes,
         };
-        self.next_tx_id = tx_id.next();
-        let now_s = now_ms / 1_000;
+        let ok = RadioSession::new(
+            &mut self.reg,
+            &mut self.radio,
+            &mut self.next_tx_id,
+            &mut self.stats,
+        )
+        .enqueue_ctrl_tx(queued);
+        if ok {
+            TxSubmitOutcome::QueuedCtrl
+        } else {
+            TxSubmitOutcome::Rejected(TxRejectReason::CtrlQueueFull)
+        }
+    }
+
+    fn finalize_admitted_tx(
+        &mut self,
+        now_ms: u64,
+        emitted: super::radio_session::AdmittedEmit,
+        tpc_commit: Option<TpcCommitPlan>,
+        purpose: TxPurpose,
+        frame: &ReadyTxFrame<'_>,
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
+        if emitted.waking_from_amnesia {
+            self.restore_on_deep_sleep_wake(now_ms, emitted.restored_retained_was_none, true);
+        }
+        self.apply_tpc_commit(tpc_commit);
+        let phy_token = frame.phy_token();
+        let (class, post_beacon, post_tx_plan) = self.build_post_tx_disposition(
+            now_ms,
+            emitted,
+            phy_token,
+            purpose,
+            frame.post_tx_rx(),
+            out,
+        );
+        let then_listen = self.build_then_listen_lease(now_ms, emitted.toa_ms, phy_token);
         let _ = self.leaf_sync.reap_expired_lease(
             self.rtc_valid,
-            now_s,
+            now_ms / 1_000,
             self.is_always_on(),
             &mut self.ulp_cache,
         );
         let ctx = self.power_eval_context_at(now_ms);
-        match self.radio.ctrl.commit_tx_started(
-            now_ms,
-            tx_id,
-            toa_ms,
-            AnchorTxMeta {
-                then_listen,
-                post_beacon,
+        RadioSession::new(
+            &mut self.reg,
+            &mut self.radio,
+            &mut self.next_tx_id,
+            &mut self.stats,
+        )
+        .commit_tx_started(
+            super::radio_session::TxStartCommit {
+                now_ms,
+                emitted,
+                meta: AnchorTxMeta {
+                    then_listen,
+                    post_beacon,
+                },
+                post_tx_plan,
+                ctx,
             },
-            post_tx_plan,
-            ctx,
+            &self.cfg,
             out,
-        ) {
-            Ok(Some(eff_until)) => {
-                if let PostTxRxPlan::OpenOrExtend {
-                    freq_hz: plan_freq,
-                    phy: plan_phy,
-                    ..
-                } = post_tx_plan
-                {
-                    if should_arm_rx_reap_timer(
-                        self.is_always_on(),
-                        plan_phy,
-                        self.cfg.base_phy,
-                        plan_freq,
-                        self.cfg.working_freq_hz,
-                    ) {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: eff_until.saturating_add(1),
-                            timer_id: TimerId::SleepLockReap,
-                        });
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(RadioTransitionError::OutputRejected) => {
-                self.stats.radio_output_rejected =
-                    self.stats.radio_output_rejected.saturating_add(1);
-            }
-        }
+        );
+        let is_discovery = frame.is_discovery();
         self.last_telemetry = Some(TxTelemetry {
             class,
-            dst_uid: dst_uid.map(|uid| uid.0),
+            dst_uid: frame.dst_uid().map(|uid| uid.0),
             is_discovery,
         });
         if !(is_discovery && self.cfg.region == SimRegime::Eu868) {
-            self.record_airtime_for_util(now_ms, toa_ms);
+            self.record_airtime_for_util(now_ms, emitted.toa_ms);
         }
-
-        TxSubmitOutcome::Sent(TxReceipt { tx_id, toa_ms })
+        TxSubmitOutcome::Sent(TxReceipt {
+            tx_id: emitted.tx_id,
+            toa_ms: emitted.toa_ms,
+        })
     }
 
-    fn enqueue_ctrl_tx(&mut self, entry: QueuedCtrlTx) -> bool {
-        // Reserve 1 slot exclusively for high-priority `Beacon` / `LinkAck` entries so
-        // inbound request floods cannot crowd them out (`AGENTS.md` §5.9).
-        if self.radio.ctrl_queue.push(entry, 1, |e: &QueuedCtrlTx| {
-            e.purpose.is_reserved_priority()
-        }) {
-            return true;
+    /// Flat Layer-1 TX dispatcher delegating admission, wake/rollback, and `OutputSink`
+    /// rejection handling to [`RadioSession`].
+    pub(super) fn transmit_tx_request(
+        &mut self,
+        now_ms: u64,
+        req: TxRequest<'_>,
+        out: &mut dyn OutputSink,
+    ) -> TxSubmitOutcome {
+        let TxRequest {
+            purpose,
+            frame,
+            mode,
+        } = req;
+        let phy_token = frame.phy_token();
+        let Some(phy) = RadioSession::resolve_authorized_phy(
+            &self.cfg,
+            self.discovery_phy(),
+            self.backbone_phy(),
+            self.is_backbone_window_active(now_ms),
+            phy_token,
+            frame.dst_uid(),
+            now_ms,
+        ) else {
+            self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
+            return TxSubmitOutcome::Rejected(TxRejectReason::PhyLeaseRejected);
+        };
+        if !self.check_phy_mtu(phy, frame.bytes()) {
+            return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
         }
-        self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
-        false
+        if self.radio.tx_active() {
+            return self.defer_ctrl_if_busy(purpose, &frame, mode);
+        }
+
+        let concentrator_freq_hz = match phy_token {
+            PhyLeaseToken::ConcentratorUplink { freq_hz, .. }
+            | PhyLeaseToken::ConcentratorRx1 { freq_hz, .. } => Some(freq_hz),
+            _ => None,
+        };
+        let nominal_freq_hz = self.resolve_nominal_freq(phy_token, frame.is_discovery());
+        let (eff_power, tpc_commit) = self.resolve_tpc_tx_power(
+            phy_token,
+            phy,
+            purpose,
+            frame.dst_uid(),
+            frame.bytes(),
+            nominal_freq_hz,
+        );
+        let waking_from_amnesia = !self.is_always_on()
+            && crate::mission_sleep::power_state_triggers_amnesia(self.power_state());
+        let attempt = EmitAttempt {
+            now_ms,
+            region: self.cfg.region,
+            phy,
+            is_discovery: frame.is_discovery(),
+            is_p2_traffic: frame.is_p2_traffic(),
+            nominal_freq_hz,
+            concentrator_freq_hz,
+            effective_tx_power_cb: eff_power.0,
+            antenna_gain_cb: self.cfg.antenna_gain_cb,
+            util_pct: self.util_pct,
+            is_spammer: self.cfg.sim.is_spammer,
+            wake: DeepSleepWakeCtx {
+                waking_from_amnesia,
+                rtc_valid: self.rtc_valid,
+                node_idx: self.cfg.node_idx as usize,
+                dtn_cap: self.regional_dtn_cap(),
+            },
+        };
+        let emitted = match RadioSession::new(
+            &mut self.reg,
+            &mut self.radio,
+            &mut self.next_tx_id,
+            &mut self.stats,
+        )
+        .admit_and_emit(attempt, frame.bytes(), out)
+        {
+            Ok(e) => e,
+            Err(reason) => {
+                self.link_tpc.reject_tx_attempt();
+                return TxSubmitOutcome::Rejected(reason);
+            }
+        };
+        self.finalize_admitted_tx(now_ms, emitted, tpc_commit, purpose, &frame, out)
+    }
+
+    fn schedule_rejected_cursor_retry(
+        &self,
+        now_ms: u64,
+        meta: CursorSyncTxMeta,
+        out: &mut dyn OutputSink,
+    ) {
+        if meta.attempt >= self.cfg.uplink_retry_limit {
+            return;
+        }
+        let timer_id = if meta.is_micro_anchor_pull {
+            TimerId::MicroAnchorPull {
+                peer_cell: CellId(meta.peer_cell_id),
+                attempt: meta.attempt + 1,
+                periodic: false,
+            }
+        } else {
+            TimerId::LeafCursorSync {
+                peer_cell: CellId(meta.peer_cell_id),
+                attempt: meta.attempt + 1,
+            }
+        };
+        let _ = out.push(NodeOutput::SetTimer {
+            at_ms: now_ms.saturating_add(800),
+            timer_id,
+        });
     }
 
     pub(super) fn pump_queues(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
@@ -683,67 +673,44 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         // 1. Control queue first (with reserved priority slot for Beacon / LinkAck)
-        if let Some((idx, item)) = self
+        let Some((idx, item)) = self
             .radio
             .ctrl_queue
             .first_prioritized(|e| e.purpose.is_reserved_priority())
-        {
-            let len = item.len as usize;
-            let class = match item.purpose {
-                TxPurpose::Traffic(c) => c,
-                TxPurpose::Beacon { .. } => TxTrafficClass::Beacon,
-                TxPurpose::LinkAck | TxPurpose::CursorSync { .. } => TxTrafficClass::ControlSync,
-            };
-            let Ok(frame) = ReadyTxFrame::new(
-                item.phy_token,
-                class,
-                item.dst_uid.map(|uid| uid.0),
-                item.post_tx_rx,
-                &item.bytes[..len],
-            ) else {
-                self.radio.ctrl_queue.remove(idx);
-                return;
-            };
-            let result = self.transmit_mtu_frame(now_ms, item.purpose, frame, false, out);
-            if !matches!(
-                result,
-                TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
-            ) {
-                self.radio.ctrl_queue.remove(idx);
-                if matches!(result, TxSubmitOutcome::Rejected(_)) {
-                    if let TxPurpose::CursorSync {
-                        peer_cell_id,
-                        attempt,
-                        is_micro_anchor_pull,
-                        ..
-                    } = item.purpose
-                    {
-                        if attempt < self.cfg.uplink_retry_limit {
-                            let retry_timer = if is_micro_anchor_pull {
-                                TimerId::MicroAnchorPull {
-                                    peer_cell: CellId(peer_cell_id),
-                                    attempt: attempt + 1,
-                                    periodic: false,
-                                }
-                            } else {
-                                TimerId::LeafCursorSync {
-                                    peer_cell: CellId(peer_cell_id),
-                                    attempt: attempt + 1,
-                                }
-                            };
-                            let _ = out.push(NodeOutput::SetTimer {
-                                at_ms: now_ms.saturating_add(800),
-                                timer_id: retry_timer,
-                            });
-                        }
-                    }
-                }
+        else {
+            // 2. Active DataBundle burst
+            if self.radio.pending_burst.is_some() {
+                self.pump_burst_frame(now_ms, out);
             }
             return;
+        };
+        let class = match item.purpose {
+            TxPurpose::Traffic(c) => c,
+            TxPurpose::Beacon { .. } => TxTrafficClass::Beacon,
+            TxPurpose::LinkAck | TxPurpose::CursorSync(_) => TxTrafficClass::ControlSync,
+        };
+        let Ok(frame) = ReadyTxFrame::new(
+            item.phy_token,
+            class,
+            item.dst_uid.map(|uid| uid.0),
+            item.post_tx_rx,
+            &item.bytes[..item.len as usize],
+        ) else {
+            self.radio.ctrl_queue.remove(idx);
+            return;
+        };
+        let req = TxRequest::new(item.purpose, frame, TxAdmissionMode::ImmediateOnly);
+        let result = self.transmit_tx_request(now_ms, req, out);
+        if matches!(
+            result,
+            TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
+        ) {
+            return;
         }
-        // 2. Active DataBundle burst
-        if self.radio.pending_burst.is_some() {
-            self.pump_burst_frame(now_ms, out);
+        self.radio.ctrl_queue.remove(idx);
+        if let (TxSubmitOutcome::Rejected(_), TxPurpose::CursorSync(meta)) = (result, item.purpose)
+        {
+            self.schedule_rejected_cursor_retry(now_ms, meta, out);
         }
     }
 
@@ -1140,7 +1107,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             post_tx_rx,
             &frame[..tx_len],
         ) {
-            Ok(ready) => self.try_transmit_no_queue_with_rx(now_ms, ready, out),
+            Ok(ready) => self.try_transmit_no_queue(now_ms, ready, out),
             Err(()) => Err(TxRejectReason::InvalidFrame),
         };
         match tx_result {
@@ -1541,8 +1508,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 PostTxRxIntent::PreservePrior,
                 &frame[..len],
             ) {
-                let _ =
-                    self.try_transmit_or_queue_ctrl_with(now_ms, TxPurpose::LinkAck, ready, out);
+                let req = TxRequest::new(TxPurpose::LinkAck, ready, TxAdmissionMode::QueueIfBusy);
+                let _ = self.transmit_tx_request(now_ms, req, out);
             }
         }
     }

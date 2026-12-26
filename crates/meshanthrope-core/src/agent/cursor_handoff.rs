@@ -1131,6 +1131,13 @@ impl CursorHandoffOwner {
         None
     }
 
+    /// Tell-Don't-Ask lookup returning `(cell_id, is_concentrator)` for a tracked anchor UID.
+    pub fn anchor_cell_and_concentrator_by_uid(&self, uid: u32) -> Option<(u32, bool)> {
+        let idx = self.find_idx_by_uid(uid)?;
+        let a = self.anchors[idx].as_ref()?;
+        Some((a.cell_id, a.is_concentrator))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_anchor(
         &mut self,
