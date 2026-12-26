@@ -100,8 +100,8 @@ use crate::mission_sleep::{
     power_state_triggers_amnesia, resolve_mission_power_state, IdleSleepPolicy, MissionSleepInputs,
 };
 use crate::persistence::{
-    restore_after_wake, ColdState, RtcRegulatoryLedger, TtlLeaseMeta, WakeKind, WarmState,
-    WorkingCellLease, MAX_WORKING_CELL_TTL_S,
+    restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
+    MAX_WORKING_CELL_TTL_S,
 };
 use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockTable};
 use crate::reconcile::{
@@ -612,7 +612,7 @@ macro_rules! agent_stats {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct AgentStats {
             $( $(#[$doc])* pub $name: u64, )+
-            $( $(#[$adoc])* pub $aname: [u32; $alen], )+
+            $( $(#[$adoc])* pub $aname: [u16; $alen], )+
         }
 
         impl AgentStats {
@@ -631,7 +631,7 @@ macro_rules! agent_stats {
             }
 
             /// `(name, slice)` for every array counter, in `ARRAY_NAMES` order.
-            pub fn arrays(&self) -> impl Iterator<Item = (&'static str, &[u32])> + '_ {
+            pub fn arrays(&self) -> impl Iterator<Item = (&'static str, &[u16])> + '_ {
                 [$( (stringify!($aname), &self.$aname[..]) ),+].into_iter()
             }
 
@@ -1963,7 +1963,6 @@ pub struct AnchorBeaconedAgent<
     rendezvous: RendezvousState,
     cold: ColdState,
     warm: WarmState,
-    rtc_reg_ledger: Option<RtcRegulatoryLedger>,
     rtc_valid: bool,
     rtc_armed: bool,
     ulp_cache: RtcBeaconCache,
@@ -2099,7 +2098,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             rendezvous: RendezvousState::new(false),
             cold,
             warm: WarmState::empty(),
-            rtc_reg_ledger: None,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2278,7 +2276,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             rendezvous: RendezvousState::new(is_always_on),
             cold,
             warm,
-            rtc_reg_ledger: None,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2403,7 +2400,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.rendezvous = RendezvousState::new(is_always_on);
         self.cold = cold;
         self.warm = warm;
-        self.rtc_reg_ledger = None;
         self.rtc_valid = true;
         self.rtc_armed = true;
         self.ulp_cache = RtcBeaconCache::EMPTY;
@@ -2553,7 +2549,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms / 1_000,
         );
         self.rtc_valid = false;
-        self.rtc_reg_ledger = None;
+        self.reg.wake_from_deep_sleep(now_ms, false);
         self.leaf_sync
             .reset_with_views(&mut self.rendezvous, &mut self.warm, &mut self.ulp_cache);
         self.rendezvous.phase = rec.next_phase;
@@ -3169,6 +3165,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     pub fn set_rtc_valid(&mut self, valid: bool) {
         self.rtc_valid = valid;
+        if !valid {
+            self.reg.invalidate_rtc();
+        }
     }
 
     pub fn set_warm_working_lease(&mut self, cell_id: u32, issued_at_s: u64, ttl_s: u32) {
@@ -3352,7 +3351,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             || !self.reg.dtn_queue_is_empty()
             || !self.radio.ctrl_queue.is_empty()
             || self.radio.pending_burst.is_some()
-            || !self.radio.pending_coalesce.is_empty()
+            || self.cursor_handoff.has_pending_coalesce()
             || (self.cfg.role == NodeRoleKind::MobileFerry && !self.neg.is_empty())
         {
             return true;
@@ -3408,15 +3407,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     fn apply_amnesia_if_deep_sleep(&mut self, now_ms: u64, was_amnesia_sleep: bool) {
         let pwr = self.power_state();
         if power_state_triggers_amnesia(pwr) && !was_amnesia_sleep {
-            if pwr == PowerState::DeepSleep && self.rtc_valid {
-                self.rtc_reg_ledger = Some(self.reg.save_rtc_ledger(now_ms));
-            } else {
-                self.rtc_reg_ledger = None;
-            }
-            // Model true ESP32 SRAM loss across DeepSleep/PowerDown so wake paths MUST restore
-            // from `rtc_reg_ledger` rather than silently relying on host SRAM retention.
-            self.reg
-                .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+            let retain_rtc = pwr == PowerState::DeepSleep && self.rtc_valid;
+            // Model true ESP32 SRAM loss across DeepSleep/PowerDown inside `RegulatoryGate`:
+            // `Awake -> DeepSleepRetained` retains EU868/US915 debt in RTC with 0 extra SRAM.
+            self.reg.enter_deep_sleep(
+                now_ms,
+                self.cfg.node_idx as usize,
+                self.regional_dtn_cap(),
+                retain_rtc,
+            );
             apply_deep_sleep_amnesia(&mut self.warm);
             self.link_tpc.enter_deep_sleep();
         }
@@ -3435,17 +3434,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.rtc_valid,
             now_ms / 1_000,
         );
-        if restore_reg {
-            if self.rtc_valid {
-                if let Some(ledger) = self.rtc_reg_ledger.take() {
-                    self.reg.restore_rtc_ledger(&ledger, now_ms);
-                }
-            } else {
-                self.rtc_reg_ledger = None;
-            }
-        } else {
-            self.rtc_reg_ledger = None;
-        }
+        self.reg
+            .wake_from_deep_sleep(now_ms, restore_reg && self.rtc_valid);
         if update_rendezvous_phase {
             self.rendezvous.phase = rec.next_phase;
         }

@@ -1068,6 +1068,10 @@ impl CursorHandoffOwner {
         was_empty
     }
 
+    pub fn has_pending_coalesce(&self) -> bool {
+        !self.pending_coalesce.is_empty()
+    }
+
     pub fn take_coalesce_window(&mut self) -> CoalesceWindow {
         let win = self.pending_coalesce;
         self.pending_coalesce.clear();

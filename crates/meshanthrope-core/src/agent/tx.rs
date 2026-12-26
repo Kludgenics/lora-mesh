@@ -476,12 +476,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         let waking_from_amnesia = !self.is_always_on()
             && crate::mission_sleep::power_state_triggers_amnesia(self.power_state());
-        let mut restored_reg_provisional = false;
-        if waking_from_amnesia && self.rtc_valid {
-            if let Some(ledger) = self.rtc_reg_ledger {
-                self.reg.restore_rtc_ledger(&ledger, now_ms);
-                restored_reg_provisional = true;
-            }
+        let retained_before = if waking_from_amnesia {
+            self.reg.in_deep_sleep_retained().copied()
+        } else {
+            None
+        };
+        if waking_from_amnesia && !self.rtc_valid {
+            self.reg.wake_from_deep_sleep(now_ms, false);
         }
 
         let admitted = match self.reg.admit_tx(RegTxRequest {
@@ -499,9 +500,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }) {
             Ok(tok) => tok,
             Err(_) => {
-                if restored_reg_provisional {
-                    self.reg
-                        .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+                if let Some(ledger) = retained_before {
+                    self.reg.restore_deep_sleep_retained(
+                        ledger,
+                        self.cfg.node_idx as usize,
+                        self.regional_dtn_cap(),
+                    );
                 }
                 self.link_tpc.reject_tx_attempt();
                 self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
@@ -527,9 +531,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             len,
         }) {
             admitted.rollback(&mut self.reg);
-            if restored_reg_provisional {
-                self.reg
-                    .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+            if let Some(ledger) = retained_before {
+                self.reg.restore_deep_sleep_retained(
+                    ledger,
+                    self.cfg.node_idx as usize,
+                    self.regional_dtn_cap(),
+                );
             }
             self.link_tpc.reject_tx_attempt();
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
@@ -538,7 +545,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         admitted.commit();
 
         if waking_from_amnesia {
-            self.restore_on_deep_sleep_wake(now_ms, !restored_reg_provisional, true);
+            self.restore_on_deep_sleep_wake(now_ms, retained_before.is_none(), true);
         }
         if let Some(commit) = tpc_commit {
             match commit {
@@ -1074,13 +1081,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // DTN AirtimeBucket admission & P2 deferral (zero raw-byte duplication; body stays in `record_store`).
         let approx_len = (body.len() + index.wire_len() + 36).min(MAX_INNER_MTU);
         let toa_ms = phy_toa_ms_ceil(self.cfg.base_phy, approx_len);
-        let Some(dtn_res) = self.admit_origin_dtn(priority, approx_len) else {
+        let Some(dtn_res) = self.admit_origin_dtn(now_ms, priority, approx_len) else {
             if !self.cfg.sim.is_spammer
                 && priority == Priority::P2Backfill
                 && existing_gen.is_none()
                 && self
                     .reg
-                    .enqueue_dtn(priority, toa_ms as u16, event_id, now_ms)
+                    .enqueue_dtn(self.rtc_valid, priority, toa_ms as u16, event_id, now_ms)
             {
                 let _ = self
                     .deferred_records
@@ -1091,6 +1098,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         at_ms: drain_at,
                         timer_id: TimerId::DtnDrain,
                     });
+                }
+                if !self.is_always_on()
+                    && crate::mission_sleep::power_state_triggers_amnesia(self.power_state())
+                {
+                    self.restore_on_deep_sleep_wake(now_ms, true, true);
+                    self.reap_and_eval_power(now_ms);
                 }
             } else if let Some(gen) = existing_gen {
                 // Active retry slot hit transient DTN exhaustion: re-arm or terminate so it never strands.
@@ -1294,6 +1307,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn admit_origin_dtn(
         &mut self,
+        now_ms: u64,
         priority: Priority,
         approx_len: usize,
     ) -> Option<DtnReservation> {
@@ -1304,7 +1318,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 self.util_pct
             };
-        let res = self.reg.admit_dtn(priority, toa_ms, effective_util);
+        let res = self
+            .reg
+            .admit_dtn(now_ms, self.rtc_valid, priority, toa_ms, effective_util);
         if res.is_none() && self.cfg.sim.is_spammer {
             self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
         }

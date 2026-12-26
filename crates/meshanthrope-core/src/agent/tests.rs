@@ -1169,7 +1169,9 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
         leaf.radio
             .ctrl_queue
             .set_slot_for_test(0, Some(QueuedCtrlTx::EMPTY));
-        assert!(leaf.reg.enqueue_dtn(Priority::P2Backfill, 30, 33, 500));
+        assert!(leaf
+            .reg
+            .enqueue_dtn(true, Priority::P2Backfill, 30, 33, 500));
         leaf.set_warm_working_lease(20, 0, 100);
         let epoch = leaf.reboot_epoch();
         let now_ms = 3_000;
@@ -7196,10 +7198,57 @@ fn esp32_eu868_record_tx_wake_from_deep_sleep_preserves_presleep_and_wakeup_duty
         .set_eu_used_for_test(7, t_sleep, h17_cap_us - 90_000);
     leaf.maybe_enter_sleep(t_sleep, &mut out);
     assert_eq!(leaf.power_state(), PowerState::DeepSleep);
-    assert!(leaf.rtc_reg_ledger.is_some());
+    assert!(leaf.reg.in_deep_sleep_retained().is_some());
     assert!(leaf.link_tpc.in_deep_sleep());
-    // SRAM reset in DeepSleep wiped `self.reg` until wake restores from `rtc_reg_ledger`.
+    // SRAM reset in DeepSleep wipes live `eu_buckets` until wake restores from `DeepSleepRetained`,
+    // while `has_active_eu868_duty_debt_peek` still reflects the retained debt.
     assert_eq!(leaf.reg.eu_buckets()[7].used_airtime_us, 0);
+    assert!(leaf.reg.has_active_eu868_duty_debt_peek(t_sleep + 50));
+
+    // 1b. Regression: an inbound `BodyChunk` touching `SharedScratch` while in `DeepSleep`
+    //     MUST NOT erase `RegulatoryGate::DeepSleepRetained` EU868 duty-cycle debt!
+    let mut chunk_body = [0u8; MAX_INNER_MTU];
+    let chunk_hdr = BodyChunk {
+        record_id: [0x5Au8; 16],
+        chunk_idx: 0,
+        total_chunks: 1,
+        total_body_len: 8,
+    };
+    let chunk_body_len = chunk_hdr
+        .encode_with_data(&[0xEEu8; 8], &mut chunk_body)
+        .expect("encode BodyChunk");
+    let chunk_frame_hdr = FrameHeader {
+        msg_type: MsgType::DirectP2p as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xAAAA,
+        dst_node: 0xE102,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut chunk_wire = [0u8; MAX_INNER_MTU];
+    let chunk_wire_len = encode_frame(
+        HeaderProfile::Baseline,
+        &chunk_frame_hdr,
+        &chunk_body[..chunk_body_len],
+        &mut chunk_wire,
+    )
+    .expect("encode DirectP2p BodyChunk frame");
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: t_sleep + 50,
+            freq_hz: cfg.working_freq_hz,
+            phy: cfg.base_phy,
+            snr_db_x4: 40,
+            rssi_dbm: -80,
+            bytes: &chunk_wire[..chunk_wire_len],
+        },
+        &mut out,
+    );
+    assert!(
+        leaf.reg.in_deep_sleep_retained().is_some(),
+        "inbound BodyChunk touching SharedScratch must never erase RegulatoryGate::DeepSleepRetained"
+    );
 
     // 2. Wake directly from DeepSleep via RecordTx #1 -> MUST restore pre-sleep debt BEFORE admit_tx,
     //    transmit TX #1, and retain BOTH pre-sleep debt AND TX #1's airtime charge!
@@ -7224,7 +7273,7 @@ fn esp32_eu868_record_tx_wake_from_deep_sleep_preserves_presleep_and_wakeup_duty
         })
         .expect("1st wakeup RecordTx must fit in remaining 45 ms EU868 budget");
     assert!(!leaf.link_tpc.in_deep_sleep());
-    assert!(leaf.rtc_reg_ledger.is_none());
+    assert!(leaf.reg.in_deep_sleep_retained().is_none());
     let used_after_tx1 = leaf.reg.eu_buckets()[7].used_airtime_us;
     assert!(
         used_after_tx1 > h17_cap_us - 90_000,
@@ -7295,7 +7344,7 @@ fn esp32_beacon_tick_wake_from_deep_sleep_restores_link_tpc_and_rtc_ledger() {
     leaf.maybe_enter_sleep(5_000, &mut out);
     assert_eq!(leaf.power_state(), PowerState::DeepSleep);
     assert!(leaf.link_tpc.in_deep_sleep());
-    assert!(leaf.rtc_reg_ledger.is_some());
+    assert!(leaf.reg.in_deep_sleep_retained().is_some());
 
     // Fire scheduled BeaconTick -> Listen -> open_rx_listen must restore LinkTpcOwner AND rtc_reg_ledger!
     let tick_at = out
@@ -7321,10 +7370,133 @@ fn esp32_beacon_tick_wake_from_deep_sleep_restores_link_tpc_and_rtc_ledger() {
         !leaf.link_tpc.in_deep_sleep(),
         "BeaconTick wake from DeepSleep must clear LinkTpcOwner::in_deep_sleep"
     );
-    assert!(leaf.rtc_reg_ledger.is_none());
+    assert!(leaf.reg.in_deep_sleep_retained().is_none());
     assert!(
         leaf.reg.has_active_eu868_duty_debt(tick_at),
         "BeaconTick wake from DeepSleep must restore EU868 duty-cycle debt from RtcRegulatoryLedger"
+    );
+}
+
+#[test]
+fn esp32_deep_sleep_dtn_refill_rejected_tx_rollback_and_rtc_invalid_clear() {
+    let mut cfg = AnchorAgentConfig::default_eu868(0xE109, 9, NodeRoleKind::BatteryLeaf);
+    cfg.board = crate::boards::BoardTarget::XiaoEsp32S3WioSx1262;
+    cfg.join_time_ms = 0;
+    cfg.enable_uplink_ack = false;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Enter Active, drain DTN bucket completely, seed EU868 debt, and settle into DeepSleep.
+    let t_sleep = 10_000u64;
+    assert!(leaf.open_rx_listen(
+        t_sleep - 200,
+        cfg.working_freq_hz,
+        cfg.base_phy,
+        t_sleep - 10,
+        false,
+        &mut out,
+    ));
+    // Drain DTN bucket to 0 tokens before entering DeepSleep.
+    while leaf
+        .reg
+        .admit_dtn(t_sleep, true, Priority::P0Sos, 10_000, 0)
+        .is_some()
+    {}
+    while leaf
+        .reg
+        .admit_dtn(t_sleep, true, Priority::P0Sos, 1_000, 0)
+        .is_some()
+    {}
+    while leaf
+        .reg
+        .admit_dtn(t_sleep, true, Priority::P0Sos, 1, 0)
+        .is_some()
+    {}
+    assert_eq!(leaf.reg.dtn_bucket().tokens_ms, 0);
+    let h17_cap_us = leaf.reg.eu_buckets()[7].max_airtime_us;
+    leaf.reg
+        .set_eu_used_for_test(7, t_sleep, h17_cap_us - 90_000);
+    leaf.maybe_enter_sleep(t_sleep, &mut out);
+    assert_eq!(leaf.power_state(), PowerState::DeepSleep);
+    assert!(leaf.reg.in_deep_sleep_retained().is_some());
+
+    // (b) Rejected wakeup RecordTx (full OutputSink) MUST roll back `DeepSleepRetained`
+    //     and stay in `PowerState::DeepSleep`.
+    let t_reject = t_sleep + 1_800_000; // +30 min (plenty of DTN refill)
+    let mut full = AgentOutputBuf::<0>::new();
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: t_reject,
+            event_id: 801,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: test_rec_idx(801, 0xE109, t_reject as u32, 6),
+            body: b"rej001",
+        },
+        &mut full,
+    );
+    assert_eq!(leaf.power_state(), PowerState::DeepSleep);
+    assert!(
+        leaf.reg.in_deep_sleep_retained().is_some(),
+        "rejected wakeup RecordTx must restore RegulatoryGate::DeepSleepRetained"
+    );
+
+    // (a) 30 min later, accepted RecordTx MUST refill the empty pre-sleep DTN bucket and transmit!
+    out.clear();
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: t_reject + 100,
+            event_id: 802,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: test_rec_idx(802, 0xE109, (t_reject + 100) as u32, 6),
+            body: b"ok0002",
+        },
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })),
+        "empty pre-sleep DTN bucket must refill across 30 min DeepSleep"
+    );
+    complete_tx(&mut leaf, t_reject + 200, &mut out);
+
+    // (c) Re-enter Active -> DeepSleep with saturated EU868 debt, then call `set_rtc_valid(false)`:
+    //     retained EU868 debt MUST be cleared so subsequent RecordTx is not falsely blocked.
+    let t_sleep2 = t_reject + 1_000;
+    assert!(leaf.open_rx_listen(
+        t_sleep2 - 200,
+        cfg.working_freq_hz,
+        cfg.base_phy,
+        t_sleep2 - 10,
+        false,
+        &mut out,
+    ));
+    leaf.reg
+        .set_eu_used_for_test(7, t_sleep2, h17_cap_us - 1_000);
+    leaf.maybe_enter_sleep(t_sleep2, &mut out);
+    assert_eq!(leaf.power_state(), PowerState::DeepSleep);
+    assert!(leaf.reg.in_deep_sleep_retained().is_some());
+    leaf.set_rtc_valid(false);
+    assert!(
+        leaf.reg.in_deep_sleep_retained().is_none(),
+        "set_rtc_valid(false) must clear DeepSleepRetained ledger"
+    );
+    out.clear();
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: t_sleep2 + 50,
+            event_id: 803,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: test_rec_idx(803, 0xE109, (t_sleep2 + 50) as u32, 6),
+            body: b"rtc003",
+        },
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })),
+        "RecordTx after set_rtc_valid(false) in DeepSleep must not be blocked by stale RTC debt"
     );
 }
 
