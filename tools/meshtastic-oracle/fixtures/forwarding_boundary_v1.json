@@ -1,0 +1,241 @@
+{
+  "schema": 1,
+  "events": [
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 1035,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 3,
+        "hop_start": 3,
+        "id": 100,
+        "next_hop": 0,
+        "relay": 17,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    },
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 1282,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 2,
+        "hop_start": 3,
+        "id": 100,
+        "next_hop": 0,
+        "relay": 30,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    },
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 4035,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 3,
+        "hop_start": 3,
+        "id": 101,
+        "next_hop": 0,
+        "relay": 17,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    },
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 4332,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 2,
+        "hop_start": 3,
+        "id": 101,
+        "next_hop": 0,
+        "relay": 30,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    },
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 7035,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 3,
+        "hop_start": 3,
+        "id": 102,
+        "next_hop": 0,
+        "relay": 17,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    },
+    {
+      "kind": "receive",
+      "node": 29,
+      "now_ms": 10035,
+      "packet": {
+        "data": [
+          8,
+          1,
+          18,
+          12,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "from": 17,
+        "hop": 0,
+        "hop_start": 3,
+        "id": 103,
+        "next_hop": 0,
+        "relay": 17,
+        "to": 4294967295,
+        "want_ack": false
+      },
+      "rssi_dbm": -120,
+      "snr_db_x4": -23
+    }
+  ],
+  "expected_relays": [
+    {
+      "node": 29,
+      "origin": 17,
+      "id": 100,
+      "count": 0
+    },
+    {
+      "node": 29,
+      "origin": 17,
+      "id": 101,
+      "count": 1
+    },
+    {
+      "node": 29,
+      "origin": 17,
+      "id": 102,
+      "count": 1
+    },
+    {
+      "node": 29,
+      "origin": 17,
+      "id": 103,
+      "count": 0
+    }
+  ]
+}

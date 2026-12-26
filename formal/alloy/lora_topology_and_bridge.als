@@ -32,14 +32,15 @@ abstract sig FrameKind {}
 one sig DiscoveryJoinFrame, WorkingDataFrame extends FrameKind {}
 
 abstract sig Node {
-  rfHeardBy   : set Node,         -- Directed RF reception (captures link asymmetry)
-  keysHeld    : set KeyScope,     -- Cryptographic decryption scopes possessed by Node
-  deviceId    : one DeviceId,
-  deviceCert  : lone DeviceCert,
-  ownerAcl    : lone DeviceOwnerAcl,
-  powerState  : one PowerState,
-  activeLocks : set SleepLock,
-  phase       : one RendezvousPhase
+  rfHeardBy      : set Node,         -- Directed RF reception (captures link asymmetry)
+  keysHeld       : set KeyScope,     -- Cryptographic decryption scopes possessed by Node
+  followedScopes : set RecordScope,  -- Spec 22: scopes reconciled/followed by Node
+  deviceId       : one DeviceId,
+  deviceCert     : lone DeviceCert,
+  ownerAcl       : lone DeviceOwnerAcl,
+  powerState     : one PowerState,
+  activeLocks    : set SleepLock,
+  phase          : one RendezvousPhase
 }
 
 sig LeafNode extends Node {
@@ -61,7 +62,8 @@ sig MicroAnchor extends Node {
   upstreamAfter        : one RepeaterCell,
   alligatorFailed      : one Bool,
   emitsBeacons         : one Bool,
-  isAuthorizedEndpoint : one Bool
+  isAuthorizedEndpoint : one Bool,
+  lateralSidePeers     : set MicroAnchor
 }
 
 abstract sig Bool {}
@@ -326,6 +328,87 @@ pred canDecrypt[n: Node, p: Packet] {
 }
 
 -- =========================
+-- 5b. SPEC 22 SCOPED RECORDS, CRYPTO OPACITY & ON-DEMAND TELEMETRY
+-- =========================
+abstract sig RecordScopeKind {}
+one sig PublicBoardScope, PrivateBoardScope, PairwiseDmScope extends RecordScopeKind {}
+
+sig RecordScope {
+  scopeKind        : one RecordScopeKind,
+  scopeKey         : lone KeyScope,
+  neighborhoodOnly : one Bool
+}
+
+sig ScopedRecord {
+  recOrigin                 : one Node,
+  recScope                  : one RecordScope,
+  recKey                    : lone KeyScope,
+  isPrivate                 : one Bool,
+  reconciledTo              : set Node,
+  decryptedBy               : set Node,
+  designatedHilltopUploader : lone MicroAnchor
+}
+
+abstract sig TelemetryTier {}
+one sig PublicVitals, OwnerDetailed extends TelemetryTier {}
+
+sig TelemetryExchange {
+  reqFrom     : one Node,
+  reqTarget   : one Node,
+  tier        : one TelemetryTier,
+  authCmd     : lone OwnerControlCmd,
+  respGranted : one Bool
+}
+
+fact ScopedRecordAndTelemetryRules {
+  -- Private boards and pairwise DMs require a scope key; public boards carry no encryption key
+  all rs: RecordScope |
+    (rs.scopeKind in (PrivateBoardScope + PairwiseDmScope)) iff some rs.scopeKey
+
+  -- Record key and privacy flag are determined strictly by its RecordScope
+  all r: ScopedRecord |
+    r.recKey = r.recScope.scopeKey and
+    (r.isPrivate = True iff r.recScope.scopeKind in (PrivateBoardScope + PairwiseDmScope))
+
+  -- Leaves only reconcile records belonging to scopes they follow
+  all r: ScopedRecord, l: LeafNode |
+    l in r.reconciledTo implies r.recScope in l.followedScopes
+
+  -- Decryption requires either plaintext public scope or holding the scope key (and following the scope for leaves)
+  all r: ScopedRecord, n: Node |
+    n in r.decryptedBy implies (
+      r.isPrivate = False or (some r.recKey and r.recKey in n.keysHeld)
+    )
+  all r: ScopedRecord, l: LeafNode |
+    (r.isPrivate = True and l in r.decryptedBy) implies r.recScope in l.followedScopes
+
+  -- On-demand OwnerDetailed telemetry requires an authorized OwnerControlCmd targeting reqTarget
+  all t: TelemetryExchange |
+    (t.tier = OwnerDetailed and t.respGranted = True) implies (
+      some t.authCmd and
+      t.authCmd.targetDevice = t.reqTarget and
+      t.authCmd.authorized = True
+    )
+
+  -- Lateral MicroAnchor <-> MicroAnchor side-channel set reconciliation (orthogonal h1.4 / DTS / FHSS):
+  -- symmetric, irreflexive, mutually audible on RF; keeps neighborhood-only scopes 100% off RepeaterCells
+  -- and elects at most one designatedHilltopUploader per wide-area record.
+  all m: MicroAnchor | m not in m.lateralSidePeers
+  all m1, m2: MicroAnchor |
+    m2 in m1.lateralSidePeers implies (
+      m1 in m2.lateralSidePeers and m2 in m1.rfHeardBy and m1 in m2.rfHeardBy
+    )
+  all r: ScopedRecord |
+    r.recScope.neighborhoodOnly = True implies (
+      no r.designatedHilltopUploader and
+      no (r.reconciledTo & RepeaterCell)
+    )
+  all r: ScopedRecord, m: r.designatedHilltopUploader |
+    m in r.reconciledTo and
+    (m.upstreamCell in m.rfHeardBy or m in m.upstreamCell.rfHeardBy)
+}
+
+-- =========================
 -- 6. SAFETY ASSERTIONS (ALL MUST BE UNSAT)
 -- =========================
 
@@ -333,7 +416,7 @@ pred canDecrypt[n: Node, p: Packet] {
 assert NoRfMqttEchoLoops {
   all p: Packet | no n: Node | n in n.^(fwdRel[p])
 }
-check NoRfMqttEchoLoops for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check NoRfMqttEchoLoops for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 2: LOCAL_ONLY / CELL_CLUSTER & TAK_TEAM Isolation from MQTT Backhaul
 assert LocalScopeNeverCrossesMqtt {
@@ -341,7 +424,7 @@ assert LocalScopeNeverCrossesMqtt {
     (s.pkt.scope in (LOCAL_ONLY + CELL_CLUSTER) or s.pkt.payloadClass = TAK_TEAM)
       implies s.via != MQTT_BACKHAUL
 }
-check LocalScopeNeverCrossesMqtt for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check LocalScopeNeverCrossesMqtt for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 3: No Repeater or Ferry Can Decrypt Any Packet It Stores or Relays
 assert OpaqueRepeaterIsolation {
@@ -350,21 +433,21 @@ assert OpaqueRepeaterIsolation {
     (s.from in (RepeaterCell + MobileFerry) implies not canDecrypt[s.from, s.pkt]) and
     (s.to   in (RepeaterCell + MobileFerry) implies not canDecrypt[s.to,   s.pkt]))
 }
-check OpaqueRepeaterIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check OpaqueRepeaterIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 4: Subsetted Key Isolation
 assert SubsettedKeyScopeIsolation {
   all l: LeafNode, p: Packet |
     canDecrypt[l, p] implies p.payloadKey in l.keysHeld and p.payloadKey.scope = p.scope
 }
-check SubsettedKeyScopeIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check SubsettedKeyScopeIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 5: Device Hardware Identities and User/Owner Identities Never Collide
 assert DeviceIdDistinctFromOwnerId {
   no (Node.deviceId & Owner.ownerId) and
   (all c: DeviceCert | c.certId = c.certDevice.deviceId and c.certId not in Owner.ownerId)
 }
-check DeviceIdDistinctFromOwnerId for 7 Node, 12 PrincipalId, 5 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 4 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check DeviceIdDistinctFromOwnerId for 7 Node, 12 PrincipalId, 5 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 4 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 6: Spoofed Owner Signatures or Unbound/Uncertified Devices Never Authorize Control
 assert SpoofedOwnerOrUnboundDeviceNeverControls {
@@ -376,7 +459,7 @@ assert SpoofedOwnerOrUnboundDeviceNeverControls {
      c.claimedOwner not in c.targetDevice.ownerAcl.owners)
     implies c.authorized = False
 }
-check SpoofedOwnerOrUnboundDeviceNeverControls for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+check SpoofedOwnerOrUnboundDeviceNeverControls for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 7: Multi-Owner M-of-N Threshold Is Strictly Enforced
 assert MultiOwnerThresholdEnforced {
@@ -387,7 +470,7 @@ assert MultiOwnerThresholdEnforced {
         >= c.targetDevice.ownerAcl.threshold
     )
 }
-check MultiOwnerThresholdEnforced for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+check MultiOwnerThresholdEnforced for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 8: Revoked Owners or Stale ACL Epochs Are Always Rejected
 assert RevokedOwnerOrStaleEpochRejected {
@@ -399,7 +482,7 @@ assert RevokedOwnerOrStaleEpochRejected {
     ))
     implies c.authorized = False
 }
-check RevokedOwnerOrStaleEpochRejected for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+check RevokedOwnerOrStaleEpochRejected for 6 Node, 12 PrincipalId, 5 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 6 OwnerControlCmd, 3 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 9: Unkeyed Discovery and Working Channels Are Strictly Separated
 assert DiscoveryAndWorkingChannelSeparated {
@@ -410,7 +493,7 @@ assert DiscoveryAndWorkingChannelSeparated {
   (no s: ForwardStep | s.via = RF_AIR and s.pkt.frameKind = DiscoveryJoinFrame and s.channel = WorkingChannel) and
   (no s: ForwardStep | s.via = RF_AIR and s.pkt.frameKind = WorkingDataFrame and s.channel = DiscoveryChannel)
 }
-check DiscoveryAndWorkingChannelSeparated for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 3 SleepLock, 4 Packet, 6 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+check DiscoveryAndWorkingChannelSeparated for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 3 SleepLock, 4 Packet, 6 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 10: Active Sleep Locks Prevent Lower Power States (Minimum-Needed-Now Floor)
 assert SleepLockPreventsLowerPowerState {
@@ -421,14 +504,14 @@ assert SleepLockPreventsLowerPowerState {
       (l.minState = WarmSleep implies n.powerState in (WarmSleep + Active))
     )
 }
-check SleepLockPreventsLowerPowerState for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 6 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+check SleepLockPreventsLowerPowerState for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 6 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 11: Under Symmetric Home Links, All Leaves Have Bidirectional Reachability to an Anchor
 assert BidirectionalAnchorReachability {
   BidirectionalHomeLinks implies
     (all l: LeafNode | some r: RepeaterCell | r in l.rfHeardBy and l in r.rfHeardBy)
 }
-check BidirectionalAnchorReachability for 7 Node, 12 PrincipalId, 3 Owner, 7 HardwareKey, 7 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+check BidirectionalAnchorReachability for 7 Node, 12 PrincipalId, 3 Owner, 7 HardwareKey, 7 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 12: Border Translation Gateways (Meshtastic/MeshCore) Echo-Loop & Scope Isolation (Note 17)
 assert NoExternalBridgeEchoLoops {
@@ -440,7 +523,7 @@ assert NoExternalBridgeEchoLoops {
     (s.pkt.scope in (LOCAL_ONLY + CELL_CLUSTER) or s.pkt.payloadClass = TAK_TEAM)
       implies s.via not in (MQTT_BACKHAUL + MESHTASTIC_BRIDGE + MESHCORE_BRIDGE))
 }
-check NoExternalBridgeEchoLoops for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+check NoExternalBridgeEchoLoops for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 13: 1-Hop MicroAnchor Never Emits Beacons and Never Chains MicroAnchor -> MicroAnchor
 assert NoMicroAnchorChaining {
@@ -451,7 +534,7 @@ assert NoMicroAnchorChaining {
     (s.from in MicroAnchor implies s.to in (LeafNode + s.from.upstreamCell)) and
     (s.to   in MicroAnchor implies s.from in (LeafNode + s.to.upstreamCell)))
 }
-check NoMicroAnchorChaining for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+check NoMicroAnchorChaining for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 14: Un-authorized MicroAnchor Holds Zero Payload Decryption Keys (Opaque Proxy)
 assert OpaqueMicroAnchorIsolation {
@@ -461,7 +544,7 @@ assert OpaqueMicroAnchorIsolation {
       (all s: ForwardStep | (s.from = m or s.to = m) implies not canDecrypt[m, s.pkt])
     )
 }
-check OpaqueMicroAnchorIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+check OpaqueMicroAnchorIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 15: Dynamic MicroAnchor Re-Parenting Under Alligator Failure Remains Loop-Free & 1-Hop
 assert NoLoopUnderDynamicMicroAnchorReparenting {
@@ -475,7 +558,7 @@ assert NoLoopUnderDynamicMicroAnchorReparenting {
       (s.to   = m implies (s.via = RF_AIR and s.from in (LeafNode + m.upstreamAfter))))
   )
 }
-check NoLoopUnderDynamicMicroAnchorReparenting for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+check NoLoopUnderDynamicMicroAnchorReparenting for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- ASSERTION 16: Dynamic MicroAnchor Re-Parenting Preserves Opaque Cryptographic Isolation
 assert DynamicReparentPreservesOpaqueIsolation {
@@ -486,7 +569,65 @@ assert DynamicReparentPreservesOpaqueIsolation {
       (all s: ForwardStep | (s.from = m or s.to = m) implies not canDecrypt[m, s.pkt])
     )
 }
-check DynamicReparentPreservesOpaqueIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 5 Int
+check DynamicReparentPreservesOpaqueIsolation for 7 Node, 12 PrincipalId, 4 Owner, 7 HardwareKey, 7 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 4 SleepLock, 4 Packet, 8 ForwardStep, 5 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
+
+-- ASSERTION 17: Spec 22 Private Records Never Leak to Unfollowed Scopes
+assert PrivateRecordNeverLeaksToUnfollowedScope {
+  all r: ScopedRecord, l: LeafNode |
+    (r.isPrivate = True and r.recScope not in l.followedScopes) implies (
+      l not in r.reconciledTo and l not in r.decryptedBy
+    )
+}
+check PrivateRecordNeverLeaksToUnfollowedScope for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 4 KeyScope, 2 BloomHint, 4 RecordScope, 4 ScopedRecord, 3 TelemetryExchange, 5 Int
+
+-- ASSERTION 18: Spec 22 Opaque Anchors Never Hold Private Board or Pairwise DM Keys
+assert OpaqueAnchorNeverHoldsBoardOrDmKey {
+  (all a: RepeaterCell + MobileFerry, rs: RecordScope |
+    rs.scopeKind in (PrivateBoardScope + PairwiseDmScope) implies (
+      no (a.keysHeld & rs.scopeKey) and
+      (all r: ScopedRecord | r.recScope = rs implies a not in r.decryptedBy)
+    )) and
+  (all m: MicroAnchor, rs: RecordScope |
+    (m.isAuthorizedEndpoint = False and rs.scopeKind in (PrivateBoardScope + PairwiseDmScope)) implies (
+      no (m.keysHeld & rs.scopeKey) and
+      (all r: ScopedRecord | r.recScope = rs implies m not in r.decryptedBy)
+    ))
+}
+check OpaqueAnchorNeverHoldsBoardOrDmKey for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 4 KeyScope, 2 BloomHint, 4 RecordScope, 4 ScopedRecord, 3 TelemetryExchange, 5 Int
+
+-- ASSERTION 19: Spec 22 On-Demand Owner Telemetry Requires Authorized DeviceOwnerAcl
+assert OwnerTelemetryRequiresAuthorizedAcl {
+  all t: TelemetryExchange |
+    (t.tier = OwnerDetailed and t.respGranted = True) implies (
+      some t.authCmd and
+      t.authCmd.targetDevice = t.reqTarget and
+      t.authCmd.authorized = True and
+      some t.reqTarget.deviceCert and
+      t.reqTarget.deviceCert.certValid = True and
+      some t.reqTarget.ownerAcl and
+      t.authCmd.claimedOwner in (t.reqTarget.ownerAcl.owners - t.reqTarget.ownerAcl.revokedOwners) and
+      #(t.authCmd.approvals & (t.reqTarget.ownerAcl.owners - t.reqTarget.ownerAcl.revokedOwners))
+        >= t.reqTarget.ownerAcl.threshold and
+      t.authCmd.cmdAclEpoch = t.reqTarget.ownerAcl.aclEpoch and
+      t.authCmd.validSig = True
+    )
+}
+check OwnerTelemetryRequiresAuthorizedAcl for 6 Node, 10 PrincipalId, 4 Owner, 6 HardwareKey, 6 DeviceCert, 4 DeviceOwnerAcl, 4 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 3 KeyScope, 2 BloomHint, 3 RecordScope, 3 ScopedRecord, 4 TelemetryExchange, 5 Int
+
+-- ASSERTION 20: Lateral MicroAnchor Side-Channel Sync Offloads Neighborhood Scopes, Elects <=1 Hilltop Uploader & Preserves Opacity
+assert LateralMicroAnchorSideChannelAndSingleUploader {
+  (no s: ForwardStep | s.from in MicroAnchor and s.to in MicroAnchor) and
+  (all r: ScopedRecord |
+    r.recScope.neighborhoodOnly = True implies (
+      no r.designatedHilltopUploader and
+      no (r.reconciledTo & RepeaterCell)
+    )) and
+  (all r: ScopedRecord |
+    lone r.designatedHilltopUploader) and
+  (all r: ScopedRecord, m: MicroAnchor |
+    (m.isAuthorizedEndpoint = False and r.isPrivate = True) implies m not in r.decryptedBy)
+}
+check LateralMicroAnchorSideChannelAndSingleUploader for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 3 KeyScope, 2 BloomHint, 3 RecordScope, 3 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- =========================
 -- 7. NON-VACUITY WITNESSES (ALL MUST BE SAT)
@@ -503,7 +644,7 @@ pred witness_bridged_mesh {
   some s2: ForwardStep | s2.via = RF_AIR and s2.pkt.scope = LOCAL_ONLY and s2.pkt.payloadClass = TAK_TEAM
   AllLeavesCanReachACell
 }
-run witness_bridged_mesh for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 3 SleepLock, 3 Packet, 5 ForwardStep, 4 KeyScope, 4 BloomHint, 5 Int
+run witness_bridged_mesh for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 3 SleepLock, 3 Packet, 5 ForwardStep, 4 KeyScope, 4 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 2: 1 Owner controls 2 Devices, 2 Co-Owners share 1 Device (2-of-2), plus P2P private comm opaque to Repeater
 pred witness_multi_device_and_shared_owner {
@@ -523,7 +664,7 @@ pred witness_multi_device_and_shared_owner {
       s1.pkt = p and s1.from = d1 and s1.to = r and s1.via = RF_AIR and
       s2.pkt = p and s2.from = r and s2.to = d2 and s2.via = RF_AIR)
 }
-run witness_multi_device_and_shared_owner for 4 Node, 8 PrincipalId, 3 Owner, 4 HardwareKey, 4 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+run witness_multi_device_and_shared_owner for 4 Node, 8 PrincipalId, 3 Owner, 4 HardwareKey, 4 DeviceCert, 3 DeviceOwnerAcl, 3 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 3: Sleep-lock active floor + DeepSleep/WarmSleep + Discovery->Working channel handoff
 pred witness_sleep_lock_and_discovery_handoff {
@@ -537,7 +678,7 @@ pred witness_sleep_lock_and_discovery_handoff {
     sDisc.pkt = pDisc and sDisc.from = r and sDisc.to = l1 and sDisc.via = RF_AIR and sDisc.channel = DiscoveryChannel and
     sWork.pkt = pWork and sWork.from = l2 and sWork.to = r and sWork.via = RF_AIR and sWork.channel = WorkingChannel
 }
-run witness_sleep_lock_and_discovery_handoff for 4 Node, 8 PrincipalId, 2 Owner, 4 HardwareKey, 4 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+run witness_sleep_lock_and_discovery_handoff for 4 Node, 8 PrincipalId, 2 Owner, 4 HardwareKey, 4 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 2 Packet, 2 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 4: Asymmetric "Alligator" leaf (hears downlink beacon, uplink blocked) still reaches anchor via MobileFerry
 pred witness_asymmetric_alligator_via_ferry {
@@ -552,7 +693,7 @@ pred witness_asymmetric_alligator_via_ferry {
     l.homeCell in f.visitedCells and
     AllLeavesCanReachACell
 }
-run witness_asymmetric_alligator_via_ferry for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 5 Int
+run witness_asymmetric_alligator_via_ferry for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 5: Meshtastic/MeshCore Border Translation Gateway with split-horizon & scope containment (Note 17)
 pred witness_border_bridge_compat {
@@ -564,7 +705,7 @@ pred witness_border_bridge_compat {
     sRf.pkt = pMtIn and sRf.from = r1 and sRf.to = r2 and sRf.via = RF_AIR and
     sMc.pkt = pMcOut and sMc.from = r2 and sMc.to = l1 and sMc.via = MESHCORE_BRIDGE
 }
-run witness_border_bridge_compat for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 2 KeyScope, 2 BloomHint, 5 Int
+run witness_border_bridge_compat for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 2 Packet, 3 ForwardStep, 2 KeyScope, 2 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 6: Permanently shadowed leaf with zero direct RepeaterCell link converges via 1-hop opaque MicroAnchor
 pred witness_micro_anchor_shadowed_leaf {
@@ -581,7 +722,7 @@ pred witness_micro_anchor_shadowed_leaf {
     not canDecrypt[m, p] and
     AllLeavesCanReachACell
 }
-run witness_micro_anchor_shadowed_leaf for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 5 Int
+run witness_micro_anchor_shadowed_leaf for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
 
 -- Witness 7: Dynamic MicroAnchor re-parenting from alligator-failed r1 to healthy r2
 pred witness_dynamic_micro_anchor_reparenting {
@@ -600,4 +741,63 @@ pred witness_dynamic_micro_anchor_reparenting {
     not canDecrypt[m, p] and
     AllLeavesCanReachACell
 }
-run witness_dynamic_micro_anchor_reparenting for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 5 Int
+run witness_dynamic_micro_anchor_reparenting for 5 Node, 8 PrincipalId, 2 Owner, 5 HardwareKey, 5 DeviceCert, 2 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 1 KeyScope, 1 BloomHint, 2 RecordScope, 2 ScopedRecord, 2 TelemetryExchange, 5 Int
+
+-- Witness 8: Spec 22 private board & pairwise DM scope isolation, opaque anchor, and authorized owner telemetry
+pred witness_scoped_board_and_dm_isolation {
+  some disj l1, l2, l3: LeafNode, r: RepeaterCell,
+       sBoard, sDm: RecordScope, recBoard, recDm: ScopedRecord,
+       tOwner: TelemetryExchange |
+    sBoard.scopeKind = PrivateBoardScope and
+    sBoard in l1.followedScopes and sBoard in l2.followedScopes and sBoard not in l3.followedScopes and
+    sBoard.scopeKey in l1.keysHeld and sBoard.scopeKey in l2.keysHeld and sBoard.scopeKey not in l3.keysHeld and
+    recBoard.recOrigin = l1 and recBoard.recScope = sBoard and
+    l2 in recBoard.reconciledTo and l2 in recBoard.decryptedBy and
+    l3 not in recBoard.reconciledTo and l3 not in recBoard.decryptedBy and
+    r not in recBoard.decryptedBy and
+    sDm.scopeKind = PairwiseDmScope and
+    sDm in l1.followedScopes and sDm in l3.followedScopes and sDm not in l2.followedScopes and
+    sDm.scopeKey in l1.keysHeld and sDm.scopeKey in l3.keysHeld and sDm.scopeKey not in l2.keysHeld and
+    recDm.recOrigin = l1 and recDm.recScope = sDm and
+    l3 in recDm.reconciledTo and l3 in recDm.decryptedBy and
+    l2 not in recDm.reconciledTo and l2 not in recDm.decryptedBy and
+    r not in recDm.decryptedBy and
+    tOwner.reqFrom = l1 and tOwner.reqTarget = l2 and
+    tOwner.tier = OwnerDetailed and tOwner.respGranted = True
+}
+run witness_scoped_board_and_dm_isolation for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 2 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 3 KeyScope, 1 BloomHint, 3 RecordScope, 3 ScopedRecord, 2 TelemetryExchange, 5 Int
+
+-- Witness 9: Lateral MicroAnchor <-> MicroAnchor side-channel set sync keeps neighborhood scope off Hilltops and elects 1 uploader for wide scope
+pred witness_micro_lateral_side_channel_and_single_uploader {
+  some disj rc1, rc2: RepeaterCell,
+       disj m1, m2: MicroAnchor,
+       disj l1, l2: LeafNode,
+       disj sLocal, sWide: RecordScope,
+       disj recLocal, recWide: ScopedRecord |
+    m1.isAuthorizedEndpoint = False and m2.isAuthorizedEndpoint = False and
+    m1.upstreamCell = rc1 and m2.upstreamCell = rc1 and
+    m2 in m1.lateralSidePeers and
+    l1.homeCell = rc1 and l2.homeCell = rc1 and
+    m1 in l1.rfHeardBy and l1 in m1.rfHeardBy and
+    m2 in l2.rfHeardBy and l2 in m2.rfHeardBy and
+    (all rc: RepeaterCell | rc not in l1.rfHeardBy and l1 not in rc.rfHeardBy) and
+    (all rc: RepeaterCell | rc not in l2.rfHeardBy and l2 not in rc.rfHeardBy) and
+    -- Neighborhood-only scope reconciles l1 -> m1 <-> m2 -> l2 with ZERO Hilltop involvement
+    sLocal.scopeKind = PrivateBoardScope and sLocal.neighborhoodOnly = True and
+    sLocal in l1.followedScopes and sLocal in l2.followedScopes and
+    sLocal.scopeKey in l1.keysHeld and sLocal.scopeKey in l2.keysHeld and
+    recLocal.recOrigin = l1 and recLocal.recScope = sLocal and
+    (m1 + m2 + l2) in recLocal.reconciledTo and
+    no (recLocal.reconciledTo & (rc1 + rc2)) and
+    no recLocal.designatedHilltopUploader and
+    -- Wide-area private scope reconciles across rooftops and elects ONLY m1 to upload to rc1 (opaque!)
+    sWide.scopeKind = PrivateBoardScope and sWide.neighborhoodOnly = False and
+    sWide in l1.followedScopes and sWide in l2.followedScopes and
+    sWide.scopeKey in l1.keysHeld and sWide.scopeKey in l2.keysHeld and
+    recWide.recOrigin = l1 and recWide.recScope = sWide and
+    (m1 + m2 + rc1 + l2) in recWide.reconciledTo and
+    recWide.designatedHilltopUploader = m1 and
+    no ((m1 + m2 + rc1 + rc2) & recWide.decryptedBy) and
+    AllLeavesCanReachACell
+}
+run witness_micro_lateral_side_channel_and_single_uploader for 6 Node, 10 PrincipalId, 3 Owner, 6 HardwareKey, 6 DeviceCert, 3 DeviceOwnerAcl, 1 OwnerControlCmd, 2 SleepLock, 1 Packet, 2 ForwardStep, 3 KeyScope, 1 BloomHint, 2 RecordScope, 2 ScopedRecord, 1 TelemetryExchange, 5 Int

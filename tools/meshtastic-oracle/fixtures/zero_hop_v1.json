@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "observation": "decoded_simulator_tx",
+  "oracle": {
+    "description": "Meshtastic native simulation 2.7.26.54e0d8d, zero-hop reception",
+    "firmware_version": "2.7.26.54e0d8d",
+    "image_digest": "sha256:23e92b1331a3a471eaef0c63cbca4365ca40b3111a9781cfdbe5a5114e5773d4",
+    "meshtasticator_inspected_commit": "17ceb8231079d87b070abc6132181e4c6b20202d",
+    "python_client_version": "2.7.11",
+    "notes": "No matching transmission was observed in a five-second real-time window; this is not proof of unbounded silence or deterministic timing."
+  },
+  "input_events": [
+    {
+      "op": "receive",
+      "now_ms": 0,
+      "from": 16,
+      "to": 4294967295,
+      "id": 24681013,
+      "hop": 0,
+      "hop_start": 3,
+      "want_ack": false,
+      "next_hop": 0,
+      "relay": 16,
+      "data": [8, 1, 18, 18, 100, 105, 102, 102, 101, 114, 101, 110, 116, 105, 97, 108, 45, 112, 114, 111, 98, 101]
+    },
+    {"op": "tick", "now_ms": 5000}
+  ],
+  "expected_transmissions": []
+}

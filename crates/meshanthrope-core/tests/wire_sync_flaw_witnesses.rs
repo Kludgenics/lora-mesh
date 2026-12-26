@@ -180,7 +180,7 @@ fn proof_fix_3_self_describing_mode0_skip_kway_split_and_bounded_mode2_tie_diff(
     }
 
     // Explicit `NegMode::Skip` roundtrip
-    let mut buf_skip = [0u8; 216];
+    let mut buf_skip = [0u8; meshanthrope_core::codec::MAX_INNER_MTU];
     let r1 = [NegRangeFp {
         upper_ts_delta_ms: 1_500,
         id_prefix: [0; 4],

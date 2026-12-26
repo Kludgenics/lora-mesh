@@ -124,6 +124,51 @@ impl CryptoHash for DeterministicTestHash {
     }
 }
 
+#[cfg(test)]
+impl CryptoVerifier for DeterministicTestHash {
+    fn verify_ed25519(&self, pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        DeterministicTestVerifier.verify_ed25519(pubkey, message, signature)
+    }
+}
+
+#[cfg(test)]
+impl crate::crypto::AeadCipher for DeterministicTestHash {
+    fn encrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> [u8; 16] {
+        crate::crypto::tests::DeterministicTestAead
+            .encrypt_in_place_detached(key, nonce12, aad, buffer)
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), crate::crypto::CryptoError> {
+        crate::crypto::tests::DeterministicTestAead
+            .decrypt_in_place_detached(key, nonce12, aad, buffer, tag)
+    }
+
+    fn decrypt_in_place_truncated_4b(
+        &self,
+        key: &[u8; 32],
+        nonce12: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag4: &[u8; 4],
+    ) -> Result<(), crate::crypto::CryptoError> {
+        crate::crypto::tests::DeterministicTestAead
+            .decrypt_in_place_truncated_4b(key, nonce12, aad, buffer, tag4)
+    }
+}
+
 /// Deterministic constant-time MAC/signature verifier for `#![no_std]` simulator & bounded Kani verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeterministicTestVerifier;

@@ -15,6 +15,15 @@
 //!       `docs/15-upstream-firmware-sil-integration.md`
 
 use crate::agents::SimProtocolAgent;
+use crate::causal_sleep::{
+    compute_catchup_report, wrap_agents_with_schedule, AtomicCausalSleepCounters,
+    UserActionSchedule,
+};
+use crate::loss_diagnostics::StreamingPairLossObserver;
+use crate::parquet_report::{
+    DeliveryRow, EventReportRow, MembershipRow, MissingStateRow, NodeReportRow, RxOutcomeRow,
+    SimTraceCollector, TxFrameRow, TxMultiChunkTracker,
+};
 use crate::protocols::{
     LiveTickSnapshot, ProtocolKind, ProtocolRunResult, ProtocolSummary, SimConfig, TickFrame,
     TxFlash,
@@ -22,13 +31,17 @@ use crate::protocols::{
 use crate::radio::{
     evaluate_reception_flat_mw, AirTransmission, NodeRadioState, PhyPreset, RegionConfig,
 };
+use crate::repair_observer::RepairOpportunityObserver;
+use crate::scoped_scoring::{AudienceMetadata, NodeEnergyInput, ScopedAudienceIndex};
 use crate::terrain::TerrainGrid;
 use crate::workload::{AppEvent, NodeRole, Scenario};
+use mesh_sim_scoring::{bit_has, RxByteAttribution};
 use meshanthrope_core::agent::{
-    NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTrafficClass, APP_PAYLOAD_PLI_PREFIX,
+    NodeInput, NodeOutput, OutputSink, RadioMode, TimerId, TxTrafficClass,
 };
 use meshanthrope_core::codec::MAX_INNER_MTU;
 use meshanthrope_core::power::{PowerState, SleepLockKind};
+use meshanthrope_core::records::RecordEnvelope;
 use meshanthrope_core::regulatory::{subband_or_ch_for_freq, SimRegime};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -162,7 +175,7 @@ pub(crate) fn precompute_mobile_buckets(
                 let (ax, ay) = positions[m_idx];
                 let nf_a = base_nf + a.noise_floor_offset_db;
                 for j in 0..n {
-                    if j == m_idx {
+                    if j == m_idx || (mobile_pos[j].is_some() && j < m_idx) {
                         continue;
                     }
                     let b = &scenario.nodes[j];
@@ -383,11 +396,22 @@ enum EtherEventKind {
         flash_kind: &'static str,
         flash_dst: Option<usize>,
         flash_radius_m: f32,
+        trace_tx_row_idx: Option<usize>,
     },
     CadActivity {
         node_idx: usize,
         freq_hz: u32,
         phy: meshanthrope_core::toa::PhyModulation,
+    },
+    LbtRetryTx {
+        node_idx: usize,
+        agent_tx_id: meshanthrope_core::agent::TxId,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+        tx_power_cb: i16,
+        bytes: [u8; MAX_INNER_MTU],
+        len: usize,
+        attempt: u8,
     },
 }
 
@@ -430,11 +454,6 @@ fn bit_mark(bits: &mut [u64], words: usize, node: usize, ev_idx: usize) -> bool 
     } else {
         false
     }
-}
-
-#[inline]
-fn bit_has(bits: &[u64], words: usize, node: usize, ev_idx: usize) -> bool {
-    (bits[node * words + (ev_idx >> 6)] & (1u64 << (ev_idx & 63))) != 0
 }
 
 #[inline]
@@ -581,13 +600,21 @@ impl NodeRadioTiming {
 }
 
 /// Protocol-agnostic, cheat-proof discrete-event RF ether driving `Vec<Box<dyn SimProtocolAgent>>`.
+type ObserveTx<'a> = Option<&'a mut dyn FnMut(usize, &[u8])>;
+type ObserveRecordDeliver<'a> = Option<&'a mut dyn FnMut(usize, u64, u32, &RecordEnvelope)>;
+
 pub struct SimEther<'a> {
     proto: ProtocolKind,
+    node_protocols: Vec<ProtocolKind>,
+    observe_tx: ObserveTx<'a>,
+    observe_record_deliver: ObserveRecordDeliver<'a>,
+    trace: Option<&'a mut SimTraceCollector>,
     scenario: &'a Scenario,
     cfg: &'a SimConfig,
     rf: DynamicRfField<'a>,
     agents: Vec<Box<dyn SimProtocolAgent>>,
     radios: Vec<NodeRadioState>,
+    sim_devices: Vec<crate::sim_device::SimDevice>,
     node_timing: Vec<NodeRadioTiming>,
     active_air: Vec<AirTransmission>,
     heap: BinaryHeap<EtherEvent>,
@@ -608,6 +635,7 @@ pub struct SimEther<'a> {
     collisions: u64,
     legal_tx_violations: u64,
     phy_mismatch_drops: u64,
+    targeted_phy_mismatch_drops: u64,
     airtime_p0_ms: u64,
     airtime_p1_ms: u64,
     airtime_p2_ms: u64,
@@ -616,6 +644,7 @@ pub struct SimEther<'a> {
     tick_txs: Vec<Vec<TxFlash>>,
     tick_airtime_ms: Vec<u64>,
     tick_snapshots: Vec<Option<LiveTickSnapshot>>,
+    collect_ticks: bool,
     next_snapshot_s: usize,
     new_client_idx: Option<usize>,
     new_client_catchup_ms: Option<u64>,
@@ -626,6 +655,19 @@ pub struct SimEther<'a> {
     issued_events_scratch: Vec<(usize, bool)>,
     active_leaf_scratch: Vec<usize>,
     out_buf: VecOutputSink,
+    scoped_audience: Option<ScopedAudienceIndex>,
+    audience_meta: Option<&'a AudienceMetadata>,
+    scoped_rx_times: Option<HashMap<(usize, usize), u64>>,
+    scoped_sample_ticks_ms: &'a [u64],
+    record_id_to_ev_idx: HashMap<[u8; 16], usize>,
+    per_node_rx_attr: Vec<RxByteAttribution>,
+    tx_chunk_tracker: TxMultiChunkTracker,
+    action_schedule: Option<&'a UserActionSchedule>,
+    sleep_counters: Vec<Option<Arc<AtomicCausalSleepCounters>>>,
+    scheduled_rx_on_ms: Vec<u64>,
+    scheduled_rx_on_span: Vec<Option<(u64, u64)>>,
+    repair_observer: Option<&'a mut RepairOpportunityObserver>,
+    pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
 }
 
 impl<'a> SimEther<'a> {
@@ -637,6 +679,271 @@ impl<'a> SimEther<'a> {
         scenario: &'a Scenario,
         cfg: &'a SimConfig,
         agents: Vec<Box<dyn SimProtocolAgent>>,
+    ) -> ProtocolRunResult {
+        Self::run_assigned_agents(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances (`NodeAgent` + `bootstrap`)
+    /// through `SimEther`'s terrain physics, continuous `RxListen` gate, and `check_tx_legal` gate,
+    /// while invoking `observe_tx(node_idx, raw_frame_bytes)` for every admitted RF transmission
+    /// and `observe_record_deliver(node_idx, now_ms, event_id, envelope)` for every delivered record.
+    pub fn run_agents_with_observers(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            observe_tx,
+            observe_record_deliver,
+            None,
+            true,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with read-only scoped
+    /// audience scoring. `audience` is never exposed to any `SimProtocolAgent`.
+    pub fn run_agents_with_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: &'a AudienceMetadata,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            Some(audience),
+            sample_ticks_ms,
+            None,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with the strictly passive
+    /// `MA-45` two-record XOR repair opportunity observer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_repair_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        repair_observer: &'a mut RepairOpportunityObserver,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(repair_observer),
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances while recording full post-hoc
+    /// trace tables (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`,
+    /// `memberships`) into `trace` AND computing read-only scoped/extended metrics from `audience`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_trace_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        trace: &'a mut SimTraceCollector,
+        audience: &'a AudienceMetadata,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            Some(trace),
+            true,
+            Some(audience),
+            sample_ticks_ms,
+            None,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances while recording full post-hoc
+    /// trace tables (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`,
+    /// `memberships`) into `trace` for Apache Parquet export.
+    pub fn run_agents_with_trace(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        trace: &'a mut SimTraceCollector,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        Self::run_with_record_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            Some(trace),
+            true,
+        )
+    }
+
+    pub fn run_agents_with_tx_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        observe_tx: &'a mut dyn FnMut(usize, &[u8]),
+    ) -> ProtocolRunResult {
+        Self::run_agents_with_observers(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            agents,
+            Some(observe_tx),
+            None,
+        )
+    }
+
+    pub(crate) fn run_assigned_agents(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
     ) -> ProtocolRunResult {
         let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
         let mobile_indices: Vec<usize> = scenario
@@ -661,6 +968,8 @@ impl<'a> SimEther<'a> {
             mobile_indices,
             mobile_patches,
             agents,
+            node_protocols,
+            observe_tx,
         )
     }
 
@@ -675,9 +984,415 @@ impl<'a> SimEther<'a> {
         mobile_indices: Vec<usize>,
         mobile_patches: Arc<Vec<MobileBucketPatch>>,
         agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            observe_tx,
+            None,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_summary_only(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+    ) -> ProtocolSummary {
+        Self::run_with_record_observer(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            false,
+        )
+        .summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_repair_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        repair_observer: &'a mut RepairOpportunityObserver,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(repair_observer),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_trace_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        trace: &'a mut SimTraceCollector,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            None,
+            Some(trace),
+            true,
+            audience,
+            sample_ticks_ms,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_record_observer(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+        trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            observe_tx,
+            observe_record_deliver,
+            trace,
+            collect_ticks,
+            None,
+            &[],
+            None,
+        )
+    }
+
+    /// Run a custom/scripted set of `SimProtocolAgent` instances with a protocol-neutral
+    /// [`UserActionSchedule`] (wrapping targeted nodes in [`crate::causal_sleep::CausalSleepAgent`])
+    /// and optional read-only [`AudienceMetadata`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agents_with_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: &'a UserActionSchedule,
+    ) -> ProtocolRunResult {
+        let (base_rssi, base_snr) = compute_rf_matrices_flat(terrain, scenario, cfg, 0);
+        let mobile_indices: Vec<usize> = scenario
+            .nodes
+            .iter()
+            .filter(|nd| !nd.waypoints.is_empty())
+            .map(|nd| nd.id)
+            .collect();
+        let mobile_patches = Arc::new(precompute_mobile_buckets(
+            terrain,
+            scenario,
+            cfg,
+            &mobile_indices,
+        ));
+        let (wrapped, sleep_counters) = wrap_agents_with_schedule(agents, scenario, cfg, schedule);
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            wrapped,
+            vec![proto; scenario.nodes.len()],
+            None,
+            None,
+            None,
+            true,
+            audience,
+            sample_ticks_ms,
+            Some(schedule),
+            sleep_counters,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: &'a UserActionSchedule,
+    ) -> ProtocolRunResult {
+        Self::run_with_observers_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            None,
+            audience,
+            sample_ticks_ms,
+            Some(schedule),
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_observers_and_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        trace: Option<&'a mut SimTraceCollector>,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        schedule: Option<&'a UserActionSchedule>,
+        repair_observer: Option<&'a mut RepairOpportunityObserver>,
+        pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
+    ) -> ProtocolRunResult {
+        let (final_agents, sleep_counters) = match schedule {
+            Some(sched) => wrap_agents_with_schedule(agents, scenario, cfg, sched),
+            None => (agents, Vec::new()),
+        };
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            final_agents,
+            node_protocols,
+            None,
+            None,
+            trace,
+            true,
+            audience,
+            sample_ticks_ms,
+            schedule,
+            sleep_counters,
+            repair_observer,
+            pair_loss_observer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_record_observer_and_audience(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+        trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        repair_observer: Option<&'a mut RepairOpportunityObserver>,
+    ) -> ProtocolRunResult {
+        Self::run_with_record_observer_and_audience_and_schedule(
+            proto,
+            terrain,
+            scenario,
+            cfg,
+            base_rssi,
+            base_snr,
+            mobile_indices,
+            mobile_patches,
+            agents,
+            node_protocols,
+            observe_tx,
+            observe_record_deliver,
+            trace,
+            collect_ticks,
+            audience,
+            sample_ticks_ms,
+            None,
+            Vec::new(),
+            repair_observer,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_record_observer_and_audience_and_schedule(
+        proto: ProtocolKind,
+        terrain: &'a TerrainGrid,
+        scenario: &'a Scenario,
+        cfg: &'a SimConfig,
+        base_rssi: Vec<f32>,
+        base_snr: Vec<f32>,
+        mobile_indices: Vec<usize>,
+        mobile_patches: Arc<Vec<MobileBucketPatch>>,
+        agents: Vec<Box<dyn SimProtocolAgent>>,
+        node_protocols: Vec<ProtocolKind>,
+        observe_tx: ObserveTx<'a>,
+        observe_record_deliver: ObserveRecordDeliver<'a>,
+        mut trace: Option<&'a mut SimTraceCollector>,
+        collect_ticks: bool,
+        audience: Option<&'a AudienceMetadata>,
+        sample_ticks_ms: &'a [u64],
+        action_schedule: Option<&'a UserActionSchedule>,
+        sleep_counters: Vec<Option<Arc<AtomicCausalSleepCounters>>>,
+        repair_observer: Option<&'a mut RepairOpportunityObserver>,
+        pair_loss_observer: Option<&'a mut StreamingPairLossObserver>,
     ) -> ProtocolRunResult {
         let n = scenario.nodes.len();
         assert_eq!(agents.len(), n);
+        assert_eq!(node_protocols.len(), n);
+        if let Some(t) = trace.as_deref_mut() {
+            t.init_nodes(n);
+        }
 
         let rf = DynamicRfField::new(
             terrain,
@@ -694,13 +1409,16 @@ impl<'a> SimEther<'a> {
             .iter()
             .map(|nd| {
                 nd.role == NodeRole::RepeaterHilltop
-                    || (proto == ProtocolKind::AnchorBeaconed && nd.is_micro_anchor)
+                    || (node_protocols[nd.id] == ProtocolKind::AnchorBeaconed && nd.is_micro_anchor)
             })
             .collect();
         let is_leaf_node: Vec<bool> = scenario
             .nodes
             .iter()
-            .map(|nd| !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer))
+            .map(|nd| {
+                agents[nd.id].participates_in_workload()
+                    && !matches!(nd.role, NodeRole::RepeaterHilltop | NodeRole::Spammer)
+            })
             .collect();
         let is_spammer_node: Vec<bool> = scenario
             .nodes
@@ -716,6 +1434,12 @@ impl<'a> SimEther<'a> {
                 let ppm = 20 + ((nd.id as u32 * 7) % 31);
                 NodeRadioState::with_profile(nd.board.to_core(), is_infra_node[i], ppm)
             })
+            .collect();
+        let sim_devices: Vec<crate::sim_device::SimDevice> = scenario
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, nd)| crate::sim_device::SimDevice::new(nd.board.to_core(), is_infra_node[i]))
             .collect();
 
         let mut uid_to_idx = HashMap::with_capacity(n);
@@ -745,14 +1469,34 @@ impl<'a> SimEther<'a> {
 
         let ev_words = num_events.div_ceil(64).max(1);
         let total_ticks = (scenario.duration_ms / 1000).max(1) as usize;
+        let scoped_audience = audience.map(|meta| {
+            ScopedAudienceIndex::build_with_active_leaves(scenario, meta, Some(&is_leaf_node))
+        });
+        let need_attr = scoped_audience.is_some() || trace.is_some();
+        let mut record_id_to_ev_idx = HashMap::new();
+        if need_attr {
+            for (idx, ev) in scenario.events.iter().enumerate() {
+                record_id_to_ev_idx.insert(ev.record_index.record_id, idx);
+            }
+        }
+        let per_node_rx_attr = if need_attr {
+            vec![RxByteAttribution::default(); n]
+        } else {
+            Vec::new()
+        };
 
         let mut ether = Self {
             proto,
+            node_protocols,
+            observe_tx,
+            observe_record_deliver,
+            trace,
             scenario,
             cfg,
             rf,
             agents,
             radios,
+            sim_devices,
             node_timing: vec![NodeRadioTiming::IDLE; n],
             active_air: Vec::new(),
             heap: BinaryHeap::new(),
@@ -773,14 +1517,24 @@ impl<'a> SimEther<'a> {
             collisions: 0,
             legal_tx_violations: 0,
             phy_mismatch_drops: 0,
+            targeted_phy_mismatch_drops: 0,
             airtime_p0_ms: 0,
             airtime_p1_ms: 0,
             airtime_p2_ms: 0,
             airtime_ctrl_ms: 0,
             beacon_airtime_ms: 0,
-            tick_txs: vec![Vec::new(); total_ticks],
+            tick_txs: if collect_ticks {
+                vec![Vec::new(); total_ticks]
+            } else {
+                Vec::new()
+            },
             tick_airtime_ms: vec![0; total_ticks],
-            tick_snapshots: vec![None; total_ticks],
+            tick_snapshots: if collect_ticks {
+                vec![None; total_ticks]
+            } else {
+                Vec::new()
+            },
+            collect_ticks,
             next_snapshot_s: 0,
             new_client_idx,
             new_client_catchup_ms: None,
@@ -791,6 +1545,28 @@ impl<'a> SimEther<'a> {
             issued_events_scratch: Vec::with_capacity(num_events),
             active_leaf_scratch: Vec::with_capacity(n),
             out_buf: VecOutputSink(Vec::with_capacity(16)),
+            scoped_audience,
+            audience_meta: audience,
+            scoped_rx_times: (audience.is_some() || action_schedule.is_some())
+                .then_some(HashMap::new()),
+            scoped_sample_ticks_ms: sample_ticks_ms,
+            record_id_to_ev_idx,
+            per_node_rx_attr,
+            tx_chunk_tracker: TxMultiChunkTracker::default(),
+            action_schedule,
+            sleep_counters: sleep_counters.clone(),
+            scheduled_rx_on_ms: if action_schedule.is_some() {
+                vec![0u64; n]
+            } else {
+                Vec::new()
+            },
+            scheduled_rx_on_span: if action_schedule.is_some() {
+                vec![None; n]
+            } else {
+                Vec::new()
+            },
+            repair_observer,
+            pair_loss_observer,
         };
 
         ether.bootstrap_and_run();
@@ -855,22 +1631,35 @@ impl<'a> SimEther<'a> {
                 EtherEventKind::AppOrigin(ev_idx) => {
                     let app = &self.scenario.events[ev_idx];
                     let src = app.origin_idx;
-                    let plen = app.payload_bytes.clamp(1, 216);
-                    payload_buf[..plen].fill(0);
-                    if app.is_pli && plen >= APP_PAYLOAD_PLI_PREFIX.len() {
-                        payload_buf[..4].copy_from_slice(APP_PAYLOAD_PLI_PREFIX);
+                    self.sim_devices[src].on_local_app_wake(now_ms);
+                    if let Some(clock_source) = self.sim_devices[src].take_clock_source_update() {
+                        let mut clk_sink = VecOutputSink(Vec::new());
+                        self.agents[src].step(
+                            NodeInput::ClockSourceUpdated {
+                                now_ms,
+                                clock_source,
+                            },
+                            &mut clk_sink,
+                        );
                     }
+                    if let Some(obs) = self.repair_observer.as_deref_mut() {
+                        if !self.is_spammer_node[src] {
+                            obs.observe_app_origin(src, ev_idx);
+                        }
+                    }
+                    let plen = app.effective_payload(&mut payload_buf);
                     let dst_uid = app.dest_idx.map(|d| self.scenario.nodes[d].node_uid);
                     let mut sink = std::mem::take(&mut self.out_buf.0);
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
                     self.agents[src].step(
-                        NodeInput::AppTx {
+                        NodeInput::RecordTx {
                             now_ms,
                             event_id: app.event_id,
                             priority: app.priority.to_core(),
                             dst: dst_uid,
-                            payload: &payload_buf[..plen],
+                            index: app.record_index,
+                            body: &payload_buf[..plen],
                         },
                         &mut wrapper,
                     );
@@ -880,9 +1669,21 @@ impl<'a> SimEther<'a> {
                     self.out_buf.0 = sink;
                 }
                 EtherEventKind::Timer { node_idx, timer_id } => {
+                    self.sim_devices[node_idx].on_timer_fired(now_ms);
                     let mut sink = std::mem::take(&mut self.out_buf.0);
                     sink.clear();
                     let mut wrapper = VecOutputSink(sink);
+                    if let Some(clock_source) =
+                        self.sim_devices[node_idx].take_clock_source_update()
+                    {
+                        self.agents[node_idx].step(
+                            NodeInput::ClockSourceUpdated {
+                                now_ms,
+                                clock_source,
+                            },
+                            &mut wrapper,
+                        );
+                    }
                     self.agents[node_idx].step(NodeInput::Timer { now_ms, timer_id }, &mut wrapper);
                     sink = wrapper.0;
                     self.process_outputs(node_idx, now_ms, &sink);
@@ -910,6 +1711,28 @@ impl<'a> SimEther<'a> {
                     sink.clear();
                     self.out_buf.0 = sink;
                 }
+                EtherEventKind::LbtRetryTx {
+                    node_idx,
+                    agent_tx_id,
+                    freq_hz,
+                    phy,
+                    tx_power_cb,
+                    bytes,
+                    len,
+                    attempt,
+                } => {
+                    self.submit_radio_tx(
+                        node_idx,
+                        now_ms,
+                        agent_tx_id,
+                        freq_hz,
+                        phy,
+                        tx_power_cb,
+                        bytes,
+                        len,
+                        attempt,
+                    );
+                }
                 EtherEventKind::AirEnd {
                     tx,
                     agent_tx_id,
@@ -917,9 +1740,9 @@ impl<'a> SimEther<'a> {
                     flash_kind,
                     flash_dst,
                     flash_radius_m,
+                    trace_tx_row_idx,
                 } => {
                     let src = tx.src_idx;
-                    let toa_ms = tx.end_ms.saturating_sub(tx.start_ms).max(1);
 
                     overlapping_air.clear();
                     for other in &self.active_air {
@@ -935,18 +1758,154 @@ impl<'a> SimEther<'a> {
                     deliveries.clear();
                     let mut any_collision = false;
                     let n_nodes = self.scenario.nodes.len();
+                    let (proto_name, phy_name) = if self.trace.is_some() {
+                        (format!("{:?}", self.proto), format!("{:?}", tx.phy))
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    let trace_tx_seq = trace_tx_row_idx
+                        .and_then(|idx| self.trace.as_deref().map(|t| t.tx_frames[idx].tx_seq))
+                        .unwrap_or(0);
+                    let audible_count = self.rf.audible[src].len() as u32;
+                    let mut rx_deliv_cnt = 0u32;
+                    let mut rx_coll_cnt = 0u32;
+                    let mut rx_per_cnt = 0u32;
+                    let mut rx_phy_mis_cnt = 0u32;
+                    let mut rx_hd_cnt = 0u32;
+                    let mut rx_asleep_cnt = 0u32;
+
+                    if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                        let (msg_type, _, _, _, _) = SimTraceCollector::decode_wire_frame_meta(
+                            self.node_protocols[src] == ProtocolKind::AnchorBeaconed,
+                            &bytes,
+                        );
+                        pl.begin_frame(flash_kind == "beacon", msg_type);
+                    }
+
                     for &rx in &self.rf.audible[src] {
+                        let rx_mode_str = match self.node_timing[rx].mode {
+                            RadioMode::Sleep => "Sleep",
+                            RadioMode::Cad => "Cad",
+                            RadioMode::RxListen { .. } => "RxListen",
+                        };
+                        let rssi_dbm = self.rf.rssi[src * n_nodes + rx];
+                        let snr_db = self.rf.snr[src * n_nodes + rx];
+
                         if self.scenario.nodes[rx].join_time_ms > tx.start_ms {
+                            if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                                pl.observe_rx(rx as u32, "NotJoined");
+                            }
+                            if let Some(t) = self.trace.as_deref_mut() {
+                                t.rx_outcomes.push(RxOutcomeRow {
+                                    protocol: proto_name.clone(),
+                                    tx_seq: trace_tx_seq,
+                                    tx_start_ms: tx.start_ms,
+                                    src_idx: src as u32,
+                                    rx_idx: rx as u32,
+                                    rx_role: format!("{:?}", self.scenario.nodes[rx].role),
+                                    freq_hz: tx.freq_hz,
+                                    phy: phy_name.clone(),
+                                    rssi_dbm,
+                                    snr_db,
+                                    outcome: "NotJoined".to_string(),
+                                    rx_mode: rx_mode_str.to_string(),
+                                    tx_end_ms: tx.end_ms,
+                                    frame_bytes: bytes.len() as u16,
+                                    attribution_kind: "not_received".to_string(),
+                                    relevant_bytes: 0,
+                                    irrelevant_bytes: 0,
+                                    mixed_overhead_bytes: 0,
+                                    control_bytes: 0,
+                                    unknown_bytes: 0,
+                                    bundle_item_count: 0,
+                                    rx_wire_intent: None,
+                                    rx_decode_outcome: "unavailable".to_string(),
+                                });
+                            }
                             continue;
                         }
-                        if !self.node_timing[rx].is_listening_for(&tx, self.cfg.region) {
-                            if self.node_timing[rx].is_phy_mismatch_for(&tx, self.cfg.region) {
+                        let is_concentrator_rx =
+                            self.cfg.is_hilltop_concentrator(self.scenario, rx);
+                        if !is_concentrator_rx
+                            && !self.node_timing[rx].is_listening_for(&tx, self.cfg.region)
+                        {
+                            let is_phy_mis =
+                                self.node_timing[rx].is_phy_mismatch_for(&tx, self.cfg.region);
+                            if is_phy_mis {
                                 self.phy_mismatch_drops += 1;
+                                if tx.dst_idx.is_none() || tx.dst_idx == Some(rx) {
+                                    self.targeted_phy_mismatch_drops += 1;
+                                }
+                                rx_phy_mis_cnt += 1;
+                            } else {
+                                rx_asleep_cnt += 1;
+                            }
+                            if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                                pl.observe_rx(
+                                    rx as u32,
+                                    if is_phy_mis { "PhyMismatch" } else { "Asleep" },
+                                );
+                            }
+                            if let Some(t) = self.trace.as_deref_mut() {
+                                if is_phy_mis {
+                                    t.per_node_phy_mismatch[rx] += 1;
+                                } else {
+                                    t.per_node_asleep_misses[rx] += 1;
+                                }
+                                t.rx_outcomes.push(RxOutcomeRow {
+                                    protocol: proto_name.clone(),
+                                    tx_seq: trace_tx_seq,
+                                    tx_start_ms: tx.start_ms,
+                                    src_idx: src as u32,
+                                    rx_idx: rx as u32,
+                                    rx_role: format!("{:?}", self.scenario.nodes[rx].role),
+                                    freq_hz: tx.freq_hz,
+                                    phy: phy_name.clone(),
+                                    rssi_dbm,
+                                    snr_db,
+                                    outcome: if is_phy_mis {
+                                        "PhyMismatch".to_string()
+                                    } else {
+                                        "Asleep".to_string()
+                                    },
+                                    rx_mode: rx_mode_str.to_string(),
+                                    tx_end_ms: tx.end_ms,
+                                    frame_bytes: bytes.len() as u16,
+                                    attribution_kind: "not_received".to_string(),
+                                    relevant_bytes: 0,
+                                    irrelevant_bytes: 0,
+                                    mixed_overhead_bytes: 0,
+                                    control_bytes: 0,
+                                    unknown_bytes: 0,
+                                    bundle_item_count: 0,
+                                    rx_wire_intent: None,
+                                    rx_decode_outcome: "unavailable".to_string(),
+                                });
                             }
                             continue;
                         }
                         let rx_busy = self.node_timing[rx].half_duplex_rx_busy(&tx);
-                        match evaluate_reception_flat_mw(
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        enum PhysicalRxOutcome {
+                            Received,
+                            Collision,
+                            HalfDuplexTx,
+                            PerLoss,
+                        }
+                        impl PhysicalRxOutcome {
+                            const fn as_str(self) -> &'static str {
+                                match self {
+                                    Self::Received => "Received",
+                                    Self::Collision => "Collision",
+                                    Self::HalfDuplexTx => "HalfDuplexTx",
+                                    Self::PerLoss => "PerLoss",
+                                }
+                            }
+                            const fn is_received(self) -> bool {
+                                matches!(self, Self::Received)
+                            }
+                        }
+                        let rx_outcome = match evaluate_reception_flat_mw(
                             &tx,
                             rx,
                             rx_busy,
@@ -959,15 +1918,141 @@ impl<'a> SimEther<'a> {
                             self.cfg.phy,
                         ) {
                             Ok(rx_snr) => {
-                                self.radios[rx].total_rx_ms += toa_ms;
+                                self.radios[rx].record_rx_interval(tx.start_ms, tx.end_ms);
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, true);
                                 deliveries.push((rx, rx_snr));
+                                rx_deliv_cnt += 1;
+                                PhysicalRxOutcome::Received
                             }
                             Err("co_sf_collision") | Err("inter_sf_collision") => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
                                 self.collisions += 1;
                                 any_collision = true;
+                                rx_coll_cnt += 1;
+                                if let Some(t) = self.trace.as_deref_mut() {
+                                    t.per_node_collisions[rx] += 1;
+                                }
+                                PhysicalRxOutcome::Collision
                             }
-                            Err(_) => {}
+                            Err("half_duplex_deaf") | Err("half_duplex_tx") => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
+                                rx_hd_cnt += 1;
+                                if let Some(t) = self.trace.as_deref_mut() {
+                                    t.per_node_half_duplex_misses[rx] += 1;
+                                }
+                                PhysicalRxOutcome::HalfDuplexTx
+                            }
+                            Err(_) => {
+                                self.radios[rx].record_rx_attempt(tx.start_ms, tx.end_ms, false);
+                                rx_per_cnt += 1;
+                                PhysicalRxOutcome::PerLoss
+                            }
+                        };
+                        let outcome_str = rx_outcome.as_str();
+                        let pending_chunk =
+                            if rx_outcome.is_received() && !self.per_node_rx_attr.is_empty() {
+                                self.tx_chunk_tracker.lookup_air_tx(tx.tx_id)
+                            } else {
+                                None
+                            };
+                        let decoded_attr = if outcome_str == "Received"
+                            && !self.per_node_rx_attr.is_empty()
+                            && pending_chunk.is_none()
+                        {
+                            let d = SimTraceCollector::attribute_received_frame(
+                                self.node_protocols[src],
+                                src,
+                                rx,
+                                &bytes,
+                                self.scenario,
+                                &self.ev_id_to_idx,
+                                &self.record_id_to_ev_idx,
+                                self.scoped_audience.as_ref(),
+                            );
+                            self.per_node_rx_attr[rx] =
+                                self.per_node_rx_attr[rx].merge(d.attribution);
+                            Some(d)
+                        } else {
+                            None
+                        };
+                        let mut rx_outcome_row_idx = None;
+                        if let Some(t) = self.trace.as_deref_mut() {
+                            let (attr_kind, rb, ib, mb, cb, ub, item_cnt) = match decoded_attr {
+                                Some(d) => (
+                                    d.attribution.category_label(),
+                                    d.attribution.relevant_app_bytes,
+                                    d.attribution.irrelevant_app_bytes,
+                                    d.attribution.mixed_frame_overhead_bytes,
+                                    d.attribution.control_bytes,
+                                    d.attribution.unknown_bytes,
+                                    d.bundle_item_count,
+                                ),
+                                None if pending_chunk.is_some() => {
+                                    ("pending_chunk", 0, 0, 0, 0, 0, 0)
+                                }
+                                None => ("not_received", 0, 0, 0, 0, 0, 0),
+                            };
+                            let (rx_intent_opt, rx_decode_str) =
+                                SimTraceCollector::decode_rx_wire_semantics(
+                                    rx_outcome.is_received(),
+                                    self.node_protocols[rx] == ProtocolKind::AnchorBeaconed,
+                                    &bytes,
+                                );
+                            rx_outcome_row_idx = Some(t.rx_outcomes.len());
+                            t.rx_outcomes.push(RxOutcomeRow {
+                                protocol: proto_name.clone(),
+                                tx_seq: trace_tx_seq,
+                                tx_start_ms: tx.start_ms,
+                                src_idx: src as u32,
+                                rx_idx: rx as u32,
+                                rx_role: format!("{:?}", self.scenario.nodes[rx].role),
+                                freq_hz: tx.freq_hz,
+                                phy: phy_name.clone(),
+                                rssi_dbm,
+                                snr_db,
+                                outcome: outcome_str.to_string(),
+                                rx_mode: rx_mode_str.to_string(),
+                                tx_end_ms: tx.end_ms,
+                                frame_bytes: bytes.len() as u16,
+                                attribution_kind: attr_kind.to_string(),
+                                relevant_bytes: rb,
+                                irrelevant_bytes: ib,
+                                mixed_overhead_bytes: mb,
+                                control_bytes: cb,
+                                unknown_bytes: ub,
+                                bundle_item_count: item_cnt,
+                                rx_wire_intent: rx_intent_opt.map(str::to_string),
+                                rx_decode_outcome: rx_decode_str.to_string(),
+                            });
                         }
+                        if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                            pl.observe_rx(rx as u32, outcome_str);
+                        }
+                        if let Some((bundle_rec_id, chunk_idx)) = pending_chunk {
+                            self.tx_chunk_tracker.record_rx(
+                                bundle_rec_id,
+                                chunk_idx,
+                                rx,
+                                bytes.len() as u64,
+                                rx_outcome_row_idx,
+                            );
+                        }
+                    }
+
+                    if let Some(pl) = self.pair_loss_observer.as_deref_mut() {
+                        pl.finish_frame();
+                    }
+
+                    if let (Some(row_idx), Some(t)) = (trace_tx_row_idx, self.trace.as_deref_mut())
+                    {
+                        let row = &mut t.tx_frames[row_idx];
+                        row.audible_neighbors = audible_count;
+                        row.rx_delivered_count = rx_deliv_cnt;
+                        row.rx_collision_count = rx_coll_cnt;
+                        row.rx_per_loss_count = rx_per_cnt;
+                        row.rx_phy_mismatch_count = rx_phy_mis_cnt;
+                        row.rx_half_duplex_count = rx_hd_cnt;
+                        row.rx_asleep_count = rx_asleep_cnt;
                     }
 
                     // Release TX lock on `src` and return to configured `RxListen` if still active
@@ -977,11 +2062,24 @@ impl<'a> SimEther<'a> {
                         self.is_infra_node[src],
                     );
                     self.node_timing[src].finish_tx(now_ms);
+                    self.sim_devices[src].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+                    let src_hr = self.sim_devices[src].radio_headroom_us(now_ms);
+                    self.sim_devices[src].on_forced_wake_opt(now_ms, src_hr);
 
                     {
                         let mut sink = std::mem::take(&mut self.out_buf.0);
                         sink.clear();
                         let mut wrapper = VecOutputSink(sink);
+                        if let Some(clock_source) = self.sim_devices[src].take_clock_source_update()
+                        {
+                            self.agents[src].step(
+                                NodeInput::ClockSourceUpdated {
+                                    now_ms,
+                                    clock_source,
+                                },
+                                &mut wrapper,
+                            );
+                        }
                         self.agents[src].step(
                             NodeInput::TxDone {
                                 now_ms,
@@ -996,12 +2094,29 @@ impl<'a> SimEther<'a> {
                     }
 
                     let tx_mod = tx.phy.to_modulation();
+                    let channel_util = self.calc_util_pct(now_ms);
                     for &(rx, rx_snr) in &deliveries {
+                        if let Some(obs) = self.repair_observer.as_deref_mut() {
+                            obs.observe_rx_frame(src, rx, &bytes);
+                        }
+                        let rx_hr = self.sim_devices[rx].radio_headroom_us(now_ms);
+                        self.sim_devices[rx].on_forced_wake_opt(now_ms, rx_hr);
+                        self.agents[rx].channel_utilization(channel_util);
                         let rssi_dbm = self.rf.rssi[src * n_nodes + rx].round() as i16;
                         let snr_db_x4 = (rx_snr * 4.0).round() as i16;
                         let mut sink = std::mem::take(&mut self.out_buf.0);
                         sink.clear();
                         let mut wrapper = VecOutputSink(sink);
+                        if let Some(clock_source) = self.sim_devices[rx].take_clock_source_update()
+                        {
+                            self.agents[rx].step(
+                                NodeInput::ClockSourceUpdated {
+                                    now_ms,
+                                    clock_source,
+                                },
+                                &mut wrapper,
+                            );
+                        }
                         self.agents[rx].step(
                             NodeInput::RadioRx {
                                 now_ms,
@@ -1019,15 +2134,17 @@ impl<'a> SimEther<'a> {
                         self.out_buf.0 = sink;
                     }
 
-                    let tick_i = cur_s.min(self.tick_txs.len() - 1);
-                    if self.tick_txs[tick_i].len() < 18 {
-                        self.tick_txs[tick_i].push(TxFlash {
-                            src,
-                            dst: flash_dst,
-                            kind: flash_kind.to_string(),
-                            collided: any_collision,
-                            radius_m: flash_radius_m,
-                        });
+                    if self.collect_ticks {
+                        let tick_i = cur_s.min(self.tick_txs.len() - 1);
+                        if self.tick_txs[tick_i].len() < 18 {
+                            self.tick_txs[tick_i].push(TxFlash {
+                                src,
+                                dst: flash_dst,
+                                kind: flash_kind.to_string(),
+                                collided: any_collision,
+                                radius_m: flash_radius_m,
+                            });
+                        }
                     }
                 }
             }
@@ -1038,50 +2155,217 @@ impl<'a> SimEther<'a> {
         let total_ticks = self.tick_snapshots.len();
         self.record_live_snapshots_up_to(total_ticks.saturating_sub(1));
 
-        let cad_interval = self
-            .cfg
-            .profiles
-            .leaf_handheld_battery
-            .wor_cad_interval_ms
-            .clamp(1_000, 10_000);
-        let cad_wakes = self.scenario.duration_ms / cad_interval;
+        let cad_wakes = if self.cfg.enable_cad_wake {
+            let cad_interval = self
+                .cfg
+                .profiles
+                .leaf_handheld_battery
+                .wor_cad_interval_ms
+                .clamp(1_000, 10_000);
+            self.scenario.duration_ms / cad_interval
+        } else {
+            0
+        };
         for (i, r) in self.radios.iter_mut().enumerate() {
             r.integrate_power_to(self.scenario.duration_ms, self.is_infra_node[i]);
-            if self.proto == ProtocolKind::AnchorBeaconed && !self.is_infra_node[i] {
+            if self.cfg.enable_cad_wake
+                && self.node_protocols[i] == ProtocolKind::AnchorBeaconed
+                && !self.is_infra_node[i]
+            {
                 r.total_cad_wakes = r.total_cad_wakes.max(cad_wakes);
+            }
+        }
+        if !self.scheduled_rx_on_span.is_empty() {
+            for i in 0..self.scheduled_rx_on_span.len() {
+                self.flush_scheduled_rx_on(i, self.scenario.duration_ms);
+            }
+        }
+        for dev in &mut self.sim_devices {
+            dev.finalize(self.scenario.duration_ms);
+        }
+    }
+
+    fn flush_scheduled_rx_on(&mut self, node_idx: usize, now_ms: u64) {
+        if let Some((since_ms, until_ms)) = self
+            .scheduled_rx_on_span
+            .get_mut(node_idx)
+            .and_then(Option::take)
+        {
+            let end_ms = now_ms.min(until_ms);
+            if end_ms > since_ms {
+                self.scheduled_rx_on_ms[node_idx] =
+                    self.scheduled_rx_on_ms[node_idx].saturating_add(end_ms - since_ms);
             }
         }
     }
 
+    fn node_mah_per_day(&self, i: usize) -> f64 {
+        let r = &self.radios[i];
+        let is_always_on =
+            self.is_infra_node[i] || self.node_protocols[i] != ProtocolKind::AnchorBeaconed;
+        let is_scheduled_always_on_leaf = !self.is_infra_node[i]
+            && self.node_protocols[i] != ProtocolKind::AnchorBeaconed
+            && self.sleep_counters.get(i).is_some_and(Option::is_some);
+        if is_scheduled_always_on_leaf {
+            let p = r.board.profile();
+            let dur_s = (self.scenario.duration_ms.max(1) as f64) / 1000.0;
+            let scale_to_day = 86_400.0 / dur_s;
+            let tx_ma = (p.active_tx_22dbm_tenths_ma as f64) / 10.0;
+            let rx_ma = (p.active_rx_tenths_ma as f64) / 10.0;
+            let cont_rx_ma = if p.active_rx_tenths_ma < 100 {
+                rx_ma + 1.5
+            } else {
+                rx_ma
+            };
+            let deep_ma = (p.deep_sleep_tenths_ua as f64) / 10_000.0;
+            let rx_on_ms = self
+                .scheduled_rx_on_ms
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .min(self.scenario.duration_ms);
+            let tx_ms = r.total_tx_ms.min(self.scenario.duration_ms);
+            let active_rx_ms = rx_on_ms.saturating_sub(tx_ms);
+            let sleep_ms = self
+                .scenario
+                .duration_ms
+                .saturating_sub(tx_ms.saturating_add(active_rx_ms));
+            let tx_h = (tx_ms as f64 / 3_600_000.0) * scale_to_day;
+            let tx_mah = if r.total_tx_ma_ms > 0.0 {
+                let clamped_ma_ms =
+                    if r.total_tx_ms > self.scenario.duration_ms && r.total_tx_ms > 0 {
+                        r.total_tx_ma_ms * (self.scenario.duration_ms as f64 / r.total_tx_ms as f64)
+                    } else {
+                        r.total_tx_ma_ms
+                    };
+                (clamped_ma_ms / 3_600_000.0) * scale_to_day
+            } else {
+                tx_h * tx_ma
+            };
+            let rx_h = (active_rx_ms as f64 / 3_600_000.0) * scale_to_day;
+            let sleep_h = (sleep_ms as f64 / 3_600_000.0) * scale_to_day;
+            tx_mah + rx_h * cont_rx_ma + sleep_h * deep_ma
+        } else if self.is_infra_node[i] {
+            self.sim_devices[i].estimate_autonomous_rx_mah_per_day_with_tx_ma_ms(
+                self.scenario.duration_ms,
+                r.total_tx_ms,
+                r.total_tx_ma_ms,
+            )
+        } else {
+            let base = r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on);
+            if !is_always_on {
+                base + self.sim_devices[i].extra_sleepy_mcu_mah_per_day(self.scenario.duration_ms)
+            } else {
+                base
+            }
+        }
+    }
+
+    fn record_app_delivery(
+        &mut self,
+        node_idx: usize,
+        now_ms: u64,
+        event_id: u32,
+        record_env: Option<&RecordEnvelope>,
+    ) {
+        if let Some(&ev_idx) = self.ev_id_to_idx.get(&event_id) {
+            let app = &self.scenario.events[ev_idx];
+            if self.is_spammer_node[app.origin_idx] {
+                return;
+            }
+            if let Some(obs) = self.repair_observer.as_deref_mut() {
+                obs.observe_app_delivery(node_idx, ev_idx);
+            }
+            if mark_rx(
+                &mut self.node_rx_bits,
+                &mut self.node_rx_counts,
+                self.ev_words,
+                node_idx,
+                ev_idx,
+            ) {
+                let lat = now_ms.saturating_sub(app.tx_time_ms);
+                if let Some(rx_times) = self.scoped_rx_times.as_mut() {
+                    rx_times.insert((node_idx, ev_idx), now_ms);
+                }
+                if node_idx != app.origin_idx {
+                    if self.event_latencies[ev_idx].is_none() {
+                        self.event_latencies[ev_idx] = Some(lat);
+                    }
+                    self.event_delivered_nodes[ev_idx] += 1;
+                    self.event_rx_times[ev_idx].push(now_ms);
+                }
+                if let Some(t) = self.trace.as_deref_mut() {
+                    t.deliveries.push(DeliveryRow {
+                        protocol: format!("{:?}", self.proto),
+                        node_idx: node_idx as u32,
+                        node_role: format!("{:?}", self.scenario.nodes[node_idx].role),
+                        event_id,
+                        delivered_ms: now_ms,
+                        latency_ms: lat,
+                        via_record_deliver: record_env.is_some(),
+                        record_kind: record_env.map(|e| e.index.kind),
+                        record_scope_id: record_env.map(|e| e.index.scope_id),
+                        record_body_len: record_env.map(|e| e.index.body_len),
+                    });
+                }
+            }
+        }
+    }
+
+    fn report_radio_admission(
+        &mut self,
+        node_idx: usize,
+        now_ms: u64,
+        tx_id: meshanthrope_core::agent::TxId,
+        result: crate::agents::RadioAdmission,
+    ) {
+        let mut sink = std::mem::take(&mut self.out_buf.0);
+        sink.clear();
+        let mut wrapper = VecOutputSink(sink);
+        self.agents[node_idx].radio_admission(now_ms, tx_id, result, &mut wrapper);
+        sink = wrapper.0;
+        self.process_outputs(node_idx, now_ms, &sink);
+        sink.clear();
+        self.out_buf.0 = sink;
+    }
+
     fn process_outputs(&mut self, node_idx: usize, now_ms: u64, outputs: &[NodeOutput]) {
         for out in outputs {
+            self.sim_devices[node_idx].on_node_output(now_ms, out);
             match *out {
-                NodeOutput::AppDeliver { event_id } => {
-                    if let Some(&ev_idx) = self.ev_id_to_idx.get(&event_id) {
-                        let app = &self.scenario.events[ev_idx];
-                        if self.is_spammer_node[app.origin_idx] {
-                            continue;
-                        }
-                        if mark_rx(
-                            &mut self.node_rx_bits,
-                            &mut self.node_rx_counts,
-                            self.ev_words,
-                            node_idx,
-                            ev_idx,
-                        ) && node_idx != app.origin_idx
-                        {
-                            if self.event_latencies[ev_idx].is_none() {
-                                self.event_latencies[ev_idx] =
-                                    Some(now_ms.saturating_sub(app.tx_time_ms));
-                            }
-                            self.event_delivered_nodes[ev_idx] += 1;
-                            self.event_rx_times[ev_idx].push(now_ms);
-                        }
+                NodeOutput::RecordDeliver { event_id, envelope } => {
+                    self.record_app_delivery(node_idx, now_ms, event_id, Some(&envelope));
+                    if let Some(obs) = &mut self.observe_record_deliver {
+                        obs(node_idx, now_ms, event_id, &envelope);
                     }
                 }
                 NodeOutput::SetRadioMode(mode) => {
                     let is_infra = self.is_infra_node[node_idx];
                     self.radios[node_idx].integrate_power_to(now_ms, is_infra);
+                    if !self.scheduled_rx_on_span.is_empty() {
+                        match mode {
+                            RadioMode::RxListen { until_ms, .. } => {
+                                if let Some((since_ms, prev_until)) =
+                                    self.scheduled_rx_on_span[node_idx]
+                                {
+                                    if now_ms > prev_until {
+                                        self.flush_scheduled_rx_on(node_idx, now_ms);
+                                        self.scheduled_rx_on_span[node_idx] =
+                                            Some((now_ms, until_ms.max(now_ms)));
+                                    } else {
+                                        self.scheduled_rx_on_span[node_idx] =
+                                            Some((since_ms, until_ms.max(prev_until)));
+                                    }
+                                } else {
+                                    self.scheduled_rx_on_span[node_idx] =
+                                        Some((now_ms, until_ms.max(now_ms)));
+                                }
+                            }
+                            RadioMode::Sleep | RadioMode::Cad => {
+                                self.flush_scheduled_rx_on(node_idx, now_ms);
+                            }
+                        }
+                    }
                     self.node_timing[node_idx].set_mode(now_ms, mode);
                     match mode {
                         RadioMode::RxListen { until_ms, .. } => {
@@ -1152,168 +2436,480 @@ impl<'a> SimEther<'a> {
                     tx_id: agent_tx_id,
                     freq_hz,
                     phy,
+                    tx_power_cb,
                     bytes,
                     len,
                 } => {
-                    let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
-                    if len == 0 || len > MAX_INNER_MTU {
-                        self.legal_tx_violations += 1;
-                        continue;
-                    }
-                    if start_ms >= self.scenario.duration_ms {
-                        continue;
-                    }
-                    let nd = &self.scenario.nodes[node_idx];
-                    let phy_preset = PhyPreset::from_modulation(phy);
-                    let util_pct = self.calc_util_pct(start_ms);
-                    let eff_power_dbm = if matches!(self.cfg.region, RegionConfig::Eu868)
-                        && freq_hz == self.cfg.region.discovery_freq_hz()
-                    {
-                        (16 - nd.antenna_gain_dbi.ceil() as i32).clamp(0, nd.tx_power_dbm)
-                    } else {
-                        nd.tx_power_dbm
-                    };
-
-                    let grant = match self.radios[node_idx].authorize_tx_at_freq(
-                        start_ms,
-                        self.cfg.region,
+                    self.submit_radio_tx(
+                        node_idx,
+                        now_ms,
+                        agent_tx_id,
                         freq_hz,
-                        phy_preset,
+                        phy,
+                        tx_power_cb,
+                        bytes,
                         len,
-                        eff_power_dbm,
-                        nd.antenna_gain_dbi,
-                        util_pct,
-                        false,
-                    ) {
-                        Ok(g) => g,
-                        Err(_) => {
-                            self.legal_tx_violations += 1;
-                            continue;
-                        }
-                    };
-
-                    let toa_ms = (grant.toa_us / 1000).max(1);
-                    let end_ms = start_ms + toa_ms;
-                    let is_infra = self.is_infra_node[node_idx];
-                    if self.proto == ProtocolKind::AnchorBeaconed
-                        && !is_infra
-                        && matches!(
-                            self.radios[node_idx].power_state,
-                            PowerState::DeepSleep | PowerState::PowerDown
-                        )
-                    {
-                        let mut c = self.radios[node_idx].cold;
-                        self.radios[node_idx].wake_from_sleep(&mut c, start_ms, false);
-                        self.radios[node_idx].cold = c;
-                    }
-                    self.radios[node_idx].acquire_lock(
-                        SleepLockKind::RadioTxActive,
-                        start_ms,
-                        (toa_ms as u32 + 2).min(SleepLockKind::RadioTxActive.max_ttl_ms()),
-                        is_infra,
+                        0,
                     );
-                    self.node_timing[node_idx].commit_tx(start_ms, end_ms);
-                    self.radios[node_idx].tx_busy_until_ms = end_ms;
-                    self.radios[node_idx].total_tx_ms += toa_ms;
-                    self.total_tx_count += 1;
+                }
+                NodeOutput::HistoryGap { .. }
+                | NodeOutput::RecordBodyMissing { .. }
+                | NodeOutput::UplinkStatus { .. } => {}
+            }
+        }
+    }
 
-                    let telem = self.agents[node_idx].last_tx_telemetry();
-                    let is_discovery = telem.is_some_and(|t| t.is_discovery);
-                    if !(is_discovery && matches!(self.cfg.region, RegionConfig::Eu868)) {
-                        let ti = ((start_ms / 1000) as usize).min(self.tick_airtime_ms.len() - 1);
-                        self.tick_airtime_ms[ti] += toa_ms;
-                    }
-
-                    let flash_dst = telem
-                        .and_then(|t| t.dst_uid)
-                        .and_then(|uid| self.uid_to_idx.get(&uid).copied());
-                    let flash_kind: &'static str = match telem.map(|t| t.class) {
-                        Some(TxTrafficClass::Beacon) => {
-                            self.beacon_airtime_ms += toa_ms;
-                            self.airtime_ctrl_ms += toa_ms;
-                            "beacon"
-                        }
-                        Some(TxTrafficClass::Discovery) | Some(TxTrafficClass::ControlSync) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "sync"
-                        }
-                        Some(TxTrafficClass::P0) => {
-                            self.airtime_p0_ms += toa_ms;
-                            "p0"
-                        }
-                        Some(TxTrafficClass::P1) => {
-                            self.airtime_p1_ms += toa_ms;
-                            "p1"
-                        }
-                        Some(TxTrafficClass::P2) => {
-                            self.airtime_p2_ms += toa_ms;
-                            "p2"
-                        }
-                        Some(TxTrafficClass::Flood) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "flood"
-                        }
-                        Some(TxTrafficClass::Ferry) => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "ferry"
-                        }
-                        None => {
-                            self.airtime_ctrl_ms += toa_ms;
-                            "sync"
-                        }
-                    };
-                    let flash_radius_m = match (nd.role, flash_kind) {
-                        (NodeRole::RepeaterHilltop, _) => 2200.0,
-                        (_, "ferry") => 1500.0,
-                        (_, "flood") => 800.0,
-                        _ => 950.0,
-                    };
-
-                    self.next_tx_id += 1;
-                    let tx_mod = phy_preset.to_modulation();
-                    for &rx in &self.rf.audible[node_idx] {
-                        if self.scenario.nodes[rx].join_time_ms <= start_ms
-                            && self.node_timing[rx].can_cad_wake(start_ms)
-                        {
-                            self.next_seq += 1;
-                            self.heap.push(EtherEvent {
-                                time_ms: start_ms,
-                                seq: self.next_seq,
-                                kind: EtherEventKind::CadActivity {
-                                    node_idx: rx,
-                                    freq_hz: grant.freq_hz,
-                                    phy: tx_mod,
-                                },
-                            });
-                        }
-                    }
-                    let tx = AirTransmission {
-                        tx_id: self.next_tx_id,
-                        src_idx: node_idx,
-                        dst_idx: flash_dst,
-                        start_ms,
-                        end_ms,
-                        freq_hz: grant.freq_hz,
-                        phy: phy_preset,
-                        payload_bytes: len,
-                    };
-                    self.active_air.push(tx.clone());
-                    self.next_seq += 1;
-                    self.heap.push(EtherEvent {
-                        time_ms: end_ms,
-                        seq: self.next_seq,
-                        kind: EtherEventKind::AirEnd {
-                            tx,
-                            agent_tx_id,
-                            bytes: bytes[..len].to_vec(),
-                            flash_kind,
-                            flash_dst,
-                            flash_radius_m,
-                        },
-                    });
+    fn is_channel_busy_at(
+        &self,
+        node_idx: usize,
+        freq_hz: u32,
+        phy: PhyPreset,
+        now_ms: u64,
+    ) -> bool {
+        let n_nodes = self.scenario.nodes.len();
+        let cad_floor = (phy.noise_floor_dbm(6.0) + phy.demod_snr_db()) as f32;
+        for other in &self.active_air {
+            if other.src_idx != node_idx
+                && other.freq_hz == freq_hz
+                && other.start_ms <= now_ms
+                && now_ms < other.end_ms
+            {
+                let rssi = self.rf.rssi[other.src_idx * n_nodes + node_idx]
+                    + other.tx_power_delta_db as f32;
+                if rssi >= cad_floor {
+                    return true;
                 }
             }
         }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_radio_tx(
+        &mut self,
+        node_idx: usize,
+        now_ms: u64,
+        agent_tx_id: meshanthrope_core::agent::TxId,
+        freq_hz: u32,
+        phy: meshanthrope_core::toa::PhyModulation,
+        tx_power_cb: i16,
+        bytes: [u8; MAX_INNER_MTU],
+        len: usize,
+        lbt_attempt: u8,
+    ) {
+        let start_ms = self.node_timing[node_idx].next_tx_start(now_ms);
+        if len == 0 || len > MAX_INNER_MTU {
+            self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+            self.legal_tx_violations += 1;
+            self.report_radio_admission(
+                node_idx,
+                now_ms,
+                agent_tx_id,
+                crate::agents::RadioAdmission::InvalidFrame,
+            );
+            return;
+        }
+        if start_ms >= self.scenario.duration_ms {
+            self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+            self.report_radio_admission(
+                node_idx,
+                now_ms,
+                agent_tx_id,
+                crate::agents::RadioAdmission::BeyondSimulation,
+            );
+            return;
+        }
+        let phy_preset = PhyPreset::from_modulation(phy);
+        let is_beacon = self.agents[node_idx]
+            .last_tx_telemetry()
+            .is_some_and(|t| t.class == TxTrafficClass::Beacon);
+        if meshanthrope_core::agent::should_apply_lbt_cad(
+            self.cfg.enable_lbt_cad,
+            is_beacon || self.is_infra_node[node_idx],
+        ) {
+            self.radios[node_idx].total_cad_wakes += 1;
+            let max_retries = self.cfg.lbt_max_retries.clamp(1, 8);
+            if lbt_attempt < max_retries
+                && self.is_channel_busy_at(node_idx, freq_hz, phy_preset, start_ms)
+            {
+                let salt = (agent_tx_id.raw() as u32).wrapping_mul(0x9E37_79B9)
+                    ^ (node_idx as u32)
+                    ^ (start_ms as u32);
+                let backoff_ms = meshanthrope_core::agent::compute_lbt_backoff_ms(
+                    lbt_attempt,
+                    self.cfg.lbt_backoff_max_ms,
+                    salt,
+                );
+                let retry_at = start_ms.saturating_add(backoff_ms);
+                if retry_at < self.scenario.duration_ms {
+                    // During CSMA/LBT backoff the radio is NOT transmitting (it remains able to
+                    // receive on-air frames). Shift any pre-opened post-TX ACK RX window forward
+                    // by `backoff_ms`, matching firmware that starts its RX1 timer at `TxDone`.
+                    if let RadioMode::RxListen { until_ms, .. } =
+                        &mut self.node_timing[node_idx].mode
+                    {
+                        *until_ms = until_ms.saturating_add(backoff_ms);
+                    }
+                    self.next_seq += 1;
+                    self.heap.push(EtherEvent {
+                        time_ms: retry_at,
+                        seq: self.next_seq,
+                        kind: EtherEventKind::LbtRetryTx {
+                            node_idx,
+                            agent_tx_id,
+                            freq_hz,
+                            phy,
+                            tx_power_cb,
+                            bytes,
+                            len,
+                            attempt: lbt_attempt + 1,
+                        },
+                    });
+                    return;
+                }
+            }
+        }
+        let nd = &self.scenario.nodes[node_idx];
+        let util_pct = self.calc_util_pct(start_ms);
+        let req_power_cb = i32::from(tx_power_cb);
+        let max_node_power_cb = nd.tx_power_dbm * 100;
+        let eff_power_dbm = f64::from(tx_power_cb) / 100.0;
+        let logged_power_dbm = eff_power_dbm
+            .round()
+            .clamp(f64::from(i8::MIN), f64::from(i8::MAX)) as i8;
+        let tx_power_delta_db = eff_power_dbm - (nd.tx_power_dbm as f64);
+
+        let grant = if req_power_cb < 0 || req_power_cb > max_node_power_cb {
+            self.radios[node_idx].legal_tx_blocked += 1;
+            Err(match self.cfg.region {
+                RegionConfig::Eu868 => {
+                    if (869_400_000..=869_650_000).contains(&freq_hz) {
+                        meshanthrope_core::regulatory::TxLegalError::EuH17ErpGt27Dbm
+                    } else {
+                        meshanthrope_core::regulatory::TxLegalError::EuErpGt14Dbm
+                    }
+                }
+                RegionConfig::Us915 => {
+                    meshanthrope_core::regulatory::TxLegalError::Us915EirpGt36Dbm
+                }
+            })
+        } else {
+            self.radios[node_idx].authorize_tx_at_freq_cb(
+                start_ms,
+                self.cfg.region,
+                freq_hz,
+                phy_preset,
+                len,
+                req_power_cb,
+                nd.antenna_gain_dbi,
+                util_pct,
+                false,
+            )
+        };
+        let grant = match grant {
+            Ok(g) => g,
+            Err(error) => {
+                self.legal_tx_violations += 1;
+                if let Some(t) = self.trace.as_deref_mut() {
+                    t.per_node_tx_denied[node_idx] += 1;
+                    t.next_tx_seq += 1;
+                    let is_anchor = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed;
+                    let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
+                        SimTraceCollector::decode_wire_frame_meta(is_anchor, &bytes[..len]);
+                    let wire_intent =
+                        SimTraceCollector::decode_wire_intent(is_anchor, &bytes[..len]);
+                    t.tx_frames.push(TxFrameRow {
+                        protocol: format!("{:?}", self.proto),
+                        tx_seq: t.next_tx_seq,
+                        agent_tx_id: agent_tx_id.raw(),
+                        src_idx: node_idx as u32,
+                        src_uid: nd.node_uid,
+                        src_label: nd.label.clone(),
+                        src_role: format!("{:?}", nd.role),
+                        dst_idx: None,
+                        start_ms,
+                        end_ms: start_ms,
+                        toa_ms: 0,
+                        freq_hz,
+                        phy: format!("{:?}", phy_preset),
+                        frame_bytes: len as u16,
+                        tx_power_dbm: logged_power_dbm,
+                        admitted: false,
+                        denial_reason: Some(format!("{error:?}")),
+                        msg_type: msg_type.to_string(),
+                        wire_intent: wire_intent.to_string(),
+                        proto_ver,
+                        is_beacon: msg_type == "Beacon",
+                        cursor_base_seq,
+                        cursor_end_seq,
+                        bundle_flags,
+                        audible_neighbors: 0,
+                        rx_delivered_count: 0,
+                        rx_collision_count: 0,
+                        rx_per_loss_count: 0,
+                        rx_phy_mismatch_count: 0,
+                        rx_half_duplex_count: 0,
+                        rx_asleep_count: 0,
+                    });
+                }
+                self.sim_devices[node_idx].on_tx_complete_or_rejected(now_ms, agent_tx_id);
+                self.report_radio_admission(
+                    node_idx,
+                    now_ms,
+                    agent_tx_id,
+                    crate::agents::RadioAdmission::Rejected(error),
+                );
+                return;
+            }
+        };
+
+        let toa_ms = (grant.toa_us / 1000).max(1);
+        let end_ms = start_ms + toa_ms;
+        let is_infra = self.is_infra_node[node_idx];
+        if self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
+            && !is_infra
+            && matches!(
+                self.radios[node_idx].power_state,
+                PowerState::DeepSleep | PowerState::PowerDown
+            )
+        {
+            let mut c = self.radios[node_idx].cold;
+            self.radios[node_idx].wake_from_sleep(&mut c, start_ms, false);
+            self.radios[node_idx].cold = c;
+        }
+        self.radios[node_idx].acquire_lock(
+            SleepLockKind::RadioTxActive,
+            start_ms,
+            (toa_ms as u32 + 2).min(SleepLockKind::RadioTxActive.max_ttl_ms()),
+            is_infra,
+        );
+        self.node_timing[node_idx].commit_tx(start_ms, end_ms);
+        self.radios[node_idx].tx_busy_until_ms = end_ms;
+        self.radios[node_idx].record_tx_energy(toa_ms, eff_power_dbm);
+        self.total_tx_count += 1;
+        self.next_tx_id += 1;
+        let air_tx_id = self.next_tx_id;
+        if !self.per_node_rx_attr.is_empty() {
+            let deferred_chunk = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed
+                && self
+                    .tx_chunk_tracker
+                    .record_tx(air_tx_id, node_idx, &bytes[..len]);
+            if !deferred_chunk {
+                let tx_attr = SimTraceCollector::attribute_received_frame(
+                    self.node_protocols[node_idx],
+                    node_idx,
+                    node_idx,
+                    &bytes[..len],
+                    self.scenario,
+                    &self.ev_id_to_idx,
+                    &self.record_id_to_ev_idx,
+                    None,
+                );
+                if tx_attr.carries_relayed_item {
+                    self.per_node_rx_attr[node_idx].forwarding_relays = self.per_node_rx_attr
+                        [node_idx]
+                        .forwarding_relays
+                        .saturating_add(1);
+                }
+            }
+        }
+        if let Some(observe) = &mut self.observe_tx {
+            observe(node_idx, &bytes[..len]);
+        }
+        if let Some(obs) = self.repair_observer.as_deref_mut() {
+            if !self.is_spammer_node[node_idx] {
+                let probe_tx = AirTransmission {
+                    tx_id: 0,
+                    src_idx: node_idx,
+                    dst_idx: None,
+                    start_ms,
+                    end_ms,
+                    freq_hz: grant.freq_hz,
+                    phy: phy_preset,
+                    payload_bytes: len,
+                    tx_power_delta_db,
+                };
+                let mut audible_awake = Vec::new();
+                for &rx in &self.rf.audible[node_idx] {
+                    if self.scenario.nodes[rx].join_time_ms <= start_ms {
+                        let is_conc = self.cfg.is_hilltop_concentrator(self.scenario, rx);
+                        let listening = is_conc
+                            || self.node_timing[rx].is_listening_for(&probe_tx, self.cfg.region);
+                        let hd_busy = self.node_timing[rx].half_duplex_rx_busy(&probe_tx) != 0;
+                        if listening && !hd_busy {
+                            audible_awake.push(rx);
+                        }
+                    }
+                }
+                obs.observe_tx_frame(
+                    node_idx,
+                    start_ms,
+                    phy_preset.to_modulation(),
+                    grant.freq_hz,
+                    &bytes[..len],
+                    audible_awake,
+                );
+            }
+        }
+
+        let telem = self.agents[node_idx].last_tx_telemetry();
+        let is_discovery = telem.is_some_and(|t| t.is_discovery);
+        if !(is_discovery && matches!(self.cfg.region, RegionConfig::Eu868)) {
+            let ti = ((start_ms / 1000) as usize).min(self.tick_airtime_ms.len() - 1);
+            self.tick_airtime_ms[ti] += toa_ms;
+        }
+
+        let flash_dst = telem
+            .and_then(|t| t.dst_uid)
+            .and_then(|uid| self.uid_to_idx.get(&uid).copied());
+        let flash_kind: &'static str = match telem.map(|t| t.class) {
+            Some(TxTrafficClass::Beacon) => {
+                self.beacon_airtime_ms += toa_ms;
+                self.airtime_ctrl_ms += toa_ms;
+                "beacon"
+            }
+            Some(TxTrafficClass::Discovery) | Some(TxTrafficClass::ControlSync) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "sync"
+            }
+            Some(TxTrafficClass::P0) => {
+                self.airtime_p0_ms += toa_ms;
+                "p0"
+            }
+            Some(TxTrafficClass::P1) => {
+                self.airtime_p1_ms += toa_ms;
+                "p1"
+            }
+            Some(TxTrafficClass::P2) => {
+                self.airtime_p2_ms += toa_ms;
+                "p2"
+            }
+            Some(TxTrafficClass::Flood) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "flood"
+            }
+            Some(TxTrafficClass::Ferry) => {
+                self.airtime_ctrl_ms += toa_ms;
+                "ferry"
+            }
+            None => {
+                self.airtime_ctrl_ms += toa_ms;
+                "sync"
+            }
+        };
+        let flash_radius_m = match (nd.role, flash_kind) {
+            (NodeRole::RepeaterHilltop, _) => 2200.0,
+            (_, "ferry") => 1500.0,
+            (_, "flood") => 800.0,
+            _ => 950.0,
+        };
+
+        let tx_mod = phy_preset.to_modulation();
+        let n_nodes = self.scenario.nodes.len();
+        let cad_bw_delta_db =
+            (phy_preset.noise_floor_dbm(6.0) - self.cfg.phy.noise_floor_dbm(6.0)) as f32;
+        let cad_demod_floor = phy_preset.demod_snr_db() as f32;
+        for &rx in &self.rf.audible[node_idx] {
+            if tx_power_delta_db < 0.0 {
+                let adj_snr = self.rf.snr[node_idx * n_nodes + rx] + tx_power_delta_db as f32
+                    - cad_bw_delta_db;
+                if adj_snr < cad_demod_floor {
+                    continue;
+                }
+            }
+            if self.scenario.nodes[rx].join_time_ms <= start_ms
+                && self.node_timing[rx].can_cad_wake(start_ms)
+            {
+                self.next_seq += 1;
+                self.heap.push(EtherEvent {
+                    time_ms: start_ms,
+                    seq: self.next_seq,
+                    kind: EtherEventKind::CadActivity {
+                        node_idx: rx,
+                        freq_hz: grant.freq_hz,
+                        phy: tx_mod,
+                    },
+                });
+            }
+        }
+        let tx = AirTransmission {
+            tx_id: air_tx_id,
+            src_idx: node_idx,
+            dst_idx: flash_dst,
+            start_ms,
+            end_ms,
+            freq_hz: grant.freq_hz,
+            phy: phy_preset,
+            payload_bytes: len,
+            tx_power_delta_db,
+        };
+        self.active_air.push(tx.clone());
+        let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
+            t.per_node_tx_count[node_idx] += 1;
+            t.next_tx_seq += 1;
+            let is_anchor = self.node_protocols[node_idx] == ProtocolKind::AnchorBeaconed;
+            let (msg_type, proto_ver, cursor_base_seq, cursor_end_seq, bundle_flags) =
+                SimTraceCollector::decode_wire_frame_meta(is_anchor, &bytes[..len]);
+            let wire_intent = SimTraceCollector::decode_wire_intent(is_anchor, &bytes[..len]);
+            let row_idx = t.tx_frames.len();
+            t.tx_frames.push(TxFrameRow {
+                protocol: format!("{:?}", self.proto),
+                tx_seq: t.next_tx_seq,
+                agent_tx_id: agent_tx_id.raw(),
+                src_idx: node_idx as u32,
+                src_uid: nd.node_uid,
+                src_label: nd.label.clone(),
+                src_role: format!("{:?}", nd.role),
+                dst_idx: flash_dst.map(|d| d as u32),
+                start_ms,
+                end_ms,
+                toa_ms,
+                freq_hz,
+                phy: format!("{:?}", phy_preset),
+                frame_bytes: len as u16,
+                tx_power_dbm: logged_power_dbm,
+                admitted: true,
+                denial_reason: None,
+                msg_type: msg_type.to_string(),
+                wire_intent: wire_intent.to_string(),
+                proto_ver,
+                is_beacon: flash_kind == "beacon",
+                cursor_base_seq,
+                cursor_end_seq,
+                bundle_flags,
+                audible_neighbors: 0,
+                rx_delivered_count: 0,
+                rx_collision_count: 0,
+                rx_per_loss_count: 0,
+                rx_phy_mismatch_count: 0,
+                rx_half_duplex_count: 0,
+                rx_asleep_count: 0,
+            });
+            Some(row_idx)
+        } else {
+            None
+        };
+
+        self.next_seq += 1;
+        self.heap.push(EtherEvent {
+            time_ms: end_ms,
+            seq: self.next_seq,
+            kind: EtherEventKind::AirEnd {
+                tx,
+                agent_tx_id,
+                bytes: bytes[..len].to_vec(),
+                flash_kind,
+                flash_dst,
+                flash_radius_m,
+                trace_tx_row_idx,
+            },
+        });
+        self.report_radio_admission(
+            node_idx,
+            now_ms,
+            agent_tx_id,
+            crate::agents::RadioAdmission::Accepted,
+        );
     }
 
     fn check_new_client_catchup(&mut self, now_ms: u64) {
@@ -1347,6 +2943,9 @@ impl<'a> SimEther<'a> {
     }
 
     fn record_live_snapshots_up_to(&mut self, up_to_s: usize) {
+        if !self.collect_ticks {
+            return;
+        }
         let limit = up_to_s.min(self.tick_snapshots.len().saturating_sub(1));
         while self.next_snapshot_s <= limit {
             let t_ms = (self.next_snapshot_s as u64 + 1) * 1000;
@@ -1429,7 +3028,16 @@ impl<'a> SimEther<'a> {
         }
     }
 
-    fn build_result(self) -> ProtocolRunResult {
+    fn build_result(mut self) -> ProtocolRunResult {
+        if !self.per_node_rx_attr.is_empty() {
+            self.tx_chunk_tracker.resolve_all(
+                self.scenario,
+                &self.ev_id_to_idx,
+                self.scoped_audience.as_ref(),
+                &mut self.per_node_rx_attr,
+                self.trace.as_deref_mut(),
+            );
+        }
         let n = self.scenario.nodes.len();
         let demod_floor = self.cfg.phy.demod_snr_db() as f32;
         let rep_indices: Vec<usize> = self
@@ -1560,7 +3168,7 @@ impl<'a> SimEther<'a> {
             avg_got * 100.0
         };
 
-        let continuous_rx_leaves = self.proto != ProtocolKind::AnchorBeaconed;
+        let per_node_mah_day: Vec<f64> = (0..n).map(|i| self.node_mah_per_day(i)).collect();
         let mut leaf_mah_sum = 0.0;
         let mut leaf_mah_cnt = 0usize;
         let mut rep_mah_sum = 0.0;
@@ -1574,14 +3182,10 @@ impl<'a> SimEther<'a> {
             spam_rejected += st.spam_rejected;
             let nd = &self.scenario.nodes[i];
             if self.is_infra_node[i] {
-                rep_mah_sum += r.estimate_mah_per_day(self.scenario.duration_ms, true);
+                rep_mah_sum += per_node_mah_day[i];
                 rep_mah_cnt += 1;
             } else if nd.role != NodeRole::Spammer {
-                leaf_mah_sum += r.estimate_mah_per_day_for_board(
-                    self.scenario.duration_ms,
-                    meshanthrope_core::boards::BoardTarget::XiaoNrf52840Sx1262,
-                    continuous_rx_leaves,
-                );
+                leaf_mah_sum += per_node_mah_day[i];
                 leaf_mah_cnt += 1;
             }
         }
@@ -1593,7 +3197,11 @@ impl<'a> SimEther<'a> {
             .filter(|nd| nd.role == NodeRole::MobileVehicle)
             .map(|nd| nd.id)
             .collect();
-        let total_ticks = self.tick_snapshots.len();
+        let total_ticks = if self.collect_ticks {
+            self.tick_snapshots.len()
+        } else {
+            0
+        };
         let mut ticks = Vec::with_capacity(total_ticks);
         for t_s in 0..total_ticks {
             let t_ms = (t_s as u64) * 1000;
@@ -1627,15 +3235,85 @@ impl<'a> SimEther<'a> {
 
         let label = match self.proto {
             ProtocolKind::ManagedFlooding => "Meshtastic Managed Flooding".to_string(),
+            ProtocolKind::ExperimentalMeshtastic => {
+                "Experimental Meshtastic forwarding".to_string()
+            }
             ProtocolKind::MeshCore => "MeshCore Source-Routing".to_string(),
             ProtocolKind::AnchorBeaconed => "Anchor-Beaconed Reconciliation".to_string(),
         };
 
         let mut peer_latest_tx_ms: Vec<Option<u64>> = vec![None; n];
-        for &(_, ev) in &legit_events {
+        // Track latest-wins state events per (origin_idx, is_nodeinfo) for `state_fresh_pct`,
+        // and immutable (non-latest-wins) message delivery for `msg_pdr_pct` + `goodput_per_toa_s`.
+        let mut latest_pos_ev: Vec<Option<(u64, usize)>> = vec![None; n];
+        let mut latest_ni_ev: Vec<Option<(u64, usize)>> = vec![None; n];
+        let mut msg_deliveries = 0u64;
+        let mut msg_eligible = 0u64;
+        for &(ev_idx, ev) in &legit_events {
             let entry = &mut peer_latest_tx_ms[ev.origin_idx];
             *entry = Some(entry.map_or(ev.tx_time_ms, |cur| cur.max(ev.tx_time_ms)));
+            let is_pos = ev.portnum == "POSITION_APP" || ev.is_pli && ev.portnum != "NODEINFO_APP";
+            let is_ni = ev.portnum == "NODEINFO_APP";
+            if is_pos {
+                let slot = &mut latest_pos_ev[ev.origin_idx];
+                if slot.is_none_or(|(t, _)| ev.tx_time_ms >= t) {
+                    *slot = Some((ev.tx_time_ms, ev_idx));
+                }
+            } else if is_ni {
+                let slot = &mut latest_ni_ev[ev.origin_idx];
+                if slot.is_none_or(|(t, _)| ev.tx_time_ms >= t) {
+                    *slot = Some((ev.tx_time_ms, ev_idx));
+                }
+            } else {
+                let elig = if ev.dest_idx.is_some() {
+                    1u64
+                } else {
+                    self.leaf_total_denom as u64
+                };
+                msg_eligible += elig;
+                msg_deliveries += (self.event_delivered_nodes[ev_idx] as u64).min(elig);
+            }
         }
+        let msg_pdr_pct = if msg_eligible > 0 {
+            ((msg_deliveries as f64 / msg_eligible as f64) * 100.0).min(100.0)
+        } else {
+            delivery_ratio_pct
+        };
+        let mut state_fresh_hits = 0u64;
+        let mut state_fresh_total = 0u64;
+        let active_latest_state: Vec<usize> = latest_pos_ev
+            .iter()
+            .chain(latest_ni_ev.iter())
+            .filter_map(|opt| opt.map(|(_, idx)| idx))
+            .collect();
+        for u in 0..n {
+            if matches!(
+                self.scenario.nodes[u].role,
+                NodeRole::RepeaterHilltop | NodeRole::Spammer
+            ) {
+                continue;
+            }
+            for &ev_idx in &active_latest_state {
+                state_fresh_total += 1;
+                if bit_has(&self.node_rx_bits, self.ev_words, u, ev_idx) {
+                    state_fresh_hits += 1;
+                }
+            }
+        }
+        let state_fresh_pct = if state_fresh_total > 0 {
+            ((state_fresh_hits as f64 / state_fresh_total as f64) * 100.0).min(100.0)
+        } else {
+            delivery_ratio_pct
+        };
+        let total_airtime_s =
+            (self.airtime_p0_ms + self.airtime_p1_ms + self.airtime_p2_ms + self.airtime_ctrl_ms)
+                as f64
+                / 1000.0;
+        let goodput_per_toa_s = if total_airtime_s > 0.0 {
+            (msg_deliveries + state_fresh_hits) as f64 / total_airtime_s
+        } else {
+            0.0
+        };
         let mut node_freshness_s: Vec<Vec<i16>> = vec![vec![-2i16; n]; n];
         let mut node_reconstructed_pct: Vec<u8> = vec![0u8; n];
         let mut node_reconstructed_f64: Vec<f64> = vec![0.0; n];
@@ -1717,6 +3395,294 @@ impl<'a> SimEther<'a> {
             shadowed_pcts.iter().sum::<f64>() / shadowed_pcts.len() as f64
         };
 
+        if let Some(t) = self.trace.as_deref_mut() {
+            let proto_name = format!("{:?}", self.proto);
+            // 1. nodes.parquet
+            for (i, nd) in self.scenario.nodes.iter().enumerate() {
+                let r = &self.radios[i];
+                let st = self.agents[i].telemetry_stats();
+                let brain = self.agents[i].inspect_brain();
+                let mah_day = per_node_mah_day[i];
+                let cohort_str = self
+                    .audience_meta
+                    .and_then(|m| m.node_cohorts().get(i))
+                    .map(|c| format!("{c:?}"));
+                let rx_attr = self.per_node_rx_attr.get(i).copied().unwrap_or_default();
+                let relays = rx_attr.forwarding_relays;
+                t.nodes.push(NodeReportRow {
+                    protocol: proto_name.clone(),
+                    node_idx: i as u32,
+                    node_uid: nd.node_uid,
+                    label: nd.label.clone(),
+                    role: format!("{:?}", nd.role),
+                    board: format!("{:?}", nd.board),
+                    is_micro_anchor: nd.is_micro_anchor,
+                    x_m: nd.x_m as f32,
+                    y_m: nd.y_m as f32,
+                    elev_m: nd.elev_m as f32,
+                    join_time_ms: nd.join_time_ms,
+                    tx_power_dbm: nd.tx_power_dbm as i8,
+                    antenna_gain_dbi: nd.antenna_gain_dbi as f32,
+                    reconstructed_pct: node_reconstructed_pct[i],
+                    tx_count: t.per_node_tx_count[i],
+                    tx_denied_count: t.per_node_tx_denied[i],
+                    tx_ms: r.total_tx_ms,
+                    rx_ms: r.total_rx_ms,
+                    cad_wakes: r.total_cad_wakes,
+                    energy_mah: mah_day * (self.scenario.duration_ms as f64 / 86_400_000.0),
+                    battery_mah_per_day: mah_day,
+                    phy_mismatch_drops: t.per_node_phy_mismatch[i],
+                    collisions_experienced: t.per_node_collisions[i],
+                    asleep_misses: t.per_node_asleep_misses[i],
+                    half_duplex_misses: t.per_node_half_duplex_misses[i],
+                    ulp_silent_skips: st.ulp_silent_skips,
+                    ulp_main_wakes: st.ulp_main_wakes,
+                    drift_sync_losses: st.drift_sync_losses,
+                    spam_rejected: st.spam_rejected,
+                    legal_tx_blocked: r.legal_tx_blocked + st.legal_tx_blocked,
+                    ctrl_queue_full_drops: st.ctrl_queue_full_drops,
+                    phy_lease_rejected: st.phy_lease_rejected,
+                    radio_output_rejected: st.radio_output_rejected,
+                    anchor_switches: st.anchor_switches,
+                    cursor_timeouts: st.cursor_timeouts,
+                    record_store_live: brain.record_store_live,
+                    record_store_arena_used: brain.record_store_arena_used,
+                    record_store_inserts: brain.record_store_inserts,
+                    record_store_supersedes: brain.record_store_supersedes,
+                    record_store_tombstones: brain.record_store_tombstones,
+                    record_store_stale_rejects: brain.record_store_stale_rejects,
+                    record_store_evictions_cap: brain.record_store_evictions_cap,
+                    record_store_evictions_arena: brain.record_store_evictions_arena,
+                    cohort: cohort_str,
+                    rx_attempt_ms: r.total_rx_attempt_ms,
+                    failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                    relevant_rx_bytes: rx_attr.relevant_app_bytes,
+                    irrelevant_rx_bytes: rx_attr.irrelevant_app_bytes,
+                    mixed_overhead_rx_bytes: rx_attr.mixed_frame_overhead_bytes,
+                    control_rx_bytes: rx_attr.control_bytes,
+                    unknown_rx_bytes: rx_attr.unknown_bytes,
+                    forwarding_relays: relays,
+                    uses_ext_xtal32k: self.sim_devices[i].uses_ext_xtal32k(),
+                    packed_wake_jobs: self.sim_devices[i].packed_wake_jobs,
+                    standalone_wakes: self.sim_devices[i].standalone_wakes,
+                    rc_cal_runs: self.sim_devices[i].rc_cal_runs,
+                    wake_hook_active_us: self.sim_devices[i].wake_hook_active_us,
+                    mcu_high_mhz_us: self.sim_devices[i].mcu_high_mhz_us,
+                });
+            }
+
+            // 1b. memberships.parquet (when AudienceMetadata is attached)
+            if let Some(meta) = self.audience_meta {
+                for (i, nd) in self.scenario.nodes.iter().enumerate() {
+                    let cohort_str = format!("{:?}", meta.node_cohorts()[i]);
+                    for &scope_id in meta.node_scopes(i) {
+                        t.memberships.push(MembershipRow {
+                            protocol: proto_name.clone(),
+                            node_idx: i as u32,
+                            cohort: cohort_str.clone(),
+                            scope_id,
+                            join_time_ms: nd.join_time_ms,
+                            active_leaf: self.is_leaf_node[i],
+                        });
+                    }
+                }
+            }
+
+            // 2. events.parquet & missing_state.parquet
+            for (ev_idx, ev) in self.scenario.events.iter().enumerate() {
+                let is_spam = self.is_spammer_node[ev.origin_idx];
+                let orig = &self.scenario.nodes[ev.origin_idx];
+                let eligible = if is_spam {
+                    0u32
+                } else if ev.dest_idx.is_some() {
+                    1u32
+                } else {
+                    self.leaf_total_denom as u32
+                };
+                let delivered = self.event_delivered_nodes[ev_idx] as u32;
+                let ratio_pct = if eligible > 0 {
+                    ((delivered as f64 / eligible as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let mut rx_lats: Vec<u64> = self.event_rx_times[ev_idx]
+                    .iter()
+                    .map(|&tm| tm.saturating_sub(ev.tx_time_ms))
+                    .collect();
+                rx_lats.sort_unstable();
+                let ttc50_ms = if rx_lats.is_empty() {
+                    None
+                } else {
+                    Some(rx_lats[rx_lats.len() / 2])
+                };
+                let ttc95_ms = if rx_lats.is_empty() {
+                    None
+                } else {
+                    Some(rx_lats[((rx_lats.len() as f64 * 0.95) as usize).min(rx_lats.len() - 1)])
+                };
+                let (
+                    eligible_scoped_nodes,
+                    delivered_scoped_nodes,
+                    pre_join_eligible_nodes,
+                    pre_join_delivered_nodes,
+                    event_scope_id_resolved,
+                    is_chat_deadline_eligible,
+                ) = if let Some(aud) = self.scoped_audience.as_ref() {
+                    let (es, ds, pe, pd) =
+                        aud.extended_event_counts(ev_idx, &self.node_rx_bits, self.ev_words);
+                    let ea = &aud.events()[ev_idx];
+                    (
+                        Some(es),
+                        Some(ds),
+                        Some(pe),
+                        Some(pd),
+                        Some(ea.scope_id()),
+                        Some(ea.is_chat_deadline_eligible()),
+                    )
+                } else {
+                    (None, None, None, None, None, None)
+                };
+
+                t.events.push(EventReportRow {
+                    protocol: proto_name.clone(),
+                    event_id: ev.event_id,
+                    tx_time_ms: ev.tx_time_ms,
+                    origin_idx: ev.origin_idx as u32,
+                    origin_uid: orig.node_uid,
+                    origin_label: orig.label.clone(),
+                    origin_role: format!("{:?}", orig.role),
+                    dest_idx: ev.dest_idx.map(|d| d as u32),
+                    priority: format!("{:?}", ev.priority),
+                    portnum: ev.portnum.clone(),
+                    payload_bytes: ev.payload_bytes as u32,
+                    is_pli: ev.is_pli,
+                    record_kind: Some(ev.record_index.kind),
+                    record_scope_id: Some(ev.record_index.scope_id),
+                    record_key: ev.record_index.has_key().then_some(ev.record_index.key),
+                    record_version: ev.record_index.has_key().then_some(ev.record_index.version),
+                    record_is_encrypted: ev.record_index.is_encrypted(),
+                    record_is_tombstone: ev.record_index.is_tombstone(),
+                    delivered_nodes: delivered,
+                    eligible_nodes: eligible,
+                    delivery_ratio_pct: ratio_pct,
+                    ttc50_ms,
+                    ttc95_ms,
+                    eligible_scoped_nodes,
+                    delivered_scoped_nodes,
+                    pre_join_eligible_nodes,
+                    pre_join_delivered_nodes,
+                    event_scope_id_resolved,
+                    is_chat_deadline_eligible,
+                });
+
+                if !is_spam {
+                    if let Some(d_idx) = ev.dest_idx {
+                        if !bit_has(&self.node_rx_bits, self.ev_words, d_idx, ev_idx) {
+                            let nd = &self.scenario.nodes[d_idx];
+                            t.missing_state.push(MissingStateRow {
+                                protocol: proto_name.clone(),
+                                node_idx: d_idx as u32,
+                                node_label: nd.label.clone(),
+                                node_role: format!("{:?}", nd.role),
+                                node_join_time_ms: nd.join_time_ms,
+                                event_id: ev.event_id,
+                                origin_idx: ev.origin_idx as u32,
+                                origin_role: format!("{:?}", orig.role),
+                                portnum: ev.portnum.clone(),
+                                priority: format!("{:?}", ev.priority),
+                                tx_time_ms: ev.tx_time_ms,
+                                node_reconstructed_pct: node_reconstructed_pct[d_idx],
+                                node_phy_mismatch_drops: t.per_node_phy_mismatch[d_idx],
+                                node_collisions_experienced: t.per_node_collisions[d_idx],
+                            });
+                        }
+                    } else {
+                        for (u, nd) in self.scenario.nodes.iter().enumerate() {
+                            if self.is_leaf_node[u]
+                                && !bit_has(&self.node_rx_bits, self.ev_words, u, ev_idx)
+                            {
+                                t.missing_state.push(MissingStateRow {
+                                    protocol: proto_name.clone(),
+                                    node_idx: u as u32,
+                                    node_label: nd.label.clone(),
+                                    node_role: format!("{:?}", nd.role),
+                                    node_join_time_ms: nd.join_time_ms,
+                                    event_id: ev.event_id,
+                                    origin_idx: ev.origin_idx as u32,
+                                    origin_role: format!("{:?}", orig.role),
+                                    portnum: ev.portnum.clone(),
+                                    priority: format!("{:?}", ev.priority),
+                                    tx_time_ms: ev.tx_time_ms,
+                                    node_reconstructed_pct: node_reconstructed_pct[u],
+                                    node_phy_mismatch_drops: t.per_node_phy_mismatch[u],
+                                    node_collisions_experienced: t.per_node_collisions[u],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let scoped_score = self.scoped_audience.as_ref().map(|aud| {
+            let mut report = if let (Some(rx_times), false) = (
+                self.scoped_rx_times.as_ref(),
+                self.scoped_sample_ticks_ms.is_empty(),
+            ) {
+                aud.score_at_ticks(
+                    &self.node_rx_bits,
+                    self.ev_words,
+                    rx_times,
+                    self.scoped_sample_ticks_ms,
+                    self.scenario.duration_ms,
+                )
+            } else {
+                aud.score_end_of_run(&self.node_rx_bits, self.ev_words)
+            };
+            if let Some(rx_times) = self.scoped_rx_times.as_ref() {
+                let per_node_energy: Vec<NodeEnergyInput> = self
+                    .radios
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| NodeEnergyInput {
+                        mah_per_day: per_node_mah_day[i],
+                        rx_attempt_ms: r.total_rx_attempt_ms,
+                        failed_rx_attempt_ms: r.failed_rx_attempt_ms,
+                        rx_attempt_energy_mah: r.rx_attempt_energy_mah(r.total_rx_attempt_ms),
+                        is_infra_node: self.is_infra_node[i],
+                    })
+                    .collect();
+                report.extended_metrics = Some(aud.score_extended(
+                    &self.node_rx_bits,
+                    self.ev_words,
+                    rx_times,
+                    &self.per_node_rx_attr,
+                    &per_node_energy,
+                    self.scenario.duration_ms,
+                ));
+            }
+            report
+        });
+
+        let catchup_report = self.action_schedule.map(|schedule| {
+            let rx_times = self
+                .scoped_rx_times
+                .as_ref()
+                .expect("allocated for schedule");
+            compute_catchup_report(
+                self.scenario,
+                self.audience_meta,
+                self.scoped_audience.as_ref(),
+                &self.is_leaf_node,
+                schedule,
+                &self.node_rx_bits,
+                self.ev_words,
+                rx_times,
+                &self.sleep_counters,
+                None,
+            )
+        });
+
         ProtocolRunResult {
             summary: ProtocolSummary {
                 protocol: self.proto,
@@ -1750,10 +3716,18 @@ impl<'a> SimEther<'a> {
                 airtime_p2_ms: self.airtime_p2_ms,
                 airtime_ctrl_ms: self.airtime_ctrl_ms,
                 phy_mismatch_drops: self.phy_mismatch_drops,
+                targeted_phy_mismatch_drops: self.targeted_phy_mismatch_drops,
+                msg_pdr_pct,
+                state_fresh_pct,
+                goodput_per_toa_s,
             },
             ticks,
             node_freshness_s,
             node_reconstructed_pct,
+            scoped_score,
+            pair_loss: None,
+            catchup_report,
+            repair_opportunities: self.repair_observer.map(|obs| obs.build_report()),
         }
     }
 }

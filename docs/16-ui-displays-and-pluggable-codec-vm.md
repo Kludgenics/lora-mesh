@@ -92,7 +92,8 @@ With runtime region bounds and instruction fuel, a ~300 LOC `#![no_std]` eBPF in
 | **`cycles_per_bit` resource model** | Prevent tiny-packet CPU/battery DoS by bounding fuel proportionally: `fuel = min(max_fuel, input_bytes * cycles_per_byte)`. |
 | **Single flat bounded scratch buffer** | Execute decompression/decoding inside one preallocated static slice (`[u8; 2048..4096]`), eliminating heap fragmentation. |
 | **`INPUT-BITS` / `INPUT-HUFFMAN` / RLE primitives** | Expose compact bit-reader & RLE expansion host helpers so 2–4 KB eBPF plugins achieve high compression on `237 B` LoRa payloads (PLI telemetry, 1-bit OpenDisplay bitmaps) without burning VM cycles. |
-| **Missing-state NACK (`STATE_NOT_FOUND`, RFC 4077)** | When a cold-booted or newly joined node lacks `state_id`, reply with a compact `STATE_NOT_FOUND(state_id)` pull request or degrade gracefully to fallback/uncompressed UI rendering. |
+| **Missing-state NACK (`STATE_NOT_FOUND`, RFC 4077)** | When a cold-booted or newly joined node lacks `state_id` / `dict_id`, reply with a compact `STATE_NOT_FOUND` pull request (or 1-RTT Filtered `Iblt20` fetch) while stashing the frame, and ship a compiled-in `.rodata` `dict_id = 0` baseline. |
+| **Channel-Synced Custom DEFLATE Tables (`RecordKind::CompressionDict`)** | Replace heavy on-device `zstd` (`32+ KiB` RAM) with Rodie's `#![no_std]` `OD-103` DEFLATE inflater using swappable `160 B` packed 4-bit canonical Huffman tables (`1` LoRa record, `0 B` per-packet tree header) + zero-window-RAM `preset_dict: &[u8]` flash back-references (`ScopedAead`-encrypted per `scope_id`, `dict_id == 0` non-circularity + Kraft `validate_tree_lengths` gate, internal `APPROTECT` flash or encrypted-at-rest QSPI for private TAK channels). |
 
 ### SigComp Traps Explicitly Avoided
 - **No unauthenticated in-band bytecode uploads:** Every cached bytecode/template requires `OwnerId` `Ed25519` authorization.
@@ -100,19 +101,17 @@ With runtime region bounds and instruction fuel, a ~300 LOC `#![no_std]` eBPF in
 
 ---
 
-## 6. Compact Plots & Polygons via B-Spline + NVFP4 (`E2M1`) Residual Blocks
+## 6. 1D Scalar Plots (B-Spline + NVFP4) vs. 2D Vector Maps & Polygons (MDL-DP + SPIHT)
 
-For both **1D history charts** (battery, RSSI/SNR, telemetry) and **2D ATAK polygons / PLT routes**, pairing a coarse **uniform cubic B-spline** with **NVFP4 (`E2M1` + block scale)** residuals fits dense curves into a single `<= 237 B` LoRa frame:
+Meshanthrope separates **1D scalar time-series charts** from **2D vector map tiles, trails, switchbacks, and ATAK polygons/routes** so each domain uses the right geometric prior:
 
-1. **Two-Layer Structure:**
-   - **Macro Curve (`~16–24 B`):** 4–8 B-spline control points capture the smooth trend or coarse polygon hull.
-   - **NVFP4 Residual Blocks (`9 B` per 16 samples = `0.56 B/sample`):** Each block packs a shared 1-byte exponent/scale (`E4M3` or integer shift/mantissa) + 16× 4-bit `E2M1` values (`{0, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±4.0, ±6.0}`) for $r_i = y_i - \hat{y}_i$.
-   - **Why `E2M1` beats uniform `int4`:** Spline residuals are zero-mean and heavy-tailed — `E2M1` gives fine resolution near zero while preserving a **12× dynamic range** for sharp polygon corners or telemetry spikes without clipping.
-2. **Single-Frame `237 B` Density:** `~24 B` control header + `~200 B` of NVFP4 blocks carries **~350 1D plot samples** (e.g., 24 h @ 5 min) or **~175 2D ATAK polygon/route vertices** in one LoRa packet.
-3. **Progressive DTN Delivery:**
-   - **`P1` Base Layer (`~24 B`):** B-spline control points alone render an immediate smooth preview on ATAK, Flutter, or OpenDisplay e-ink.
-   - **`P2` Refinement Layer:** NVFP4 residual blocks backfill when channel utilization allows, snapping sharp corners and spikes into place.
-4. **Zero-Float `#![no_std]` MCU Decode:** `E2M1` expands via a 16-entry `const E2M1_X2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]` LUT + integer scale, and uniform cubic B-spline basis evaluation uses pure Q15 fixed-point arithmetic (usable in `meshanthrope-core` or as an eBPF host helper).
+1. **2D Vector Maps, Trails, Switchbacks & ATAK Polygons/Routes (`Packet 0x01 / 0x02 / 0x03`):**
+   - Encoded on a `256×256` `Q8` integer grid via **Wiener-Fold / Brownian-Bridge Minimum Description Length (MDL) Dynamic Programming + Multi-Pass SPIHT Bitplane BFS**:
+     - **Stage 1 (`Packet 0x02` Tier-0 Base Skeleton, `5..14 B` self-delimiting per feature):** Global Viterbi DP over 14 four-knot Catalan binary trees (`topo_id = 0..15`) using `1B` division-free `Q11 E3M4` smooth normal midpoints (`01`) and `2B` full-tile toroidal `Q1 E2M5` (`±126`-cell reach) smooth/sharp crease apexes (`10` / `11`).
+     - **Stage 2 (`Packet 0x03` Tier-1 Multi-Pass SPIHT Detail Slices):** Exact 2D interval subtree-MDL DP serialized in decreasing significance bitplane passes (`Pass 0` $\lambda_0=32$ structural hairpins/loops $\to$ `Pass 1` $\lambda_1=4$ secondary bends $\to$ `Pass 2` $\lambda_2=0.5$ sub-cell $\to$ `Pass 3` $\lambda_3=0.06$ polish) with 3-line self-synchronizing FIFO pass reseed (zero pass-header bytes), **arbitrary-byte prefix truncation**, and **exact 1D Knapsack Water-Filling (`0x83`)** across features.
+     - **Zero-Float `#![no_std]` MCU Reconstruction & Framebuffer-Free SPI Streaming:** $C^0$-partitioned chord-clamped centripetal Hermite splines (`384 B` `FeatureChain<64>`) flattened once into a band-bucketed `Q4` active segment list (`2–6 KB` SRAM) and streamed directly to TFT/OLED/OpenDisplay e-paper via `1..K`-line convex capsule-scanline spans (`DrawTarget::fill_solid`).
+2. **1D Scalar Telemetry History Charts (B-Spline + NVFP4 `E2M1`):**
+   - For **1D scalar history charts** (battery, RSSI/SNR, pressure, temperature), pairing a coarse **uniform cubic B-spline** (`~16–24 B`, 4–8 control points) with **NVFP4 (`E2M1` + 1B block scale, `9 B` per 16 samples = `0.56 B/sample`)** residuals packs **~350 1D plot samples** (e.g., 24 h @ 5 min) into a single `<= 237 B` LoRa frame via a 16-entry `const E2M1_X2: [i8; 16]` LUT + Q15 fixed-point evaluation (`P1` macro trend + `P2` residual spikes).
 
 ---
 
@@ -124,7 +123,7 @@ For both **1D history charts** (battery, RSSI/SNR, telemetry) and **2D ATAK poly
   - `0x02 ContactCard` (**~26 B**): callsign, team, role, `atak_uid_hash` synced once in `MmrLog` (vs. Meshtastic repeating it on every `60–90 B` PLI).
   - `0x03 GeoChat` & `0x04 Marker`/Deletes (`P1`): late-joining phones pull the full live map automatically via `SyncCursorReq` / `Negentropy-LoRa`.
   - `0x05 Emergency` (`P0`): bypasses `P2` suppression, immediate `LinkAck` + retries.
-  - `0x06 GenericCoT` (SigComp XML dictionary) & `0x07 TrackDelta` PLT (**~160–175** 2D vertices per `237 B` frame via B-spline + NVFP4).
+  - `0x06 GenericCoT` (`RecordKind::CompressionDict` custom DEFLATE `dict_id`) & `0x07 TrackDelta` / 2D Polygons & Vector Tiles (`Packet 0x02` `5..14 B` Catalan skeletons + `Packet 0x03` multi-pass SPIHT detail slices, or `3–7 B` Snap-to-Feature `[tile_id, feat_id, s_start, s_end]` references over sideloaded `"MHMP"` tiles).
 - **Thin Android ATAK Plugin:** Translates XML ↔ `TAKPacketV2` on the phone (so `nRF52840` never parses XML); optional TAK Server border gateway enforces `ScopeTag` split-horizon.
 
 ### Hiking & Backcountry UX
@@ -163,9 +162,9 @@ Every application state on Meshanthrope collapses onto two flavors of a bounded 
 
 ### Dynamic Negotiated Detail (LOD Tiers)
 Leaves advertise a 1-byte `lod_tier` / `detail_mask` in `SyncCursorReq` or `PHY_LEASE_REQ` matched to link SNR, region duty cycle, and hardware capability:
-- **`L0` (Congested EU868 / Marginal SNR / OpenDisplay E-Ink):** `P0` alerts, `15 B` PLI, `24 B` B-spline macro curves, `Codec2 700C`, coarse camp/hazard pins.
-- **`L1` (Standard US915 `ShortFast`):** + GeoChat, full ATAK markers, `P1` updates, `Codec2 1200`.
-- **`L2` (Proximity `FSK50`/`GFSK250` lease, `SNR >= +8 dB`):** + NVFP4 residual blocks, `TrackDelta` PLT histories, scout photos, ATAK Data Packages, rich eBPF UI packs.
+- **`L0` (Congested EU868 / Marginal SNR / OpenDisplay E-Ink):** `P0` alerts, `15 B` PLI, `Packet 0x02` (`5..14 B` Catalan map skeletons) + SPIHT `Pass 0` ($\lambda_0 = 32$ switchback hairpins/loops), `24 B` 1D telemetry macro curves, `Codec2 700C`, coarse camp/hazard pins.
+- **`L1` (Standard US915 `ShortFast`):** + `Packet 0x01` labels, SPIHT `Pass 1` ($\lambda_1 = 4$ secondary bends via `0x83` 1D Knapsack Water-Filling), GeoChat, full ATAK markers, `P1` updates, `Codec2 1200`.
+- **`L2` (Proximity `FSK50`/`GFSK250` lease, `SNR >= +8 dB`):** + SPIHT `Pass 2` & `Pass 3` ($\lambda = 0.5, 0.06$ sub-cell curve polish), 1D NVFP4 residual blocks, `TrackDelta` PLT histories, scout photos, ATAK Data Packages, rich eBPF UI packs.
 
 ### Practical Architecture Split: 90% Static v1 Win + Border Gateway Rules + Client Extensible UI
 

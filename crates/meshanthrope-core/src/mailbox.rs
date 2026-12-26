@@ -185,6 +185,25 @@ impl RecipientBloom64 {
         }
         true
     }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Drain the hilltop anchor's per-beacon-epoch anti-DoS mailbox slots after `PostBeaconBroadcast`
+/// has aired the queued events to the cell.
+///
+/// Preserves the strict `PER_PUBKEY_QUOTA` (`4`) and `P0_PER_PUBKEY_QUOTA` (`2`) burst caps
+/// *within* each beacon epoch while preventing legitimate users from being permanently banned
+/// after their 4th lifetime message. Leaves `RecipientBloom64` intact so sleeping addressed
+/// recipients still wake on the next beacon.
+pub fn drain_mailbox_epoch<const N: usize>(slots: &mut [MailboxSlot; N]) {
+    let mut i = 0;
+    while i < N {
+        slots[i] = MailboxSlot::EMPTY;
+        i += 1;
+    }
 }
 
 /// 640-bit (`80 B`) `MAILBOX_INDEX` Bloom filter (`k = 7` probes, `n <= 64`, FPR `~0.819%`).

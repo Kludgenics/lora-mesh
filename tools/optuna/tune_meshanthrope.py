@@ -13,8 +13,11 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +26,7 @@ optuna: Any = importlib.import_module("optuna")
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "mesh-sim"
 DEFAULT_TRACE = ROOT / "data" / "traces" / "sample_us_200n.jsonl"
-DEFAULT_OUT = Path(__file__).resolve().parent / "best_profiles.json"
+DEFAULT_OUT = Path(__file__).resolve().parent / "candidate_profiles.json"
 
 
 def build_profile_from_trial(trial: Any, region: str) -> dict[str, Any]:
@@ -31,18 +34,18 @@ def build_profile_from_trial(trial: Any, region: str) -> dict[str, Any]:
     # Ensure 8 cells * 31 ms / beacon_interval_s < 0.5% -> beacon_interval_s >= 50 s
     beacon_interval_s = trial.suggest_int("beacon_interval_s", 50, 90, step=5)
     if region == "eu868":
-        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 14, 34, step=2)
+        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 14, 36, step=2)
     else:
-        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 6, 20, step=2)
+        inter_anchor_sync_interval_s = trial.suggest_int("inter_anchor_sync_interval_s", 6, 28, step=2)
 
     bundle_max_items_per_frame = trial.suggest_int("bundle_max_items_per_frame", 10, 18, step=2)
-    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 32, 64, step=8)
+    bundle_burst_cap = trial.suggest_int("bundle_burst_cap", 32, 128, step=8)
     disc_dwell_ms = trial.suggest_int("disc_dwell_ms", 600, 1200, step=100)
     p2_suppress_util_pct = trial.suggest_int("p2_suppress_util_pct", 36, 40)
     neg_mode1_split_k = trial.suggest_int("neg_mode1_split_k", 2, 8)
 
-    upstream_sync_interval_s = trial.suggest_int("upstream_sync_interval_s", 8, 22, step=2)
-    pull_backoff_ms = trial.suggest_int("pull_backoff_ms", 100, 300, step=20)
+    upstream_sync_interval_s = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
+    pull_backoff_ms = trial.suggest_int("pull_backoff_ms", 100, 400, step=20)
     max_bundle_burst = trial.suggest_int("max_bundle_burst", 24, 56, step=8)
 
     wor_cad_interval_ms = trial.suggest_int("wor_cad_interval_ms", 1500, 4000, step=500)
@@ -90,6 +93,9 @@ def run_mesh_sim(
     seed: int,
     profile: dict[str, Any],
     trace_path: Path | None,
+    inject_spammer: bool = True,
+    terrain: str = "austin",
+    rayon_threads: int | None = None,
 ) -> dict[str, Any]:
     """Execute `mesh-sim benchmark` with a candidate profile and return AnchorBeaconed summary."""
     with tempfile.TemporaryDirectory() as td:
@@ -108,16 +114,23 @@ def run_mesh_sim(
             str(duration_s),
             "--seed",
             str(seed),
-            "--inject-spammer",
+            "--terrain",
+            terrain,
             "--profile-json",
             str(prof_path),
             "--out-json",
             str(out_path),
         ]
+        if inject_spammer:
+            cmd.append("--inject-spammer")
         if trace_path is not None and trace_path.exists():
             cmd.extend(["--trace", str(trace_path)])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        env = None
+        if rayon_threads is not None:
+            env = dict(os.environ)
+            env["RAYON_NUM_THREADS"] = str(max(1, rayon_threads))
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
         _ = proc.stdout
         data = json.loads(out_path.read_text(encoding="utf-8"))
         for run in data["runs"]:
@@ -126,8 +139,53 @@ def run_mesh_sim(
         raise RuntimeError("anchor_beaconed summary missing from mesh-sim output")
 
 
-def score_summary(summary: dict[str, Any]) -> float:
-    """Scalarized multi-criteria objective honoring hard regulatory and beacon airtime constraints."""
+def baseline_params_for_region(region: str) -> dict[str, Any]:
+    """Known-good baseline hyperparameters to warm-start TPE instead of blind random search."""
+    if region == "eu868":
+        return {
+            "beacon_interval_s": 65,
+            "inter_anchor_sync_interval_s": 30,
+            "bundle_max_items_per_frame": 12,
+            "bundle_burst_cap": 40,
+            "disc_dwell_ms": 1100,
+            "p2_suppress_util_pct": 40,
+            "neg_mode1_split_k": 6,
+            "upstream_sync_interval_s": 20,
+            "pull_backoff_ms": 140,
+            "max_bundle_burst": 56,
+            "wor_cad_interval_ms": 3500,
+            "cursor_backoff_base_ms": 40,
+            "cursor_backoff_snr_scale_ms": 50,
+            "anchor_hyst_db": 2.5,
+            "uplink_retry_limit": 2,
+            "p2_defer_backoff_ms": 1500,
+            "direct_p2p_snr_margin_db": 6.0,
+        }
+    return {
+        "beacon_interval_s": 70,
+        "inter_anchor_sync_interval_s": 20,
+        "bundle_max_items_per_frame": 10,
+        "bundle_burst_cap": 40,
+        "disc_dwell_ms": 1100,
+        "p2_suppress_util_pct": 40,
+        "neg_mode1_split_k": 6,
+        "upstream_sync_interval_s": 26,
+        "pull_backoff_ms": 180,
+        "max_bundle_burst": 32,
+        "wor_cad_interval_ms": 3500,
+        "cursor_backoff_base_ms": 120,
+        "cursor_backoff_snr_scale_ms": 15,
+        "anchor_hyst_db": 5.0,
+        "uplink_retry_limit": 2,
+        "p2_defer_backoff_ms": 2500,
+        "direct_p2p_snr_margin_db": 4.0,
+    }
+
+
+def score_summary(
+    summary: dict[str, Any], region: str, inject_spammer: bool = True
+) -> float:
+    """Scalarized multi-criteria objective honoring regulatory, airtime, fairness, util, and catchup gates."""
     legal_v = int(summary["legal_tx_violations"]) + int(summary["rf_compliance_violations"])
     beacon_pct = float(summary["beacon_airtime_pct"])
     if legal_v > 0 or beacon_pct >= 0.5:
@@ -137,16 +195,39 @@ def score_summary(summary: dict[str, Any]) -> float:
     roof_min = float(summary["rooftop_min_pct"])
     sh_ind = float(summary["shadowed_indoor_reconstruction_pct"])
     pdr = float(summary["delivery_ratio_pct"])
+    p0_pdr = float(summary["p0_pdr_pct"])
+    util_pct = float(summary["channel_util_pct"])
     ttc95_s = float(summary["time_to_convergence_p95_ms"]) / 1000.0
     leaf_mah = float(summary["leaf_mah_per_day"])
+    phy_drops_k = float(summary.get("targeted_phy_mismatch_drops", 0)) / 100.0
+    catchup_ms = summary.get("new_client_catchup_ms")
+
+    # Enforce hard clean US915 acceptance floor; use smooth hinges elsewhere so TPE keeps gradient.
+    if region == "us915" and not inject_spammer:
+        if roof_min < 70.0:
+            return -10_000.0 - 200.0 * (70.0 - roof_min)
+        if pdr < 88.0:
+            return -10_000.0 - 200.0 * (88.0 - pdr)
+
+    roof_min_target = 60.0 if region == "us915" else 50.0
+    roof_min_hinge = 8.0 * max(0.0, roof_min_target - roof_min)
+    util_excess_penalty = 0.4 * max(0.0, util_pct - 150.0)
+    catchup_penalty = (
+        0.2 * (float(catchup_ms) / 1000.0) if catchup_ms is not None else 500.0
+    )
 
     return (
-        2.2 * roof
-        + 1.6 * pdr
+        2.0 * roof
+        + 1.5 * pdr
         + 1.2 * sh_ind
-        + 0.6 * roof_min
+        + 1.2 * roof_min
+        + 1.0 * p0_pdr
+        - roof_min_hinge
+        - util_excess_penalty
         - 0.08 * ttc95_s
-        - 0.65 * leaf_mah
+        - 1.5 * leaf_mah
+        - 0.5 * phy_drops_k
+        - catchup_penalty
     )
 
 
@@ -158,30 +239,66 @@ def tune_region(
     duration_s: int,
     seed: int,
     trace_path: Path | None,
+    jobs: int = 1,
 ) -> tuple[dict[str, Any], dict[str, Any], float]:
     """Run an Optuna TPE study for one regulatory region and return best profile + summary."""
-    sampler = optuna.samplers.TPESampler(seed=seed)
+    sampler = optuna.samplers.TPESampler(seed=seed, constant_liar=jobs > 1)
     study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.enqueue_trial(baseline_params_for_region(region))
 
     best_cache: dict[str, Any] = {}
+    cache_lock = threading.Lock()
+    n_cpus = os.cpu_count() or 4
+    # Each trial fans out 3-4 scenario subprocesses; cap Rayon threads per process to avoid oversubscription.
+    rayon_threads = max(1, n_cpus // max(1, jobs * 3)) if (jobs > 1 or n_cpus >= 6) else None
 
     def objective(trial: Any) -> float:
         profile = build_profile_from_trial(trial, region)
-        s_syn = run_mesh_sim(bin_path, region, phy, duration_s, seed, profile, None)
-        score = score_summary(s_syn)
-        eval_summary = s_syn
+        tasks: list[tuple[Path | None, bool, str]] = [
+            (None, False, "austin"),
+            (None, True, "austin"),
+            (None, False, "hill"),
+        ]
         if trace_path is not None and trace_path.exists():
-            s_tr = run_mesh_sim(bin_path, region, phy, duration_s, seed, profile, trace_path)
-            score = 0.5 * score + 0.5 * score_summary(s_tr)
-            eval_summary = s_syn
+            tasks.append((trace_path, True, "austin"))
 
-        if not best_cache or score > float(best_cache["score"]):
-            best_cache["score"] = score
-            best_cache["profile"] = profile
-            best_cache["summary"] = eval_summary
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [
+                pool.submit(
+                    run_mesh_sim,
+                    bin_path,
+                    region,
+                    phy,
+                    duration_s,
+                    seed,
+                    profile,
+                    tr,
+                    spam,
+                    terr,
+                    rayon_threads,
+                )
+                for (tr, spam, terr) in tasks
+            ]
+            summaries = [f.result() for f in futs]
+
+        scores = [
+            score_summary(s, region, inject_spammer=spam)
+            for s, (_, spam, _) in zip(summaries, tasks)
+        ]
+        s_spam = summaries[1]
+
+        # Weight worst-case scenario heavily so a profile cannot pass one mode while collapsing in another.
+        score = 0.4 * min(scores) + 0.6 * (sum(scores) / len(scores))
+        eval_summary = s_spam
+
+        with cache_lock:
+            if not best_cache or score > float(best_cache["score"]):
+                best_cache["score"] = score
+                best_cache["profile"] = profile
+                best_cache["summary"] = eval_summary
         return score
 
-    study.optimize(objective, n_trials=trials)
+    study.optimize(objective, n_trials=trials, n_jobs=jobs)
     return (
         dict(best_cache["profile"]),
         dict(best_cache["summary"]),
@@ -196,6 +313,8 @@ def main() -> None:
     parser.add_argument("--duration-s", type=int, default=300)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trace", type=Path, default=DEFAULT_TRACE)
+    default_jobs = max(1, min(6, (os.cpu_count() or 4) // 4))
+    parser.add_argument("--jobs", type=int, default=default_jobs)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
 
@@ -207,10 +326,24 @@ def main() -> None:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     us_prof, us_sum, us_score = tune_region(
-        args.bin, "us915", "short_fast", args.trials, args.duration_s, args.seed, args.trace
+        args.bin,
+        "us915",
+        "short_fast",
+        args.trials,
+        args.duration_s,
+        args.seed,
+        args.trace,
+        jobs=args.jobs,
     )
     eu_prof, eu_sum, eu_score = tune_region(
-        args.bin, "eu868", "short_fast", args.trials, args.duration_s, args.seed, None
+        args.bin,
+        "eu868",
+        "short_fast",
+        args.trials,
+        args.duration_s,
+        args.seed,
+        None,
+        jobs=args.jobs,
     )
 
     payload = {

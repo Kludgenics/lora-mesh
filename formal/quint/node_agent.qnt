@@ -13,7 +13,8 @@ module node_agent {
     | OutSetRadioModeRx
     | OutSetRadioModeSleep
     | OutSetTimer
-    | OutAppDeliver
+    | OutRecordDeliver
+    | OutUplinkStatus
 
   type AgentInput =
     | InInit
@@ -23,8 +24,9 @@ module node_agent {
     | InRxDataBundle({ atMs: int, anchorId: int, baseSeq: int, endSeq: int, eventId: int })
     | InLeafCursorSync({ atMs: int, anchorId: int, attempt: int })
     | InCursorSyncTimeout({ atMs: int, anchorId: int, attempt: int })
-    | InAppTx({ atMs: int, eventId: int, prio: Priority, utilPct: int })
+    | InRecordTx({ atMs: int, eventId: int, prio: Priority, utilPct: int })
     | InUplinkAckCheck({ atMs: int, eventId: int, attempt: int })
+    | InAppOriginRetry({ atMs: int, eventId: int, attempt: int })
     | InSleepLockReap({ atMs: int })
     | InDriftBeaconTick({ atMs: int, elapsedS: int })
     | InColdBoot({ atMs: int })
@@ -35,9 +37,9 @@ module node_agent {
   pure val ALLIGATOR_COOLDOWN_MS: int = 30000
   pure val DISC_DWELL_MS: int = 600
 
-  pure val LEN_JOIN_REQ: int = 81
-  pure val LEN_SYNC_CURSOR_REQ: int = 31
-  pure val LEN_APP_UPLINK_BUNDLE: int = 55
+  pure val LEN_JOIN_REQ: int = 75
+  pure val LEN_SYNC_CURSOR_REQ: int = 29
+  pure val LEN_RECORD_UPLINK_BUNDLE: int = 60
 
   var nowMs: int
   var phase: RendezvousPhase
@@ -88,7 +90,7 @@ module node_agent {
 
   action stepDiscoveryScan(atMs: int): bool = all {
     not(txInFlight(lastOutputs)),
-    lastTxLen != LEN_APP_UPLINK_BUNDLE,
+    lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
     atMs == nowMs + 200,
     phase != LocalWorkingSlot,
     radioMode == RmSleep,
@@ -148,7 +150,7 @@ module node_agent {
     val outsBase = Set(OutSetRadioModeRx, OutSetTimer)
     all {
       not(txInFlight(lastOutputs)),
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       atMs == nowMs + 200,
       anchorId == 10 or anchorId == 20,
       (bestAnchorId == 0) implies (anchorId == 10),
@@ -190,7 +192,7 @@ module node_agent {
   action stepRxDataBundle(atMs: int, anchorId: int, baseSeq: int, endSeq: int, eventId: int): bool = {
     val contiguous = baseSeq <= leafCursor and endSeq > leafCursor
     val newDeliv = not(deliveredEvents.contains(eventId))
-    val outs = if (newDeliv) Set(OutSetTimer, OutAppDeliver) else Set(OutSetTimer)
+    val outs = if (newDeliv) Set(OutSetTimer, OutRecordDeliver) else Set(OutSetTimer)
     val wasPendingReq = lastTxLen == LEN_SYNC_CURSOR_REQ
     val rewardedEwma = if (wasPendingReq) {
       val r = (uplinkOkPermille * 7 + 3000) / 10
@@ -204,7 +206,7 @@ module node_agent {
     all {
       not(txInFlight(lastOutputs)),
       notDriftTick,
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       atMs == nowMs + 150,
       phase == LocalWorkingSlot,
       radioMode == RmRxListen,
@@ -240,7 +242,7 @@ module node_agent {
 
   // LeafCursorSync timer:
   // - If sibling DataBundle already satisfied target cursor (just received InRxDataBundle): suppresses TX (0 bytes)
-  // - Otherwise (target not yet satisfied): sends 31 B SyncCursorReq
+  // - Otherwise (target not yet satisfied): sends 29 B SyncCursorReq
   action stepLeafCursorSync(atMs: int, anchorId: int, attempt: int): bool = {
     val suppressed = match lastInput {
       | InRxDataBundle(_) => true
@@ -260,7 +262,7 @@ module node_agent {
     all {
       not(txInFlight(lastOutputs)),
       notDriftTick,
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       atMs == nowMs + 150,
       phase == LocalWorkingSlot,
       radioMode == RmRxListen,
@@ -325,19 +327,19 @@ module node_agent {
     }
   }
 
-  // AppTx:
-  // - P2_TelemetryOrBackfill with utilPct >= 40 -> suppressed & deferred (0 RadioTx)
-  // - P0_SOS or P1_DeltaOrCoT with utilPct == 10 (from Sleep) -> transmits 55 B DataBundle uplink + AppDeliver
-  action stepAppTx(atMs: int, eventId: int, prio: Priority, utilPct: int): bool = {
+  // RecordTx:
+  // - P2_TelemetryOrBackfill with utilPct >= 40 -> suppressed & deferred via DtnDrain (0 RadioTx)
+  // - P0_SOS or P1_DeltaOrCoT with utilPct == 10 (from Sleep) -> transmits 60 B RecordIndex AppUplink + RecordDeliver
+  action stepRecordTx(atMs: int, eventId: int, prio: Priority, utilPct: int): bool = {
     val suppressedP2 = prio == P2_TelemetryOrBackfill and utilPct >= P2_UTIL_SUPPRESS_PCT
     val wasDeep = powerState == DeepSleep or powerState == PowerDown
     all {
       not(txInFlight(lastOutputs)),
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       atMs == nowMs + 200,
       radioMode == RmSleep,
       eventId >= 100 and eventId <= 104 and not(deliveredEvents.contains(eventId)),
-      (suppressedP2 and rebootEpoch <= 4 and prio == P2_TelemetryOrBackfill and utilPct == 45) or
+      (suppressedP2 and rebootEpoch <= 8 and prio == P2_TelemetryOrBackfill and utilPct == 45) or
         (not(suppressedP2) and bestAnchorId == 0 and prio == P1_DeltaOrCoT and utilPct == 10 and
           (eventId == 100 or deliveredEvents.contains(eventId - 1))),
       nowMs' = atMs,
@@ -354,32 +356,32 @@ module node_agent {
       alligatorCooldownUntilMs' = alligatorCooldownUntilMs,
       uplinkOkPermille' = uplinkOkPermille,
       bestAnchorId' = bestAnchorId,
-      lastInput' = InAppTx({ atMs: atMs, eventId: eventId, prio: prio, utilPct: utilPct }),
-      lastOutputs' = if (suppressedP2) Set(OutSetTimer) else Set(OutSetRadioModeRx, OutRadioTx, OutAppDeliver, OutSetTimer),
-      lastTxLen' = if (suppressedP2) 0 else LEN_APP_UPLINK_BUNDLE,
+      lastInput' = InRecordTx({ atMs: atMs, eventId: eventId, prio: prio, utilPct: utilPct }),
+      lastOutputs' = if (suppressedP2) Set(OutSetTimer) else Set(OutSetRadioModeRx, OutRadioTx, OutRecordDeliver, OutSetTimer),
+      lastTxLen' = if (suppressedP2) 0 else LEN_RECORD_UPLINK_BUNDLE,
       lastTxLegal' = true,
     }
   }
 
-  // UplinkAckCheck: retries bounded at UPLINK_RETRY_LIMIT (2)
+  // UplinkAckCheck: strictly fires after an in-flight anchor attempt's TxDone, scheduling AppOriginRetry
+  // while `attempt < UPLINK_RETRY_LIMIT` (2) and emitting `OutUplinkStatus` (`Failed`) when exhausted.
   action stepUplinkAckCheck(atMs: int, eventId: int, attempt: int): bool = {
     val canRetry = attempt < UPLINK_RETRY_LIMIT
     val nextRetry = if (canRetry and attempt + 1 > pendingRetryCount) attempt + 1 else pendingRetryCount
     val nextPwr = settleSleepPower(warmValid, rtcValid)
-    val prevAttemptOk = match lastInput {
-      | InTxDone(_) => attempt == 0
-      | InUplinkAckCheck(u) => attempt == u.attempt + 1 and u.eventId == eventId
+    val prevTxDone = match lastInput {
+      | InTxDone(_) => true
       | _ => false
     }
     val sleepOut = if (radioMode != RmSleep) Set(OutSetRadioModeSleep) else Set()
-    val timerOut = if (canRetry) Set(OutSetTimer) else Set()
+    val statusOrTimerOut = if (canRetry) Set(OutSetTimer) else Set(OutUplinkStatus)
     all {
       not(txInFlight(lastOutputs)),
-      lastTxLen == LEN_APP_UPLINK_BUNDLE,
+      lastTxLen == LEN_RECORD_UPLINK_BUNDLE,
       bestAnchorId == 0,
-      atMs == nowMs + 350,
+      atMs == nowMs + 650,
       deliveredEvents.contains(eventId) and eventId >= 100 and deliveredEvents.forall(e => e <= eventId),
-      prevAttemptOk and attempt <= UPLINK_RETRY_LIMIT,
+      prevTxDone and attempt == pendingRetryCount and attempt <= UPLINK_RETRY_LIMIT,
       nowMs' = atMs,
       phase' = phase,
       powerState' = nextPwr,
@@ -395,19 +397,54 @@ module node_agent {
       uplinkOkPermille' = uplinkOkPermille,
       bestAnchorId' = bestAnchorId,
       lastInput' = InUplinkAckCheck({ atMs: atMs, eventId: eventId, attempt: attempt }),
-      lastOutputs' = sleepOut.union(timerOut),
-      lastTxLen' = if (canRetry) LEN_APP_UPLINK_BUNDLE else 0,
+      lastOutputs' = sleepOut.union(statusOrTimerOut),
+      lastTxLen' = 0,
       lastTxLegal' = true,
     }
   }
 
-  // SleepLockReap: advances past all active RX/Discovery locks -> settles to WarmSleep or DeepSleep & RmSleep
+  // AppOriginRetry: executes the scheduled retry `attempt` (`1..=UPLINK_RETRY_LIMIT`) from `RmSleep`,
+  // transmitting the 60 B RecordIndex `AppUplink` without re-emitting `OutRecordDeliver`.
+  action stepAppOriginRetry(atMs: int, eventId: int, attempt: int): bool = {
+    val wasDeep = powerState == DeepSleep or powerState == PowerDown
+    val prevAckCheck = match lastInput {
+      | InUplinkAckCheck(u) => u.eventId == eventId and attempt == u.attempt + 1 and attempt <= UPLINK_RETRY_LIMIT
+      | _ => false
+    }
+    all {
+      not(txInFlight(lastOutputs)),
+      prevAckCheck,
+      bestAnchorId == 0,
+      radioMode == RmSleep,
+      atMs == nowMs + 1200,
+      nowMs' = atMs,
+      phase' = phase,
+      powerState' = Active,
+      radioMode' = RmRxListen,
+      rebootEpoch' = if (wasDeep) rebootEpoch + 1 else rebootEpoch,
+      warmValid' = warmValid,
+      rtcValid' = rtcValid,
+      driftAccumMs' = driftAccumMs,
+      leafCursor' = leafCursor,
+      deliveredEvents' = deliveredEvents,
+      pendingRetryCount' = pendingRetryCount,
+      alligatorCooldownUntilMs' = alligatorCooldownUntilMs,
+      uplinkOkPermille' = uplinkOkPermille,
+      bestAnchorId' = bestAnchorId,
+      lastInput' = InAppOriginRetry({ atMs: atMs, eventId: eventId, attempt: attempt }),
+      lastOutputs' = Set(OutSetRadioModeRx, OutRadioTx, OutSetTimer),
+      lastTxLen' = LEN_RECORD_UPLINK_BUNDLE,
+      lastTxLegal' = true,
+    }
+  }
+
+  // SleepLockReap: closes expired RxListen window and settles into WarmSleep / DeepSleep
   action stepSleepLockReap(atMs: int): bool = {
     val nextPwr = settleSleepPower(warmValid, rtcValid)
     all {
       not(txInFlight(lastOutputs)),
       lastTxLen != LEN_SYNC_CURSOR_REQ,
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       atMs == nowMs + 2500,
       radioMode == RmRxListen,
       nowMs' = atMs,
@@ -440,7 +477,7 @@ module node_agent {
     val overflow = newDrift > 62
     all {
       not(txInFlight(lastOutputs)),
-      lastTxLen != LEN_APP_UPLINK_BUNDLE,
+      lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
       phase == LocalWorkingSlot,
       radioMode == RmSleep,
       (elapsedS == 55 and driftAccumMs == 0 and not(overflow)) or (elapsedS == 1500 and overflow),
@@ -473,7 +510,7 @@ module node_agent {
   action stepColdBoot(atMs: int): bool = all {
     not(txInFlight(lastOutputs)),
     lastTxLen != LEN_SYNC_CURSOR_REQ,
-    lastTxLen != LEN_APP_UPLINK_BUNDLE,
+    lastTxLen != LEN_RECORD_UPLINK_BUNDLE,
     atMs == nowMs + 500,
     radioMode == RmSleep,
     bestAnchorId != 20,
@@ -521,12 +558,17 @@ module node_agent {
       nondet eid = oneOf(100.to(104))
       nondet prio = oneOf(Set(P1_DeltaOrCoT, P2_TelemetryOrBackfill))
       nondet utilPct = oneOf(Set(10, 45))
-      stepAppTx(nowMs + 200, eid, prio, utilPct),
+      stepRecordTx(nowMs + 200, eid, prio, utilPct),
     },
     all {
       nondet eid = oneOf(100.to(104))
       nondet att = oneOf(0.to(2))
-      stepUplinkAckCheck(nowMs + 350, eid, att),
+      stepUplinkAckCheck(nowMs + 650, eid, att),
+    },
+    all {
+      nondet eid = oneOf(100.to(104))
+      nondet att = oneOf(1.to(2))
+      stepAppOriginRetry(nowMs + 1200, eid, att),
     },
     stepSleepLockReap(nowMs + 2500),
     all {
@@ -548,7 +590,7 @@ module node_agent {
 
   val inv_agent_p2_no_storm =
     match lastInput {
-      | InAppTx(a) =>
+      | InRecordTx(a) =>
           (a.prio == P2_TelemetryOrBackfill and a.utilPct >= P2_UTIL_SUPPRESS_PCT) implies (
             not(lastOutputs.contains(OutRadioTx)) and lastTxLen == 0
           )
@@ -557,7 +599,8 @@ module node_agent {
 
   val inv_agent_radio_mode_power_valid =
     (radioMode == RmRxListen implies powerState == Active) and
-    (powerState == PowerDown implies radioMode == RmSleep)
+    (radioMode == RmCad implies (powerState == WarmSleep or powerState == Active)) and
+    ((powerState == DeepSleep or powerState == PowerDown) implies radioMode == RmSleep)
 
   val inv_agent_monotonic_cursor =
     leafCursor >= 0
@@ -585,4 +628,51 @@ module node_agent {
     inv_agent_alligator_cooldown_safe,
     inv_agent_cold_boot_amnesia
   )
+
+  // Deterministic witness exercising all 13 `AgentInput` variants end-to-end:
+  //   1. DiscoveryScan -> TxDone -> RxBeacon(10) -> RxDataBundle(1) -> suppressed LeafCursorSync -> SleepLockReap
+  //   2. DriftBeaconTick(55s, stays locked) -> SleepLockReap -> DriftBeaconTick(1500s, drift overflow -> JoinReq) -> TxDone
+  //   3. RxBeacon(10) -> LeafCursorSync(0) -> TxDone -> CursorSyncTimeout(0) -> LeafCursorSync(1) -> TxDone ->
+  //      CursorSyncTimeout(1 -> alligator cooldown!) -> RxBeacon(20 failover!) -> SleepLockReap
+  //   4. RecordTx(P2 suppressed at util=45%) -> ColdBoot -> TxDone -> SleepLockReap
+  //   5. RecordTx(P1, eid=100) -> TxDone -> UplinkAckCheck(0) -> AppOriginRetry(1) -> TxDone ->
+  //      UplinkAckCheck(1) -> AppOriginRetry(2) -> TxDone -> UplinkAckCheck(2 -> OutUplinkStatus Failed) -> ColdBoot -> TxDone
+  run witness_node_agent_all_13_inputs =
+    init
+      .then(stepDiscoveryScan(200))
+      .then(stepTxDone(300))
+      .then(stepRxBeacon(500, 10, 1, 1, true, 40))
+      .then(stepRxDataBundle(650, 10, 0, 1, 1))
+      .then(stepLeafCursorSync(800, 10, 0))
+      .then(stepSleepLockReap(3300))
+      .then(stepRecordTx(3500, 100, P2_TelemetryOrBackfill, 45))
+      .then(stepDriftBeaconTick(58500, 55))
+      .then(stepSleepLockReap(61000))
+      .then(stepColdBoot(61500))
+      .then(stepTxDone(61600))
+      .then(stepSleepLockReap(64100))
+      .then(stepRecordTx(64300, 100, P1_DeltaOrCoT, 10))
+      .then(stepTxDone(64400))
+      .then(stepUplinkAckCheck(65050, 100, 0))
+      .then(stepAppOriginRetry(66250, 100, 1))
+      .then(stepTxDone(66350))
+      .then(stepUplinkAckCheck(67000, 100, 1))
+      .then(stepAppOriginRetry(68200, 100, 2))
+      .then(stepTxDone(68300))
+      .then(stepUplinkAckCheck(68950, 100, 2))
+      .then(stepColdBoot(69450))
+      .then(stepTxDone(69550))
+      .then(stepRxBeacon(69750, 10, 2, 2, true, 40))
+      .then(stepSleepLockReap(72250))
+      .then(stepDriftBeaconTick(1572250, 1500))
+      .then(stepTxDone(1572350))
+      .then(stepRxBeacon(1572550, 10, 3, 2, true, 40))
+      .then(stepLeafCursorSync(1572700, 10, 0))
+      .then(stepTxDone(1572800))
+      .then(stepCursorSyncTimeout(1574600, 10, 0))
+      .then(stepLeafCursorSync(1574750, 10, 1))
+      .then(stepTxDone(1574850))
+      .then(stepCursorSyncTimeout(1576650, 10, 1))
+      .then(stepRxBeacon(1576850, 20, 1, 2, true, 40))
+      .then(stepSleepLockReap(1579350))
 }

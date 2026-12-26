@@ -31,7 +31,7 @@ fn make_agent(
         SimRegime::Eu868 => AnchorAgentConfig::default_eu868(uid, idx, role),
         _ => AnchorAgentConfig::default_us915(uid, idx, role),
     };
-    AnchorBeaconedAgent::new(cfg, RustCryptoProvider)
+    AnchorBeaconedAgent::new(cfg.into_validated().unwrap(), RustCryptoProvider)
 }
 
 fn assert_outputs_valid<const N: usize>(
@@ -249,7 +249,10 @@ fn probe_extreme_snr_bounds_no_overflow_panic() {
                 cfg.base_phy = phy;
                 cfg.enable_cell_tdma = enable_tdma;
 
-                let mut leaf = AnchorBeaconedAgent::<8, _>::new(cfg, RustCryptoProvider);
+                let mut leaf = AnchorBeaconedAgent::<8, _>::new(
+                    cfg.into_validated().unwrap(),
+                    RustCryptoProvider,
+                );
                 let mut out = AgentOutputBuf::<16>::new();
                 let mut bbuf = [0u8; BEACON_EXT_LEN];
                 let blen = BeaconFrame {
@@ -301,17 +304,19 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 1. HilltopAnchor BeaconTick, DiscoveryBeaconTick, InterAnchorSync near u64::MAX
     let mut cfg_a = AnchorAgentConfig::default_us915(0xA001, 0, NodeRoleKind::HilltopAnchor);
-    cfg_a.sim_duration_ms = 300_000;
-    let mut anchor = AnchorBeaconedAgent::<8, _>::new(cfg_a, RustCryptoProvider);
+    cfg_a.sim.sim_duration_ms = 300_000;
+    let mut anchor =
+        AnchorBeaconedAgent::<8, _>::new(cfg_a.into_validated().unwrap(), RustCryptoProvider);
     let mut out = AgentOutputBuf::<16>::new();
 
     anchor.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: near_max - 500,
             event_id: 1,
             priority: Priority::P1Standard,
             dst: None,
-            payload: b"edge-ts",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"edge-ts",
         },
         &mut out,
     );
@@ -371,8 +376,9 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 2. MobileFerry FerrySync near u64::MAX
     let mut cfg_f = AnchorAgentConfig::default_us915(0xF001, 2, NodeRoleKind::MobileFerry);
-    cfg_f.sim_duration_ms = 300_000;
-    let mut ferry = AnchorBeaconedAgent::<8, _>::new(cfg_f, RustCryptoProvider);
+    cfg_f.sim.sim_duration_ms = 300_000;
+    let mut ferry =
+        AnchorBeaconedAgent::<8, _>::new(cfg_f.into_validated().unwrap(), RustCryptoProvider);
     ferry.step(
         NodeInput::Timer {
             now_ms: near_max,
@@ -383,16 +389,18 @@ fn probe_near_u64_max_timestamps_no_overflow_panic() {
 
     // 3. BatteryLeaf DtnDrain & MicroAnchorPull near u64::MAX
     let mut cfg_l = AnchorAgentConfig::default_us915(0xB001, 3, NodeRoleKind::BatteryLeaf);
-    cfg_l.sim_duration_ms = 300_000;
-    let mut leaf = AnchorBeaconedAgent::<8, _>::new(cfg_l, RustCryptoProvider);
+    cfg_l.sim.sim_duration_ms = 300_000;
+    let mut leaf =
+        AnchorBeaconedAgent::<8, _>::new(cfg_l.into_validated().unwrap(), RustCryptoProvider);
     leaf.set_observed_util_pct(60);
     leaf.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: near_max - 100,
             event_id: 2,
             priority: Priority::P2Backfill,
             dst: None,
-            payload: b"p2-deferred",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"p2-deferred",
         },
         &mut out,
     );
@@ -451,15 +459,16 @@ fn probe_oversized_app_tx_max_event_id_and_cold_boot_mid_tx() {
     let mut leaf = make_agent(0x1005, 5, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let mut out = AgentOutputBuf::<16>::new();
 
-    // Oversized > 237 B AppTx payload with event_id = u32::MAX at now_ms = 0
+    // Oversized > 237 B RecordTx payload with event_id = u32::MAX at now_ms = 0
     let big_payload = [0xABu8; 512];
     leaf.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 0,
             event_id: u32::MAX,
             priority: Priority::P0Sos,
             dst: None,
-            payload: &big_payload,
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: &big_payload,
         },
         &mut out,
     );

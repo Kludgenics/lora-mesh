@@ -11,18 +11,106 @@
 
 pub const MAX_LORA_PAYLOAD_BYTES: usize = 237;
 pub const MAX_INNER_MTU: usize = MAX_LORA_PAYLOAD_BYTES;
-pub const HDR_BASELINE_LEN: usize = 21;
-pub const HDR_FULL_AEAD_LEN: usize = 33;
-pub const HDR_SCOPED_AEAD_LEN: usize = 41;
+pub const HDR_BASELINE_LEN: usize = 19;
+pub const HDR_FULL_AEAD_LEN: usize = 31;
+pub const HDR_SCOPED_AEAD_LEN: usize = 39;
+pub const HDR_BCAST_SAVINGS: usize = 4;
 pub const BEACON_MIN_LEN: usize = 16;
 pub const BEACON_STD_LEN: usize = 24;
 pub const BEACON_EXT_LEN: usize = 32;
-pub const SYNC_CURSOR_REQ_LEN: usize = 31;
+pub const SYNC_CURSOR_REQ_LEN: usize = 29;
 pub const NEGENTROPY_VERSION: u8 = 0x61;
 
-pub const DATA_BUNDLE_HDR_LEN: usize = 10;
+pub const DATA_BUNDLE_HDR_LEN: usize = 9;
 pub const CHUNK_HDR_LEN: usize = 4;
+pub const APP_UPLINK_HDR_LEN: usize = 8;
+pub const DIRECT_P2P_DATA_HDR_LEN: usize = 9;
 pub const FLAG_CHUNKED: u8 = 0x01;
+/// Chunk carries a GF(256) Random Linear Network Coding (RLNC) linear combination.
+pub const FLAG_CHUNK_RLNC: u8 = 0x04;
+/// Maximum item count encoded in `DataBundleHeader` byte 8 bits `0..=5` (bit 7 = `FLAG_CHUNKED`, bit 6 = `FLAG_CHUNK_RLNC`).
+pub const DATA_BUNDLE_MAX_ITEM_COUNT: u8 = 0x3F;
+
+/// Validated `DataBundle` item count (`0..=63`, fitting in `DataBundleHeader` byte 8 bits `0..=5`).
+///
+/// ```compile_fail
+/// use meshanthrope_core::codec::BundleCount;
+/// // Private inner field prevents constructing an out-of-range (> 63) count.
+/// let _bad = BundleCount(64);
+/// ```
+///
+/// ```
+/// use meshanthrope_core::codec::BundleCount;
+/// assert!(BundleCount::new(63).is_some());
+/// assert!(BundleCount::new(64).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleCount(u8);
+
+impl BundleCount {
+    pub const fn new(count: u8) -> Option<Self> {
+        if count <= DATA_BUNDLE_MAX_ITEM_COUNT {
+            Some(Self(count))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Exhaustive wire classification of a `ChunkHeader` under `DataBundleHeader.flags`.
+///
+/// Forces receivers (`on_rx_data_bundle`, `DataBundleReassembler`) to handle systematic,
+/// single-parity XOR FEC, and GF(256) RLNC coded chunks explicitly at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireChunk {
+    Systematic { idx: u8, total: u8 },
+    XorParity { total: u8 },
+    RlncCoded { parity_idx: u8, total: u8 },
+}
+
+/// Pack 28-bit `ts_delta_ms` (low 28 bits) and 4-bit `prio_flags` (high 4 bits) into one `u32`.
+pub const fn pack_ts_prio(ts_delta_ms: u32, prio_flags: u8) -> u32 {
+    (ts_delta_ms & 0x0FFF_FFFF) | (((prio_flags as u32) & 0x0F) << 28)
+}
+
+/// Unpack `(ts_delta_ms, prio_flags)` from a packed `ts_prio` word.
+pub const fn unpack_ts_prio(word: u32) -> (u32, u8) {
+    (word & 0x0FFF_FFFF, ((word >> 28) & 0x0F) as u8)
+}
+
+/// Compact `8 B` `APP_UPLINK` (`MsgType = 0x0E`) body header.
+/// `origin_uid` is inherited from `FrameHeader.src_node`, and `cell_id` from `dst_node`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppUplinkHeader {
+    pub event_id: u32,
+    pub ts_delta_ms: u32,
+    pub prio_flags: u8,
+}
+
+impl AppUplinkHeader {
+    pub fn encode(&self, out: &mut [u8; APP_UPLINK_HDR_LEN]) {
+        out[0..4].copy_from_slice(&self.event_id.to_le_bytes());
+        out[4..8].copy_from_slice(&pack_ts_prio(self.ts_delta_ms, self.prio_flags).to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() < APP_UPLINK_HDR_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let event_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let ts_prio = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let (ts_delta_ms, prio_flags) = unpack_ts_prio(ts_prio);
+        Ok(Self {
+            event_id,
+            ts_delta_ms,
+            prio_flags,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -97,6 +185,7 @@ pub enum MsgType {
     PhyLease = 0x0B,
     OwnerControl = 0x0C,
     KemHandshake = 0x0D,
+    AppUplink = 0x0E,
 }
 
 impl MsgType {
@@ -115,6 +204,7 @@ impl MsgType {
             0x0B => Some(Self::PhyLease),
             0x0C => Some(Self::OwnerControl),
             0x0D => Some(Self::KemHandshake),
+            0x0E => Some(Self::AppUplink),
             _ => None,
         }
     }
@@ -147,91 +237,129 @@ pub enum CodecError {
     NonCanonicalVarint,
 }
 
+/// Word-wise GF(2) rotate-XOR checksum bit-for-bit identical to
+/// `miser::retention::checksum_slot` (verified by cross-crate parity test in
+/// `meshanthrope-device::retention`). Keeps `meshanthrope-core` strictly
+/// zero-dependency while avoiding 64-bit multipliers or CRC bit-blasting in Kani.
+#[inline]
+pub const fn checksum_words_miser_compat<const N: usize>(header: u32, payload: &[u32; N]) -> u32 {
+    let mut acc: u32 = 0xA55A_3C96 ^ header;
+    let mut i = 0usize;
+    while i < N {
+        acc = acc.rotate_left(5) ^ payload[i];
+        i += 1;
+    }
+    acc
+}
+
 /// Deterministic header-binding digest for `encode_frame` so header bytes `13..hlen`
 /// are never left as an unauthenticated all-zero placeholder.
-fn compute_header_binding_bytes(
+/// Uses [`checksum_words_miser_compat`] (`miser::retention::checksum_slot`-identical
+/// GF(2) rotate-XOR) with zero 64-bit multipliers or CRC bit-blasting.
+pub(crate) const fn compute_header_binding_bytes(
     profile: HeaderProfile,
     hdr: &FrameHeader,
     payload: &[u8],
 ) -> [u8; 28] {
-    let mut s0: u64 = 0xCBF2_9CE4_8422_2325 ^ (profile as u64);
-    let mut s1: u64 = 0x9E37_79B9_7F4A_7C15 ^ (hdr.src_node as u64);
-    let mut header13 = [0u8; 17];
-    header13[0] = hdr.msg_type;
-    header13[1] = hdr.proto_ver;
-    header13[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
-    header13[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
-    header13[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
-    header13[12] = hdr.flags_suite;
-    let sid = hdr.scope_id.unwrap_or(0);
-    header13[13..17].copy_from_slice(&sid.to_le_bytes());
-
-    let mut i = 0;
-    while i < 17 {
-        s0 = (s0 ^ (header13[i] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_left(7)
-            .wrapping_add(header13[i] as u64)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        i += 1;
-    }
-    let mut j = 0;
+    let hdr_tag = ((profile as u32) << 24)
+        | ((hdr.msg_type as u32) << 16)
+        | ((hdr.proto_ver as u32) << 8)
+        | (hdr.flags_suite as u32);
+    let sid = match hdr.scope_id {
+        Some(v) => v,
+        None => 0,
+    };
+    let hdr_words = [hdr.src_node, hdr.dst_node, hdr.epoch as u32, sid];
+    let w0 = checksum_words_miser_compat(hdr_tag, &hdr_words);
+    let mut p_acc = w0 ^ (payload.len() as u32);
+    let mut j = 0usize;
     while j < payload.len() && j < MAX_INNER_MTU {
-        s0 = (s0 ^ (payload[j] as u64)).wrapping_mul(0x100_0000_01B3);
-        s1 = s1
-            .rotate_right(5)
-            .wrapping_add(payload[j] as u64)
-            .wrapping_mul(0x94D0_49BB_1331_11EB);
+        p_acc = p_acc.rotate_left(5) ^ (payload[j] as u32);
         j += 1;
     }
-
+    let w1 = checksum_words_miser_compat(p_acc, &hdr_words);
+    let words = [
+        w0,
+        w1,
+        w0 ^ w1.rotate_left(7),
+        w1 ^ w0.rotate_left(13),
+        w0.wrapping_add(w1),
+        w1.rotate_left(5) ^ p_acc,
+        w0.rotate_left(11) ^ (payload.len() as u32),
+    ];
     let mut out = [0u8; 28];
-    let b0 = s0.to_le_bytes();
-    let b1 = s1.to_le_bytes();
-    let b2 = (s0 ^ s1.rotate_left(19)).to_le_bytes();
-    let b3 = (s0.wrapping_add(s1)).to_le_bytes();
-    out[0..8].copy_from_slice(&b0);
-    out[8..16].copy_from_slice(&b1);
-    out[16..24].copy_from_slice(&b2);
-    out[24..28].copy_from_slice(&b3[0..4]);
+    let mut i = 0usize;
+    while i < 7 {
+        let bytes = words[i].to_le_bytes();
+        out[i * 4] = bytes[0];
+        out[i * 4 + 1] = bytes[1];
+        out[i * 4 + 2] = bytes[2];
+        out[i * 4 + 3] = bytes[3];
+        i += 1;
+    }
     out
 }
 
+/// Pack 2-bit `proto_ver` (bits 6..7), 1-bit `is_broadcast` (bit 5), and 5-bit `msg_type` (bits 0..4).
+pub const fn pack_ver_type(proto_ver: u8, is_bcast: bool, msg_type: u8) -> u8 {
+    ((proto_ver & 0x03) << 6) | (if is_bcast { 0x20 } else { 0 }) | (msg_type & 0x1F)
+}
+
+/// Unpack `(proto_ver, is_broadcast, msg_type)` from byte 0 of `FrameHeader`.
+pub const fn unpack_ver_type(byte: u8) -> (u8, bool, u8) {
+    ((byte >> 6) & 0x03, (byte & 0x20) != 0, byte & 0x1F)
+}
+
+/// Wire header length for a given `(HeaderProfile, dst_node == u32::MAX)`.
+pub const fn wire_header_len(profile: HeaderProfile, is_bcast: bool) -> usize {
+    let base = profile.header_len();
+    if is_bcast {
+        base - HDR_BCAST_SAVINGS
+    } else {
+        base
+    }
+}
+
 /// Encode an inner Anchor protocol frame into a fixed `237 B` MTU buffer.
-/// For authenticated AEAD framing with explicit `RebootNonceGuard` + `25 B` AAD, use
-/// `crypto::seal_frame_header` / `crypto::open_frame_header`.
+/// Broadcast frames (`dst_node == u32::MAX`) omit the 4-byte `dst_node` via bit 5 of byte 0
+/// (`15 B` Baseline / `27 B` FullAead / `35 B` ScopedAead).
 pub fn encode_frame(
     profile: HeaderProfile,
     hdr: &FrameHeader,
     payload: &[u8],
     out: &mut [u8; MAX_INNER_MTU],
 ) -> Result<usize, CodecError> {
-    let hlen = profile.header_len();
+    let is_bcast = hdr.dst_node == u32::MAX;
+    let hlen = wire_header_len(profile, is_bcast);
     if payload.len() > MAX_INNER_MTU - hlen {
         return Err(CodecError::PayloadExceedsMtu);
     }
-    out[0] = hdr.msg_type;
-    out[1] = hdr.proto_ver;
-    out[2..6].copy_from_slice(&hdr.src_node.to_le_bytes());
-    out[6..10].copy_from_slice(&hdr.dst_node.to_le_bytes());
-    out[10..12].copy_from_slice(&hdr.epoch.to_le_bytes());
-    out[12] = hdr.flags_suite;
+    out[0] = pack_ver_type(hdr.proto_ver, is_bcast, hdr.msg_type);
+    out[1..5].copy_from_slice(&hdr.src_node.to_le_bytes());
+    let mut off = 5usize;
+    if !is_bcast {
+        out[5..9].copy_from_slice(&hdr.dst_node.to_le_bytes());
+        off = 9;
+    }
+    out[off] = hdr.epoch as u8;
+    out[off + 1] = hdr.flags_suite;
+    off += 2;
 
     let binding = compute_header_binding_bytes(profile, hdr, payload);
     match profile {
         HeaderProfile::Baseline => {
             // 4 B derived nonce_trunc + 4 B mic_trunc
-            out[13..21].copy_from_slice(&binding[0..8]);
+            out[off..off + 8].copy_from_slice(&binding[0..8]);
         }
         HeaderProfile::FullAead => {
             // 4 B derived nonce_trunc + 16 B tag
-            out[13..33].copy_from_slice(&binding[0..20]);
+            out[off..off + 20].copy_from_slice(&binding[0..20]);
         }
         HeaderProfile::ScopedAead => {
             let sid = hdr.scope_id.unwrap_or(0);
-            out[13..17].copy_from_slice(&sid.to_le_bytes());
+            out[off..off + 4].copy_from_slice(&sid.to_le_bytes());
             // 8 B nonce + 16 B tag
-            out[17..41].copy_from_slice(&binding[0..24]);
+            out[off + 4..off + 28].copy_from_slice(&binding[0..24]);
         }
     }
 
@@ -245,28 +373,47 @@ pub fn decode_frame(
     profile: HeaderProfile,
     buf: &[u8],
 ) -> Result<(FrameHeader, &[u8]), CodecError> {
-    let hlen = profile.header_len();
-    if buf.len() < hlen || buf.len() > MAX_INNER_MTU {
+    if buf.is_empty() || buf.len() > MAX_INNER_MTU {
         return Err(CodecError::TruncatedInput);
     }
+    let (proto_ver, is_bcast, msg_type) = unpack_ver_type(buf[0]);
+    let hlen = wire_header_len(profile, is_bcast);
+    if buf.len() < hlen {
+        return Err(CodecError::TruncatedInput);
+    }
+    let src_node = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let (dst_node, off) = if is_bcast {
+        (u32::MAX, 5usize)
+    } else {
+        (u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]), 9usize)
+    };
+    let epoch = buf[off] as u16;
+    let flags_suite = buf[off + 1];
+    let suffix_off = off + 2;
     let scope_id = if matches!(profile, HeaderProfile::ScopedAead) {
-        Some(u32::from_le_bytes([buf[13], buf[14], buf[15], buf[16]]))
+        Some(u32::from_le_bytes([
+            buf[suffix_off],
+            buf[suffix_off + 1],
+            buf[suffix_off + 2],
+            buf[suffix_off + 3],
+        ]))
     } else {
         None
     };
     let hdr = FrameHeader {
-        msg_type: buf[0],
-        proto_ver: buf[1],
-        src_node: u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]),
-        dst_node: u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]),
-        epoch: u16::from_le_bytes([buf[10], buf[11]]),
-        flags_suite: buf[12],
+        msg_type,
+        proto_ver,
+        src_node,
+        dst_node,
+        epoch,
+        flags_suite,
         scope_id,
     };
     Ok((hdr, &buf[hlen..]))
 }
 
-/// `DATA_BUNDLE` (`MsgType = 0x03`) 10 B metadata header.
+/// `DATA_BUNDLE` (`MsgType = 0x03`) 9 B metadata header.
+/// Packs `FLAG_CHUNKED` in bit 7 (`0x80`), `FLAG_CHUNK_RLNC` in bit 6 (`0x40`), and `count` (`0..=63`) in bits `0..=5` (`0x3F`) of byte 8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataBundleHeader {
     pub cell_id: u32,
@@ -279,19 +426,36 @@ impl DataBundleHeader {
     pub fn encode(&self, out: &mut [u8; DATA_BUNDLE_HDR_LEN]) {
         out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
         out[4..8].copy_from_slice(&self.base_seq.to_le_bytes());
-        out[8] = self.count;
-        out[9] = self.flags;
+        let chunked_bit = if (self.flags & FLAG_CHUNKED) != 0 {
+            0x80
+        } else {
+            0
+        };
+        let rlnc_bit = if (self.flags & FLAG_CHUNK_RLNC) != 0 {
+            0x40
+        } else {
+            0
+        };
+        out[8] = chunked_bit | rlnc_bit | (self.count & DATA_BUNDLE_MAX_ITEM_COUNT);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() < DATA_BUNDLE_HDR_LEN {
             return Err(CodecError::TruncatedInput);
         }
+        let packed = buf[8];
+        let mut flags = 0u8;
+        if (packed & 0x80) != 0 {
+            flags |= FLAG_CHUNKED;
+        }
+        if (packed & 0x40) != 0 {
+            flags |= FLAG_CHUNK_RLNC;
+        }
         Ok(Self {
             cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             base_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            count: buf[8],
-            flags: buf[9],
+            count: packed & DATA_BUNDLE_MAX_ITEM_COUNT,
+            flags,
         })
     }
 }
@@ -305,6 +469,46 @@ pub struct ChunkHeader {
 }
 
 impl ChunkHeader {
+    /// Classify `(chunk_idx, total_chunks)` against `bundle_flags` into an exhaustive [`WireChunk`],
+    /// returning `None` for illegal chunk indices or zero `total_chunks`.
+    pub const fn classify(&self, bundle_flags: u8) -> Option<WireChunk> {
+        if self.total_chunks == 0 {
+            return None;
+        }
+        if self.chunk_idx < self.total_chunks {
+            return Some(WireChunk::Systematic {
+                idx: self.chunk_idx,
+                total: self.total_chunks,
+            });
+        }
+        if self.total_chunks < 2 {
+            return None;
+        }
+        if (bundle_flags & FLAG_CHUNK_RLNC) != 0 {
+            if (self.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
+                && self.chunk_idx < self.total_chunks.saturating_add(2)
+            {
+                Some(WireChunk::RlncCoded {
+                    parity_idx: self.chunk_idx - self.total_chunks,
+                    total: self.total_chunks,
+                })
+            } else {
+                None
+            }
+        } else if self.chunk_idx == self.total_chunks {
+            Some(WireChunk::XorParity {
+                total: self.total_chunks,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// True iff `(chunk_idx, total_chunks)` is a legal systematic, XOR FEC, or GF(256) RLNC wire chunk for `bundle_flags`.
+    pub const fn is_valid_wire_chunk(&self, bundle_flags: u8) -> bool {
+        self.classify(bundle_flags).is_some()
+    }
+
     pub fn encode(&self, out: &mut [u8; CHUNK_HDR_LEN]) {
         out[0..2].copy_from_slice(&self.bundle_id.to_le_bytes());
         out[2] = self.chunk_idx;
@@ -550,6 +754,198 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
             return Err(CodecError::TruncatedInput);
         }
         let ch = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..])?;
+        // GF(256) RLNC coded chunk (`FLAG_CHUNK_RLNC`, `total_chunks in 2..=4`, `chunk_idx >= total_chunks`).
+        // Payload layout: `[orig_total_len_le: u16][coeffs: [u8; 4]][coded_bytes; stride]`.
+        if (bh.flags & FLAG_CHUNK_RLNC) != 0
+            && ch.total_chunks >= 2
+            && (ch.total_chunks as usize) <= crate::rlnc::RLNC_MAX_K
+            && ch.chunk_idx >= ch.total_chunks
+            && ch.chunk_idx < ch.total_chunks.saturating_add(2)
+        {
+            let payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+            if payload.len() < 7 {
+                return Ok(None);
+            }
+            if !self.active
+                || self.bundle_id != ch.bundle_id
+                || self.total_chunks != ch.total_chunks
+                || self.cell_id != bh.cell_id
+                || self.base_seq != bh.base_seq
+                || self.item_count != bh.count
+            {
+                return Ok(None);
+            }
+            let orig_total_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            let coeffs = [payload[2], payload[3], payload[4], payload[5]];
+            let coded = &payload[6..];
+            let stride = coded.len();
+            if stride == 0
+                || orig_total_len == 0
+                || orig_total_len > MAX_BUF
+                || orig_total_len > (ch.total_chunks as usize).saturating_mul(stride)
+                || (self.chunk_stride != 0 && self.chunk_stride != stride)
+            {
+                return Ok(None);
+            }
+            // Fast path: 1 missing systematic chunk `m` -> recover directly via GF(256) inverse!
+            if self.received_count.saturating_add(1) == self.total_chunks {
+                let mut missing = None;
+                let mut c = 0usize;
+                while c < ch.total_chunks as usize {
+                    if (self.received_mask[c / 64] & (1u64 << (c % 64))) == 0 {
+                        missing = Some(c);
+                        break;
+                    }
+                    c += 1;
+                }
+                let Some(m) = missing else {
+                    return Ok(None);
+                };
+                let cm = coeffs[m];
+                if cm == 0 {
+                    return Ok(None);
+                }
+                // Unstash last chunk if it arrived alone earlier so `self.buf[off]` reads real bytes.
+                if self.last_chunk_stashed {
+                    if self.last_chunk_len > stride {
+                        return Ok(None);
+                    }
+                    let last_off = ((self.total_chunks as usize) - 1).saturating_mul(stride);
+                    let last_end = match last_off.checked_add(self.last_chunk_len) {
+                        Some(v) if v <= MAX_BUF => v,
+                        _ => return Ok(None),
+                    };
+                    let stash_start = MAX_BUF.saturating_sub(self.last_chunk_len);
+                    if last_off != stash_start {
+                        self.buf.copy_within(stash_start..MAX_BUF, last_off);
+                    }
+                    self.chunk_stride = stride;
+                    self.last_chunk_stashed = false;
+                    if last_end > self.total_len {
+                        self.total_len = last_end;
+                    }
+                }
+                let inv_cm = crate::rlnc::gf256_inv(cm);
+                let m_start = m.saturating_mul(stride);
+                let m_end = m_start.saturating_add(stride).min(orig_total_len);
+                let mut j = 0usize;
+                while m_start + j < m_end {
+                    let mut rhs = coded[j];
+                    let mut k = 0usize;
+                    while k < ch.total_chunks as usize {
+                        if k != m {
+                            let off = k.saturating_mul(stride) + j;
+                            if off < orig_total_len {
+                                rhs ^= crate::rlnc::gf256_mul(coeffs[k], self.buf[off]);
+                            }
+                        }
+                        k += 1;
+                    }
+                    self.buf[m_start + j] = crate::rlnc::gf256_mul(rhs, inv_cm);
+                    j += 1;
+                }
+                self.received_mask[m / 64] |= 1u64 << (m % 64);
+                self.received_count = self.total_chunks;
+                self.total_len = orig_total_len;
+                self.active = false;
+                return Ok(Some(orig_total_len));
+            }
+            return Ok(None);
+        }
+        // Patent-free Single-Parity XOR FEC chunk (`chunk_idx == total_chunks`, `total_chunks >= 2`).
+        // Payload layout: `[orig_total_len_le: u16][xor_parity_bytes; stride]`.
+        if ch.total_chunks >= 2
+            && ch.chunk_idx == ch.total_chunks
+            && (ch.total_chunks as usize) <= MAX_CHUNKS
+            && MAX_CHUNKS <= 256
+        {
+            let payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
+            if payload.len() < 3 {
+                return Ok(None);
+            }
+            if !self.active
+                || self.bundle_id != ch.bundle_id
+                || self.total_chunks != ch.total_chunks
+                || self.cell_id != bh.cell_id
+                || self.base_seq != bh.base_seq
+                || self.item_count != bh.count
+                || self.received_count.saturating_add(1) != self.total_chunks
+            {
+                return Ok(None);
+            }
+            let orig_total_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            let parity = &payload[2..];
+            let stride = parity.len();
+            if stride == 0 || orig_total_len == 0 || orig_total_len > MAX_BUF {
+                return Ok(None);
+            }
+            if self.chunk_stride != 0 && self.chunk_stride != stride {
+                return Ok(None);
+            }
+            // Find the single missing chunk index.
+            let mut missing_idx: Option<usize> = None;
+            let mut c = 0usize;
+            while c < self.total_chunks as usize {
+                if !self.is_received(c as u8) {
+                    missing_idx = Some(c);
+                    break;
+                }
+                c += 1;
+            }
+            let Some(miss) = missing_idx else {
+                return Ok(None);
+            };
+            // Unstash last chunk if it arrived alone earlier.
+            if self.last_chunk_stashed {
+                if self.last_chunk_len > stride {
+                    return Ok(None);
+                }
+                let last_off = ((self.total_chunks as usize) - 1).saturating_mul(stride);
+                let last_end = match last_off.checked_add(self.last_chunk_len) {
+                    Some(v) if v <= MAX_BUF => v,
+                    _ => return Ok(None),
+                };
+                let stash_start = MAX_BUF.saturating_sub(self.last_chunk_len);
+                if last_off != stash_start {
+                    self.buf.copy_within(stash_start..MAX_BUF, last_off);
+                }
+                self.chunk_stride = stride;
+                self.last_chunk_stashed = false;
+                if last_end > self.total_len {
+                    self.total_len = last_end;
+                }
+            }
+            let miss_off = miss.saturating_mul(stride);
+            let miss_len = if miss + 1 == self.total_chunks as usize {
+                orig_total_len.saturating_sub(miss_off)
+            } else {
+                stride
+            };
+            if miss_len > stride || miss_off.saturating_add(miss_len) > MAX_BUF {
+                return Ok(None);
+            }
+            let mut j = 0usize;
+            while j < miss_len && j < MAX_BUF {
+                let mut acc = parity[j];
+                let mut k = 0usize;
+                while k < self.total_chunks as usize && k < MAX_CHUNKS {
+                    if k != miss {
+                        let k_off = k.saturating_mul(stride) + j;
+                        if k_off < orig_total_len && k_off < MAX_BUF {
+                            acc ^= self.buf[k_off];
+                        }
+                    }
+                    k += 1;
+                }
+                self.buf[miss_off + j] = acc;
+                j += 1;
+            }
+            self.chunk_stride = stride;
+            self.total_len = orig_total_len;
+            self.mark_received(miss as u8);
+            self.received_count = self.total_chunks;
+            return Ok(Some(self.total_len));
+        }
         if ch.total_chunks == 0
             || ch.chunk_idx >= ch.total_chunks
             || (ch.total_chunks as usize) > MAX_CHUNKS
@@ -813,11 +1209,60 @@ pub struct SyncCursorReq {
 
 impl SyncCursorReq {
     pub const BODY_LEN: usize = 10;
+    /// Extended `SYNC_CURSOR_REQ` body carrying an 8-byte `ScopeMask64` trailer (`18 B`).
+    pub const BODY_WITH_SCOPE_LEN: usize = 18;
+    /// Extended `SYNC_CURSOR_REQ` body carrying an 8-byte `ScopeMask64` + 8-byte SACK bitmap (`26 B`).
+    /// Bit `i` (`0..64`) of `sack_bitmap` is `1` iff the leaf already holds anchor sequence
+    /// `last_seq + 1 + i` (received out-of-order or via coded repair).
+    pub const BODY_WITH_SCOPE_AND_SACK_LEN: usize = 26;
+    /// Extended `SYNC_CURSOR_REQ` body carrying `ScopeMask64` + SACK bitmap + 4-byte cross-anchor
+    /// `since_ts_ms: u32` sync watermark (`30 B`), used when `last_seq == 0` on anchor handoff so
+    /// the new anchor skips already-synced pre-watermark history without losing newer records.
+    pub const BODY_WITH_SCOPE_SACK_WATERMARK_LEN: usize = 30;
 
     pub fn encode_body(&self, out: &mut [u8; Self::BODY_LEN]) {
         out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
         out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
         out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+    }
+
+    pub fn encode_body_with_scope_mask(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        out: &mut [u8; Self::BODY_WITH_SCOPE_LEN],
+    ) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
+    }
+
+    pub fn encode_body_with_scope_and_sack(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        out: &mut [u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN],
+    ) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
+        out[18..26].copy_from_slice(&sack_bitmap.to_le_bytes());
+    }
+
+    pub fn encode_body_with_watermark(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        since_ts_ms: u32,
+        out: &mut [u8; Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN],
+    ) {
+        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
+        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
+        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
+        out[18..26].copy_from_slice(&sack_bitmap.to_le_bytes());
+        out[26..30].copy_from_slice(&since_ts_ms.to_le_bytes());
     }
 
     pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
@@ -831,6 +1276,77 @@ impl SyncCursorReq {
         })
     }
 
+    /// Decode either the canonical `10 B` body (returning `ScopeMask64::ALL`) or the
+    /// extended `18 B` scope-filtered body (returning the explicit `ScopeMask64`).
+    /// Rejects any other length.
+    pub fn decode_body_with_scope_mask(
+        buf: &[u8],
+    ) -> Result<(Self, crate::iblt::ScopeMask64), CodecError> {
+        if buf.len() == Self::BODY_LEN {
+            return Ok((Self::decode_body(buf)?, crate::iblt::ScopeMask64::ALL));
+        }
+        if buf.len() != Self::BODY_WITH_SCOPE_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let base = Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            last_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            mmr_tip_trunc: u16::from_le_bytes([buf[8], buf[9]]),
+        };
+        let mask = crate::iblt::ScopeMask64::from_raw(u64::from_le_bytes([
+            buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+        ]));
+        Ok((base, mask))
+    }
+
+    /// Decode `10 B` legacy, `18 B` scoped, or `26 B` scoped+SACK `SYNC_CURSOR_REQ` body.
+    /// Rejects any other length.
+    pub fn decode_body_extended(
+        buf: &[u8],
+    ) -> Result<(Self, crate::iblt::ScopeMask64, u64), CodecError> {
+        if buf.len() == Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let (base, mask, sack, _) = Self::decode_body_full(buf)?;
+        Ok((base, mask, sack))
+    }
+
+    /// Decode `10 B` legacy, `18 B` scoped, `26 B` scoped+SACK, or `30 B` scoped+SACK+watermark
+    /// `SYNC_CURSOR_REQ` body. Rejects any other length.
+    pub fn decode_body_full(
+        buf: &[u8],
+    ) -> Result<(Self, crate::iblt::ScopeMask64, u64, u32), CodecError> {
+        if buf.len() == Self::BODY_LEN {
+            return Ok((Self::decode_body(buf)?, crate::iblt::ScopeMask64::ALL, 0, 0));
+        }
+        if buf.len() == Self::BODY_WITH_SCOPE_LEN {
+            let (base, mask) = Self::decode_body_with_scope_mask(buf)?;
+            return Ok((base, mask, 0, 0));
+        }
+        if buf.len() != Self::BODY_WITH_SCOPE_AND_SACK_LEN
+            && buf.len() != Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN
+        {
+            return Err(CodecError::TruncatedInput);
+        }
+        let base = Self {
+            cell_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            last_seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            mmr_tip_trunc: u16::from_le_bytes([buf[8], buf[9]]),
+        };
+        let mask = crate::iblt::ScopeMask64::from_raw(u64::from_le_bytes([
+            buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
+        ]));
+        let sack = u64::from_le_bytes([
+            buf[18], buf[19], buf[20], buf[21], buf[22], buf[23], buf[24], buf[25],
+        ]);
+        let since_ts_ms = if buf.len() == Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN {
+            u32::from_le_bytes([buf[26], buf[27], buf[28], buf[29]])
+        } else {
+            0
+        };
+        Ok((base, mask, sack, since_ts_ms))
+    }
+
     /// Encode full `31 B` baseline `SYNC_CURSOR_REQ` frame.
     pub fn encode_full(
         &self,
@@ -842,6 +1358,85 @@ impl SyncCursorReq {
     ) -> Result<usize, CodecError> {
         let mut body = [0u8; Self::BODY_LEN];
         self.encode_body(&mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+
+    /// Encode full `39 B` baseline `SYNC_CURSOR_REQ` frame carrying an explicit `ScopeMask64`.
+    pub fn encode_full_with_scope_mask(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_WITH_SCOPE_LEN];
+        self.encode_body_with_scope_mask(scope_mask, &mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+
+    /// Encode full `47 B` baseline `SYNC_CURSOR_REQ` frame carrying both `ScopeMask64` and a
+    /// 64-bit SACK bitmap of out-of-order sequences received above `last_seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_with_scope_and_sack(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN];
+        self.encode_body_with_scope_and_sack(scope_mask, sack_bitmap, &mut body);
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node,
+            dst_node,
+            epoch,
+            flags_suite,
+            scope_id: None,
+        };
+        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+    }
+
+    /// Encode full `51 B` baseline `SYNC_CURSOR_REQ` frame carrying `ScopeMask64`, SACK bitmap,
+    /// and a 4-byte cross-anchor `since_ts_ms` mesh-sync watermark.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_with_watermark(
+        &self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        since_ts_ms: u32,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut body = [0u8; Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
+        self.encode_body_with_watermark(scope_mask, sack_bitmap, since_ts_ms, &mut body);
         let hdr = FrameHeader {
             msg_type: MsgType::SyncCursorReq as u8,
             proto_ver: 1,
@@ -1128,5 +1723,21 @@ mod tests {
         assert!(!TransportAdapter::MeshtasticOpaquePsk.allows_p2_bulk());
         assert!(!TransportAdapter::MeshtasticPrivateApp.allows_p2_bulk());
         assert!(!TransportAdapter::MeshCoreRawCustom.allows_p2_bulk());
+    }
+
+    #[test]
+    fn app_uplink_header_and_ts_prio_roundtrip() {
+        let up = AppUplinkHeader {
+            event_id: 0xDEAD_BEEF,
+            ts_delta_ms: 0x0ABC_DEF1,
+            prio_flags: 0x07,
+        };
+        let mut buf = [0u8; APP_UPLINK_HDR_LEN];
+        up.encode(&mut buf);
+        assert_eq!(AppUplinkHeader::decode(&buf).unwrap(), up);
+        assert_eq!(
+            AppUplinkHeader::decode(&buf[..APP_UPLINK_HDR_LEN - 1]),
+            Err(CodecError::TruncatedInput)
+        );
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "meshanthrope-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Board-agnostic #![no_std] device runtime invariants, config-driven peripherals, power hygiene, and rollback-safe flash storage for Meshanthrope"
+
+[dependencies]
+meshanthrope-core = { path = "../meshanthrope-core", default-features = false }
+meshanthrope-crypto = { path = "../meshanthrope-crypto", default-features = false }
+miser = { git = "https://github.com/mgranberry/miser.git", branch = "main", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

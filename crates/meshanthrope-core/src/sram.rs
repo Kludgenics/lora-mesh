@@ -12,13 +12,15 @@ use core::mem::size_of;
 use crate::agent::AnchorBeaconedAgent;
 #[cfg(feature = "ext3")]
 use crate::crypto::KemHandshakeBuffer;
+use crate::crypto::{AeadCipher, CryptoError};
 use crate::discovery::{ConfigEpochFsm, JoinAdmissionTable, RendezvousState};
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue};
-use crate::identity::CryptoHash;
+use crate::identity::{CryptoHash, CryptoVerifier};
 use crate::mailbox::MailboxSlot;
 use crate::persistence::{ColdState, WarmState};
 use crate::power::SleepLockTable;
 use crate::reconcile::{MmrLog, NegentropyStore};
+use crate::records::ScopedRecordStore;
 #[cfg(feature = "ext1")]
 use crate::regulatory::PhyLeaseState;
 
@@ -30,7 +32,48 @@ impl CryptoHash for SramHashStub {
     }
 }
 
+impl CryptoVerifier for SramHashStub {
+    fn verify_ed25519(&self, _pubkey: &[u8; 32], _message: &[u8], _signature: &[u8; 64]) -> bool {
+        false
+    }
+}
+
+impl AeadCipher for SramHashStub {
+    fn encrypt_in_place_detached(
+        &self,
+        _key: &[u8; 32],
+        _nonce12: &[u8; 12],
+        _aad: &[u8],
+        _buffer: &mut [u8],
+    ) -> [u8; 16] {
+        [0u8; 16]
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        _key: &[u8; 32],
+        _nonce12: &[u8; 12],
+        _aad: &[u8],
+        _buffer: &mut [u8],
+        _tag: &[u8; 16],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::AuthenticationFailed)
+    }
+
+    fn decrypt_in_place_truncated_4b(
+        &self,
+        _key: &[u8; 32],
+        _nonce12: &[u8; 12],
+        _aad: &[u8],
+        _buffer: &mut [u8],
+        _tag4: &[u8; 4],
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::AuthenticationFailed)
+    }
+}
+
 pub const NRF52840_LEAF_BASE_CAP_BYTES: usize = 16_384; // 16 KB (--no-default-features, W=256, M=16)
+pub const NRF52840_LEAF_AGENT_RECORD_CAP_BYTES: usize = 20_480; // 20 KB (AnchorBeaconedAgent<16> + ScopedRecordStore + crypto)
 pub const NRF52840_CORE_RECON_CAP_BYTES: usize = 24_576; // 24 KB (MmrLog<512> + NegentropyStore<512>)
 pub const NRF52840_LEAF_FULL_CAP_BYTES: usize = 28_672; // 28 KB (W=512, M=32, ext1+ext2+ext3)
 pub const NRF52840_ANCHOR_CAP_BYTES: usize = 36_864; // 36 KB (W=512, M=64, P=64)
@@ -80,8 +123,11 @@ const _: () =
     assert!(size_of::<AnchorProtocolFootprint<512, 64, 64>>() <= NRF52840_ANCHOR_CAP_BYTES);
 const _: () =
     assert!(size_of::<AnchorProtocolFootprint<1024, 128, 64>>() <= ESP32S3_ANCHOR_CAP_BYTES);
-const _: () =
-    assert!(size_of::<AnchorBeaconedAgent<16, SramHashStub>>() <= NRF52840_LEAF_BASE_CAP_BYTES);
+const _: () = assert!(
+    size_of::<AnchorBeaconedAgent<16, SramHashStub>>() <= NRF52840_LEAF_AGENT_RECORD_CAP_BYTES
+);
+const _: () = assert!(size_of::<ScopedRecordStore<32, 2_048>>() <= 4_608);
+const _: () = assert!(size_of::<ScopedRecordStore<128, 16_384>>() <= 26_624);
 
 #[cfg(test)]
 mod tests {
@@ -97,6 +143,11 @@ mod tests {
         assert!(size_of::<LeafProtocolFootprint<512, 32>>() <= NRF52840_LEAF_FULL_CAP_BYTES);
         assert!(size_of::<AnchorProtocolFootprint<512, 64, 64>>() <= NRF52840_ANCHOR_CAP_BYTES);
         assert!(size_of::<AnchorProtocolFootprint<1024, 128, 64>>() <= ESP32S3_ANCHOR_CAP_BYTES);
-        assert!(size_of::<AnchorBeaconedAgent<16, SramHashStub>>() <= NRF52840_LEAF_BASE_CAP_BYTES);
+        assert!(
+            size_of::<AnchorBeaconedAgent<16, SramHashStub>>()
+                <= NRF52840_LEAF_AGENT_RECORD_CAP_BYTES
+        );
+        assert!(size_of::<ScopedRecordStore<32, 2_048>>() <= 4_608);
+        assert!(size_of::<ScopedRecordStore<128, 16_384>>() <= 26_624);
     }
 }

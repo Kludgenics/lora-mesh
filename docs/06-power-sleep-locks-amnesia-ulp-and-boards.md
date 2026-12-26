@@ -50,6 +50,121 @@ Any active radio, crypto, retention, or peripheral subsystem acquires a bounded-
 
 The agent commits a requested radio mode and its associated RX locks only after the output sink accepts the command. A rejected TX command leaves the agent idle and rolls back the attempted transmission’s airtime debit. The agent counts rejected radio outputs so a bounded firmware sink can surface them.
 
+### 1.2.1 Unified Radio-Power State Machine (`RadioPowerState` & `RadioController`)
+
+> [!IMPORTANT]
+> **Single Source of Truth:** Radio hardware state and radio-owned sleep locks (`RadioTxActive`, `RadioRxWindow`, `DiscoveryDwell`, `CadWorArmed`) MUST NOT be maintained as independent mutable fields synchronized by convention. They are governed by one mutually exclusive sum-type FSM (`RadioPowerState`) inside a private `RadioController`, while non-radio locks (`CryptoHandshake`, `SramSessionRetention`, `PeripheralDisplayOrBle`) remain in an orthogonal `SleepLockTable`.
+
+#### Orthogonal Power Domains
+
+At any instant, MCU power demand is the join (`max`) of two independent domains:
+
+1. **Domain A — Half-Duplex Radio Transceiver (`RadioPowerState<TxMeta, RxMeta>`, mutually exclusive & protocol-generic):**
+   Parameterizing protocol-specific continuation metadata (`TxMeta`, `RxMeta`) lets `AnchorBeaconedAgent`, Meshtastic (`ManagedFloodingAgent`), MeshCore (`MeshCoreAgent`), Border Gateways (`docs/13`), and bare-metal MCU drivers share one verified radio-power FSM:
+   ```rust
+   pub enum RxKind {
+       Ordinary,        // RadioRxWindow (Active) — scheduled/ACK/reply/light-sleep RX
+       Discovery,       // DiscoveryDwell (Active) — unkeyed discovery or channel scan
+       PostBeaconSnoop, // RadioRxWindow (Active) — post-beacon broadcast snoop
+       CadWake,         // CadWorArmed (WarmSleep — ULP/WoR preamble wake)
+       AlwaysOn,        // Continuous RX (Mains anchor, Meshtastic/MeshCore router)
+   }
+
+   pub enum AuxSleepLockKind {
+       CryptoHandshake,
+       SramSessionRetention,
+       PeripheralDisplayOrBle,
+   }
+
+   pub struct RxWindow<RxMeta = ()> {
+       pub freq_hz: u32,
+       pub phy: PhyModulation,
+       pub until_ms: u64,       // Single authoritative deadline (replaces dual until_ms / lock TTL)
+       pub kind: RxKind,
+       pub meta: RxMeta,        // e.g., Option<RxPhyLease> for AnchorBeaconedAgent, () for Meshtastic/MeshCore
+   }
+
+   pub enum RadioPowerState<TxMeta = (), RxMeta = ()> {
+       Sleep,
+       CadArmed {
+           expires_at_ms: u64,  // Bounded by CadWorArmed.max_ttl_ms()
+       },
+       Rx(RxWindow<RxMeta>),
+       Tx {
+           tx_id: TxId,
+           started_at_ms: u64,
+           lock_until_ms: u64,  // Bounded by RadioTxActive.max_ttl_ms()
+           meta: TxMeta,        // e.g., PostBeaconPlan + Option<RxPhyLease> for AnchorBeaconedAgent
+           /// Active RX window interrupted by TX (e.g., DiscoveryDwell before JOIN_REQ)
+           /// or pre-programmed during TX (e.g., ACK / P2P fallback RX window).
+           resume_rx: Option<RxWindow<RxMeta>>,
+       },
+   }
+   ```
+2. **Domain B — Non-Radio Subsystems (`aux_locks: SleepLockTable<4>`, concurrent):**
+   Holds only `AuxSleepLockKind` locks (`CryptoHandshake`, `SramSessionRetention`, `PeripheralDisplayOrBle` — including Meshtastic/MeshCore BLE companion & E-Ink/OLED wake windows), managed via `acquire_aux_lock` / `release_aux_lock` on `RadioController`, which may overlap freely with any `RadioPowerState`.
+
+#### Derived Projections (Zero Mirror Drift)
+
+| Derived View | Projection Rule from `RadioPowerState` (+ `aux_locks`) |
+|---|---|
+| **`radio_power_floor(now_ms)`** | `Sleep` → `PowerDown`; `CadArmed` (unexpired) → `WarmSleep`; `Rx(CadWake)` → `WarmSleep`; `Rx(Ordinary \| Discovery \| PostBeaconSnoop \| AlwaysOn)` → `Active`; `Tx` → `Active` |
+| **`effective_power_state(now_ms)`** | If `is_always_on`: `Active`. Otherwise: `max(radio_power_floor(now_ms), aux_locks.min_required_power_state(now_ms), idle_floor(warm_cache_retained, rtc_armed))`. |
+| **Wire `RadioMode`** (`NodeOutput::SetRadioMode`) | `Sleep` → `RadioMode::Sleep`; `CadArmed` → `RadioMode::Cad`; `Rx(w)` → `RadioMode::RxListen { freq_hz, phy, until_ms }`; `Tx { resume_rx: Some(w), .. }` → `RadioMode::RxListen { .. }` (driver's pre-programmed post-TX RX target); `Tx { resume_rx: None, .. }` → `RadioMode::Sleep`. |
+| **Formal `SleepLockTable<8>` View** | **Pure on-read projection** (`sleep_locks() -> SleepLockTable<8>`, zero stored radio-lock mirror): synthesizes the union of `aux_locks` with the radio lock(s) implied by `RadioPowerState` (`Tx` → `RadioTxActive` plus `resume_rx`'s lock if unexpired; `Rx(Discovery)` → `DiscoveryDwell`; `Rx(Ordinary \| PostBeaconSnoop)` → `RadioRxWindow`; `Rx(CadWake) \| CadArmed` → `CadWorArmed`; `Sleep` → none). Drift between radio state and sleep locks is structurally impossible. |
+
+#### Single Commit-After-Acceptance Transition Gate (`RadioController`)
+
+All radio and power mutations pass through private methods on `RadioController` (replacing `open_rx_listen`, `open_rx_listen_with_lock`, `finish_rx_listen`, `maybe_enter_sleep`, and scattered `sleep_locks.release(...)` calls):
+
+| Transition | Preconditions & Commit Semantics |
+|---|---|
+| `try_begin_tx(now_ms, tx_req, out)` | Pushes `NodeOutput::RadioTx` first. **Only if accepted**: captures any unexpired `Rx(w)` into `resume_rx`, transitions `RadioPowerState` → `Tx { .. }`, recomputes `power_state` and lock projection. On rejection, leaves `RadioPowerState` unchanged and rolls back airtime debit. |
+| `try_open_rx(now_ms, win, out)` | Computes merged `until_ms` if already in matching `(freq_hz, phy)`. Pushes `NodeOutput::SetRadioMode(RxListen)` if the projected wire `RadioMode` changes. **Only if accepted**: if currently `Tx`, stores `win` in `Tx.resume_rx`; otherwise transitions to `Rx(win)`. Clears stale `rx_lease` on PHY mismatch and recomputes `power_state`. |
+| `on_tx_done(now_ms, tx_id, out)` | Validates active `Tx { tx_id, started_at_ms <= now_ms }`, consumes `Tx`, then prioritizes: (1) unexpired `then_listen` lease → `try_open_rx`, (2) unexpired `resume_rx` → transition to `Rx(win)` (emitting `SetRadioMode` if needed), (3) otherwise `settle_idle`. |
+| `end_rx_window(now_ms, filter_kind, out)` | Ends a matching `Rx(w)` (or `Tx.resume_rx`) early — replacing `finish_rx_listen` and manual `release(RadioRxWindow \| DiscoveryDwell)` calls — and delegates to `settle_idle` so `uses_cad_wor()` is never bypassed. |
+| `settle_idle(now_ms, ctx, out)` | Single idle settlement path: no-op while in `Tx` or unexpired `Rx`; otherwise selects target (`AlwaysOn` → working/discovery `Rx`, `uses_cad_wor()` → `CadArmed`, else `Sleep`), pushes `SetRadioMode` if needed, commits only on acceptance, recomputes `power_state`, and applies `apply_deep_sleep_amnesia` on `DeepSleep`/`PowerDown`. |
+| `wake_from_cad(token, now_ms, freq_hz, phy, out)` | `CadWakeToken` can only be minted when matching `RadioPowerState::CadArmed { .. }` (impossible during `Tx`, `Rx`, or `Sleep`). Transitions via `try_open_rx` with `RxKind::CadWake`. |
+| `reset(initial_mode)` | Atomically resets `RadioPowerState`, `aux_locks`, `power_state`, and volatile queues (`AGENTS.md` §5.4). |
+
+### 1.2.2 Board-Level `SleepController` (WiFi, BLE, Flash, GNSS, Display)
+
+While `RadioController` governs the half-duplex LoRa transceiver, whole-device sleep on real MCUs (`nRF52840`, `ESP32-S3`) must also gate **WiFi**, **BLE**, **External/XIP Flash**, **GNSS**, and **Display** rails cleanly so no peripheral leaks quiescent current or loses power mid-operation.
+
+#### Typed Subsystem Power Modes
+
+Wireless and storage subsystems are **not** merely binary on/off — each has an explicit ordered power hierarchy:
+
+| Subsystem Enum | Variants (Lowest → Highest) | Min MCU `PowerState` | Hardware Semantics |
+|---|---|---|---|
+| **`WifiPowerMode`** | `Off` → `ModemSleep` → `Active` | `PowerDown` / `WarmSleep` / `Active` | `Off`: `esp_wifi_stop()`; `ModemSleep`: 802.11 DTIM PS (`WIFI_PS_MIN/MAX_MODEM`, AP association retained in Light Sleep — **forbids `DeepSleep`/`PowerDown`**); `Active`: MQTT/OTA/Web TX/RX. Fails closed on non-WiFi boards (`nRF52840`). |
+| **`BlePowerMode`** | `Off` → `LowPower` → `Active` | `PowerDown` / `WarmSleep` / `Active` | `Off`: BLE stack stopped; `LowPower`: low-duty advertising or connected idle; `Active`: GATT transfer / pairing / scan. |
+| **`FlashPowerMode`** | `DeepPowerDown` → `Standby` → `Active` | `PowerDown` / `WarmSleep` / `Active` | `DeepPowerDown`: JEDEC `0xB9` + `CS=High` (external QSPI) or `VDD_SPI` off (ESP32-S3 sleep); **forbidden** whenever `ExtFlash` write/erase lease is held or `mcu_state == Active`. |
+| **Simple Rails (`Display`, `Gnss`)** | `Off` → `LowPower` (`WarmSleep`) → `Active` | `PowerDown` / `WarmSleep` / `Active` | Controlled via `BoardProfile` `GpioHold` pins (`VextPeripheral`, `EinkPower`, `Backlight`, `GnssPower`). Fails closed on headless/non-GNSS boards. |
+
+#### Bounded-TTL Rail Leases & `BoardPowerPlan`
+
+`SleepController` holds bounded-TTL leases per `PowerRail` (`Wifi`, `Ble`, `Display`, `Gnss`, `ExtFlash`, `Crypto`, `SramRetention`) alongside a `BoardTarget` profile. Calling `evaluate(now_ms, radio_floor, is_always_on, warm_cache_retained, rtc_armed)` deterministically reaps expired leases and emits a **`BoardPowerPlan`**:
+
+```rust
+pub struct BoardPowerPlan {
+    pub mcu_state: PowerState,          // max(radio_floor, rail_floor, idle_floor)
+    pub wifi: WifiPowerMode,            // Off | ModemSleep | Active
+    pub ble: BlePowerMode,              // Off | LowPower | Active
+    pub flash: FlashPowerMode,          // DeepPowerDown | Standby | Active
+    pub display_powered: bool,
+    pub gnss_powered: bool,
+    pub apply_gpio_holds: bool,         // true iff mcu_state.is_low_power()
+    pub apply_amnesia: bool,            // true iff DeepSleep | PowerDown
+}
+```
+
+**Hard Safety Invariants:**
+1. **WiFi ModemSleep Retention:** `wifi == WifiPowerMode::ModemSleep` enforces `mcu_state >= PowerState::WarmSleep` (never `DeepSleep`/`PowerDown`), preserving 802.11 AP association and TCP/MQTT sockets across Light Sleep.
+2. **Flash Write/Erase Protection:** `flash == FlashPowerMode::DeepPowerDown` is **only** emitted when `!ext_flash_active && mcu_state.is_low_power() && board.flash_dpd_supported` (never mid-write or while CPU is `Active`).
+3. **Fail-Closed Board Capabilities:** Acquiring `PowerRail::Wifi` on `nRF52840`, `PowerRail::Display` on a headless board, or `PowerRail::Gnss` on a non-GNSS board returns `Err(SleepControllerError::UnsupportedOnBoard)`.
+4. **Formal Parity Projection:** `SleepController::project_sleep_locks(now_ms, radio_locks)` projects every active rail lease onto the canonical 7-variant `SleepLockTable<8>` (`Wifi | Ble | Display | Gnss | ExtFlash` → `PeripheralDisplayOrBle`, `Crypto` → `CryptoHandshake`, `SramRetention` → `SramSessionRetention`).
+
 ### 1.3 Deep-Sleep Amnesia Semantics
 
 - Entering `DeepSleep` or `PowerDown` immediately drops volatile state: `neighbor_snr_cache`, active `PhyLease`, unpersisted volatile RX queues, ephemeral `CryptoHandshake` state, and any volatile `WarmSleep` locks once released.
@@ -87,6 +202,50 @@ Every supported target declares a `BoardProfile` (`sram_total_bytes`, `sram_prot
 
 ```mermaid
 stateDiagram-v2
+    [*] --> Sleep : Cold Boot / Reset
+    Sleep --> Rx : try_open_rx (Ordinary / Discovery / AlwaysOn)
+    Sleep --> Tx : try_begin_tx (accepted by OutputSink)
+    Sleep --> CadArmed : settle_idle (uses_cad_wor)
+    CadArmed --> Rx : wake_from_cad (CadWakeToken → CadWake)
+    CadArmed --> Tx : try_begin_tx (accepted by OutputSink)
+    Rx --> Tx : try_begin_tx (captures RxWindow into resume_rx)
+    Tx --> Rx : on_tx_done (then_listen lease or unexpired resume_rx)
+    Tx --> Sleep : on_tx_done → settle_idle (non-CAD)
+    Tx --> CadArmed : on_tx_done → settle_idle (uses_cad_wor)
+    Rx --> Sleep : end_rx_window / expiry → settle_idle (non-CAD)
+    Rx --> CadArmed : end_rx_window / expiry → settle_idle (uses_cad_wor)
+```
+
+```mermaid
+flowchart TD
+    RPS["RadioPowerState (Mutually Exclusive)<br/>Sleep | CadArmed | Rx(RxWindow) | Tx(resume_rx, meta)"]
+    AUX["aux_locks: SleepLockTable (Non-Radio)<br/>CryptoHandshake | SramSessionRetention | PeripheralDisplayOrBle"]
+    FLOOR["Idle Floor<br/>warm_cache_retained / rtc_armed"]
+
+    RPS -->|"radio_power_floor(now_ms)"| JOIN["PowerState = max(...)"]
+    AUX -->|"min_required_power_state(now_ms)"| JOIN
+    FLOOR --> JOIN
+
+    RPS -->|"wire projection"| RM["NodeOutput SetRadioMode(RadioMode)"]
+    RPS -->|"pure on-read projection"| VIEW["sleep_locks() → SleepLockTable<br/>(Zero Stored Mirror · Formal / Kani Parity)"]
+    AUX --> VIEW
+```
+
+```mermaid
+flowchart TD
+    RC["RadioController<br/>radio_power_floor(now_ms)"]
+    SC["SleepController (BoardTarget)<br/>Bounded-TTL Rail Leases:<br/>Wifi | Ble | Display | Gnss | ExtFlash | Crypto | SramRetention"]
+    RC --> PLAN["BoardPowerPlan"]
+    SC --> PLAN
+    PLAN --> MCU["MCU PowerState<br/>Active / WarmSleep / DeepSleep / PowerDown"]
+    PLAN --> WIFI["WifiPowerMode<br/>Off / ModemSleep / Active"]
+    PLAN --> BLE["BlePowerMode<br/>Off / LowPower / Active"]
+    PLAN --> FLASH["FlashPowerMode<br/>DeepPowerDown / Standby / Active"]
+    PLAN --> GPIO["BoardProfile GpioHold Pins<br/>Vext / Gnss / Eink / FlashCs"]
+```
+
+```mermaid
+stateDiagram-v2
     [*] --> PowerDown : Cold Boot (rtc_valid=false)
     PowerDown --> Active : Power-On / Wake Pin → UnkeyedDiscovery
     Active --> WarmSleep : Only SramSessionRetention / CadWorArmed Locks Held
@@ -110,6 +269,7 @@ flowchart TD
 ## 3. Why It Is There & Why It Is Important
 
 - **Eliminates Silent Power Bugs & Lock Leaks:** On real MCUs, forgetting to release a peripheral/radio lock or leaving `Vext` (`Heltec V3`), `WB_IO2` (`RAK4631`), or `GNSS` (`T-Beam`/`T-Echo`) floating burns `10–240 mAh/day` instead of `0.22–0.79 mAh/day`. Bounded-TTL `SleepLockTable` + declarative `GpioHold` profiles prevent both lock leaks and board-specific quiescent current traps.
+- **Eliminates Radio-Mode vs. Sleep-Lock Desync by Construction:** Replacing four convention-synced fields (`radio.mode`, `radio.tx`, `sleep_locks`, `power_state`) with one `RadioPowerState` enum inside `RadioController` makes illegal states unrepresentable at compile time: `Tx` and `CadArmed` cannot coexist, `rx_lease`/`rx_purpose` cannot leak past `Rx`, `RxListen.until_ms` cannot skew from its sleep lock, `finish_rx_listen` cannot bypass `uses_cad_wor()` or require manual lock rollback, and TX-interrupted discovery/ACK windows (`resume_rx`) are explicitly modeled instead of relying on a stale `radio.mode`.
 - **Models Deep-Sleep Reality:** `ESP32-S3` loses normal SRAM in `DeepSleep`; pretending `neighbor_snr_cache` or `PhyLease` survives deep sleep causes simulator-vs-hardware bugs. Explicit amnesia modeling makes recovery deterministic.
 
 ---
@@ -118,6 +278,7 @@ flowchart TD
 
 - **Battery Life:** `nRF52840 + SX1262` drops from `146.4 mAh/day` (continuous RX) to **`~0.30 mAh/day`** (2 s WoR CAD) or **`~0.22 mAh/day`** (60 s Slotted RX) — extending a `3,000 mAh` cell from `20.5 days` to `> 1,500 days`. Custom `ESP32-S3 + SX1262` with ULP beacon filtering reaches **`~0.79 mAh/day`** (vs. `~1,190 mAh/day` continuous RX or `24–240 mAh/day` un-gated USB dev-kits).
 - **Solar Anchors:** `nRF52840 + SX1262` needs only **`~155.9 mAh/day`** (`5 W` panel + `6 Ah` LiFePO4), vs. `~1,210 mAh/day` (`20–25 W` panel) for `ESP32-S3`.
+- **SRAM & Verification Impact:** `RadioPowerState` replaces separate `mode`, `tx`, `rx_purpose`, and `rx_lease` fields with a single tagged enum (zero heap, `#![no_std]`, neutral/smaller SRAM footprint). Preserving `SleepLockKind` and `SleepLockTable<8>` projection maintains 100% parity with Alloy 6, Quint (`lora_reconcile.qnt` + `node_agent.qnt`), and strict zero-wildcard ITF replays.
 
 ---
 
@@ -125,8 +286,8 @@ flowchart TD
 
 | Verification / Code Layer | Artifact | Exact Targets & Cross-References |
 |---|---|---|
-| **Part 1 — Human Spec** | `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` | `PowerState`, `SleepLockTable`, deep-sleep amnesia, 6 `BoardProfile`s, ULP wake boundary |
+| **Part 1 — Human Spec** | `docs/06-power-sleep-locks-amnesia-ulp-and-boards.md` | `PowerState`, `SleepLockTable`, `RadioPowerState` & `RadioController` (§1.2.1), deep-sleep amnesia, 6 `BoardProfile`s, ULP wake boundary |
 | **Part 2a — Alloy 6.2.0** | `formal/alloy/lora_topology_and_bridge.als` | `check SleepLockPreventsLowerPowerState`, `run witness_sleep_lock_and_discovery_handoff` |
-| **Part 2b — Quint + ITF** | `formal/quint/lora_reconcile.qnt` | `PowerState`, `SleepLockKind`, `powerState`, `sleepLocks`; actions `acquireSleepLock`, `releaseSleepLock`, `enterDeepSleep`, `wakeFromDeepSleep`; invariants `inv_sleep_lock_min_needed_now`, `inv_deep_sleep_amnesia_safe` |
-| **Part 2c — Kani (`#![no_std]`)** | `crates/meshanthrope-core/src/kani_proofs.rs` | `proof_sleep_lock_minimum_needed_now_and_bounded_release`, `proof_warm_cold_ttl_and_deep_sleep_amnesia_recovery`, `proof_sram_budgets_and_ulp_wake_boundary` |
-| **Part 3 — Rust Core & Sim** | `crates/meshanthrope-core/src/{power,boards,ulp,conformance}.rs`, `crates/mesh-sim/src/protocols.rs` | `PowerState`, `is_low_power`, `SleepLockTable`, `BoardTarget`, `evaluate_ulp_beacon_check`, energy integration (`mAh/day`), `quint_itf_conformance.rs` |
+| **Part 2b — Quint + ITF** | `formal/quint/lora_reconcile.qnt`, `formal/quint/node_agent.qnt` | `PowerState`, `SleepLockKind`, `RadioMode`, `powerState`, `radioMode`, `sleepLocks`; actions `acquireSleepLock`, `releaseSleepLock`, `enterDeepSleep`, `wakeFromDeepSleep`, `stepSleepLockReap`; invariants `inv_sleep_lock_min_needed_now`, `inv_deep_sleep_amnesia_safe`, `inv_agent_radio_mode_power_valid` (strengthened for `RmCad >= WarmSleep` and `DeepSleep/PowerDown => RmSleep`) |
+| **Part 2c — Kani (`#![no_std]`)** | `crates/meshanthrope-core/src/kani_proofs.rs` | `proof_sleep_lock_minimum_needed_now_and_bounded_release`, `proof_warm_cold_ttl_and_deep_sleep_amnesia_recovery`, `proof_sram_budgets_and_ulp_wake_boundary`, `proof_node_agent_radio_mode_and_sleep_lock_valid`, `proof_cad_wake_preserves_locks_and_cooldown`, `proof_radio_controller_unified_state_and_rejection_atomicity`, `proof_sleep_controller_rail_modes_and_flash_safety` |
+| **Part 3 — Rust Core & Sim** | `crates/meshanthrope-core/src/{power,boards,ulp,conformance}.rs`, `crates/meshanthrope-core/src/agent/{mod,radio_power,tx,rx,timers}.rs`, `crates/mesh-sim/src/protocols.rs` | `PowerState`, `is_low_power`, `SleepLockTable`, `SleepController`, `BoardPowerPlan`, `WifiPowerMode`, `BlePowerMode`, `FlashPowerMode`, `RadioPowerState`, `RadioController`, `BoardTarget`, `evaluate_ulp_beacon_check`, energy integration (`mAh/day`), `quint_itf_conformance.rs`, `node_agent_itf_conformance.rs` |

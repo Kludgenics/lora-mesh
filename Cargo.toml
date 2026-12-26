@@ -3,6 +3,11 @@ resolver = "2"
 members = [
     "crates/meshanthrope-core",
     "crates/meshanthrope-crypto",
+    "crates/meshanthrope-device",
+    "crates/meshanthrope-apps",
+    "crates/meshtastic-forwarding",
+    "crates/mesh-forwarding-api",
+    "crates/mesh-sim-scoring",
     "crates/mesh-sim",
 ]
 
@@ -10,3 +15,7 @@ members = [
 edition = "2021"
 license = "MIT OR Apache-2.0"
 version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

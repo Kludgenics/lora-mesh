@@ -16,6 +16,10 @@ use crate::regulatory::{validate_rf_compliance, RfTxRequest};
 
 pub const SIGNED_DISCOVERY_ADVERT_LEN: usize = 90;
 pub const SIGNED_DISCOVERY_BODY_LEN: usize = 26;
+pub const JOIN_REQ_LEN: usize = 59;
+pub const JOIN_REQ_WITH_ROLE_LEN: usize = 60;
+pub const JOIN_ACK_LEN: usize = 20;
+pub const JOIN_ACK_WITH_HEAD_SEQ_LEN: usize = 24;
 pub const T_DISC_DWELL_MS: u32 = 1_000;
 pub const MAX_PENDING_PEERS: usize = 64;
 pub const ADMISSION_PUBKEY_COOLDOWN_S: u64 = 60;
@@ -109,6 +113,52 @@ pub struct JoinReq {
     pub cap_bitmap: u32,
 }
 
+impl JoinReq {
+    pub fn encode(&self, out: &mut [u8; JOIN_REQ_LEN]) {
+        out[0..4].copy_from_slice(&self.repeater_id.to_le_bytes());
+        out[4..36].copy_from_slice(&self.src_pubkey);
+        out[36..44].copy_from_slice(&self.cert_digest);
+        out[44..47].copy_from_slice(&self.epoch_challenge);
+        out[47..55].copy_from_slice(&self.pow_nonce.to_le_bytes());
+        out[55..59].copy_from_slice(&self.cap_bitmap.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() != JOIN_REQ_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let mut src_pubkey = [0u8; 32];
+        src_pubkey.copy_from_slice(&buf[4..36]);
+        let mut cert_digest = [0u8; 8];
+        cert_digest.copy_from_slice(&buf[36..44]);
+        Ok(Self {
+            repeater_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            src_pubkey,
+            cert_digest,
+            epoch_challenge: [buf[44], buf[45], buf[46]],
+            pow_nonce: u64::from_le_bytes([
+                buf[47], buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54],
+            ]),
+            cap_bitmap: u32::from_le_bytes([buf[55], buf[56], buf[57], buf[58]]),
+        })
+    }
+
+    pub fn encode_with_role(&self, sender_role: u8, out: &mut [u8; JOIN_REQ_WITH_ROLE_LEN]) {
+        let mut base = [0u8; JOIN_REQ_LEN];
+        self.encode(&mut base);
+        out[0..JOIN_REQ_LEN].copy_from_slice(&base);
+        out[JOIN_REQ_LEN] = sender_role;
+    }
+
+    pub fn decode_with_role(buf: &[u8]) -> Result<(Self, u8), CodecError> {
+        if buf.len() != JOIN_REQ_WITH_ROLE_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let req = Self::decode(&buf[..JOIN_REQ_LEN])?;
+        Ok((req, buf[JOIN_REQ_LEN]))
+    }
+}
+
 /// `JOIN_ACK` (`MsgType = 0x09`) frame payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinAck {
@@ -118,6 +168,47 @@ pub struct JoinAck {
     pub tdma_phase_ms: u32,
     pub active_epoch: u16,
     pub lease_ttl_s: u32,
+}
+
+impl JoinAck {
+    pub fn encode(&self, out: &mut [u8; JOIN_ACK_LEN]) {
+        out[0..4].copy_from_slice(&self.repeater_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.working_freq_hz.to_le_bytes());
+        out[8..10].copy_from_slice(&self.working_phy.to_le_bytes());
+        out[10..14].copy_from_slice(&self.tdma_phase_ms.to_le_bytes());
+        out[14..16].copy_from_slice(&self.active_epoch.to_le_bytes());
+        out[16..20].copy_from_slice(&self.lease_ttl_s.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
+        if buf.len() != JOIN_ACK_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        Ok(Self {
+            repeater_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            working_freq_hz: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            working_phy: u16::from_le_bytes([buf[8], buf[9]]),
+            tdma_phase_ms: u32::from_le_bytes([buf[10], buf[11], buf[12], buf[13]]),
+            active_epoch: u16::from_le_bytes([buf[14], buf[15]]),
+            lease_ttl_s: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        })
+    }
+
+    pub fn encode_with_head_seq(&self, head_seq: u32, out: &mut [u8; JOIN_ACK_WITH_HEAD_SEQ_LEN]) {
+        let mut base = [0u8; JOIN_ACK_LEN];
+        self.encode(&mut base);
+        out[0..JOIN_ACK_LEN].copy_from_slice(&base);
+        out[JOIN_ACK_LEN..JOIN_ACK_WITH_HEAD_SEQ_LEN].copy_from_slice(&head_seq.to_le_bytes());
+    }
+
+    pub fn decode_with_head_seq(buf: &[u8]) -> Result<(Self, u32), CodecError> {
+        if buf.len() != JOIN_ACK_WITH_HEAD_SEQ_LEN {
+            return Err(CodecError::TruncatedInput);
+        }
+        let ack = Self::decode(&buf[..JOIN_ACK_LEN])?;
+        let head_seq = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        Ok((ack, head_seq))
+    }
 }
 
 /// Adaptive Hashcash PoW difficulty: `8` bits baseline, scaling to `16` bits when `disc_util_pct > 25%`.
@@ -158,34 +249,42 @@ pub fn verify_join_pow(req: &JoinReq, pow_bits: u8, hasher: &impl CryptoHash) ->
     leading_zero_bits(&digest) >= pow_bits
 }
 
+/// Bounded deterministic Hashcash PoW solver for `JoinReq`.
+/// Increments `req.pow_nonce` up to `max_iters` times until `verify_join_pow` succeeds.
+pub fn solve_join_pow(
+    req: &mut JoinReq,
+    pow_bits: u8,
+    max_iters: u32,
+    hasher: &impl CryptoHash,
+) -> bool {
+    let mut i = 0u32;
+    while i < max_iters {
+        if verify_join_pow(req, pow_bits, hasher) {
+            return true;
+        }
+        req.pow_nonce = req.pow_nonce.wrapping_add(1);
+        i += 1;
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingAdmissionEntry {
-    pub occupied: bool,
     pub pubkey_hash: u32,
     pub tier: RepTier,
     pub admitted_at_s: u64,
     pub cap_bitmap: u32,
 }
 
-impl PendingAdmissionEntry {
-    pub const EMPTY: Self = Self {
-        occupied: false,
-        pubkey_hash: 0,
-        tier: RepTier::Unverified,
-        admitted_at_s: 0,
-        cap_bitmap: 0,
-    };
-}
-
 /// Bounded anchor-side pending peer admission table (`MAX_PENDING = 64` on anchor, excluded from Leaf SRAM).
 pub struct JoinAdmissionTable<const MAX_PENDING: usize> {
-    entries: [PendingAdmissionEntry; MAX_PENDING],
+    entries: [Option<PendingAdmissionEntry>; MAX_PENDING],
 }
 
 impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
     pub const fn new() -> Self {
         Self {
-            entries: [PendingAdmissionEntry::EMPTY; MAX_PENDING],
+            entries: [None; MAX_PENDING],
         }
     }
 
@@ -193,7 +292,7 @@ impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
         let mut c = 0;
         let mut i = 0;
         while i < MAX_PENDING {
-            if self.entries[i].occupied {
+            if self.entries[i].is_some() {
                 c += 1;
             }
             i += 1;
@@ -201,74 +300,116 @@ impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
         c
     }
 
-    /// Admit a joining peer enforcing `1` session per pubkey per `60 s` and strict `RepTier` eviction.
+    /// Look up the admitted `RepTier` for `pubkey_hash`, defaulting to `RepTier::Unverified`.
+    pub fn lookup_tier(&self, pubkey_hash: u32) -> RepTier {
+        let mut i = 0;
+        while i < MAX_PENDING {
+            if let Some(e) = self.entries[i] {
+                if e.pubkey_hash == pubkey_hash {
+                    return e.tier;
+                }
+            }
+            i += 1;
+        }
+        RepTier::Unverified
+    }
+
+    /// Admit a joining peer enforcing:
+    /// 1. `1` session per pubkey per `60 s` cooldown (refreshing expired slots without `RepTier` downgrade),
+    /// 2. free (`None`) slots first before touching any occupied slot (even expired),
+    /// 3. strict `RepTier` eviction (`e.tier < tier`) ordered by `(e.tier, e.admitted_at_s)`,
+    /// 4. expired equal-tier replacement (`e.tier <= tier` and elapsed `>= 60 s`) before rejecting.
     pub fn admit(&mut self, pubkey_hash: u32, tier: RepTier, now_s: u64, cap_bitmap: u32) -> bool {
         if MAX_PENDING == 0 {
             return false;
         }
-        // Reject duplicate active session within 60 s cooldown
+        // 1. Reject duplicate active session within 60 s cooldown; refresh expired same-pubkey slot.
         let mut i = 0;
         while i < MAX_PENDING {
-            let e = &mut self.entries[i];
-            if e.occupied && e.pubkey_hash == pubkey_hash {
-                if now_s.saturating_sub(e.admitted_at_s) < ADMISSION_PUBKEY_COOLDOWN_S {
-                    return false;
+            if let Some(e) = &mut self.entries[i] {
+                if e.pubkey_hash == pubkey_hash {
+                    if now_s.saturating_sub(e.admitted_at_s) < ADMISSION_PUBKEY_COOLDOWN_S {
+                        return false;
+                    }
+                    e.tier = if e.tier > tier { e.tier } else { tier };
+                    e.admitted_at_s = now_s;
+                    e.cap_bitmap = cap_bitmap;
+                    return true;
                 }
-                // Refresh expired slot
-                e.tier = tier;
-                e.admitted_at_s = now_s;
-                e.cap_bitmap = cap_bitmap;
-                return true;
             }
             i += 1;
         }
 
-        // First try free or >60s stale slot
+        // 2. Scan for a free (`None`) slot FIRST across all `0..MAX_PENDING` before evicting any occupied slot.
         let mut j = 0;
         while j < MAX_PENDING {
-            let e = &self.entries[j];
-            if !e.occupied || now_s.saturating_sub(e.admitted_at_s) >= ADMISSION_PUBKEY_COOLDOWN_S {
-                self.entries[j] = PendingAdmissionEntry {
-                    occupied: true,
+            if self.entries[j].is_none() {
+                self.entries[j] = Some(PendingAdmissionEntry {
                     pubkey_hash,
                     tier,
                     admitted_at_s: now_s,
                     cap_bitmap,
-                };
+                });
                 return true;
             }
             j += 1;
         }
 
-        // Evict lowest RepTier, breaking ties by oldest admitted_at_s
-        let mut victim: Option<usize> = None;
+        // 3. All slots occupied: prefer strictly lower `RepTier` victim (`e.tier < tier`),
+        //    ordered by lowest `(e.tier, e.admitted_at_s)` with deterministic lowest-index tie-break.
+        let mut lower_victim: Option<(usize, RepTier, u64)> = None;
         let mut k = 0;
         while k < MAX_PENDING {
-            let e = &self.entries[k];
-            if e.tier <= tier {
-                let better = match victim {
-                    None => true,
-                    Some(v) => {
-                        e.tier < self.entries[v].tier
-                            || (e.tier == self.entries[v].tier
-                                && e.admitted_at_s < self.entries[v].admitted_at_s)
+            if let Some(e) = self.entries[k] {
+                if e.tier < tier {
+                    let better = match lower_victim {
+                        None => true,
+                        Some((_, v_tier, v_at)) => (e.tier, e.admitted_at_s) < (v_tier, v_at),
+                    };
+                    if better {
+                        lower_victim = Some((k, e.tier, e.admitted_at_s));
                     }
-                };
-                if better {
-                    victim = Some(k);
                 }
             }
             k += 1;
         }
-
-        if let Some(idx) = victim {
-            self.entries[idx] = PendingAdmissionEntry {
-                occupied: true,
+        if let Some((idx, _, _)) = lower_victim {
+            self.entries[idx] = Some(PendingAdmissionEntry {
                 pubkey_hash,
                 tier,
                 admitted_at_s: now_s,
                 cap_bitmap,
-            };
+            });
+            return true;
+        }
+
+        // 4. Otherwise only replace an EXPIRED (`>= 60 s`) slot with `e.tier <= tier`
+        //    (never lets Unverified overwrite Allowlisted/PowBacked, and never evicts unexpired equal-tier slots).
+        let mut expired_victim: Option<(usize, RepTier, u64)> = None;
+        let mut m = 0;
+        while m < MAX_PENDING {
+            if let Some(e) = self.entries[m] {
+                if e.tier <= tier
+                    && now_s.saturating_sub(e.admitted_at_s) >= ADMISSION_PUBKEY_COOLDOWN_S
+                {
+                    let better = match expired_victim {
+                        None => true,
+                        Some((_, v_tier, v_at)) => (e.tier, e.admitted_at_s) < (v_tier, v_at),
+                    };
+                    if better {
+                        expired_victim = Some((m, e.tier, e.admitted_at_s));
+                    }
+                }
+            }
+            m += 1;
+        }
+        if let Some((idx, _, _)) = expired_victim {
+            self.entries[idx] = Some(PendingAdmissionEntry {
+                pubkey_hash,
+                tier,
+                admitted_at_s: now_s,
+                cap_bitmap,
+            });
             true
         } else {
             false
@@ -356,6 +497,238 @@ impl RendezvousState {
         self.missed_beacons = 0;
         self.working_cell_id = 0;
     }
+
+    /// Authoritative production transition for a sleepy `BatteryLeaf` waking on `TimerId::BeaconTick`.
+    ///
+    /// Computes incremental crystal drift (`delta_s` since `max(last_bcn_wake_ms, last_sync_ms)` so
+    /// drift never grows quadratically), records a missed beacon when `now_ms - last_sync_ms >= interval_ms`,
+    /// requests progressive RX widening + proactive `LeafCursorSync` on transient misses, and fails
+    /// over to `UnkeyedDiscovery` on drift overflow or `MAX_MISSED_BEACONS_BEFORE_FALLBACK` misses.
+    pub fn evaluate_leaf_beacon_wake(
+        &mut self,
+        now_ms: u64,
+        last_sync_ms: u64,
+        last_bcn_wake_ms: u64,
+        beacon_interval_s: u64,
+        xtal_ppm: u32,
+    ) -> LeafBeaconWakeDecision {
+        let interval_s = beacon_interval_s.clamp(30, 600);
+        let interval_ms = interval_s.saturating_mul(1_000);
+        let prev_wake_ms = if last_bcn_wake_ms > last_sync_ms {
+            last_bcn_wake_ms
+        } else {
+            last_sync_ms
+        };
+        let delta_s = (now_ms.saturating_sub(prev_wake_ms) / 1_000) as u32;
+        if self.phase == RendezvousPhase::LocalWorkingSlot && delta_s > 0 {
+            let guard_ms = drift_guard_ms(xtal_ppm, interval_s as u32);
+            self.max_guard_ms = guard_ms.max(DEFAULT_MAX_GUARD_MS);
+            self.advance_crystal_drift(delta_s, xtal_ppm);
+            if self.phase == RendezvousPhase::SyncLostFallback {
+                return LeafBeaconWakeDecision::FailoverToDiscovery;
+            }
+        }
+        let missed_since_sync = self.phase == RendezvousPhase::LocalWorkingSlot
+            && last_sync_ms > 0
+            && now_ms.saturating_sub(last_sync_ms) >= interval_ms;
+        if missed_since_sync {
+            self.record_missed_beacon();
+            if self.phase == RendezvousPhase::SyncLostFallback {
+                return LeafBeaconWakeDecision::FailoverToDiscovery;
+            }
+        }
+        let capped_misses = (self.missed_beacons as u64).min(4);
+        LeafBeaconWakeDecision::Listen {
+            extra_window_ms: capped_misses.saturating_mul(150),
+            proactive_cursor_sync: missed_since_sync,
+        }
+    }
+}
+
+/// Active periodic `MicroAnchorPull` schedule bound to a specific `cell_id` so a stale
+/// timer for an evicted/replaced `MicroAnchor` can never clear the active peer's schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledMicroPull {
+    pub cell_id: u32,
+    pub at_ms: u64,
+}
+
+/// Returns `true` iff a candidate `MicroAnchor` advert/`JoinAck` should replace the current
+/// `best_micro_cell_id`. Simultaneous `JoinAck`s from multiple 1-hop `MicroAnchor`s during
+/// initial join never churn a fresh selection; replacement only occurs when none is set,
+/// the same cell refreshes, or the current cell has been silent for `> 60_000 ms`.
+#[inline]
+pub const fn should_replace_micro_anchor(
+    cur: Option<(u32, u64)>,
+    cand_cell_id: u32,
+    now_ms: u64,
+) -> bool {
+    match cur {
+        None => true,
+        Some((cur_cid, cur_last_heard_ms)) => {
+            cur_cid == cand_cell_id || now_ms.saturating_sub(cur_last_heard_ms) > 60_000
+        }
+    }
+}
+
+/// Returns `true` iff a leaf has an active (or terminal horizon) hilltop beacon wake, heard
+/// that hilltop within `2 * beacon_interval_ms`, and has healthy bidirectional uplink EWMA.
+#[inline]
+pub const fn is_hilltop_sync_healthy(
+    has_active_or_terminal_wake: bool,
+    last_heard_ms: u64,
+    now_ms: u64,
+    beacon_interval_ms: u64,
+    uplink_ewma_permille: u16,
+    alligator_cooldown_until_ms: u64,
+) -> bool {
+    has_active_or_terminal_wake
+        && uplink_ewma_permille >= 350
+        && alligator_cooldown_until_ms <= now_ms
+        && now_ms.saturating_sub(last_heard_ms) <= beacon_interval_ms.saturating_mul(2)
+}
+
+/// Maximum `HilltopAnchor` broadcast `JoinAck` stagger delay (ms), strictly preceding `MicroAnchor`
+/// replies so HilltopAnchors win LoS leaves without colliding and `MicroAnchor`s cancel on overhear.
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`HILLTOP_ACK_MAX_DELAY_MS`).
+pub const HILLTOP_JOIN_ACK_MAX_DELAY_MS: u64 = 460;
+/// Minimum `MicroAnchor` broadcast `JoinAck` deferral delay (ms).
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`MICRO_ACK_MIN_DELAY_MS`).
+pub const MICRO_JOIN_ACK_MIN_DELAY_MS: u64 = 580;
+/// Minimum EU868 leaf discovery dwell window (ms), guaranteeing headroom for
+/// `JoinReq` ToA + worst-case `MicroAnchor` deferral (`580 + 3*80 = 820 ms`) + `JoinAck` ToA.
+pub const EU868_MIN_DISC_DWELL_MS: u32 = 1_400;
+/// `JoinReq.cap_bitmap` flag indicating the leaf has already tried initial hilltop-only
+/// discovery scans without locking and now explicitly solicits nearby `MicroAnchor` proxies.
+/// Synchronized with `formal/quint/eu868_discovery.qnt` (`leafSolicitsMicro`).
+pub const CAP_JOIN_NEEDS_MICRO_ANCHOR: u32 = 1 << 4;
+
+const _: () = assert!(HILLTOP_JOIN_ACK_MAX_DELAY_MS < MICRO_JOIN_ACK_MIN_DELAY_MS);
+const _: () = assert!(EU868_MIN_DISC_DWELL_MS as u64 >= MICRO_JOIN_ACK_MIN_DELAY_MS + 3 * 80 + 400);
+
+/// Pure single-owner escalation gate deciding whether a broadcast `JoinReq` sets
+/// [`CAP_JOIN_NEEDS_MICRO_ANCHOR`] to solicit `MicroAnchor` proxies.
+///
+/// - On EU868 (`discovery_freq_hz != working_freq_hz`), attempts 1 (`868.1 MHz`) and 2
+///   (`869.525 MHz`) solicit `HilltopAnchor`s only so `MicroAnchor`s never hijack LoS leaves
+///   or jam `869.525 MHz`; attempt `>= 3` sets `CAP_JOIN_NEEDS_MICRO_ANCHOR` so shadowed
+///   indoor leaves reliably lock onto a `MicroAnchor`.
+/// - On US915 (`discovery_freq_hz == working_freq_hz`), attempt 1 solicits `HilltopAnchor`s
+///   only and attempt `>= 2` escalates to `MicroAnchor`s (`~9 s` failover for shadowed leaves).
+#[inline]
+pub const fn should_solicit_micro_anchor(
+    region: crate::regulatory::SimRegime,
+    working_freq_hz: u32,
+    discovery_freq_hz: u32,
+    attempts_after: u8,
+) -> bool {
+    if matches!(region, crate::regulatory::SimRegime::Eu868) && discovery_freq_hz != working_freq_hz
+    {
+        attempts_after >= 3
+    } else {
+        attempts_after >= 2
+    }
+}
+
+/// Pure single-owner EU868/US915 discovery scan channel selector.
+///
+/// Returns `(scan_freq_hz, is_discovery_channel)`. On EU868 where `discovery_freq_hz != working_freq_hz`,
+/// odd scan attempts fall back to `working_freq_hz` (`is_discovery_channel = false`), and the caller
+/// MUST actively emit `JoinReq` on `scan_freq_hz` so `HilltopAnchor`s (listening on `working_freq_hz`
+/// ~98.7% of the time) receive `JoinReq`s and reply on the exact matching frequency.
+#[inline]
+pub const fn plan_discovery_scan_freq(
+    region: crate::regulatory::SimRegime,
+    working_freq_hz: u32,
+    discovery_freq_hz: u32,
+    is_odd_attempt: bool,
+) -> (u32, bool) {
+    if matches!(region, crate::regulatory::SimRegime::Eu868)
+        && discovery_freq_hz != working_freq_hz
+        && is_odd_attempt
+    {
+        (working_freq_hz, false)
+    } else {
+        (discovery_freq_hz, true)
+    }
+}
+
+/// Pure single-owner `JoinAck` stagger/deferral delay (ms) for EU868 single-channel de-collision.
+///
+/// - Targeted `JoinReq` (`is_explicit_target == true`) or non-EU868 returns `0` (immediate reply).
+/// - Broadcast `JoinReq` on EU868 staggers `HilltopAnchor`s in `[20, 380] ms <= 460 ms` (strongest
+///   SNR replies first) and defers `MicroAnchor`s to `[580, 820] ms >= 580 ms` so `MicroAnchor`s
+///   never collide with `HilltopAnchor`s and cancel via overhearing whenever a `HilltopAnchor` answers.
+#[inline]
+pub const fn plan_join_ack_delay_ms(
+    region: crate::regulatory::SimRegime,
+    role: crate::reconcile::NodeRoleKind,
+    snr_db_x4: i16,
+    node_idx: u16,
+    is_explicit_target: bool,
+) -> u64 {
+    if is_explicit_target || !matches!(region, crate::regulatory::SimRegime::Eu868) {
+        return 0;
+    }
+    match role {
+        crate::reconcile::NodeRoleKind::HilltopAnchor => {
+            let gap = 48i32 - (snr_db_x4 as i32);
+            let clamped_gap = if gap < 0 { 0 } else { gap };
+            let rank_raw = clamped_gap / 16;
+            let snr_rank = if rank_raw > 3 { 3u64 } else { rank_raw as u64 };
+            20 + snr_rank * 80 + ((node_idx % 4) as u64) * 40
+        }
+        crate::reconcile::NodeRoleKind::MicroAnchor => {
+            MICRO_JOIN_ACK_MIN_DELAY_MS + ((node_idx % 4) as u64) * 80
+        }
+        _ => 0,
+    }
+}
+
+/// Pure single-owner EU868 `DiscoveryBeaconTick` cadence (ms) for infrastructure roles.
+///
+/// Aligns `MicroAnchor` discovery visits with `beacon_interval_s` instead of `12 s` so
+/// `MicroAnchor`s do not abandon `working_freq_hz` 10% of the hour (missing hilltop beacons)
+/// or hijack `868.1 MHz` discovery before `HilltopAnchor`s can respond.
+#[inline]
+pub const fn discovery_beacon_interval_ms(beacon_interval_s: u64) -> u64 {
+    let clamped = if beacon_interval_s < 30 {
+        30
+    } else if beacon_interval_s > 600 {
+        600
+    } else {
+        beacon_interval_s
+    };
+    clamped * 1_000
+}
+
+/// Returns `true` iff a `BatteryLeaf` has at least one active discovery or sync wake path
+/// (`DiscoveryScan` while not in `LocalWorkingSlot`, scheduled hilltop `BeaconTick`, or
+/// scheduled `MicroAnchorPull`).
+#[inline]
+pub const fn leaf_has_active_sync_path(
+    phase: RendezvousPhase,
+    scheduled_beacon_wake_ms: u64,
+    scheduled_micro_pull_ms: u64,
+    now_ms: u64,
+) -> bool {
+    !matches!(phase, RendezvousPhase::LocalWorkingSlot)
+        || scheduled_beacon_wake_ms > now_ms
+        || scheduled_micro_pull_ms > now_ms
+}
+
+/// Authoritative decision returned by [`RendezvousState::evaluate_leaf_beacon_wake`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafBeaconWakeDecision {
+    /// Stay in `LocalWorkingSlot`, widen the beacon RX listen window by `extra_window_ms`,
+    /// and schedule a proactive fallback `LeafCursorSync` when `proactive_cursor_sync` is `true`.
+    Listen {
+        extra_window_ms: u64,
+        proactive_cursor_sync: bool,
+    },
+    /// Drift overflow or `MAX_MISSED_BEACONS_BEFORE_FALLBACK` consecutive misses:
+    /// increment `drift_sync_losses` and start an `UnkeyedDiscovery` scan.
+    FailoverToDiscovery,
 }
 
 /// Channel configuration parameters carried in two-phase `ConfigEpoch` (`0x0A`) frames.

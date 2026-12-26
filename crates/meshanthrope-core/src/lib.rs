@@ -16,15 +16,22 @@ pub mod conformance;
 pub mod crypto;
 pub mod discovery;
 pub mod dtn;
+pub mod iblt;
 pub mod identity;
 pub mod mailbox;
 pub mod persistence;
 pub mod power;
+pub mod rateless_iblt;
 pub mod reconcile;
+pub mod records;
 pub mod regulatory;
+pub mod rlnc;
+pub mod rtc_margin;
 pub mod sram;
+pub mod state_plane;
 pub mod toa;
 pub mod ulp;
+pub mod wire_intent;
 
 #[cfg(kani)]
 mod kani_proofs;

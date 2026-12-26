@@ -1,0 +1,15 @@
+[package]
+name = "meshtastic-forwarding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded, safe Meshtastic forwarding primitives"
+
+[dependencies]
+mesh-forwarding-api = { path = "../mesh-forwarding-api" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

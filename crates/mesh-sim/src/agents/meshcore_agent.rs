@@ -19,12 +19,14 @@ use meshanthrope_core::codec::{
     decode_frame, encode_frame, FrameHeader, HeaderProfile, MsgType, MAX_INNER_MTU,
 };
 use meshanthrope_core::dtn::Priority;
+use meshanthrope_core::records::{RecordEnvelope, RecordIndex};
 use meshanthrope_core::regulatory::{legal_fhss_channels_for_phy, select_tx_channel, SimRegime};
 use meshanthrope_core::toa::PhyModulation;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const FLAG_MC_SENDER_REPEATER: u8 = 0x20;
+const FLAG_MC_RECORD: u8 = 0x40;
 const MC_SUBTYPE_DATA: u8 = 0x01;
 const MC_SUBTYPE_ROOM_POLL_REQ: u8 = 0x02;
 const MC_SUBTYPE_ROOM_POLL_RESP: u8 = 0x03;
@@ -34,6 +36,8 @@ const TAG_MC_ROOM_POLL: u16 = 0x4302;
 const TAG_MC_ROOM_RESP: u16 = 0x4303;
 
 const POLL_BITMAP_BYTES: usize = 32; // 256-bit sliding window
+const MC_DATA_HDR_LEN: usize = 7;
+const MAX_MC_DATA_PAYLOAD: usize = 216 - MC_DATA_HDR_LEN;
 
 struct QueuedMcTx {
     bytes: [u8; MAX_INNER_MTU],
@@ -44,13 +48,13 @@ struct QueuedMcTx {
 struct PendingMcRelay {
     event_id: u32,
     hops_left: u8,
-    body_len: usize,
     prio_u8: u8,
+    payload: Vec<u8>,
 }
 
 struct PendingPollResp {
     leaf_uid: u32,
-    eids: Vec<u32>,
+    items: Vec<(u32, Vec<u8>)>,
 }
 
 pub struct MeshCoreAgent {
@@ -63,6 +67,8 @@ pub struct MeshCoreAgent {
     sim_regime: SimRegime,
     base_phy: PhyModulation,
     working_freq_hz: u32,
+    tx_power_dbm: i32,
+    antenna_gain_dbi: f64,
     sim_duration_ms: u64,
     fhss_hop_cursor: usize,
     active_tx: Option<TxId>,
@@ -71,6 +77,8 @@ pub struct MeshCoreAgent {
     contiguous_watermark: u32,
     relayed_events: HashSet<u32>,
     room_store: Vec<u32>,
+    room_payloads: HashMap<u32, Vec<u8>>,
+    received_payloads: HashMap<u32, Vec<u8>>,
     repeater_snrs: HashMap<u32, (i16, u64)>,
     cached_repeater_uid: Option<u32>,
     pending_relays: HashMap<u32, PendingMcRelay>,
@@ -93,6 +101,8 @@ impl MeshCoreAgent {
             sim_regime: cfg.region.to_sim_regime(),
             base_phy: cfg.phy.to_modulation(),
             working_freq_hz: cfg.region.default_freq_hz(),
+            tx_power_dbm: nd.tx_power_dbm,
+            antenna_gain_dbi: nd.antenna_gain_dbi,
             sim_duration_ms: duration_ms,
             fhss_hop_cursor: 0,
             active_tx: None,
@@ -101,6 +111,8 @@ impl MeshCoreAgent {
             contiguous_watermark: 1,
             relayed_events: HashSet::new(),
             room_store: Vec::new(),
+            room_payloads: HashMap::new(),
+            received_payloads: HashMap::new(),
             repeater_snrs: HashMap::new(),
             cached_repeater_uid: None,
             pending_relays: HashMap::new(),
@@ -108,6 +120,11 @@ impl MeshCoreAgent {
             tx_queue: VecDeque::new(),
             last_telemetry: None,
         }
+    }
+
+    /// Inspect the real payload bytes delivered to this agent for `event_id`.
+    pub fn received_payload(&self, event_id: u32) -> Option<&[u8]> {
+        self.received_payloads.get(&event_id).map(Vec::as_slice)
     }
 
     fn next_tx_freq(&mut self) -> u32 {
@@ -126,14 +143,22 @@ impl MeshCoreAgent {
         freq
     }
 
-    fn mark_seen(&mut self, event_id: u32) -> bool {
+    fn mark_seen(&mut self, event_id: u32, wire_payload: &[u8], app_body: &[u8]) -> bool {
         let newly = self.seen_events.insert(event_id);
         if newly {
+            self.received_payloads.insert(
+                event_id,
+                app_body[..app_body.len().min(MAX_MC_DATA_PAYLOAD)].to_vec(),
+            );
             while self.seen_events.contains(&self.contiguous_watermark) {
                 self.contiguous_watermark = self.contiguous_watermark.saturating_add(1);
             }
             if self.is_repeater && !self.room_store.contains(&event_id) {
                 self.room_store.push(event_id);
+                self.room_payloads.insert(
+                    event_id,
+                    wire_payload[..wire_payload.len().min(MAX_MC_DATA_PAYLOAD)].to_vec(),
+                );
             }
         }
         newly
@@ -157,11 +182,18 @@ impl MeshCoreAgent {
             return;
         }
         let freq_hz = self.next_tx_freq();
+        let tx_power_cb = crate::radio::nominal_frame_tx_power_cb(
+            self.region,
+            freq_hz,
+            self.tx_power_dbm,
+            self.antenna_gain_dbi,
+        );
         let tx_id = self.next_tx_id;
         if out.push(NodeOutput::RadioTx {
             tx_id,
             freq_hz,
             phy: self.base_phy,
+            tx_power_cb,
             bytes: frame,
             len,
         }) {
@@ -186,21 +218,23 @@ impl MeshCoreAgent {
         event_id: u32,
         hops_left: u8,
         prio_u8: u8,
-        raw_payload_len: usize,
+        payload: &[u8],
     ) -> Option<([u8; MAX_INNER_MTU], usize)> {
-        let body_len = raw_payload_len.clamp(7, 216);
+        let plen = payload.len().min(MAX_MC_DATA_PAYLOAD);
+        let body_len = MC_DATA_HDR_LEN + plen;
         let mut body = [0u8; 216];
         body[0] = MC_SUBTYPE_DATA;
         body[1..5].copy_from_slice(&event_id.to_le_bytes());
         body[5] = hops_left;
         body[6] = prio_u8;
+        body[MC_DATA_HDR_LEN..body_len].copy_from_slice(&payload[..plen]);
         let hdr = FrameHeader {
             msg_type: MsgType::DataBundle as u8,
             proto_ver: 1,
             src_node: src_uid,
             dst_node: dst_uid,
             epoch: 1,
-            flags_suite: self.flags_suite(),
+            flags_suite: self.flags_suite() | FLAG_MC_RECORD,
             scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
@@ -234,46 +268,55 @@ impl MeshCoreAgent {
 impl NodeAgent for MeshCoreAgent {
     fn step(&mut self, input: NodeInput<'_>, out: &mut dyn OutputSink) {
         match input {
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms,
                 event_id,
                 priority,
                 dst,
-                payload,
+                index,
+                body,
             } => {
                 if now_ms < self.join_time_ms {
                     return;
                 }
-                self.mark_seen(event_id);
-                self.relayed_events.insert(event_id);
-                let _ = out.push(NodeOutput::AppDeliver { event_id });
+                let Ok(envelope) = RecordEnvelope::new(index, body) else {
+                    return;
+                };
+                let mut wire_buf = [0u8; MAX_MC_DATA_PAYLOAD];
+                if let Ok(idx_len) = index.encode(&mut wire_buf) {
+                    let body_copy = body.len().min(MAX_MC_DATA_PAYLOAD.saturating_sub(idx_len));
+                    wire_buf[idx_len..idx_len + body_copy].copy_from_slice(&body[..body_copy]);
+                    self.mark_seen(event_id, &wire_buf[..idx_len + body_copy], body);
+                    self.relayed_events.insert(event_id);
+                    let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
 
-                let prio_u8 = Self::priority_to_u8(priority);
-                let dst_hint = self.cached_repeater_uid.or(dst);
-                let dst_uid = dst_hint.unwrap_or(u32::MAX);
-                if let Some((frame, len)) = self.encode_data_frame(
-                    self.node_uid,
-                    dst_uid,
-                    event_id,
-                    3,
-                    prio_u8,
-                    payload.len(),
-                ) {
-                    let class = match priority {
-                        Priority::P0Sos => TxTrafficClass::P0,
-                        Priority::P1Standard => TxTrafficClass::P1,
-                        Priority::P2Backfill => TxTrafficClass::P2,
-                    };
-                    self.emit_or_queue_tx(
-                        frame,
-                        len,
-                        TxTelemetry {
-                            class,
-                            dst_uid: dst_hint,
-                            is_discovery: false,
-                        },
-                        out,
-                    );
+                    let prio_u8 = Self::priority_to_u8(priority);
+                    let dst_hint = self.cached_repeater_uid.or(dst);
+                    let dst_uid = dst_hint.unwrap_or(u32::MAX);
+                    if let Some((frame, len)) = self.encode_data_frame(
+                        self.node_uid,
+                        dst_uid,
+                        event_id,
+                        3,
+                        prio_u8,
+                        &wire_buf[..idx_len + body_copy],
+                    ) {
+                        let class = match priority {
+                            Priority::P0Sos => TxTrafficClass::P0,
+                            Priority::P1Standard => TxTrafficClass::P1,
+                            Priority::P2Backfill => TxTrafficClass::P2,
+                        };
+                        self.emit_or_queue_tx(
+                            frame,
+                            len,
+                            TxTelemetry {
+                                class,
+                                dst_uid: dst_hint,
+                                is_discovery: false,
+                            },
+                            out,
+                        );
+                    }
                 }
             }
             NodeInput::RadioRx {
@@ -299,13 +342,24 @@ impl NodeAgent for MeshCoreAgent {
                 }
 
                 match body[0] {
-                    MC_SUBTYPE_DATA if body.len() >= 7 => {
+                    MC_SUBTYPE_DATA
+                        if body.len() >= MC_DATA_HDR_LEN
+                            && (hdr.flags_suite & FLAG_MC_RECORD) != 0 =>
+                    {
                         let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
                         let hops_left = body[5];
                         let prio_u8 = body[6];
-                        let newly = self.mark_seen(event_id);
+                        let rx_payload = &body[MC_DATA_HDR_LEN..];
+                        let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) else {
+                            return;
+                        };
+                        let rec_body = &rx_payload[idx_len..];
+                        let Ok(envelope) = RecordEnvelope::new(index, rec_body) else {
+                            return;
+                        };
+                        let newly = self.mark_seen(event_id, rx_payload, rec_body);
                         if newly {
-                            let _ = out.push(NodeOutput::AppDeliver { event_id });
+                            let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
                             if self.is_repeater
                                 && hops_left > 1
                                 && self.relayed_events.insert(event_id)
@@ -323,8 +377,8 @@ impl NodeAgent for MeshCoreAgent {
                                     PendingMcRelay {
                                         event_id,
                                         hops_left: hops_left - 1,
-                                        body_len: body.len(),
                                         prio_u8,
+                                        payload: rx_payload.to_vec(),
                                     },
                                 );
                                 let _ = out.push(NodeOutput::SetTimer {
@@ -345,6 +399,7 @@ impl NodeAgent for MeshCoreAgent {
                         let base_eid = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
                         let bitmap = &body[5..5 + POLL_BITMAP_BYTES];
                         let mut missing = Vec::new();
+                        let mut packed_bytes = 2usize;
                         for &eid in self.room_store.iter().rev() {
                             if eid < base_eid {
                                 continue;
@@ -356,7 +411,14 @@ impl NodeAgent for MeshCoreAgent {
                                 false
                             };
                             if !already_seen {
-                                missing.push(eid);
+                                let payload =
+                                    self.room_payloads.get(&eid).cloned().unwrap_or_default();
+                                let entry_len = 5 + payload.len().min(MAX_MC_DATA_PAYLOAD);
+                                if packed_bytes + entry_len > 216 && !missing.is_empty() {
+                                    break;
+                                }
+                                packed_bytes += entry_len;
+                                missing.push((eid, payload));
                                 if missing.len() >= 12 {
                                     break;
                                 }
@@ -365,7 +427,7 @@ impl NodeAgent for MeshCoreAgent {
                         if !missing.is_empty() {
                             self.pending_poll_resps.push_back(PendingPollResp {
                                 leaf_uid: hdr.src_node,
-                                eids: missing,
+                                items: missing,
                             });
                             let _ = out.push(NodeOutput::SetTimer {
                                 at_ms: now_ms.saturating_add(15),
@@ -382,9 +444,9 @@ impl NodeAgent for MeshCoreAgent {
                             && body.len() >= 2 =>
                     {
                         let cnt = (body[1] as usize).min(12);
-                        for i in 0..cnt {
-                            let pos = 2 + i * 4;
-                            if pos + 4 > body.len() {
+                        let mut pos = 2usize;
+                        for _ in 0..cnt {
+                            if pos + 5 > body.len() {
                                 break;
                             }
                             let eid = u32::from_le_bytes([
@@ -393,8 +455,23 @@ impl NodeAgent for MeshCoreAgent {
                                 body[pos + 2],
                                 body[pos + 3],
                             ]);
-                            if self.mark_seen(eid) {
-                                let _ = out.push(NodeOutput::AppDeliver { event_id: eid });
+                            let plen = body[pos + 4] as usize;
+                            pos += 5;
+                            if pos + plen > body.len() {
+                                break;
+                            }
+                            let rx_payload = &body[pos..pos + plen];
+                            pos += plen;
+                            if let Ok((index, idx_len)) = RecordIndex::decode(rx_payload) {
+                                let rec_body = &rx_payload[idx_len..];
+                                if let Ok(envelope) = RecordEnvelope::new(index, rec_body) {
+                                    if self.mark_seen(eid, rx_payload, rec_body) {
+                                        let _ = out.push(NodeOutput::RecordDeliver {
+                                            event_id: eid,
+                                            envelope,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -414,7 +491,7 @@ impl NodeAgent for MeshCoreAgent {
                             relay.event_id,
                             relay.hops_left,
                             relay.prio_u8,
-                            relay.body_len,
+                            &relay.payload,
                         ) {
                             self.emit_or_queue_tx(
                                 frame,
@@ -481,15 +558,22 @@ impl NodeAgent for MeshCoreAgent {
                 }
                 TAG_MC_ROOM_RESP => {
                     if let Some(resp) = self.pending_poll_resps.pop_front() {
-                        let cnt = resp.eids.len().min(12);
-                        let padded_len = (2 + cnt * 16).min(216).max(2 + cnt * 4);
                         let mut body = [0u8; 216];
                         body[0] = MC_SUBTYPE_ROOM_POLL_RESP;
-                        body[1] = cnt as u8;
-                        for (i, &eid) in resp.eids.iter().take(cnt).enumerate() {
-                            let pos = 2 + i * 4;
+                        let mut pos = 2usize;
+                        let mut cnt = 0u8;
+                        for (eid, payload) in resp.items.iter().take(12) {
+                            let plen = payload.len().min(MAX_MC_DATA_PAYLOAD);
+                            if pos + 5 + plen > body.len() {
+                                break;
+                            }
                             body[pos..pos + 4].copy_from_slice(&eid.to_le_bytes());
+                            body[pos + 4] = plen as u8;
+                            body[pos + 5..pos + 5 + plen].copy_from_slice(&payload[..plen]);
+                            pos += 5 + plen;
+                            cnt += 1;
                         }
+                        body[1] = cnt;
                         let hdr = FrameHeader {
                             msg_type: MsgType::DataBundle as u8,
                             proto_ver: 1,
@@ -500,12 +584,9 @@ impl NodeAgent for MeshCoreAgent {
                             scope_id: None,
                         };
                         let mut frame = [0u8; MAX_INNER_MTU];
-                        if let Ok(len) = encode_frame(
-                            HeaderProfile::Baseline,
-                            &hdr,
-                            &body[..padded_len],
-                            &mut frame,
-                        ) {
+                        if let Ok(len) =
+                            encode_frame(HeaderProfile::Baseline, &hdr, &body[..pos], &mut frame)
+                        {
                             self.emit_or_queue_tx(
                                 frame,
                                 len,
@@ -521,7 +602,9 @@ impl NodeAgent for MeshCoreAgent {
                 }
                 _ => {}
             },
-            NodeInput::Timer { .. } | NodeInput::CadActivity { .. } => {}
+            NodeInput::Timer { .. }
+            | NodeInput::CadActivity { .. }
+            | NodeInput::ClockSourceUpdated { .. } => {}
             NodeInput::TxDone { tx_id, .. } => {
                 if self.active_tx != Some(tx_id) {
                     return;
@@ -586,6 +669,7 @@ mod tests {
             noise_floor_offset_db: 0.0,
             join_time_ms: 0,
             waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
         };
 
         for (repeaters, expected_uid) in [
@@ -649,5 +733,178 @@ mod tests {
             assert_eq!(body[0], MC_SUBTYPE_ROOM_POLL_REQ);
             assert_eq!(header.dst_node, expected_uid);
         }
+    }
+
+    #[test]
+    fn meshcore_preserves_real_payload_bytes_across_relay_and_room_poll() {
+        let cfg = SimConfig::default();
+        let rep_node = SimNode {
+            id: 0,
+            node_uid: 0xA0,
+            label: "R0".to_string(),
+            role: NodeRole::RepeaterHilltop,
+            is_micro_anchor: false,
+            board: Default::default(),
+            x_m: 0.0,
+            y_m: 0.0,
+            elev_m: 0.0,
+            mast_m: 20.0,
+            tx_power_dbm: 22,
+            antenna_gain_dbi: 5.0,
+            noise_floor_offset_db: 0.0,
+            join_time_ms: 0,
+            waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
+        };
+        let leaf_node = SimNode {
+            id: 1,
+            node_uid: 0xB1,
+            label: "Leaf".to_string(),
+            role: NodeRole::NewClient,
+            is_micro_anchor: false,
+            board: Default::default(),
+            x_m: 100.0,
+            y_m: 0.0,
+            elev_m: 0.0,
+            mast_m: 1.5,
+            tx_power_dbm: 20,
+            antenna_gain_dbi: 0.0,
+            noise_floor_offset_db: 0.0,
+            join_time_ms: 0,
+            waypoints: Vec::new(),
+            subscribed_scopes: Vec::new(),
+        };
+        let mut rep = MeshCoreAgent::for_node(&rep_node, 60_000, &cfg);
+        let mut leaf = MeshCoreAgent::for_node(&leaf_node, 60_000, &cfg);
+        let payload = b"RoomServer real payload 2026";
+        let index = crate::workload::synthetic_record_index(
+            rep_node.node_uid,
+            "BOARD_POST",
+            1,
+            1,
+            1_000,
+            crate::workload::AppPriority::P1,
+            payload.len(),
+        );
+
+        // Repeater originates event 1
+        let mut out_rep = AgentOutputBuf::<8>::new();
+        rep.step(
+            NodeInput::RecordTx {
+                now_ms: 1_000,
+                event_id: 1,
+                priority: Priority::P1Standard,
+                dst: None,
+                index,
+                body: payload,
+            },
+            &mut out_rep,
+        );
+        // Leaf learns repeater UID from a heard frame, then polls
+        let hdr = FrameHeader {
+            msg_type: MsgType::SyncCursorReq as u8,
+            proto_ver: 1,
+            src_node: rep_node.node_uid,
+            dst_node: leaf_node.node_uid,
+            epoch: 1,
+            flags_suite: FLAG_MC_SENDER_REPEATER,
+            scope_id: None,
+        };
+        let mut dummy = [0u8; MAX_INNER_MTU];
+        let dlen = encode_frame(
+            HeaderProfile::Baseline,
+            &hdr,
+            &[MC_SUBTYPE_ROOM_POLL_RESP, 0],
+            &mut dummy,
+        )
+        .unwrap();
+        let mut out_leaf = AgentOutputBuf::<8>::new();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 2_000,
+                freq_hz: cfg.region.default_freq_hz(),
+                phy: cfg.phy.to_modulation(),
+                rssi_dbm: -75,
+                snr_db_x4: 32,
+                bytes: &dummy[..dlen],
+            },
+            &mut out_leaf,
+        );
+        out_leaf.clear();
+        leaf.step(
+            NodeInput::Timer {
+                now_ms: 30_000,
+                timer_id: TimerId::Custom {
+                    tag: TAG_MC_ROOM_POLL,
+                    arg: 0,
+                },
+            },
+            &mut out_leaf,
+        );
+        let (poll_req, req_len) = out_leaf
+            .iter()
+            .find_map(|o| match o {
+                NodeOutput::RadioTx { bytes, len, .. } => Some((*bytes, *len)),
+                _ => None,
+            })
+            .expect("leaf sends poll req");
+
+        out_rep.clear();
+        // Complete repeater's initial TX first so it can transmit poll response
+        rep.step(
+            NodeInput::TxDone {
+                now_ms: 1_500,
+                tx_id: TxId::from_sequence(1),
+            },
+            &mut out_rep,
+        );
+        out_rep.clear();
+        rep.step(
+            NodeInput::RadioRx {
+                now_ms: 30_100,
+                freq_hz: cfg.region.default_freq_hz(),
+                phy: cfg.phy.to_modulation(),
+                rssi_dbm: -75,
+                snr_db_x4: 32,
+                bytes: &poll_req[..req_len],
+            },
+            &mut out_rep,
+        );
+        let resp_timer = out_rep
+            .iter()
+            .find_map(|o| match o {
+                NodeOutput::SetTimer { timer_id, .. } => Some(*timer_id),
+                _ => None,
+            })
+            .expect("rep schedules poll resp");
+        out_rep.clear();
+        rep.step(
+            NodeInput::Timer {
+                now_ms: 30_120,
+                timer_id: resp_timer,
+            },
+            &mut out_rep,
+        );
+        let (poll_resp, resp_len) = out_rep
+            .iter()
+            .find_map(|o| match o {
+                NodeOutput::RadioTx { bytes, len, .. } => Some((*bytes, *len)),
+                _ => None,
+            })
+            .expect("rep sends poll resp");
+
+        out_leaf.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 30_200,
+                freq_hz: cfg.region.default_freq_hz(),
+                phy: cfg.phy.to_modulation(),
+                rssi_dbm: -75,
+                snr_db_x4: 32,
+                bytes: &poll_resp[..resp_len],
+            },
+            &mut out_leaf,
+        );
+        assert_eq!(leaf.received_payload(1), Some(payload.as_slice()));
     }
 }

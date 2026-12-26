@@ -3,10 +3,15 @@
 //! Spec: `docs/10-prior-art-simulation-and-optuna.md` §1.4 & §4
 //! Formal: `formal/quint/lora_reconcile.qnt`, `crates/mesh-sim/tests/quint_sim_conformance.rs`
 
-use crate::protocols::{run_head_to_head, HeadToHeadResult, RoleTuningProfileSet, SimConfig};
+use crate::protocols::{
+    run_head_to_head, HeadToHeadResult, RoleTuningProfileSet, SimChannelPlan, SimChunkParityMode,
+    SimConfig, SimReconcileMode,
+};
 use crate::radio::{PhyPreset, RegionConfig};
 use crate::terrain::{LinkProfile, TerrainGrid};
-use crate::workload::{build_scenario, Roadway, ScenarioOptions, SimNode};
+use crate::workload::{
+    build_default_burst_scenario, build_scenario, NodeRole, Roadway, ScenarioOptions, SimNode,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -110,10 +115,53 @@ pub fn serve_web(
                         enable_uplink_ack: true,
                         enable_cell_tdma: true,
                         tdma_overlap_beacons: 2,
+                        enable_concentrator_anchors: false,
+                        concentrator_anchor_pct: 0,
+                        reconcile_mode: SimReconcileMode::UnfilteredIblt20,
+                        chunk_parity_mode: SimChunkParityMode::None,
+                        enable_sack_rlnc: true,
+                        coalesce_schedule: meshanthrope_core::agent::CoalesceSchedule::Immediate,
+                        enable_ma_coalesce: false,
+                        enable_eu_sf7_upshift: false,
+                        channel_plan: SimChannelPlan::default_for_region(sim_req.region),
+                        enable_lbt_cad: false,
+                        lbt_max_retries: 4,
+                        lbt_backoff_max_ms: 400,
+                        enable_scoped_sync: false,
+                        enable_graph_color_beacons: false,
+                        enable_tpc: false,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };
-                    let scenario = build_scenario(&terrain, &opts, trace_path.as_deref());
+                    if let Err(err) = cfg.validate() {
+                        let resp =
+                            Response::from_string(serde_json::json!({ "error": err }).to_string())
+                                .with_status_code(StatusCode(400))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                                );
+                        let _ = req.respond(resp);
+                        continue;
+                    }
+                    let scenario = if trace_path.is_none() && opts.custom_repeaters.is_some() {
+                        let mut sc = build_default_burst_scenario(&terrain, &opts).scenario;
+                        if let Some(custom) = opts.custom_repeaters.as_deref() {
+                            let mut idx = 0usize;
+                            for node in sc.nodes.iter_mut() {
+                                if node.role == NodeRole::RepeaterHilltop {
+                                    if let Some(&(x, y)) = custom.get(idx) {
+                                        node.x_m = x;
+                                        node.y_m = y;
+                                        node.elev_m = terrain.elevation_at(x, y);
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                        sc
+                    } else {
+                        build_scenario(&terrain, &opts, trace_path.as_deref())
+                    };
                     let result = run_head_to_head(&terrain, &scenario, &cfg);
                     let resp = SimulateResponse {
                         nodes: scenario.nodes,

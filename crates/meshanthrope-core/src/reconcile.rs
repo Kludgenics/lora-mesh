@@ -220,6 +220,56 @@ impl<const N: usize> MmrLog<N> {
         Some(self.seqs[slot])
     }
 
+    /// `O(1)` lookup of the retained `SyncItem` at logical sequence `seq` (`1..=head_seq`).
+    pub fn item_at_seq(&self, seq: u32) -> Option<SyncItem> {
+        if N == 0 || self.len == 0 || seq == 0 || seq > self.head_seq {
+            return None;
+        }
+        let back = (self.head_seq - seq) as usize;
+        if back >= self.len {
+            return None;
+        }
+        let write_idx = self.total_appends.checked_sub(1 + back as u64)?;
+        let slot = (write_idx % (N as u64)) as usize;
+        if self.seqs[slot] == seq {
+            Some(self.items[slot])
+        } else {
+            None
+        }
+    }
+
+    /// Cross-anchor handoff base-sequence resolver (`#![no_std]`, zero heap).
+    ///
+    /// When a leaf switches to a new anchor (`last_seq == 0`) carrying a non-zero
+    /// `since_ts_ms` mesh-sync watermark, returns the largest contiguous retained prefix
+    /// sequence whose items ALL satisfy `ts_delta_ms < since_ts_ms` (capped at `head_seq - 1`
+    /// when `head_seq > 0` so the leaf still receives one trailing bundle to lock its cursor
+    /// and clear `CursorSyncTimeout`). Stops at the first item with `ts_delta_ms >= since_ts_ms`
+    /// so zero recent items are ever skipped, even under out-of-order inter-anchor sync.
+    pub fn resolve_handoff_base_seq(&self, last_seq: u32, since_ts_ms: u32) -> u32 {
+        if last_seq > 0 || since_ts_ms == 0 || N == 0 || self.len == 0 || self.head_seq == 0 {
+            return last_seq;
+        }
+        let oldest_idx = self.total_appends.saturating_sub(self.len as u64);
+        let mut prefix_seq = 0u32;
+        let mut k = 0usize;
+        while k < self.len {
+            let slot = ((oldest_idx.saturating_add(k as u64)) % (N as u64)) as usize;
+            if self.items[slot].ts_delta_ms < since_ts_ms {
+                prefix_seq = self.seqs[slot];
+            } else {
+                break;
+            }
+            k += 1;
+        }
+        let max_skip = self.head_seq.saturating_sub(1);
+        if prefix_seq > max_skip {
+            max_skip
+        } else {
+            prefix_seq
+        }
+    }
+
     /// Collect items strictly newer than `since_seq` into `out` in ascending logical `seq` order.
     /// Returns `Err(MmrError::HistoryEvicted)` if `since_seq` predates evicted ring entries so
     /// callers deterministically escalate to Stage-2 Negentropy.
@@ -428,6 +478,9 @@ pub fn decode_neg_mode1_with_skip(
         acc_ts = acc_ts
             .checked_add(delta)
             .ok_or(CodecError::NonMonotonicRange)?;
+        if acc_ts > MAX_EPOCH_TS_DELTA_MS {
+            return Err(CodecError::PayloadExceedsMtu);
+        }
         if pos + 5 > buf.len() {
             return Err(CodecError::TruncatedInput);
         }
@@ -439,15 +492,17 @@ pub fn decode_neg_mode1_with_skip(
         pos += 4;
         let mode = buf[pos];
         pos += 1;
-        seen_entry = true;
 
         if mode == NegMode::Skip as u8 {
-            if count == 0 {
-                skip_lo_ts = acc_ts;
-                skip_lo_prefix = id_prefix;
+            if seen_entry || (acc_ts == 0 && id_prefix == [0; 4]) {
+                return Err(CodecError::InvalidNegMode);
             }
+            seen_entry = true;
+            skip_lo_ts = acc_ts;
+            skip_lo_prefix = id_prefix;
             continue;
         }
+        seen_entry = true;
         if mode != NegMode::Fingerprint as u8 {
             return Err(CodecError::InvalidNegMode);
         }
@@ -477,6 +532,9 @@ pub fn encode_neg_mode2(
     ids: &[[u8; 16]],
     out: &mut [u8],
 ) -> Result<usize, CodecError> {
+    if upper_bound_u48_ms > 0xFFFF_FFFF_FFFF {
+        return Err(CodecError::PayloadExceedsMtu);
+    }
     if ids.len() > max_mode2_ids(profile) {
         return Err(CodecError::PayloadExceedsMtu);
     }
@@ -499,6 +557,43 @@ pub fn encode_neg_mode2(
     Ok(pos)
 }
 
+/// Select up to `MAX_OUT` newest mismatched Negentropy sub-ranges from an ordered
+/// oldest-to-newest `mismatches[..m_cnt]` list.
+///
+/// Selecting newest-first guarantees that eviction divergence near the oldest timestamps
+/// (after `NegentropyStore<W>` wraps past `W` items) can never starve reconciliation of
+/// live, recent events.
+pub fn select_newest_neg_mismatches<const MAX_OUT: usize>(
+    mismatches: &[(u32, u32, [u8; 16])],
+    m_cnt: usize,
+) -> ([(u32, u32, [u8; 16]); MAX_OUT], usize) {
+    let mut out = [(0u32, 0u32, [0u8; 16]); MAX_OUT];
+    let avail = m_cnt.min(mismatches.len());
+    let take = avail.min(MAX_OUT);
+    let mut k = 0usize;
+    while k < take {
+        out[k] = mismatches[avail - 1 - k];
+        k += 1;
+    }
+    (out, take)
+}
+
+/// Authoritative predicate deciding whether a Mode-1 Negentropy reply with `m_cnt`
+/// mismatched ranges proves the peer is fully converged with our live store.
+///
+/// Only `depth == 0` covering from `wire_lo_ts <= oldest_ts` with `m_cnt == 0`
+/// proves full live-window convergence; partial sub-ranges (`depth > 0`) or
+/// truncated lower bounds (`wire_lo_ts > oldest_ts`) MUST NOT silence future sync.
+pub const fn should_mark_neg_peer_converged(
+    m_cnt: usize,
+    depth: u8,
+    wire_lo_ts: u32,
+    oldest_ts: u32,
+    neg_empty: bool,
+) -> bool {
+    !neg_empty && m_cnt == 0 && depth == 0 && wire_lo_ts <= oldest_ts
+}
+
 /// Decode a Mode-2 Negentropy-LoRa (`0x61`) IdList frame body.
 /// Returns `(upper_bound_u48_ms, id_count)`.
 pub fn decode_neg_mode2(buf: &[u8], out_ids: &mut [[u8; 16]]) -> Result<(u64, usize), CodecError> {
@@ -513,7 +608,7 @@ pub fn decode_neg_mode2(buf: &[u8], out_ids: &mut [[u8; 16]]) -> Result<(u64, us
     }
     let count = buf[8] as usize;
     let expected_len = negentropy_mode2_wire_bytes(count);
-    if buf.len() < expected_len {
+    if buf.len() != expected_len {
         return Err(CodecError::TruncatedInput);
     }
     if count > out_ids.len() {
@@ -564,6 +659,31 @@ impl<const N: usize> NegentropyStore<N> {
 
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Oldest surviving `ts_delta_ms` in the bounded store (`0` when empty).
+    /// Used by `on_inter_anchor_sync` so Negentropy reconciles only the live window
+    /// `[oldest_ts_delta_ms, now_ms]` instead of thrashing over evicted history.
+    pub const fn oldest_ts_delta_ms(&self) -> u32 {
+        if self.len == 0 {
+            0
+        } else {
+            self.items[0].ts_delta_ms
+        }
+    }
+
+    /// Eviction watermark `ts_delta_ms`: `0` while the store still has free slots (zero evictions
+    /// have occurred), and `items[0].ts_delta_ms` once at capacity (`len == N`).
+    ///
+    /// Used by `ScopedIblt20Frame` (`0x64`) and `RatelessIbltHeader` (`0x65`) so an empty anchor
+    /// (`0`) and a non-full anchor whose first record arrived at `ts > 0` both share watermark `0`,
+    /// while a full/evicting anchor raises `min_ts_ms` to prevent evicted-history ping-pong.
+    pub const fn eviction_watermark_ts_ms(&self) -> u32 {
+        if self.len < N || N == 0 {
+            0
+        } else {
+            self.items[0].ts_delta_ms
+        }
     }
 
     /// Insert an item in canonical `(ts_delta_ms, id)` sorted order, deduplicating exact matches.
@@ -1198,7 +1318,7 @@ mod tests {
                 id,
             });
         }
-        let mut out_frame = [0u8; 216];
+        let mut out_frame = [0u8; crate::codec::MAX_INNER_MTU];
         let empty_fp = [0u8; 16];
 
         // Top-level split on [100, 101) produces Mode 1 ranges
@@ -1282,7 +1402,7 @@ mod tests {
                 fingerprint: [0xBB; 16],
             },
         ];
-        let mut buf = [0u8; 216];
+        let mut buf = [0u8; crate::codec::MAX_INNER_MTU];
         let n = encode_neg_mode1(HeaderProfile::Baseline, &ranges, &mut buf).unwrap();
         let mut out = [NegRangeFp::ZERO; 8];
         let dec_n = decode_neg_mode1(&buf[..n], &mut out).unwrap();

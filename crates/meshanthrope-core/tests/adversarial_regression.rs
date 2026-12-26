@@ -333,7 +333,7 @@ fn negentropy_timestamp_tie_bounded_prefix_split_converges() {
             hi_p,
             &meshanthrope_crypto::RustCryptoProvider,
         );
-        let mut frame = [0u8; 216];
+        let mut frame = [0u8; MAX_INNER_MTU];
         match store_a
             .reconcile_step_bounded(
                 HeaderProfile::Baseline,
@@ -408,15 +408,15 @@ fn databundle_chunker_reassembler_and_transport_adapter_boundaries() {
     assert_eq!(r0.ingest_body(b0), Ok(Some(0)));
     assert!(r0.reassembled_bytes().is_empty());
 
-    // Exact 237 B frame (21 B Baseline + 14 B DataBundle/Chunk hdr + 202 B payload = 237 B)
-    let p202 = [0x5Au8; 202];
+    // Exact 237 B frame (19 B Baseline + 13 B DataBundle/Chunk hdr + 205 B payload = 237 B)
+    let p205 = [0x5Au8; 205];
     let mut c237 = DataBundleChunker::new(
         HeaderProfile::Baseline,
         TransportAdapter::NativeLora,
         1,
         1,
         2,
-        &p202,
+        &p205,
     )
     .unwrap();
     assert_eq!(c237.total_chunks(), 1);
@@ -438,7 +438,7 @@ fn databundle_chunker_reassembler_and_transport_adapter_boundaries() {
             flags_suite: 1,
             scope_id: None
         },
-        &[0u8; 217],
+        &[0u8; 219],
         &mut f
     )
     .is_err());

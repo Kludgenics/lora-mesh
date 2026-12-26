@@ -45,6 +45,7 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
         noise_floor_offset_db: 90.0, // deaf to leaf uplinks!
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let leaf = SimNode {
         id: 1,
@@ -62,6 +63,7 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     // Events originate on anchor (which broadcasts them via PostBeaconBroadcast)
@@ -75,6 +77,16 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 40,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xA001,
+                "TEXT_MESSAGE_APP",
+                1,
+                10,
+                500,
+                AppPriority::P1,
+                40,
+            ),
         },
         AppEvent {
             event_id: 11,
@@ -85,6 +97,16 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 40,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xA001,
+                "TEXT_MESSAGE_APP",
+                1,
+                11,
+                60_000,
+                AppPriority::P0,
+                40,
+            ),
         },
     ];
     let scenario = Scenario {
@@ -133,12 +155,14 @@ fn probe_sim_ether_one_way_rx_only_alligator_still_delivers_via_post_beacon_broa
 #[test]
 fn probe_micro_anchor_zero_beacons_and_no_chaining_to_micro_anchor() {
     let mut cfg_ma1 = AnchorAgentConfig::default_us915(0x2001, 10, NodeRoleKind::MicroAnchor);
-    cfg_ma1.sim_duration_ms = 120_000;
+    cfg_ma1.sim.sim_duration_ms = 120_000;
     let mut cfg_ma2 = AnchorAgentConfig::default_us915(0x2002, 11, NodeRoleKind::MicroAnchor);
-    cfg_ma2.sim_duration_ms = 120_000;
+    cfg_ma2.sim.sim_duration_ms = 120_000;
 
-    let mut ma1 = AnchorBeaconedAgent::<16, _>::new(cfg_ma1, RustCryptoProvider);
-    let mut ma2 = AnchorBeaconedAgent::<16, _>::new(cfg_ma2, RustCryptoProvider);
+    let mut ma1 =
+        AnchorBeaconedAgent::<16, _>::new(cfg_ma1.into_validated().unwrap(), RustCryptoProvider);
+    let mut ma2 =
+        AnchorBeaconedAgent::<16, _>::new(cfg_ma2.into_validated().unwrap(), RustCryptoProvider);
     let mut out1 = AgentOutputBuf::<16>::new();
     let mut out2 = AgentOutputBuf::<16>::new();
 
@@ -225,15 +249,16 @@ fn probe_micro_anchor_zero_beacons_and_no_chaining_to_micro_anchor() {
         );
     }
 
-    // Even if ma2 sends AppTx uplink to ma1, check Priority::P1Standard handling
+    // Even if ma2 sends RecordTx uplink to ma1, check Priority::P1Standard handling
     out2.clear();
     ma2.step(
-        NodeInput::AppTx {
+        NodeInput::RecordTx {
             now_ms: 2_000,
             event_id: 99,
             priority: Priority::P1Standard,
             dst: Some(0x2001),
-            payload: b"ma2-probe",
+            index: meshanthrope_core::records::RecordIndex::EMPTY,
+            body: b"ma2-probe",
         },
         &mut out2,
     );
@@ -259,13 +284,10 @@ fn probe_head_to_head_us915_adaptive_fsk_and_eu868_multi_seed() {
             "EU868 EuDefFast Adaptive+FSK seed=77",
             77u64,
             SimConfig {
-                region: RegionConfig::Eu868,
-                phy: PhyPreset::EuDefFast,
                 enable_adaptive_phy: true,
                 enable_fsk_local: true,
                 beacon_interval_s: 85,
-                profiles: RoleTuningProfileSet::for_region(RegionConfig::Eu868),
-                ..SimConfig::default()
+                ..SimConfig::for_region(RegionConfig::Eu868, PhyPreset::EuDefFast)
             },
         ),
     ];
@@ -342,6 +364,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 90.0, // cannot hear leaf uplinks
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     // Node 1: HilltopAnchor 2 — healthy bidirectional anchor
     let anchor2 = SimNode {
@@ -360,6 +383,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     // Node 2: Leaf originating uplinks to deliver to Node 3 (observer)
     let leaf = SimNode {
@@ -378,6 +402,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let observer = SimNode {
         id: 3,
@@ -395,6 +420,7 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     let events = vec![
@@ -407,6 +433,16 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 32,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xC001,
+                "TEXT_MESSAGE_APP",
+                1,
+                1,
+                15_000,
+                AppPriority::P0,
+                32,
+            ),
         },
         AppEvent {
             event_id: 2,
@@ -417,6 +453,16 @@ fn probe_sim_ether_alligator_failover_to_healthy_alternate_anchor() {
             portnum: "TEXT_MESSAGE_APP".to_string(),
             payload_bytes: 32,
             is_pli: false,
+            payload: Vec::new(),
+            record_index: mesh_sim::workload::synthetic_record_index(
+                0xC001,
+                "TEXT_MESSAGE_APP",
+                1,
+                2,
+                45_000,
+                AppPriority::P1,
+                32,
+            ),
         },
     ];
     let scenario = Scenario {
@@ -493,6 +539,7 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
     let nd_leaf = SimNode {
         id: 1,
@@ -510,6 +557,7 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         noise_floor_offset_db: 0.0,
         join_time_ms: 0,
         waypoints: Vec::new(),
+        subscribed_scopes: Vec::new(),
     };
 
     let mut flood = ManagedFloodingAgent::for_node(&nd_leaf, 60_000, &cfg);
@@ -551,12 +599,13 @@ fn probe_flooding_and_meshcore_adversarial_malformed_inputs_zero_panics() {
         }
         out.clear();
         agent.step(
-            NodeInput::AppTx {
+            NodeInput::RecordTx {
                 now_ms: 2_000,
                 event_id: u32::MAX,
                 priority: Priority::P0Sos,
                 dst: None,
-                payload: &[0x77u8; 512],
+                index: meshanthrope_core::records::RecordIndex::EMPTY,
+                body: &[0x77u8; 512],
             },
             &mut out,
         );
