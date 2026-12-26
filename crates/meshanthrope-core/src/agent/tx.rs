@@ -733,7 +733,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &mut self,
         now_ms: u64,
         dst_uid: u32,
-        on_discovery_ch: bool,
+        channel: JoinAckChannel,
         out: &mut dyn OutputSink,
     ) {
         let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
@@ -770,10 +770,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
-            let (phy_token, is_discovery) = if on_discovery_ch {
-                (PhyLeaseToken::Discovery, true)
-            } else {
-                (PhyLeaseToken::Base, false)
+            let (phy_token, is_discovery) = match channel {
+                JoinAckChannel::DiscoveryChannel => (PhyLeaseToken::Discovery, true),
+                JoinAckChannel::WorkingChannel => (PhyLeaseToken::Base, false),
             };
             let _ = self.try_transmit_or_queue_ctrl(
                 now_ms,

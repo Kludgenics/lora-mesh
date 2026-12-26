@@ -8,6 +8,7 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+pub mod discovery_join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
 pub mod leaf_sync;
@@ -16,6 +17,13 @@ pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
 pub mod uplink_attempt;
+pub use discovery_join::{
+    allow_tracked_anchor_authenticated_advert_update, allow_tracked_anchor_role_update,
+    is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
+    DiscoveryBeaconPlan, DiscoveryJoinFsm, JoinAckChannel, JoinAckScheduleDecision,
+    JoinAckScheduleRequest, JoinAckTimerToken, LeafDiscoveryScanPlan, PendingJoinAck,
+    TrackedAnchorSlotView, JOIN_ACK_TIMER_TAG, MAX_PENDING_JOIN_ACKS,
+};
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PostTxRxPlan, PowerEvalContext,
@@ -79,7 +87,7 @@ use crate::persistence::{
     restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
     MAX_WORKING_CELL_TTL_S,
 };
-use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockKind, SleepLockTable};
+use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockTable};
 use crate::reconcile::{
     decode_neg_mode1_with_skip, decode_neg_mode2, encode_neg_mode1_with_skip, encode_neg_mode2,
     max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp, NegentropyStore,
@@ -279,7 +287,7 @@ const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
 const TIMER_TAG_BACKBONE_START: u16 = 4;
 const TIMER_TAG_BACKBONE_END: u16 = 5;
 const TIMER_TAG_SYNC_SLOT_WAKE: u16 = 6;
-const TIMER_TAG_JOIN_ACK_REPLY: u16 = 7;
+const TIMER_TAG_JOIN_ACK_REPLY: u16 = JOIN_ACK_TIMER_TAG;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
@@ -1674,21 +1682,13 @@ impl CadWakeCooldown {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PendingJoinAck {
-    dst_uid: u32,
-    is_discovery: bool,
-}
-
 struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
     pending_burst: PendingBurst<ActiveBurst>,
     pending_coalesce: CoalesceWindow,
-    pending_join_acks: [Option<PendingJoinAck>; 4],
     inter_anchor_sync_timer: sync_schedule::SingleFlightTimer,
     dtn_drain_timer: sync_schedule::SingleFlightTimer,
-    discovery_beacon_timer: sync_schedule::SingleFlightTimer,
     ferry_sync_timer: sync_schedule::SingleFlightTimer,
     last_bcast_base: u32,
     last_bcast_end: u32,
@@ -1709,10 +1709,8 @@ impl VolatileRadioState {
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
-            pending_join_acks: [None; 4],
             inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
             dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
-            discovery_beacon_timer: sync_schedule::SingleFlightTimer::new(),
             ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1740,10 +1738,8 @@ impl VolatileRadioState {
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             pending_coalesce: CoalesceWindow::EMPTY,
-            pending_join_acks: [None; 4],
             inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
             dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
-            discovery_beacon_timer: sync_schedule::SingleFlightTimer::new(),
             ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
             last_bcast_base: 0,
             last_bcast_end: 0,
@@ -1903,6 +1899,7 @@ pub struct AnchorBeaconedAgent<
     util_pct: u8,
     tracked_anchors: [TrackedAnchor; MAX_TRACKED_ANCHORS],
     leaf_sync: LeafSyncFsm,
+    discovery_join: DiscoveryJoinFsm,
     micro_upstream_cell_id: Option<u32>,
     micro_policy: Option<MicroAnchorProxyPolicy>,
     neighbors: [NeighborEntry; MAX_NEIGHBORS],
@@ -1961,7 +1958,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     #[cfg(kani)]
-    pub(crate) fn has_sleep_lock(&self, kind: SleepLockKind) -> bool {
+    pub(crate) fn has_sleep_lock(&self, kind: crate::power::SleepLockKind) -> bool {
         self.radio.ctrl.has_sleep_lock(kind)
     }
 
@@ -2036,6 +2033,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
             leaf_sync: LeafSyncFsm::new(),
+            discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -2198,6 +2196,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             util_pct: 0,
             tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
             leaf_sync: LeafSyncFsm::new(),
+            discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
             neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
@@ -2304,6 +2303,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.util_pct = 0;
         self.tracked_anchors = [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS];
         self.leaf_sync.reset();
+        self.discovery_join.reset();
         self.micro_upstream_cell_id = None;
         self.micro_policy = None;
         self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
@@ -2361,11 +2361,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let disc_at = now_ms
                     .saturating_add(2_000)
                     .saturating_add(self.cfg.beacon_slot_offset_ms);
-                if self.radio.discovery_beacon_timer.replace_arm(disc_at) {
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: disc_at,
-                        timer_id: TimerId::DiscoveryBeaconTick,
-                    });
+                if out.push(NodeOutput::SetTimer {
+                    at_ms: disc_at,
+                    timer_id: TimerId::DiscoveryBeaconTick,
+                }) {
+                    let _ = self.discovery_join.arm_discovery_beacon_timer(disc_at);
                 }
                 if self.cfg.enable_fast_backbone {
                     let period = (self.cfg.backbone_period_ms as u64).max(4_000);
@@ -2393,11 +2393,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let disc_at = now_ms
                     .saturating_add(1_500)
                     .saturating_add((self.cfg.node_idx as u64 * 410) % 4_000);
-                if self.radio.discovery_beacon_timer.replace_arm(disc_at) {
-                    let _ = out.push(NodeOutput::SetTimer {
-                        at_ms: disc_at,
-                        timer_id: TimerId::DiscoveryBeaconTick,
-                    });
+                if out.push(NodeOutput::SetTimer {
+                    at_ms: disc_at,
+                    timer_id: TimerId::DiscoveryBeaconTick,
+                }) {
+                    let _ = self.discovery_join.arm_discovery_beacon_timer(disc_at);
                 }
             }
         } else if !self.cfg.sim.is_spammer {
@@ -2453,6 +2453,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.rendezvous.phase = rec.next_phase;
         self.ulp_cache = RtcBeaconCache::EMPTY;
         self.leaf_sync.reset();
+        self.discovery_join.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
         self.uplinks.clear();
@@ -2511,6 +2512,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     pub const fn phase(&self) -> RendezvousPhase {
         self.rendezvous.phase
+    }
+
+    pub const fn discovery_join(&self) -> &DiscoveryJoinFsm {
+        &self.discovery_join
     }
 
     pub const fn power_state(&self) -> PowerState {
@@ -3511,52 +3516,38 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             );
             self.rendezvous.phase = rec.next_phase;
         }
-        let min_dwell_ms = if matches!(self.cfg.region, SimRegime::Eu868) {
-            crate::discovery::EU868_MIN_DISC_DWELL_MS
-        } else {
-            100
-        };
-        let dwell_ms = self
-            .cfg
-            .disc_dwell_ms
-            .clamp(min_dwell_ms, SleepLockKind::DiscoveryDwell.max_ttl_ms());
         self.rendezvous.force_discovery_reset();
         let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
-        // On EU868, `discovery_freq_hz` (868.1 MHz, +14 dBm, 1% DC) is 13 dB weaker and
-        // HilltopAnchors only visit it ~1.3% of the time. Alternate odd attempts onto
-        // `working_freq_hz` (869.525 MHz, +27 dBm, 10% DC) AND actively emit `JoinReq` on
-        // `scan_freq` (verified by `formal/quint/eu868_discovery.qnt`).
-        let (scan_freq, is_disc_ch) = crate::discovery::plan_discovery_scan_freq(
+        let seed_salt = (self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31);
+        let plan = DiscoveryJoinFsm::plan_leaf_scan(
             self.cfg.region,
             self.cfg.working_freq_hz,
             self.cfg.discovery_freq_hz,
+            self.cfg.base_phy,
+            self.discovery_phy(),
+            self.cfg.disc_dwell_ms,
+            attempts_after,
             is_odd_attempt,
+            seed_salt,
         );
-        let scan_phy = if is_disc_ch {
-            self.discovery_phy()
-        } else {
-            self.cfg.base_phy
-        };
-        let until = now_ms.saturating_add(dwell_ms as u64);
-        let is_listening = self.open_rx_listen(now_ms, scan_freq, scan_phy, until, is_disc_ch, out);
+        let until = now_ms.saturating_add(plan.dwell_ms as u64);
+        let is_listening = self.open_rx_listen(
+            now_ms,
+            plan.scan_freq_hz,
+            plan.scan_phy,
+            until,
+            plan.is_discovery_ch,
+            out,
+        );
 
         // Solicit nearby HilltopAnchors (and escalate to MicroAnchors only after initial
         // hilltop-only scans via `CAP_JOIN_NEEDS_MICRO_ANCHOR`, verified in `eu868_discovery.qnt`).
         if is_listening && !self.cfg.sim.is_spammer {
-            let solicit_micro = crate::discovery::should_solicit_micro_anchor(
-                self.cfg.region,
-                self.cfg.working_freq_hz,
-                self.cfg.discovery_freq_hz,
-                attempts_after,
-            );
-            self.send_join_req_on_channel(now_ms, 0, is_disc_ch, solicit_micro, out);
+            self.send_join_req_on_channel(now_ms, 0, plan.is_discovery_ch, plan.solicit_micro, out);
         }
 
         // Schedule jittered follow-up discovery retry if still unkeyed after dwell
-        let backoff = 4_000u64.saturating_add((attempts_after.min(5) as u64).saturating_mul(3_000));
-        let jitter =
-            ((self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31)) % 4_500;
-        let retry_at = until.saturating_add(backoff).saturating_add(jitter);
+        let retry_at = now_ms.saturating_add(plan.retry_delay_ms);
         if (retry_at < self.cfg.sim.sim_duration_ms || self.cfg.sim.sim_duration_ms == 0)
             && self.leaf_sync.arm_discovery_scan_if_idle(now_ms, retry_at)
         {
@@ -3583,14 +3574,69 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
+    fn active_uplink_protection(&self) -> ActiveUplinkProtection {
+        ActiveUplinkProtection {
+            best_anchor_cell_id: self.leaf_sync.best_anchor_cell_id(),
+            best_micro_cell_id: self.leaf_sync.best_micro_cell_id(),
+            micro_upstream_cell_id: self.micro_upstream_cell_id,
+        }
+    }
+
+    fn tracked_anchor_slot_view(a: &TrackedAnchor) -> TrackedAnchorSlotView {
+        TrackedAnchorSlotView {
+            occupied: a.occupied,
+            cell_id: a.cell_id,
+            peer_uid: a.peer_uid,
+            is_micro_anchor: a.is_micro_anchor,
+            has_beacon_or_cursor: a.last_beacon_at_ms > 0
+                || a.last_beacon_seq > 0
+                || a.leaf_cursor > 0
+                || a.sack_bits != 0
+                || a.pending_cursor_tx.is_some()
+                || a.pending_batches != [(0, 0); 4],
+            has_pending_cursor_tx: a.pending_cursor_tx.is_some(),
+            last_heard_ms: a.last_heard_ms,
+        }
+    }
+
+    #[cfg(test)]
     fn upsert_tracked_anchor(&mut self, cell_id: u32, peer_uid: u32, is_ma: bool) -> Option<usize> {
+        self.upsert_tracked_anchor_with_context(cell_id, peer_uid, is_ma, true, false, false)
+    }
+
+    fn upsert_tracked_anchor_with_context(
+        &mut self,
+        cell_id: u32,
+        peer_uid: u32,
+        is_ma: bool,
+        allow_evict_beacon_backed: bool,
+        from_discovery_or_join: bool,
+        authenticated_advert: bool,
+    ) -> Option<usize> {
+        let prot = self.active_uplink_protection();
         let mut i = 0;
         while i < MAX_TRACKED_ANCHORS {
             if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == cell_id {
-                if peer_uid != 0 && peer_uid != cell_id {
+                let existing = Self::tracked_anchor_slot_view(&self.tracked_anchors[i]);
+                let (allow_uid, allow_ma) = if authenticated_advert {
+                    allow_tracked_anchor_authenticated_advert_update(
+                        existing, prot, peer_uid, is_ma,
+                    )
+                } else {
+                    allow_tracked_anchor_role_update(
+                        existing,
+                        prot,
+                        peer_uid,
+                        is_ma,
+                        from_discovery_or_join,
+                    )
+                };
+                if allow_uid && peer_uid != 0 {
                     self.tracked_anchors[i].peer_uid = peer_uid;
                 }
-                self.tracked_anchors[i].is_micro_anchor = is_ma;
+                if allow_ma {
+                    self.tracked_anchors[i].is_micro_anchor = is_ma;
+                }
                 return Some(i);
             }
             i += 1;
@@ -3609,28 +3655,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             j += 1;
         }
-        // Evict oldest heard anchor not currently best_anchor
-        let mut victim: Option<usize> = None;
+        let mut views = [TrackedAnchorSlotView {
+            occupied: false,
+            cell_id: 0,
+            peer_uid: 0,
+            is_micro_anchor: false,
+            has_beacon_or_cursor: false,
+            has_pending_cursor_tx: false,
+            last_heard_ms: 0,
+        }; MAX_TRACKED_ANCHORS];
         let mut k = 0;
         while k < MAX_TRACKED_ANCHORS {
-            let cid = self.tracked_anchors[k].cell_id;
-            if Some(cid) != self.leaf_sync.best_anchor_cell_id()
-                && Some(cid) != self.leaf_sync.best_micro_cell_id()
-            {
-                let better = match victim {
-                    None => true,
-                    Some(v) => {
-                        self.tracked_anchors[k].last_heard_ms
-                            < self.tracked_anchors[v].last_heard_ms
-                    }
-                };
-                if better {
-                    victim = Some(k);
-                }
-            }
+            views[k] = Self::tracked_anchor_slot_view(&self.tracked_anchors[k]);
             k += 1;
         }
-        if let Some(idx) = victim {
+        if let Some(idx) =
+            select_tracked_anchor_eviction_victim(&views, prot, allow_evict_beacon_backed)
+        {
             self.tracked_anchors[idx] = TrackedAnchor {
                 occupied: true,
                 cell_id,

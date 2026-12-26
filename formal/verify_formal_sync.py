@@ -922,6 +922,32 @@ def check_eu868_discovery_conformance(rust_src: str) -> list[str]:
                     errs.append(
                         f"eu868_discovery_itf_conformance.rs `decode_discovery_action` missing tag `{tag}`"
                     )
+        if "DiscoveryJoinFsm" not in replay_src:
+            errs.append(
+                "eu868_discovery_itf_conformance.rs must invoke `DiscoveryJoinFsm` directly"
+            )
+
+    disc_join_path = CORE_DIR / "agent" / "discovery_join.rs"
+    if not disc_join_path.exists():
+        errs.append(f"Missing single-owner DiscoveryJoinFsm module {disc_join_path}")
+    else:
+        dj_src = disc_join_path.read_text(encoding="utf-8")
+        dj_code = "\n".join(line.split("//", 1)[0] for line in dj_src.splitlines())
+        if re.search(r"_\s*=>", dj_code):
+            errs.append("Forbidden wildcard fallback `_ =>` found in discovery_join.rs")
+
+    kani_path = CORE_DIR / "kani_proofs.rs"
+    if not kani_path.exists():
+        errs.append(f"Missing Kani proofs file {kani_path}")
+    else:
+        kani_src = kani_path.read_text(encoding="utf-8")
+        for harness in (
+            "proof_discovery_join_ack_queue_tier_isolation",
+            "proof_discovery_join_fsm_scan_and_stagger_invariants",
+            "proof_join_admission_table_tier_isolation",
+        ):
+            if f"fn {harness}" not in kani_src:
+                errs.append(f"Missing required Slice 4 Kani harness `{harness}` in kani_proofs.rs")
 
     return errs
 

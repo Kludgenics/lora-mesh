@@ -7510,3 +7510,613 @@ fn proof_wire_record_payload_tombstone_bijection() {
     kani::cover!(signed);
     kani::cover!(!signed);
 }
+
+/// Proof #77: `DiscoveryJoinFsm` `PendingJoinAck[4]` strict `RepTier` isolation, `OutputSink`
+/// commit-or-rollback atomicity, generation token fencing, hilltop-overhear channel match,
+/// and `TrackedAnchor` active-uplink eviction/role-flip/UID-hijack protection (`MA-61` Slice 4).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_discovery_join_ack_queue_tier_isolation() {
+    use crate::agent::discovery_join::{
+        allow_tracked_anchor_role_update, is_protected_anchor,
+        select_tracked_anchor_eviction_victim, ActiveUplinkProtection, DiscoveryJoinFsm,
+        JoinAckChannel, JoinAckScheduleDecision, JoinAckScheduleRequest, JoinAckTimerToken,
+        TrackedAnchorSlotView, MAX_PENDING_JOIN_ACKS,
+    };
+    use crate::agent::{NodeOutput, OutputSink};
+    use crate::mailbox::RepTier;
+    use crate::reconcile::NodeRoleKind;
+    use crate::regulatory::SimRegime;
+
+    struct KaniBoolSink {
+        accept: bool,
+    }
+    impl OutputSink for KaniBoolSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            self.accept
+        }
+    }
+
+    fn any_tier() -> RepTier {
+        let r: u8 = kani::any();
+        kani::assume(r < 3);
+        match r {
+            0 => RepTier::Unverified,
+            1 => RepTier::PowBacked,
+            _ => RepTier::Allowlisted,
+        }
+    }
+
+    fn any_channel() -> JoinAckChannel {
+        if kani::any() {
+            JoinAckChannel::DiscoveryChannel
+        } else {
+            JoinAckChannel::WorkingChannel
+        }
+    }
+
+    fn make_req(dst_uid: u32, tier: RepTier, channel: JoinAckChannel) -> JoinAckScheduleRequest {
+        JoinAckScheduleRequest {
+            region: SimRegime::Eu868,
+            role: NodeRoleKind::HilltopAnchor,
+            snr_db_x4: 48,
+            node_idx: 0,
+            is_explicit_target: false,
+            dst_uid,
+            channel,
+            tier,
+        }
+    }
+
+    // --- Part A: PendingJoinAck[4] tier isolation, dedup, generation fence & sink rollback ---
+    let mut accept_sink = KaniBoolSink { accept: true };
+
+    let mut fsm = DiscoveryJoinFsm::new();
+    let t0 = any_tier();
+    let t1 = any_tier();
+    let t2 = any_tier();
+    let t3 = any_tier();
+    let q0 = kani::any::<u16>() as u64;
+    let q1 = kani::any::<u16>() as u64;
+    let q2 = kani::any::<u16>() as u64;
+    let q3 = kani::any::<u16>() as u64;
+
+    let _ = fsm.schedule_join_ack_into_sink(q0, make_req(10, t0, any_channel()), &mut accept_sink);
+    let _ = fsm.schedule_join_ack_into_sink(q1, make_req(20, t1, any_channel()), &mut accept_sink);
+    let _ = fsm.schedule_join_ack_into_sink(q2, make_req(30, t2, any_channel()), &mut accept_sink);
+    let _ = fsm.schedule_join_ack_into_sink(q3, make_req(40, t3, any_channel()), &mut accept_sink);
+    assert!(fsm.active_pending_ack_count() == MAX_PENDING_JOIN_ACKS);
+
+    let before = fsm;
+    let now_ms: u64 = 70_000;
+    let ch_in = any_channel();
+    let in_tier = any_tier();
+    let in_uid: u32 = if kani::any() { 99 } else { 10 };
+    let sink_accepts: bool = kani::any();
+    let mut sym_sink = KaniBoolSink {
+        accept: sink_accepts,
+    };
+
+    let decision =
+        fsm.schedule_join_ack_into_sink(now_ms, make_req(in_uid, in_tier, ch_in), &mut sym_sink);
+    let has_strict_lower = t0 < in_tier || t1 < in_tier || t2 < in_tier || t3 < in_tier;
+
+    if in_uid == 99 && !has_strict_lower {
+        assert!(matches!(
+            decision,
+            JoinAckScheduleDecision::QueueFullRejected
+        ));
+        assert!(fsm == before);
+        kani::cover!(in_tier == RepTier::Unverified);
+        kani::cover!(in_tier == RepTier::PowBacked);
+        kani::cover!(in_tier == RepTier::Allowlisted);
+    } else if !sink_accepts {
+        assert!(matches!(decision, JoinAckScheduleDecision::SinkRejected));
+        assert!(fsm == before);
+        kani::cover!(in_uid == 99);
+        kani::cover!(in_uid == 10);
+    } else {
+        let JoinAckScheduleDecision::Scheduled { slot_idx, .. } = decision else {
+            panic!("eligible request with accepting sink must schedule");
+        };
+        let Some(prev) = before.pending_join_acks()[slot_idx] else {
+            panic!("slot must have been occupied");
+        };
+        let Some(cur) = fsm.pending_join_acks()[slot_idx] else {
+            panic!("slot must remain occupied");
+        };
+        assert!(cur.dst_uid == in_uid);
+        if in_uid == 10 {
+            assert!(slot_idx == 0);
+            assert!(cur.tier >= prev.tier && cur.tier >= in_tier);
+        } else {
+            assert!(prev.tier < in_tier);
+            assert!(cur.tier == in_tier);
+            let w: usize = kani::any();
+            kani::assume(w < MAX_PENDING_JOIN_ACKS);
+            if w != slot_idx {
+                assert!(fsm.pending_join_acks()[w] == before.pending_join_acks()[w]);
+                if let Some(other) = before.pending_join_acks()[w] {
+                    if other.tier < in_tier {
+                        assert!(
+                            (prev.tier, prev.queued_at_ms) < (other.tier, other.queued_at_ms)
+                                || ((prev.tier, prev.queued_at_ms)
+                                    == (other.tier, other.queued_at_ms)
+                                    && slot_idx < w)
+                        );
+                    }
+                }
+            }
+        }
+        kani::cover!(in_uid == 99 && prev.tier == RepTier::Unverified);
+        kani::cover!(in_uid == 99 && prev.tier == RepTier::PowBacked);
+    }
+
+    // Dedup token generation fence, hilltop overhear channel match & reset()
+    let mut fsm_dedup = DiscoveryJoinFsm::new();
+    let ch1 = any_channel();
+    let ch2 = any_channel();
+    let JoinAckScheduleDecision::Scheduled { token: tok1, .. } = fsm_dedup
+        .schedule_join_ack_into_sink(
+            1_000,
+            make_req(55, RepTier::PowBacked, ch1),
+            &mut accept_sink,
+        )
+    else {
+        panic!("empty slot must schedule");
+    };
+    let JoinAckScheduleDecision::Scheduled { token: tok2, .. } = fsm_dedup
+        .schedule_join_ack_into_sink(
+            1_100,
+            make_req(55, RepTier::Unverified, ch2),
+            &mut accept_sink,
+        )
+    else {
+        panic!("dedup slot must schedule");
+    };
+    assert!(fsm_dedup.pending_ack_for(55).is_some());
+    assert!(tok2.gen != tok1.gen && tok2.gen != 0);
+    assert!(fsm_dedup.take_due_join_ack(tok1).is_none());
+    assert!(fsm_dedup
+        .take_due_join_ack(JoinAckTimerToken {
+            dst_uid: 55,
+            gen: 0
+        })
+        .is_none());
+
+    let wrong_ch = match ch2 {
+        JoinAckChannel::DiscoveryChannel => JoinAckChannel::WorkingChannel,
+        JoinAckChannel::WorkingChannel => JoinAckChannel::DiscoveryChannel,
+    };
+    assert!(fsm_dedup.suppress_on_hilltop_overhear(55, wrong_ch) == 0);
+    assert!(fsm_dedup.pending_ack_for(55).is_some());
+
+    let mut fsm_reset = fsm_dedup;
+    let gen_pre_reset = fsm_reset.next_ack_generation();
+    fsm_reset.reset();
+    assert!(fsm_reset.active_pending_ack_count() == 0);
+    assert!(
+        fsm_reset.next_ack_generation() != gen_pre_reset && fsm_reset.next_ack_generation() != 0
+    );
+    assert!(fsm_reset.take_due_join_ack(tok2).is_none());
+
+    // Explicit-target or US915 returns `Immediate` without mutating `pending_join_acks` or `next_ack_gen`
+    let before_imm = fsm_dedup;
+    let imm_req = JoinAckScheduleRequest {
+        is_explicit_target: kani::any(),
+        region: if kani::any() {
+            SimRegime::Us915
+        } else {
+            SimRegime::Eu868
+        },
+        ..make_req(77, RepTier::Unverified, ch1)
+    };
+    if imm_req.is_explicit_target || matches!(imm_req.region, SimRegime::Us915) {
+        let d_imm = fsm_dedup.schedule_join_ack_into_sink(1_200, imm_req, &mut accept_sink);
+        assert!(matches!(
+            d_imm,
+            JoinAckScheduleDecision::Immediate { channel } if channel == ch1
+        ));
+        assert!(fsm_dedup == before_imm);
+        kani::cover!(true);
+    }
+
+    assert!(fsm_dedup.suppress_on_hilltop_overhear(55, ch2) == 1);
+    assert!(fsm_dedup.active_pending_ack_count() == 0);
+
+    // --- Part B: TrackedAnchor active-uplink protection ---
+    let mut slots = [TrackedAnchorSlotView {
+        occupied: false,
+        cell_id: 0,
+        peer_uid: 0,
+        is_micro_anchor: false,
+        has_beacon_or_cursor: false,
+        has_pending_cursor_tx: false,
+        last_heard_ms: 0,
+    }; 4];
+    let mut idx = 0usize;
+    while idx < 4 {
+        slots[idx] = TrackedAnchorSlotView {
+            occupied: kani::any(),
+            cell_id: (idx as u32) + 1,
+            peer_uid: kani::any(),
+            is_micro_anchor: kani::any(),
+            has_beacon_or_cursor: kani::any(),
+            has_pending_cursor_tx: kani::any(),
+            last_heard_ms: kani::any::<u16>() as u64,
+        };
+        idx += 1;
+    }
+    let prot = ActiveUplinkProtection {
+        best_anchor_cell_id: if kani::any() { Some(1) } else { None },
+        best_micro_cell_id: if kani::any() { Some(2) } else { None },
+        micro_upstream_cell_id: if kani::any() { Some(3) } else { None },
+    };
+    let allow_evict_beacon: bool = kani::any();
+    let victim = select_tracked_anchor_eviction_victim(&slots, prot, allow_evict_beacon);
+    if let Some(v_idx) = victim {
+        assert!(v_idx < 4);
+        let vs = slots[v_idx];
+        assert!(vs.occupied && !is_protected_anchor(vs, prot));
+        if !allow_evict_beacon {
+            assert!(!vs.has_beacon_or_cursor);
+        }
+        let w: usize = kani::any();
+        kani::assume(w < 4);
+        if slots[w].occupied && !is_protected_anchor(slots[w], prot) {
+            if !slots[w].has_beacon_or_cursor {
+                assert!(!vs.has_beacon_or_cursor);
+                assert!(
+                    vs.last_heard_ms < slots[w].last_heard_ms
+                        || (vs.last_heard_ms == slots[w].last_heard_ms && v_idx <= w)
+                );
+            } else if allow_evict_beacon && vs.has_beacon_or_cursor {
+                assert!(
+                    vs.last_heard_ms < slots[w].last_heard_ms
+                        || (vs.last_heard_ms == slots[w].last_heard_ms && v_idx <= w)
+                );
+            }
+        }
+        kani::cover!(!vs.has_beacon_or_cursor);
+        kani::cover!(vs.has_beacon_or_cursor && allow_evict_beacon);
+    } else {
+        let w: usize = kani::any();
+        kani::assume(w < 4);
+        assert!(
+            !slots[w].occupied
+                || is_protected_anchor(slots[w], prot)
+                || (slots[w].has_beacon_or_cursor && !allow_evict_beacon)
+        );
+        kani::cover!(true);
+    }
+
+    let existing = slots[0];
+    let in_uid: u32 = kani::any();
+    let in_is_ma: bool = kani::any();
+    let from_disc: bool = kani::any();
+    let (allow_uid, allow_ma) =
+        allow_tracked_anchor_role_update(existing, prot, in_uid, in_is_ma, from_disc);
+    let protected0 = is_protected_anchor(existing, prot);
+    if existing.occupied && (protected0 || existing.has_beacon_or_cursor) {
+        if (from_disc || protected0) && existing.is_micro_anchor != in_is_ma {
+            assert!(!allow_ma && !allow_uid);
+            kani::cover!(true);
+        }
+        if from_disc && existing.peer_uid != 0 && in_uid != existing.peer_uid {
+            assert!(!allow_uid);
+            kani::cover!(allow_ma);
+        }
+    }
+
+    let (auth_uid, auth_ma) =
+        crate::agent::discovery_join::allow_tracked_anchor_authenticated_advert_update(
+            existing, prot, in_uid, in_is_ma,
+        );
+    if existing.occupied && (protected0 || existing.has_beacon_or_cursor) {
+        assert!(auth_ma == (existing.is_micro_anchor == in_is_ma));
+        if existing.is_micro_anchor != in_is_ma {
+            assert!(!auth_uid && !auth_ma);
+        } else if existing.peer_uid == existing.cell_id {
+            assert!(auth_uid);
+        }
+    }
+}
+
+/// Proof #78: `DiscoveryJoinFsm` scan frequency/PHY/escalation planning,
+/// `DiscoveryBeaconTick` commit-after-acceptance & single-flight fencing,
+/// `JoinAckTimerToken` bijection, `JoinAckChannel::from_rx_freq` symmetry, and
+/// full `16`-slot (`MAX_TRACKED_ANCHORS`) `select_tracked_anchor_eviction_victim` protection.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_discovery_join_fsm_scan_and_stagger_invariants() {
+    use crate::agent::discovery_join::{
+        is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
+        DiscoveryJoinFsm, JoinAckChannel, JoinAckTimerToken, TrackedAnchorSlotView,
+        JOIN_ACK_TIMER_TAG,
+    };
+    use crate::agent::{NodeOutput, OutputSink, TimerId, MAX_TRACKED_ANCHORS};
+    use crate::discovery::EU868_MIN_DISC_DWELL_MS;
+    use crate::power::SleepLockKind;
+    use crate::reconcile::NodeRoleKind;
+    use crate::regulatory::SimRegime;
+    use crate::toa::PhyModulation;
+
+    struct KaniSink {
+        accept: bool,
+    }
+    impl OutputSink for KaniSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            self.accept
+        }
+    }
+
+    let region = match kani::any::<u8>() % 3 {
+        0 => SimRegime::Eu868,
+        1 => SimRegime::Us915,
+        _ => SimRegime::Unknown,
+    };
+    let (work_f, disc_f, disc_phy) = match region {
+        SimRegime::Eu868 => (869_525_000u32, 868_100_000u32, PhyModulation::EU_DEF_FAST),
+        SimRegime::Us915 | SimRegime::Unknown => {
+            (906_875_000u32, 906_875_000u32, PhyModulation::SHORT_FAST)
+        }
+    };
+    let base_phy = PhyModulation::SHORT_FAST;
+    let cfg_dwell: u32 = kani::any();
+    let attempts_after: u8 = kani::any();
+    let is_odd: bool = kani::any();
+    let salt: u64 = kani::any();
+
+    let plan = DiscoveryJoinFsm::plan_leaf_scan(
+        region,
+        work_f,
+        disc_f,
+        base_phy,
+        disc_phy,
+        cfg_dwell,
+        attempts_after,
+        is_odd,
+        salt,
+    );
+    assert!(plan.dwell_ms <= SleepLockKind::DiscoveryDwell.max_ttl_ms());
+    assert!(plan.retry_delay_ms >= (plan.dwell_ms as u64) + 4_000);
+    match region {
+        SimRegime::Eu868 => {
+            assert!(plan.dwell_ms >= EU868_MIN_DISC_DWELL_MS);
+            if is_odd {
+                assert!(
+                    plan.scan_freq_hz == work_f
+                        && !plan.is_discovery_ch
+                        && plan.scan_phy == base_phy
+                );
+            } else {
+                assert!(
+                    plan.scan_freq_hz == disc_f
+                        && plan.is_discovery_ch
+                        && plan.scan_phy == disc_phy
+                );
+            }
+            assert!(plan.solicit_micro == (attempts_after >= 3));
+        }
+        SimRegime::Us915 | SimRegime::Unknown => {
+            assert!(plan.dwell_ms >= 100);
+            assert!(
+                plan.scan_freq_hz == disc_f && plan.is_discovery_ch && plan.scan_phy == disc_phy
+            );
+            assert!(plan.solicit_micro == (attempts_after >= 2));
+        }
+    }
+
+    // DiscoveryBeaconTick single-flight timer & EU868 non-concentrator listen dwell
+    let mut fsm = DiscoveryJoinFsm::new();
+    let arm_at: u64 = kani::any();
+    let now_ms: u64 = kani::any();
+    kani::assume(arm_at >= 1_000 && arm_at <= 1_000_000);
+    kani::assume(now_ms <= 2_000_000);
+    assert!(fsm.arm_discovery_beacon_timer(arm_at));
+    let role = match kani::any::<u8>() % 3 {
+        0 => NodeRoleKind::HilltopAnchor,
+        1 => NodeRoleKind::MicroAnchor,
+        _ => NodeRoleKind::BatteryLeaf,
+    };
+    let is_conc: bool = kani::any();
+    let bcn_s: u64 = kani::any();
+    let sim_dur: u64 = kani::any();
+    let sink_accept: bool = kani::any();
+    let mut bcn_sink = KaniSink {
+        accept: sink_accept,
+    };
+    let bplan = fsm.on_discovery_beacon_tick(
+        now_ms,
+        role,
+        region,
+        is_conc,
+        bcn_s,
+        cfg_dwell,
+        sim_dur,
+        &mut bcn_sink,
+    );
+    let is_infra = matches!(
+        role,
+        NodeRoleKind::HilltopAnchor | NodeRoleKind::MicroAnchor
+    );
+    if !is_infra || now_ms < arm_at {
+        assert!(bplan.is_none());
+    } else {
+        let Some(p) = bplan else {
+            panic!("armed infra DiscoveryBeaconTick must return plan");
+        };
+        assert!(p.emit_signed_advert == (role == NodeRoleKind::HilltopAnchor));
+        if !sink_accept {
+            assert!(p.next_tick_at_ms.is_none());
+            assert!(fsm.discovery_beacon_timer().armed_at_ms().is_none());
+        }
+        match p.eu_disc_listen_dwell_ms {
+            Some(d) => {
+                assert!(region == SimRegime::Eu868 && !is_conc);
+                assert!(d >= 200 && d <= 2_000);
+            }
+            None => {
+                assert!(region != SimRegime::Eu868 || is_conc);
+            }
+        }
+    }
+
+    // 16-slot (`MAX_TRACKED_ANCHORS`) active-uplink protection check
+    let mut slots16 = [TrackedAnchorSlotView {
+        occupied: true,
+        cell_id: 1,
+        peer_uid: 1,
+        is_micro_anchor: false,
+        has_beacon_or_cursor: true,
+        has_pending_cursor_tx: false,
+        last_heard_ms: 100,
+    }; MAX_TRACKED_ANCHORS];
+    let mut si = 0usize;
+    while si < MAX_TRACKED_ANCHORS {
+        slots16[si].cell_id = (si as u32) + 1;
+        slots16[si].has_beacon_or_cursor = kani::any();
+        slots16[si].has_pending_cursor_tx = kani::any();
+        slots16[si].last_heard_ms = kani::any::<u16>() as u64;
+        si += 1;
+    }
+    let prot16 = ActiveUplinkProtection {
+        best_anchor_cell_id: Some(1),
+        best_micro_cell_id: Some(16),
+        micro_upstream_cell_id: Some(8),
+    };
+    let allow_beacon16: bool = kani::any();
+    if let Some(v16) = select_tracked_anchor_eviction_victim(&slots16, prot16, allow_beacon16) {
+        assert!(v16 < MAX_TRACKED_ANCHORS);
+        assert!(!is_protected_anchor(slots16[v16], prot16));
+        assert!(v16 != 0 && v16 != 7 && v16 != 15);
+        if !allow_beacon16 {
+            assert!(!slots16[v16].has_beacon_or_cursor);
+        }
+    }
+
+    // JoinAckTimerToken bijection
+    let tok = JoinAckTimerToken {
+        dst_uid: kani::any(),
+        gen: kani::any(),
+    };
+    assert!(JoinAckTimerToken::from_u64(tok.to_u64()) == tok);
+    assert!(
+        tok.timer_id()
+            == TimerId::Custom {
+                tag: JOIN_ACK_TIMER_TAG,
+                arg: tok.to_u64(),
+            }
+    );
+
+    // JoinAckChannel::from_rx_freq symmetry
+    let ch_disc =
+        JoinAckChannel::from_rx_freq(SimRegime::Eu868, 869_525_000, 868_100_000, 868_100_000);
+    let ch_work =
+        JoinAckChannel::from_rx_freq(SimRegime::Eu868, 869_525_000, 868_100_000, 869_525_000);
+    let ch_us =
+        JoinAckChannel::from_rx_freq(SimRegime::Us915, 906_875_000, 906_875_000, 906_875_000);
+    assert!(ch_disc == JoinAckChannel::DiscoveryChannel && ch_disc.is_discovery());
+    assert!(ch_work == JoinAckChannel::WorkingChannel && !ch_work.is_discovery());
+    assert!(ch_us == JoinAckChannel::WorkingChannel);
+
+    kani::cover!(region == SimRegime::Eu868 && is_odd);
+    kani::cover!(region == SimRegime::Eu868 && !is_odd);
+    kani::cover!(region == SimRegime::Us915);
+    kani::cover!(bplan.is_some() && !sink_accept);
+    kani::cover!(bplan.is_none());
+}
+
+/// Proof #79: `JoinAdmissionTable<4>` `None`-first admission, strict `RepTier` eviction,
+/// expired equal-tier replacement, unexpired equal-tier anti-DoS rejection, and refresh anti-downgrade.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_join_admission_table_tier_isolation() {
+    use crate::discovery::{JoinAdmissionTable, ADMISSION_PUBKEY_COOLDOWN_S};
+    use crate::mailbox::RepTier;
+
+    fn any_tier() -> RepTier {
+        let r: u8 = kani::any();
+        kani::assume(r < 3);
+        match r {
+            0 => RepTier::Unverified,
+            1 => RepTier::PowBacked,
+            _ => RepTier::Allowlisted,
+        }
+    }
+
+    // 1. Free (`None`) slot preference even when slot 0 is an expired Allowlisted entry
+    let mut t_free = JoinAdmissionTable::<4>::new();
+    assert!(t_free.admit(10, RepTier::Allowlisted, 10, 0x0F));
+    assert!(t_free.admit(
+        20,
+        RepTier::Unverified,
+        10 + ADMISSION_PUBKEY_COOLDOWN_S + 5,
+        0x0F
+    ));
+    assert!(t_free.lookup_tier(10) == RepTier::Allowlisted);
+    assert!(t_free.lookup_tier(20) == RepTier::Unverified);
+    assert!(t_free.active_count() == 2);
+
+    // 2. Full 4-slot table: strict tier eviction vs expired equal-tier replacement vs non-mutation
+    let mut table = JoinAdmissionTable::<4>::new();
+    let t0 = any_tier();
+    let t1 = any_tier();
+    let t2 = any_tier();
+    let t3 = any_tier();
+    let a0 = kani::any::<u16>() as u64;
+    let a1 = kani::any::<u16>() as u64;
+    let a2 = kani::any::<u16>() as u64;
+    let a3 = kani::any::<u16>() as u64;
+    assert!(table.admit(10, t0, a0, 0x0F));
+    assert!(table.admit(20, t1, a1, 0x0F));
+    assert!(table.admit(30, t2, a2, 0x0F));
+    assert!(table.admit(40, t3, a3, 0x0F));
+    assert!(table.active_count() == 4);
+
+    let now_s = kani::any::<u16>() as u64;
+    let in_tier = any_tier();
+    let in_hash: u32 = if kani::any() { 99 } else { 10 };
+    let cap: u32 = kani::any();
+
+    let has_strict_lower = t0 < in_tier || t1 < in_tier || t2 < in_tier || t3 < in_tier;
+    let has_expired_le = (t0 <= in_tier && now_s.saturating_sub(a0) >= ADMISSION_PUBKEY_COOLDOWN_S)
+        || (t1 <= in_tier && now_s.saturating_sub(a1) >= ADMISSION_PUBKEY_COOLDOWN_S)
+        || (t2 <= in_tier && now_s.saturating_sub(a2) >= ADMISSION_PUBKEY_COOLDOWN_S)
+        || (t3 <= in_tier && now_s.saturating_sub(a3) >= ADMISSION_PUBKEY_COOLDOWN_S);
+
+    let ok = table.admit(in_hash, in_tier, now_s, cap);
+    if in_hash == 10 {
+        let cooldown_active = now_s.saturating_sub(a0) < ADMISSION_PUBKEY_COOLDOWN_S;
+        assert!(ok == !cooldown_active);
+        if ok {
+            // Anti-downgrade on refresh
+            assert!(table.lookup_tier(10) >= t0 && table.lookup_tier(10) >= in_tier);
+            kani::cover!(t0 > in_tier);
+        } else {
+            assert!(table.lookup_tier(10) == t0);
+            kani::cover!(true);
+        }
+    } else {
+        assert!(ok == (has_strict_lower || has_expired_le));
+        if ok {
+            assert!(table.lookup_tier(99) == in_tier);
+            // Any Allowlisted slot that isn't strictly lower or expired-replaced survives!
+            if t0 == RepTier::Allowlisted
+                && (in_tier < RepTier::Allowlisted
+                    || now_s.saturating_sub(a0) < ADMISSION_PUBKEY_COOLDOWN_S)
+            {
+                assert!(table.lookup_tier(10) == RepTier::Allowlisted);
+            }
+            kani::cover!(has_strict_lower);
+            kani::cover!(!has_strict_lower && has_expired_le);
+        } else {
+            // Rejected: every original slot preserved intact
+            assert!(table.lookup_tier(10) == t0);
+            assert!(table.lookup_tier(20) == t1);
+            assert!(table.lookup_tier(30) == t2);
+            assert!(table.lookup_tier(40) == t3);
+            kani::cover!(true);
+        }
+    }
+}

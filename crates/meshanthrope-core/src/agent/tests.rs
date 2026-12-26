@@ -1,5 +1,6 @@
 use super::*;
 use crate::identity::DeterministicTestHash;
+use crate::power::SleepLockKind;
 use crate::regulatory::subband_or_ch_for_freq;
 use crate::regulatory::TxLegalError;
 
@@ -5087,4 +5088,908 @@ fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap()
     assert!(out_l
         .iter()
         .any(|o| matches!(o, NodeOutput::RecordDeliver { event_id: 4, .. })));
+}
+
+#[test]
+fn pending_join_ack_tier_isolation_blocks_unverified_spray_and_preserves_pow_backed() {
+    struct AcceptAllSink;
+    impl OutputSink for AcceptAllSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            true
+        }
+    }
+
+    let mut fsm = DiscoveryJoinFsm::new();
+    let mut sink = AcceptAllSink;
+    let base_req = |dst_uid: u32, tier: RepTier| JoinAckScheduleRequest {
+        region: SimRegime::Eu868,
+        role: NodeRoleKind::HilltopAnchor,
+        snr_db_x4: 48,
+        node_idx: 0,
+        is_explicit_target: false,
+        dst_uid,
+        channel: JoinAckChannel::WorkingChannel,
+        tier,
+    };
+
+    // Fill 1 Unverified + 3 PowBacked slots
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_000, base_req(101, RepTier::Unverified), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 0, .. }
+    ));
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_001, base_req(102, RepTier::PowBacked), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 1, .. }
+    ));
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_002, base_req(103, RepTier::PowBacked), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 2, .. }
+    ));
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_003, base_req(104, RepTier::PowBacked), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 3, .. }
+    ));
+
+    // Unverified spray when queue is full MUST be rejected without mutating any slot or gen
+    let before = fsm;
+    assert_eq!(
+        fsm.schedule_join_ack_into_sink(1_010, base_req(201, RepTier::Unverified), &mut sink),
+        JoinAckScheduleDecision::QueueFullRejected
+    );
+    assert_eq!(fsm, before);
+
+    // PowBacked arrival evicts the sole Unverified slot (slot 0)
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_020, base_req(202, RepTier::PowBacked), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 0, .. }
+    ));
+    assert!(fsm.pending_ack_for(101).is_none());
+    assert!(fsm.pending_ack_for(202).is_some());
+
+    // Now all 4 slots are PowBacked -> another PowBacked MUST be rejected (strict `<`)
+    let before_pow = fsm;
+    assert_eq!(
+        fsm.schedule_join_ack_into_sink(1_030, base_req(203, RepTier::PowBacked), &mut sink),
+        JoinAckScheduleDecision::QueueFullRejected
+    );
+    assert_eq!(fsm, before_pow);
+
+    // Allowlisted arrival evicts oldest PowBacked (slot 1, uid 102, queued_at_ms = 1_001)
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_040, base_req(301, RepTier::Allowlisted), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 1, .. }
+    ));
+    assert!(fsm.pending_ack_for(102).is_none());
+    assert_eq!(fsm.pending_ack_for(301).unwrap().tier, RepTier::Allowlisted);
+
+    // Same dst_uid dedup NEVER downgrades Allowlisted -> Unverified and fences old token
+    let old_tok = JoinAckTimerToken {
+        dst_uid: 301,
+        gen: fsm.pending_ack_for(301).unwrap().gen,
+    };
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(1_050, base_req(301, RepTier::Unverified), &mut sink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 1, .. }
+    ));
+    assert_eq!(fsm.pending_ack_for(301).unwrap().tier, RepTier::Allowlisted);
+    assert!(fsm.take_due_join_ack(old_tok).is_none());
+
+    // End-to-end AnchorBeaconedAgent test: 1 PoW-verified leaf + 4 zero-PoW sprays
+    // under skip_join_pow = true must NEVER evict or overwrite the PoW-verified leaf!
+    let mut ht_cfg = AnchorAgentConfig::default_eu868(0xA001, 0, NodeRoleKind::HilltopAnchor);
+    ht_cfg.sim.skip_join_pow = true;
+    let mut ht = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        ht_cfg,
+        DeterministicTestHash,
+    );
+    let mut out = AgentOutputBuf::<16>::new();
+    let mut pow_req = JoinReq {
+        repeater_id: 0,
+        src_pubkey: [0x11; 32],
+        cert_digest: [0x22; 8],
+        epoch_challenge: [1, 2, 3],
+        pow_nonce: 0,
+        cap_bitmap: 0x0F,
+    };
+    assert!(crate::discovery::solve_join_pow(
+        &mut pow_req,
+        8,
+        4_096,
+        &DeterministicTestHash
+    ));
+    let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+    pow_req.encode_with_role(NodeRoleKind::BatteryLeaf as u8, &mut body);
+    let hdr = FrameHeader {
+        msg_type: MsgType::JoinReq as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0x1001,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame).unwrap();
+    ht.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: ht_cfg.working_freq_hz,
+            phy: ht_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(
+        ht.discovery_join().pending_ack_for(0x1001).unwrap().tier,
+        RepTier::PowBacked
+    );
+
+    // Now spray 6 zero-PoW JoinReqs
+    for spray_uid in 0x2001u32..=0x2006 {
+        let bad_req = JoinReq {
+            repeater_id: 0,
+            src_pubkey: [spray_uid as u8; 32],
+            cert_digest: [0; 8],
+            epoch_challenge: [1, 2, 3],
+            pow_nonce: 0,
+            cap_bitmap: 0x0F,
+        };
+        if crate::discovery::verify_join_pow(&bad_req, 8, &DeterministicTestHash) {
+            continue;
+        }
+        bad_req.encode_with_role(NodeRoleKind::BatteryLeaf as u8, &mut body);
+        let shdr = FrameHeader {
+            src_node: spray_uid,
+            ..hdr
+        };
+        let slen = encode_frame(HeaderProfile::Baseline, &shdr, &body, &mut frame).unwrap();
+        out.clear();
+        ht.step(
+            NodeInput::RadioRx {
+                now_ms: 2_010 + (spray_uid as u64 - 0x2001),
+                freq_hz: ht_cfg.working_freq_hz,
+                phy: ht_cfg.base_phy,
+                rssi_dbm: -70,
+                snr_db_x4: 48,
+                bytes: &frame[..slen],
+            },
+            &mut out,
+        );
+    }
+    assert_eq!(
+        ht.discovery_join().pending_ack_for(0x1001).unwrap().tier,
+        RepTier::PowBacked,
+        "zero-PoW spray must never evict PowBacked PendingJoinAck"
+    );
+}
+
+#[test]
+fn pending_join_ack_set_timer_rollback_restores_slot_and_generation() {
+    struct RejectSink;
+    impl OutputSink for RejectSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            false
+        }
+    }
+    struct AcceptSink;
+    impl OutputSink for AcceptSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            true
+        }
+    }
+
+    let mut fsm = DiscoveryJoinFsm::new();
+    let req = |dst_uid: u32, tier: RepTier| JoinAckScheduleRequest {
+        region: SimRegime::Eu868,
+        role: NodeRoleKind::HilltopAnchor,
+        snr_db_x4: 48,
+        node_idx: 0,
+        is_explicit_target: false,
+        dst_uid,
+        channel: JoinAckChannel::DiscoveryChannel,
+        tier,
+    };
+
+    // Rejection on empty slot restores both slot and next_ack_gen
+    let before_empty = fsm;
+    assert_eq!(
+        fsm.schedule_join_ack_into_sink(500, req(0x1111, RepTier::Unverified), &mut RejectSink),
+        JoinAckScheduleDecision::SinkRejected
+    );
+    assert_eq!(fsm, before_empty);
+    assert_eq!(
+        fsm.next_ack_generation(),
+        before_empty.next_ack_generation()
+    );
+
+    // Fill slot 0 with Unverified, then reject replacement by PowBacked -> slot 0 & gen preserved
+    assert!(matches!(
+        fsm.schedule_join_ack_into_sink(500, req(0x1111, RepTier::Unverified), &mut AcceptSink),
+        JoinAckScheduleDecision::Scheduled { slot_idx: 0, .. }
+    ));
+    let before_replace = fsm;
+    assert_eq!(
+        fsm.schedule_join_ack_into_sink(600, req(0x1111, RepTier::PowBacked), &mut RejectSink),
+        JoinAckScheduleDecision::SinkRejected
+    );
+    assert_eq!(fsm, before_replace);
+}
+
+#[test]
+fn pending_join_ack_hilltop_overhear_requires_matching_channel_and_fences_reset() {
+    let mut ma_cfg = AnchorAgentConfig::default_eu868(0xB001, 0, NodeRoleKind::MicroAnchor);
+    ma_cfg.sim.skip_join_pow = true;
+    let mut ma = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        ma_cfg,
+        DeterministicTestHash,
+    );
+    let mut out = AgentOutputBuf::<16>::new();
+
+    let req = JoinReq {
+        repeater_id: 0,
+        src_pubkey: [0x33; 32],
+        cert_digest: [0; 8],
+        epoch_challenge: [1, 2, 3],
+        pow_nonce: 0,
+        cap_bitmap: 0x0F | crate::discovery::CAP_JOIN_NEEDS_MICRO_ANCHOR,
+    };
+    let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+    req.encode_with_role(NodeRoleKind::BatteryLeaf as u8, &mut body);
+    let hdr = FrameHeader {
+        msg_type: MsgType::JoinReq as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0x1007,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut req_frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut req_frame).unwrap();
+
+    // Leaf sent JoinReq on WorkingChannel -> MicroAnchor queues on WorkingChannel
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: ma_cfg.working_freq_hz,
+            phy: ma_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &req_frame[..flen],
+        },
+        &mut out,
+    );
+    let (timer_at, timer_id) = out
+        .iter()
+        .find_map(|o| {
+            if let NodeOutput::SetTimer { at_ms, timer_id } = *o {
+                if matches!(
+                    timer_id,
+                    TimerId::Custom {
+                        tag: TIMER_TAG_JOIN_ACK_REPLY,
+                        ..
+                    }
+                ) {
+                    return Some((at_ms, timer_id));
+                }
+            }
+            None
+        })
+        .expect("JoinAck timer scheduled");
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 1);
+
+    // Hilltop JoinAck overheard on DiscoveryChannel MUST NOT cancel WorkingChannel entry
+    let ack = JoinAck {
+        repeater_id: 1,
+        working_freq_hz: ma_cfg.working_freq_hz,
+        working_phy: 2,
+        tdma_phase_ms: 10_000,
+        active_epoch: 1,
+        lease_ttl_s: MAX_WORKING_CELL_TTL_S,
+    };
+    let mut abody = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ack.encode_with_head_seq(0, &mut abody);
+    let ahdr = FrameHeader {
+        msg_type: MsgType::JoinAck as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xA001,
+        dst_node: 0x1007,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut ack_frame = [0u8; MAX_INNER_MTU];
+    let alen = encode_frame(HeaderProfile::Baseline, &ahdr, &abody, &mut ack_frame).unwrap();
+    out.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 1_100,
+            freq_hz: ma_cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &ack_frame[..alen],
+        },
+        &mut out,
+    );
+    assert_eq!(
+        ma.discovery_join().active_pending_ack_count(),
+        1,
+        "wrong-channel hilltop overhear must not cancel WorkingChannel pending JoinAck"
+    );
+
+    // Cold boot clears slot and bumps generation, fencing stale timer_id
+    let gen_before = ma.discovery_join().next_ack_generation();
+    out.clear();
+    ma.cold_boot(1_200, &mut out);
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 0);
+    assert_ne!(ma.discovery_join().next_ack_generation(), gen_before);
+    out.clear();
+    ma.step(
+        NodeInput::Timer {
+            now_ms: timer_at,
+            timer_id,
+        },
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })),
+        "stale JoinAck timer from pre-cold_boot generation must be fenced"
+    );
+
+    // Matching-channel hilltop overhear cancels WorkingChannel entry
+    out.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: ma_cfg.working_freq_hz,
+            phy: ma_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &req_frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 1);
+    out.clear();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 2_100,
+            freq_hz: ma_cfg.working_freq_hz,
+            phy: ma_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &ack_frame[..alen],
+        },
+        &mut out,
+    );
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 0);
+}
+
+#[test]
+fn tracked_anchor_active_uplink_protection_blocks_churn_role_flip_and_uid_hijack() {
+    let mut leaf = make_agent(0x1055, 5, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // 1. Leaf hears Hilltop Beacon (cell_id = 1, peer_uid initialized to cell_id = 1, beacon-backed)
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 7,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 3,
+        cell_state_fp: 0x1234,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: None,
+    };
+    let mut bbuf = [0u8; BEACON_EXT_LEN];
+    let blen = bcn.encode(&mut bbuf);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: leaf.cfg.working_freq_hz,
+            phy: leaf.cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.best_anchor_id(), Some(1));
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    let a1_idx = leaf.find_anchor_idx(CellId(1)).unwrap();
+    assert_eq!(leaf.tracked_anchors[a1_idx].peer_uid, 1);
+    assert!(!leaf.tracked_anchors[a1_idx].is_micro_anchor);
+    assert_eq!(leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000);
+
+    // 2. Spoofed DiscoveryAdvert / JoinAck attempts UID hijack AND role flip on cell_id = 1 -> blocked!
+    let spoof_adv = SignedDiscoveryAdvert {
+        repeater_id: 1,
+        working_freq_hz: 869_525_000,
+        working_phy: 2,
+        tdma_phase_ms: 5_000,
+        frame_len_ms: 60_000,
+        epoch: 1,
+        pow_bits: 8,
+        epoch_challenge: [1, 2, 3],
+        cap_bitmap: 0x02, // claims MicroAnchor!
+        ed25519_sig: [0; 64],
+    };
+    let mut adv_body = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
+    spoof_adv.encode(&mut adv_body);
+    let spoof_hdr = FrameHeader {
+        msg_type: MsgType::DiscoveryAdvert as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xBAD1,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &spoof_hdr, &adv_body, &mut frame).unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: leaf.cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -40,
+            snr_db_x4: 60,
+            bytes: &frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.tracked_anchors[a1_idx].peer_uid, 1);
+    assert!(!leaf.tracked_anchors[a1_idx].is_micro_anchor);
+    assert_eq!(
+        leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000,
+        "post-upsert fencing must reject spoofed DiscoveryAdvert metadata mutation"
+    );
+
+    // 3. Secondary MicroAnchor JoinAck while Hilltop-locked preserves primary lock & working_freq_hz
+    //    while still registering/arming the backup MicroAnchor pull.
+    let ma_ack = JoinAck {
+        repeater_id: 90,
+        working_freq_hz: EU868_MA_SPLIT_FREQ_A_HZ,
+        working_phy: 2,
+        tdma_phase_ms: 5_000,
+        active_epoch: 1,
+        lease_ttl_s: MAX_WORKING_CELL_TTL_S,
+    };
+    let mut abody = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ma_ack.encode_with_head_seq(50, &mut abody);
+    let ma_hdr = FrameHeader {
+        msg_type: MsgType::JoinAck as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xB090,
+        dst_node: 0x1055,
+        epoch: 1,
+        flags_suite: 0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+        scope_id: None,
+    };
+    let mut ack_frame = [0u8; MAX_INNER_MTU];
+    let alen = encode_frame(HeaderProfile::Baseline, &ma_hdr, &abody, &mut ack_frame).unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_500,
+            freq_hz: leaf.cfg.working_freq_hz,
+            phy: leaf.cfg.base_phy,
+            rssi_dbm: -50,
+            snr_db_x4: 52,
+            bytes: &ack_frame[..alen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(leaf.best_anchor_id(), Some(1));
+    assert_eq!(leaf.cfg.working_freq_hz, 869_525_000);
+    assert_eq!(leaf.best_micro_anchor_id(), Some(90));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        NodeOutput::SetTimer {
+            timer_id: TimerId::MicroAnchorPull {
+                peer_cell: CellId(90),
+                ..
+            },
+            ..
+        }
+    )));
+
+    // 4. Fill remaining 14 TrackedAnchor slots via unauthenticated DiscoveryAdverts (cells 100..=113),
+    //    then spray 20 more cells (200..=219) -> cell 1 (best_anchor) and cell 90 (best_micro) survive!
+    for cid in 100u32..114 {
+        let adv = SignedDiscoveryAdvert {
+            repeater_id: cid,
+            working_freq_hz: 869_525_000,
+            working_phy: 2,
+            tdma_phase_ms: 5_000,
+            frame_len_ms: 60_000,
+            epoch: 1,
+            pow_bits: 8,
+            epoch_challenge: [1, 2, 3],
+            cap_bitmap: 0x01,
+            ed25519_sig: [0; 64],
+        };
+        adv.encode(&mut adv_body);
+        let h = FrameHeader {
+            src_node: 0xC000 + cid,
+            ..spoof_hdr
+        };
+        let l = encode_frame(HeaderProfile::Baseline, &h, &adv_body, &mut frame).unwrap();
+        out.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 3_000 + cid as u64,
+                freq_hz: leaf.cfg.discovery_freq_hz,
+                phy: PhyModulation::EU_DEF_FAST,
+                rssi_dbm: -70,
+                snr_db_x4: 20,
+                bytes: &frame[..l],
+            },
+            &mut out,
+        );
+    }
+    for cid in 200u32..220 {
+        let adv = SignedDiscoveryAdvert {
+            repeater_id: cid,
+            working_freq_hz: 869_525_000,
+            working_phy: 2,
+            tdma_phase_ms: 5_000,
+            frame_len_ms: 60_000,
+            epoch: 1,
+            pow_bits: 8,
+            epoch_challenge: [1, 2, 3],
+            cap_bitmap: 0x01,
+            ed25519_sig: [0; 64],
+        };
+        adv.encode(&mut adv_body);
+        let h = FrameHeader {
+            src_node: 0xD000 + cid,
+            ..spoof_hdr
+        };
+        let l = encode_frame(HeaderProfile::Baseline, &h, &adv_body, &mut frame).unwrap();
+        out.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: 4_000 + cid as u64,
+                freq_hz: leaf.cfg.discovery_freq_hz,
+                phy: PhyModulation::EU_DEF_FAST,
+                rssi_dbm: -70,
+                snr_db_x4: 20,
+                bytes: &frame[..l],
+            },
+            &mut out,
+        );
+    }
+    assert!(
+        leaf.find_anchor_idx(CellId(1)).is_some(),
+        "active best_anchor must survive 100% discovery churn"
+    );
+    assert!(
+        leaf.find_anchor_idx(CellId(90)).is_some(),
+        "active best_micro must survive 100% discovery churn"
+    );
+
+    // 5. After FailoverToDiscovery (UnkeyedDiscovery), a MicroAnchor JoinAck DOES lock cleanly
+    leaf.start_discovery_scan(5_000, &mut out);
+    assert_eq!(leaf.phase(), RendezvousPhase::UnkeyedDiscovery);
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 5_100,
+            freq_hz: leaf.cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -50,
+            snr_db_x4: 52,
+            bytes: &ack_frame[..alen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
+    assert_eq!(leaf.best_micro_anchor_id(), Some(90));
+}
+
+#[test]
+fn join_admission_table_option_slots_prevent_tier_downgrade_on_refresh() {
+    let mut table = JoinAdmissionTable::<4>::new();
+    assert_eq!(table.active_count(), 0);
+    assert!(table.admit(0x1001, RepTier::Allowlisted, 10, 0x0F));
+    assert_eq!(table.active_count(), 1);
+    assert_eq!(table.lookup_tier(0x1001), RepTier::Allowlisted);
+    // Within 60s cooldown -> rejected
+    assert!(!table.admit(0x1001, RepTier::Unverified, 30, 0x0F));
+    // After 60s cooldown -> refreshed WITHOUT downgrading Allowlisted -> Unverified
+    assert!(table.admit(0x1001, RepTier::Unverified, 75, 0x0F));
+    assert_eq!(table.lookup_tier(0x1001), RepTier::Allowlisted);
+}
+
+#[test]
+fn join_admission_table_none_first_and_anti_dos_tier_protection() {
+    let mut table = JoinAdmissionTable::<4>::new();
+    // Slot 0 is an old/expired Allowlisted entry, slots 1..4 are free (None).
+    assert!(table.admit(0xA001, RepTier::Allowlisted, 10, 0x0F));
+    // At t = 100 (>= 60 s later), an Unverified arrival MUST pick free slot 1, leaving Allowlisted intact!
+    assert!(table.admit(0x0001, RepTier::Unverified, 100, 0x0F));
+    assert_eq!(table.lookup_tier(0xA001), RepTier::Allowlisted);
+    assert_eq!(table.lookup_tier(0x0001), RepTier::Unverified);
+
+    // Fill slots 2..4 with PowBacked at t = 100
+    assert!(table.admit(0xB001, RepTier::PowBacked, 100, 0x0F));
+    assert!(table.admit(0xB002, RepTier::PowBacked, 101, 0x0F));
+
+    // Table is now full: [Allowlisted(10), Unverified(100), PowBacked(100), PowBacked(101)].
+    // Another Unverified arrival at t = 105 CANNOT evict unexpired Unverified(100) or Allowlisted(10)!
+    assert!(!table.admit(0x0002, RepTier::Unverified, 105, 0x0F));
+    assert_eq!(table.lookup_tier(0xA001), RepTier::Allowlisted);
+    assert_eq!(table.lookup_tier(0x0001), RepTier::Unverified);
+
+    // PowBacked arrival at t = 106 MUST evict strictly-lower Unverified(100), NOT expired Allowlisted(10)!
+    assert!(table.admit(0xB003, RepTier::PowBacked, 106, 0x0F));
+    assert_eq!(table.lookup_tier(0x0001), RepTier::Unverified); // evicted -> default Unverified
+    assert_eq!(table.lookup_tier(0xA001), RepTier::Allowlisted);
+    assert_eq!(table.lookup_tier(0xB003), RepTier::PowBacked);
+
+    // Now table is [Allowlisted(10), PowBacked(106), PowBacked(100), PowBacked(101)].
+    // Unexpired equal-tier PowBacked flood at t = 120 (< 60s elapsed on all PowBacked) MUST be rejected!
+    assert!(!table.admit(0xB004, RepTier::PowBacked, 120, 0x0F));
+    assert_eq!(table.lookup_tier(0xB004), RepTier::Unverified);
+
+    // After 60s elapses on PowBacked(100) (t = 160), PowBacked(0xB004) replaces expired PowBacked(0xB001)!
+    assert!(table.admit(0xB004, RepTier::PowBacked, 160, 0x0F));
+    assert_eq!(table.lookup_tier(0xB001), RepTier::Unverified);
+    assert_eq!(table.lookup_tier(0xB004), RepTier::PowBacked);
+    assert_eq!(table.lookup_tier(0xA001), RepTier::Allowlisted);
+}
+
+#[test]
+fn micro_anchor_ignored_join_req_does_not_pollute_admission_or_neighbors() {
+    let mut ma_cfg = AnchorAgentConfig::default_eu868(0xB001, 0, NodeRoleKind::MicroAnchor);
+    ma_cfg.sim.skip_join_pow = true;
+    let mut ma = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        ma_cfg,
+        DeterministicTestHash,
+    );
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Broadcast JoinReq WITHOUT CAP_JOIN_NEEDS_MICRO_ANCHOR -> MicroAnchor ignores before admission/neighbor
+    let req = JoinReq {
+        repeater_id: 0,
+        src_pubkey: [0x55; 32],
+        cert_digest: [0; 8],
+        epoch_challenge: [1, 2, 3],
+        pow_nonce: 0,
+        cap_bitmap: 0x0F,
+    };
+    let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
+    req.encode_with_role(NodeRoleKind::BatteryLeaf as u8, &mut body);
+    let hdr = FrameHeader {
+        msg_type: MsgType::JoinReq as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0x1099,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame).unwrap();
+    ma.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: ma_cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 48,
+            bytes: &frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(ma.join_admission.active_count(), 0);
+    assert!(ma.lookup_neighbor_snr_x4(0x1099, 1_000).is_none());
+    assert_eq!(ma.discovery_join().active_pending_ack_count(), 0);
+}
+
+#[test]
+fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticated_advert() {
+    let mut leaf = make_agent(0x1055, 5, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let pub_ht1 = [0xA1u8; 32];
+    assert!(leaf.register_peer_pubkey(0xA001, pub_ht1));
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // 1. Lock onto Hilltop 1 via BeaconFrame (peer_uid initialized to placeholder cell_id = 1)
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 1,
+        cell_state_fp: 0x1111,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: None,
+    };
+    let mut bbuf = [0u8; BEACON_EXT_LEN];
+    let blen = bcn.encode(&mut bbuf);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: leaf.cfg.working_freq_hz,
+            phy: leaf.cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.best_anchor_id(), Some(1));
+    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+
+    // 2. Secondary !is_ma JoinAck (cell_id = 2) MUST NOT hijack rendezvous/warm/cfg.working_freq_hz
+    let mut sec_cfg = leaf.cfg;
+    sec_cfg.channel_plan = RegionalChannelPlan::Eu868H17DualCell125k;
+    sec_cfg.base_phy = PhyModulation::EU_DEF_FAST;
+    let mut dual_leaf = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        sec_cfg,
+        DeterministicTestHash,
+    );
+    let _ = dual_leaf.register_peer_pubkey(0xA001, pub_ht1);
+    dual_leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: sec_cfg.working_freq_hz,
+            phy: sec_cfg.base_phy,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &bbuf[..blen],
+        },
+        &mut out,
+    );
+    let orig_freq = dual_leaf.cfg.working_freq_hz;
+    let ht2_ack = JoinAck {
+        repeater_id: 2,
+        working_freq_hz: EU868_MA_SPLIT_FREQ_B_HZ,
+        working_phy: 4,
+        tdma_phase_ms: 5_000,
+        active_epoch: 2,
+        lease_ttl_s: MAX_WORKING_CELL_TTL_S,
+    };
+    let mut abody = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ht2_ack.encode_with_head_seq(10, &mut abody);
+    let ht2_hdr = FrameHeader {
+        msg_type: MsgType::JoinAck as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xA002,
+        dst_node: 0x1055,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let mut frame = [0u8; MAX_INNER_MTU];
+    let flen = encode_frame(HeaderProfile::Baseline, &ht2_hdr, &abody, &mut frame).unwrap();
+    out.clear();
+    dual_leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_500,
+            freq_hz: sec_cfg.working_freq_hz,
+            phy: sec_cfg.base_phy,
+            rssi_dbm: -60,
+            snr_db_x4: 44,
+            bytes: &frame[..flen],
+        },
+        &mut out,
+    );
+    assert_eq!(dual_leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(dual_leaf.best_anchor_id(), Some(1));
+    assert_eq!(dual_leaf.ulp_cache.cell_id, 1);
+    assert_eq!(dual_leaf.warm.cached_working_cell.unwrap().cell_id, 1);
+    assert_eq!(dual_leaf.cfg.working_freq_hz, orig_freq);
+
+    // 3. hdr.src_node == 0 JoinAck MUST NOT mutate known best_anchor metadata
+    let zero_hdr = FrameHeader {
+        src_node: 0,
+        ..ht2_hdr
+    };
+    let z_ack = JoinAck {
+        repeater_id: 1,
+        ..ht2_ack
+    };
+    z_ack.encode_with_head_seq(99, &mut abody);
+    let zlen = encode_frame(HeaderProfile::Baseline, &zero_hdr, &abody, &mut frame).unwrap();
+    out.clear();
+    dual_leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: sec_cfg.working_freq_hz,
+            phy: sec_cfg.base_phy,
+            rssi_dbm: -40,
+            snr_db_x4: 60,
+            bytes: &frame[..zlen],
+        },
+        &mut out,
+    );
+    let a1_idx = dual_leaf.find_anchor_idx(CellId(1)).unwrap();
+    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000);
+    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_known_head_seq, 1);
+
+    // 4. Authenticated SignedDiscoveryAdvert (Ed25519 verified) resolves peer_uid on beacon placeholder
+    let mut auth_adv = SignedDiscoveryAdvert {
+        repeater_id: 1,
+        working_freq_hz: sec_cfg.working_freq_hz,
+        working_phy: 4,
+        tdma_phase_ms: 5_000,
+        frame_len_ms: 60_000,
+        epoch: 1,
+        pow_bits: 8,
+        epoch_challenge: [1, 2, 3],
+        cap_bitmap: 0x01,
+        ed25519_sig: [0; 64],
+    };
+    let mut adv_body_sig = [0u8; crate::discovery::SIGNED_DISCOVERY_BODY_LEN];
+    auth_adv.encode_body(&mut adv_body_sig);
+    auth_adv.ed25519_sig =
+        crate::identity::DeterministicTestVerifier::sign(&pub_ht1, &adv_body_sig);
+    let mut adv_wire = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
+    auth_adv.encode(&mut adv_wire);
+    let adv_hdr = FrameHeader {
+        msg_type: MsgType::DiscoveryAdvert as u8,
+        proto_ver: PROTO_VER_BASELINE,
+        src_node: 0xA001,
+        dst_node: u32::MAX,
+        epoch: 1,
+        flags_suite: 0x01,
+        scope_id: None,
+    };
+    let alen = encode_frame(HeaderProfile::Baseline, &adv_hdr, &adv_wire, &mut frame).unwrap();
+    out.clear();
+    dual_leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_500,
+            freq_hz: sec_cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -65,
+            snr_db_x4: 42,
+            bytes: &frame[..alen],
+        },
+        &mut out,
+    );
+    assert_eq!(dual_leaf.tracked_anchors[a1_idx].peer_uid, 0xA001);
+    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 2_500);
+    assert!(!dual_leaf.tracked_anchors[a1_idx].is_micro_anchor);
+}
+
+#[test]
+fn discovery_beacon_tick_set_timer_rejection_does_not_arm_timer() {
+    struct RejectSink;
+    impl OutputSink for RejectSink {
+        fn push(&mut self, _output: NodeOutput) -> bool {
+            false
+        }
+    }
+
+    let mut fsm = DiscoveryJoinFsm::new();
+    assert!(fsm.arm_discovery_beacon_timer(2_000));
+    let mut reject = RejectSink;
+    let plan = fsm
+        .on_discovery_beacon_tick(
+            2_000,
+            NodeRoleKind::HilltopAnchor,
+            SimRegime::Eu868,
+            false,
+            60,
+            1_400,
+            0,
+            &mut reject,
+        )
+        .expect("armed infra tick evaluates");
+    assert_eq!(plan.next_tick_at_ms, None);
+    assert_eq!(
+        fsm.discovery_beacon_timer().armed_at_ms(),
+        None,
+        "rejected SetTimer must leave discovery_beacon_timer disarmed"
+    );
 }

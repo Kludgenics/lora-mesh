@@ -270,32 +270,21 @@ pub fn solve_join_pow(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingAdmissionEntry {
-    pub occupied: bool,
     pub pubkey_hash: u32,
     pub tier: RepTier,
     pub admitted_at_s: u64,
     pub cap_bitmap: u32,
 }
 
-impl PendingAdmissionEntry {
-    pub const EMPTY: Self = Self {
-        occupied: false,
-        pubkey_hash: 0,
-        tier: RepTier::Unverified,
-        admitted_at_s: 0,
-        cap_bitmap: 0,
-    };
-}
-
 /// Bounded anchor-side pending peer admission table (`MAX_PENDING = 64` on anchor, excluded from Leaf SRAM).
 pub struct JoinAdmissionTable<const MAX_PENDING: usize> {
-    entries: [PendingAdmissionEntry; MAX_PENDING],
+    entries: [Option<PendingAdmissionEntry>; MAX_PENDING],
 }
 
 impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
     pub const fn new() -> Self {
         Self {
-            entries: [PendingAdmissionEntry::EMPTY; MAX_PENDING],
+            entries: [None; MAX_PENDING],
         }
     }
 
@@ -303,7 +292,7 @@ impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
         let mut c = 0;
         let mut i = 0;
         while i < MAX_PENDING {
-            if self.entries[i].occupied {
+            if self.entries[i].is_some() {
                 c += 1;
             }
             i += 1;
@@ -315,83 +304,112 @@ impl<const MAX_PENDING: usize> JoinAdmissionTable<MAX_PENDING> {
     pub fn lookup_tier(&self, pubkey_hash: u32) -> RepTier {
         let mut i = 0;
         while i < MAX_PENDING {
-            let e = &self.entries[i];
-            if e.occupied && e.pubkey_hash == pubkey_hash {
-                return e.tier;
+            if let Some(e) = self.entries[i] {
+                if e.pubkey_hash == pubkey_hash {
+                    return e.tier;
+                }
             }
             i += 1;
         }
         RepTier::Unverified
     }
 
-    /// Admit a joining peer enforcing `1` session per pubkey per `60 s` and strict `RepTier` eviction.
+    /// Admit a joining peer enforcing:
+    /// 1. `1` session per pubkey per `60 s` cooldown (refreshing expired slots without `RepTier` downgrade),
+    /// 2. free (`None`) slots first before touching any occupied slot (even expired),
+    /// 3. strict `RepTier` eviction (`e.tier < tier`) ordered by `(e.tier, e.admitted_at_s)`,
+    /// 4. expired equal-tier replacement (`e.tier <= tier` and elapsed `>= 60 s`) before rejecting.
     pub fn admit(&mut self, pubkey_hash: u32, tier: RepTier, now_s: u64, cap_bitmap: u32) -> bool {
         if MAX_PENDING == 0 {
             return false;
         }
-        // Reject duplicate active session within 60 s cooldown
+        // 1. Reject duplicate active session within 60 s cooldown; refresh expired same-pubkey slot.
         let mut i = 0;
         while i < MAX_PENDING {
-            let e = &mut self.entries[i];
-            if e.occupied && e.pubkey_hash == pubkey_hash {
-                if now_s.saturating_sub(e.admitted_at_s) < ADMISSION_PUBKEY_COOLDOWN_S {
-                    return false;
+            if let Some(e) = &mut self.entries[i] {
+                if e.pubkey_hash == pubkey_hash {
+                    if now_s.saturating_sub(e.admitted_at_s) < ADMISSION_PUBKEY_COOLDOWN_S {
+                        return false;
+                    }
+                    e.tier = if e.tier > tier { e.tier } else { tier };
+                    e.admitted_at_s = now_s;
+                    e.cap_bitmap = cap_bitmap;
+                    return true;
                 }
-                // Refresh expired slot
-                e.tier = tier;
-                e.admitted_at_s = now_s;
-                e.cap_bitmap = cap_bitmap;
-                return true;
             }
             i += 1;
         }
 
-        // First try free or >60s stale slot
+        // 2. Scan for a free (`None`) slot FIRST across all `0..MAX_PENDING` before evicting any occupied slot.
         let mut j = 0;
         while j < MAX_PENDING {
-            let e = &self.entries[j];
-            if !e.occupied || now_s.saturating_sub(e.admitted_at_s) >= ADMISSION_PUBKEY_COOLDOWN_S {
-                self.entries[j] = PendingAdmissionEntry {
-                    occupied: true,
+            if self.entries[j].is_none() {
+                self.entries[j] = Some(PendingAdmissionEntry {
                     pubkey_hash,
                     tier,
                     admitted_at_s: now_s,
                     cap_bitmap,
-                };
+                });
                 return true;
             }
             j += 1;
         }
 
-        // Evict lowest RepTier, breaking ties by oldest admitted_at_s
-        let mut victim: Option<usize> = None;
+        // 3. All slots occupied: prefer strictly lower `RepTier` victim (`e.tier < tier`),
+        //    ordered by lowest `(e.tier, e.admitted_at_s)` with deterministic lowest-index tie-break.
+        let mut lower_victim: Option<(usize, RepTier, u64)> = None;
         let mut k = 0;
         while k < MAX_PENDING {
-            let e = &self.entries[k];
-            if e.tier <= tier {
-                let better = match victim {
-                    None => true,
-                    Some(v) => {
-                        e.tier < self.entries[v].tier
-                            || (e.tier == self.entries[v].tier
-                                && e.admitted_at_s < self.entries[v].admitted_at_s)
+            if let Some(e) = self.entries[k] {
+                if e.tier < tier {
+                    let better = match lower_victim {
+                        None => true,
+                        Some((_, v_tier, v_at)) => (e.tier, e.admitted_at_s) < (v_tier, v_at),
+                    };
+                    if better {
+                        lower_victim = Some((k, e.tier, e.admitted_at_s));
                     }
-                };
-                if better {
-                    victim = Some(k);
                 }
             }
             k += 1;
         }
-
-        if let Some(idx) = victim {
-            self.entries[idx] = PendingAdmissionEntry {
-                occupied: true,
+        if let Some((idx, _, _)) = lower_victim {
+            self.entries[idx] = Some(PendingAdmissionEntry {
                 pubkey_hash,
                 tier,
                 admitted_at_s: now_s,
                 cap_bitmap,
-            };
+            });
+            return true;
+        }
+
+        // 4. Otherwise only replace an EXPIRED (`>= 60 s`) slot with `e.tier <= tier`
+        //    (never lets Unverified overwrite Allowlisted/PowBacked, and never evicts unexpired equal-tier slots).
+        let mut expired_victim: Option<(usize, RepTier, u64)> = None;
+        let mut m = 0;
+        while m < MAX_PENDING {
+            if let Some(e) = self.entries[m] {
+                if e.tier <= tier
+                    && now_s.saturating_sub(e.admitted_at_s) >= ADMISSION_PUBKEY_COOLDOWN_S
+                {
+                    let better = match expired_victim {
+                        None => true,
+                        Some((_, v_tier, v_at)) => (e.tier, e.admitted_at_s) < (v_tier, v_at),
+                    };
+                    if better {
+                        expired_victim = Some((m, e.tier, e.admitted_at_s));
+                    }
+                }
+            }
+            m += 1;
+        }
+        if let Some((idx, _, _)) = expired_victim {
+            self.entries[idx] = Some(PendingAdmissionEntry {
+                pubkey_hash,
+                tier,
+                admitted_at_s: now_s,
+                cap_bitmap,
+            });
             true
         } else {
             false

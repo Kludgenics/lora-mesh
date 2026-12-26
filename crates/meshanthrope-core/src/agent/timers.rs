@@ -459,21 +459,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 tag: TIMER_TAG_JOIN_ACK_REPLY,
                 arg,
             } => {
-                let dst_uid = arg as u32;
-                let mut found = None;
-                let mut i = 0;
-                while i < self.radio.pending_join_acks.len() {
-                    if let Some(p) = self.radio.pending_join_acks[i] {
-                        if p.dst_uid == dst_uid {
-                            found = Some(p);
-                            self.radio.pending_join_acks[i] = None;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                if let Some(pending) = found {
-                    self.emit_join_ack(now_ms, pending.dst_uid, pending.is_discovery, out);
+                if let Some(pending) = self
+                    .discovery_join
+                    .take_due_join_ack(JoinAckTimerToken::from_u64(arg))
+                {
+                    self.emit_join_ack(now_ms, pending.dst_uid, pending.channel, out);
                 }
             }
             TimerId::Custom { .. } => {}
@@ -668,31 +658,23 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn on_discovery_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if !self.is_infra_role()
-            || !self
-                .radio
-                .discovery_beacon_timer
-                .try_fire_or_unarmed(now_ms)
-        {
+        let Some(plan) = self.discovery_join.on_discovery_beacon_tick(
+            now_ms,
+            self.cfg.role,
+            self.cfg.region,
+            self.cfg.is_concentrator,
+            self.cfg.beacon_interval_s,
+            self.cfg.disc_dwell_ms,
+            self.cfg.sim.sim_duration_ms,
+            out,
+        ) else {
             return;
-        }
-        let interval_ms =
-            crate::discovery::discovery_beacon_interval_ms(self.cfg.beacon_interval_s);
-        let next_at = now_ms.saturating_add(interval_ms);
-        if (self.cfg.sim.sim_duration_ms == 0 || next_at < self.cfg.sim.sim_duration_ms)
-            && self.radio.discovery_beacon_timer.replace_arm(next_at)
-        {
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: next_at,
-                timer_id: TimerId::DiscoveryBeaconTick,
-            });
-        }
+        };
 
         // Single-radio EU868 discovery time-sharing on h1.5 (868.1 MHz).
         // SX1302 concentrators already monitor 868.1 MHz simultaneously across their 8-ch bank!
-        let disc_phy = self.discovery_phy();
-        if self.cfg.region == SimRegime::Eu868 && !self.cfg.is_concentrator {
-            let dwell = self.cfg.disc_dwell_ms.clamp(200, 2_000) as u64;
+        if let Some(dwell) = plan.eu_disc_listen_dwell_ms {
+            let disc_phy = self.discovery_phy();
             let until_ms = now_ms.saturating_add(dwell);
             if self.open_rx_listen(
                 now_ms,
@@ -711,7 +693,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
 
         // Only HilltopAnchor emits periodic DiscoveryAdvert; MicroAnchor listens for JoinReq
-        if self.cfg.role == NodeRoleKind::HilltopAnchor {
+        if plan.emit_signed_advert {
             let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
             let ms_until_bcn = if self.next_beacon_at_ms > now_ms {
                 self.next_beacon_at_ms - now_ms
