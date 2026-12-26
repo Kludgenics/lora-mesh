@@ -1,5 +1,6 @@
 use super::*;
 use crate::codec::SyncCursorReq;
+use crate::discovery::{JoinAck, JoinReq, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN};
 use crate::identity::DeterministicTestHash;
 use crate::persistence::MAX_WORKING_CELL_TTL_S;
 use crate::power::SleepLockKind;

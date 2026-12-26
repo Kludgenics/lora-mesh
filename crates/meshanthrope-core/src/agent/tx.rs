@@ -722,65 +722,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         solicit_micro_anchor: bool,
         out: &mut dyn OutputSink,
     ) {
-        let cap_bitmap = if solicit_micro_anchor {
-            0x0F | crate::discovery::CAP_JOIN_NEEDS_MICRO_ANCHOR
-        } else {
-            0x0F
+        let ctx = self.join_tx_ctx();
+        let req = join::JoinReqTx {
+            target_uid,
+            on_discovery_ch,
+            solicit_micro_anchor,
         };
-        let mut req = JoinReq {
-            repeater_id: target_uid,
-            src_pubkey: self.cold.device_id.0,
-            cert_digest: self.cold.cert_serial_hash,
-            epoch_challenge: [1, 2, 3],
-            pow_nonce: 0,
-            cap_bitmap,
+        let Some((frame, len, phy_token, dst)) =
+            join::encode_join_req(&ctx, req, self.util_pct, &self.crypto)
+        else {
+            return;
         };
-        if !self.cfg.sim.skip_join_pow {
-            let pow_bits = required_pow_bits(self.util_pct);
-            #[cfg(kani)]
-            const POW_SOLVE_MAX_ITERS: u32 = 4;
-            #[cfg(not(kani))]
-            const POW_SOLVE_MAX_ITERS: u32 = 4_096;
-            let _ = solve_join_pow(&mut req, pow_bits, POW_SOLVE_MAX_ITERS, &self.crypto);
-        }
-
-        let mut body = [0u8; JOIN_REQ_WITH_ROLE_LEN];
-        req.encode_with_role(self.cfg.role as u8, &mut body);
-
-        let hdr = FrameHeader {
-            msg_type: MsgType::JoinReq as u8,
-            proto_ver: PROTO_VER_BASELINE,
-            src_node: self.cfg.node_uid,
-            dst_node: if target_uid != 0 {
-                target_uid
-            } else {
-                u32::MAX
-            },
-            epoch: self.active_epoch,
-            flags_suite: 0x01,
-            scope_id: None,
-        };
-        let mut frame = [0u8; MAX_INNER_MTU];
-        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-            let phy_token = if on_discovery_ch {
-                PhyLeaseToken::Discovery
-            } else {
-                PhyLeaseToken::Base
-            };
-            if let Ok(ready) = ReadyTxFrame::new(
-                phy_token,
-                TxTrafficClass::Discovery,
-                if target_uid != 0 {
-                    Some(target_uid)
-                } else {
-                    None
-                },
-                PostTxRxIntent::PreservePrior,
-                &frame[..len],
-            ) {
-                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
-            }
-        }
+        let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+        join::submit_encoded_join_req(&frame[..len], phy_token, dst, &mut sink);
     }
 
     pub(super) fn emit_join_ack(
@@ -790,54 +744,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         channel: JoinAckChannel,
         out: &mut dyn OutputSink,
     ) {
-        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let ms_until_bcn =
-            if self.cfg.role == NodeRoleKind::HilltopAnchor && self.next_beacon_at_ms > now_ms {
-                self.next_beacon_at_ms - now_ms
-            } else {
-                interval_ms
-            };
-        let ack = JoinAck {
-            repeater_id: self.cell_id.0,
-            working_freq_hz: self.cfg.working_freq_hz,
-            working_phy: phy_to_code(self.cfg.base_phy) as u16,
-            tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
-            active_epoch: self.active_epoch,
-            lease_ttl_s: crate::persistence::MAX_WORKING_CELL_TTL_S,
-        };
-        let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
-        ack.encode_with_head_seq(self.mmr.head_seq, &mut ack_body);
-
-        let flags_suite = if self.cfg.role == NodeRoleKind::MicroAnchor {
-            0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR
-        } else {
-            0x01
-        };
-        let ack_hdr = FrameHeader {
-            msg_type: MsgType::JoinAck as u8,
-            proto_ver: PROTO_VER_BASELINE,
-            src_node: self.cfg.node_uid,
-            dst_node: dst_uid,
-            epoch: self.active_epoch,
-            flags_suite,
-            scope_id: None,
-        };
-        let mut frame = [0u8; MAX_INNER_MTU];
-        if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
-            let phy_token = match channel {
-                JoinAckChannel::DiscoveryChannel => PhyLeaseToken::Discovery,
-                JoinAckChannel::WorkingChannel => PhyLeaseToken::Base,
-            };
-            if let Ok(ready) = ReadyTxFrame::new(
-                phy_token,
-                TxTrafficClass::Discovery,
-                Some(dst_uid),
-                PostTxRxIntent::PreservePrior,
-                &frame[..len],
-            ) {
-                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
-            }
-        }
+        let ctx = self.join_tx_ctx();
+        let mmr_head_seq = self.mmr.head_seq;
+        let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+        join::emit_join_ack(&ctx, dst_uid, channel, mmr_head_seq, &mut sink);
     }
 
     #[allow(clippy::too_many_arguments)]

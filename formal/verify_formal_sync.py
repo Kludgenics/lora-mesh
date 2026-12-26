@@ -944,14 +944,14 @@ def check_eu868_discovery_conformance(rust_src: str) -> list[str]:
                 "eu868_discovery_itf_conformance.rs must invoke `DiscoveryJoinFsm` directly"
             )
 
-    disc_join_path = CORE_DIR / "agent" / "discovery_join.rs"
+    disc_join_path = CORE_DIR / "agent" / "join.rs"
     if not disc_join_path.exists():
         errs.append(f"Missing single-owner DiscoveryJoinFsm module {disc_join_path}")
     else:
         dj_src = disc_join_path.read_text(encoding="utf-8")
         dj_code = "\n".join(line.split("//", 1)[0] for line in dj_src.splitlines())
         if re.search(r"_\s*=>", dj_code):
-            errs.append("Forbidden wildcard fallback `_ =>` found in discovery_join.rs")
+            errs.append("Forbidden wildcard fallback `_ =>` found in join.rs")
 
     kani_path = CORE_DIR / "kani_proofs.rs"
     if not kani_path.exists():

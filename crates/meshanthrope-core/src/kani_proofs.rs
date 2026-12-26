@@ -7648,7 +7648,7 @@ fn proof_wire_record_payload_tombstone_bijection() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn proof_discovery_join_ack_queue_tier_isolation() {
-    use crate::agent::discovery_join::{
+    use crate::agent::join::{
         allow_tracked_anchor_role_update, is_protected_anchor,
         select_tracked_anchor_eviction_victim, ActiveUplinkProtection, DiscoveryJoinFsm,
         JoinAckChannel, JoinAckScheduleDecision, JoinAckScheduleRequest, JoinAckTimerToken,
@@ -7961,10 +7961,9 @@ fn proof_discovery_join_ack_queue_tier_isolation() {
         }
     }
 
-    let (auth_uid, auth_ma) =
-        crate::agent::discovery_join::allow_tracked_anchor_authenticated_advert_update(
-            existing, prot, in_uid, in_is_ma,
-        );
+    let (auth_uid, auth_ma) = crate::agent::join::allow_tracked_anchor_authenticated_advert_update(
+        existing, prot, in_uid, in_is_ma,
+    );
     if existing.occupied && (protected0 || existing.has_beacon_or_cursor) {
         assert!(auth_ma == (existing.is_micro_anchor == in_is_ma));
         if existing.is_micro_anchor != in_is_ma {
@@ -7982,7 +7981,7 @@ fn proof_discovery_join_ack_queue_tier_isolation() {
 #[kani::proof]
 #[kani::unwind(18)]
 fn proof_discovery_join_fsm_scan_and_stagger_invariants() {
-    use crate::agent::discovery_join::{
+    use crate::agent::join::{
         is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
         DiscoveryJoinFsm, JoinAckChannel, JoinAckTimerToken, TrackedAnchorSlotView,
     };
@@ -8276,7 +8275,7 @@ fn proof_join_admission_table_tier_isolation() {
 /// outage its phase preserves the unbounded counter's parity and thresholds.
 #[kani::proof]
 fn proof_discovery_scan_retry_and_channel_isolation() {
-    use crate::agent::discovery_join::{DiscoveryJoinFsm, JoinAckChannel};
+    use crate::agent::join::{DiscoveryJoinFsm, JoinAckChannel};
     use crate::agent::{LeafSyncFsm, NodeOutput, OutputSink, TimerId};
     use crate::regulatory::SimRegime;
     struct Sink {
@@ -8649,7 +8648,7 @@ fn proof_link_tpc_owner_bounds_bypass_restore_and_reset() {
 #[kani::unwind(18)]
 fn proof_cursor_handoff_role_consistency_and_uid_protection() {
     use crate::agent::cursor_handoff::CursorHandoffOwner;
-    use crate::agent::discovery_join::ActiveUplinkProtection;
+    use crate::agent::join::ActiveUplinkProtection;
     use crate::rlnc::SackWindow;
 
     let mut owner = CursorHandoffOwner::new();
@@ -8730,7 +8729,7 @@ fn proof_cursor_handoff_role_consistency_and_uid_protection() {
 #[kani::unwind(18)]
 fn proof_cursor_handoff_bundle_role_consistency_query() {
     use crate::agent::cursor_handoff::CursorHandoffOwner;
-    use crate::agent::discovery_join::ActiveUplinkProtection;
+    use crate::agent::join::ActiveUplinkProtection;
 
     let mut owner = CursorHandoffOwner::new();
     let existing_is_ma: bool = kani::any();
@@ -8804,7 +8803,7 @@ fn proof_cursor_handoff_bundle_role_consistency_query() {
 #[kani::solver(kissat)]
 fn proof_cursor_handoff_16_slot_eviction_protection() {
     use crate::agent::cursor_handoff::{CursorHandoffOwner, MAX_TRACKED_ANCHORS};
-    use crate::agent::discovery_join::{is_protected_anchor, ActiveUplinkProtection};
+    use crate::agent::join::{is_protected_anchor, ActiveUplinkProtection};
     use crate::agent::TxId;
 
     let best_anchor: u32 = 100;
@@ -8997,7 +8996,7 @@ fn proof_cursor_handoff_gap_and_handoff_watermark() {
 #[kani::solver(kissat)]
 fn proof_cursor_handoff_stale_anchor_and_link_ack() {
     use crate::agent::cursor_handoff::{CursorHandoffOwner, TrackedAnchor};
-    use crate::agent::discovery_join::ActiveUplinkProtection;
+    use crate::agent::join::ActiveUplinkProtection;
     use crate::agent::TxId;
 
     let mut owner = CursorHandoffOwner::new();

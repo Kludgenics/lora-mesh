@@ -10,7 +10,7 @@
 
 pub mod body_transfer;
 pub mod cursor_handoff;
-pub mod discovery_join;
+pub mod join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
 pub mod leaf_sync;
@@ -34,7 +34,7 @@ pub use cursor_handoff::{
     HistoryGapNotice, PendingBatchRange, SnrQuarterDb, TrackedAnchor, COALESCE_WINDOW_CAP,
     MAX_PENDING_BATCHES_PER_ANCHOR, MAX_TRACKED_ANCHORS,
 };
-pub use discovery_join::{
+pub use join::{
     allow_tracked_anchor_authenticated_advert_update, allow_tracked_anchor_role_update,
     is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
     DiscoveryBeaconPlan, DiscoveryJoinFsm, JoinAckChannel, JoinAckScheduleDecision,
@@ -96,9 +96,8 @@ use crate::crypto::{
     open_frame_header, seal_frame_header, AeadCipher, CipherSuite, RebootNonceGuard, ReplayWindow,
 };
 use crate::discovery::{
-    required_pow_bits, solve_join_pow, verify_join_pow, JoinAck, JoinAdmissionTable, JoinReq,
-    RendezvousPhase, ScheduledMicroPull, SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN,
-    JOIN_REQ_WITH_ROLE_LEN, SIGNED_DISCOVERY_ADVERT_LEN,
+    JoinAdmissionTable, RendezvousPhase, ScheduledMicroPull, SignedDiscoveryAdvert,
+    SIGNED_DISCOVERY_ADVERT_LEN,
 };
 use crate::dtn::{Priority, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{CryptoHash, CryptoVerifier, DeviceId};
@@ -2527,6 +2526,42 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.leaf_sync.disc_attempts()
     }
 
+    pub(super) fn join_tx_ctx(&self) -> join::JoinTxCtx {
+        join::JoinTxCtx {
+            role: self.cfg.role,
+            node_uid: self.cfg.node_uid,
+            cell_id: self.cell_id.0,
+            working_freq_hz: self.cfg.working_freq_hz,
+            base_phy: self.cfg.base_phy,
+            active_epoch: self.active_epoch,
+            beacon_interval_s: self.cfg.beacon_interval_s,
+            next_beacon_at_ms: self.next_beacon_at_ms,
+            skip_join_pow: self.cfg.sim.skip_join_pow,
+            device_id: self.cold.device_id.0,
+            cert_serial_hash: self.cold.cert_serial_hash,
+        }
+    }
+
+    pub(super) fn join_rx_ctx(&self) -> join::JoinRxCtx {
+        join::JoinRxCtx {
+            region: self.cfg.region,
+            role: self.cfg.role,
+            is_infra_role: self.is_infra_role(),
+            node_uid: self.cfg.node_uid,
+            node_idx: self.cfg.node_idx,
+            cell_id: self.cell_id.0,
+            working_freq_hz: self.cfg.working_freq_hz,
+            discovery_freq_hz: self.cfg.discovery_freq_hz,
+            base_phy: self.cfg.base_phy,
+            beacon_interval_s: self.cfg.beacon_interval_s,
+            enable_sync_circuit: self.cfg.enable_sync_circuit,
+            is_eu_h17_dual_cell: self.cfg.channel_plan.is_eu_h17_dual_cell(),
+            skip_join_pow: self.cfg.sim.skip_join_pow,
+            require_signed_discovery: self.require_signed_discovery,
+            util_pct: self.util_pct,
+        }
+    }
+
     pub const fn discovery_join(&self) -> &DiscoveryJoinFsm {
         &self.discovery_join
     }
@@ -3585,19 +3620,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn start_discovery_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let (attempts_after, is_odd_attempt) =
-            self.leaf_sync.begin_discovery_scan(&mut self.ulp_cache);
-        let seed_salt = (self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31);
-        let plan = DiscoveryJoinFsm::plan_leaf_scan(
-            self.cfg.region,
-            self.cfg.working_freq_hz,
-            self.cfg.discovery_freq_hz,
-            self.cfg.base_phy,
+        let plan = join::plan_leaf_discovery_scan_step(
+            &self.cfg,
             self.discovery_phy(),
-            self.cfg.disc_dwell_ms,
-            attempts_after,
-            is_odd_attempt,
-            seed_salt,
+            now_ms,
+            &mut self.leaf_sync,
+            &mut self.ulp_cache,
         );
         let until = now_ms.saturating_add(plan.dwell_ms as u64);
         let kind = if plan.is_discovery_ch {

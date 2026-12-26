@@ -481,8 +481,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
             TimerId::PendingJoinAck(token) => {
+                let tx_ctx = self.join_tx_ctx();
+                let mmr_head_seq = self.mmr.head_seq;
                 if let Some(pending) = self.discovery_join.take_due_join_ack(token, now_ms) {
-                    self.emit_join_ack(now_ms, pending.dst_uid, pending.channel, out);
+                    let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+                    join::emit_join_ack(
+                        &tx_ctx,
+                        pending.dst_uid,
+                        pending.channel,
+                        mmr_head_seq,
+                        &mut sink,
+                    );
                 }
             }
             TimerId::Custom { .. } => {}
@@ -685,16 +694,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn on_discovery_beacon_tick(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let Some(plan) = self.discovery_join.on_discovery_beacon_tick(
-            now_ms,
-            self.cfg.role,
-            self.cfg.region,
-            self.cfg.is_concentrator,
-            self.cfg.beacon_interval_s,
-            self.cfg.disc_dwell_ms,
-            self.cfg.sim.sim_duration_ms,
-            out,
-        ) else {
+        let Some(plan) =
+            join::on_timer_discovery_beacon_tick(&self.cfg, now_ms, &mut self.discovery_join, out)
+        else {
             return;
         };
 
@@ -721,47 +723,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         // Only HilltopAnchor emits periodic DiscoveryAdvert; MicroAnchor listens for JoinReq
         if plan.emit_signed_advert {
-            let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-            let ms_until_bcn = if self.next_beacon_at_ms > now_ms {
-                self.next_beacon_at_ms - now_ms
-            } else {
-                bcn_interval_ms
-            };
-            let adv = SignedDiscoveryAdvert {
-                repeater_id: self.cell_id.0,
-                working_freq_hz: self.cfg.working_freq_hz,
-                working_phy: phy_to_code(self.cfg.base_phy) as u16,
-                tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
-                frame_len_ms: bcn_interval_ms.min(u16::MAX as u64) as u16,
-                epoch: self.active_epoch,
-                pow_bits: required_pow_bits(self.util_pct),
-                epoch_challenge: [1, 2, 3],
-                cap_bitmap: 0x01,
-                ed25519_sig: [0x5A; 64],
-            };
-            let mut body = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
-            adv.encode(&mut body);
-            let hdr = FrameHeader {
-                msg_type: MsgType::DiscoveryAdvert as u8,
-                proto_ver: 1,
-                src_node: self.cfg.node_uid,
-                dst_node: u32::MAX,
-                epoch: self.active_epoch,
-                flags_suite: 0x01,
-                scope_id: None,
-            };
-            let mut frame = [0u8; MAX_INNER_MTU];
-            if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-                if let Ok(ready) = ReadyTxFrame::new(
-                    PhyLeaseToken::Discovery,
-                    TxTrafficClass::Discovery,
-                    None,
-                    PostTxRxIntent::PreservePrior,
-                    &frame[..len],
-                ) {
-                    let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
-                }
-            }
+            let tx_ctx = self.join_tx_ctx();
+            let util_pct = self.util_pct;
+            let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+            join::emit_signed_advert(&tx_ctx, util_pct, &mut sink);
         }
     }
 }

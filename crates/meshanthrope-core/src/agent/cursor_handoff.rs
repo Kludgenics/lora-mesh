@@ -4,7 +4,7 @@
 //! Pure `#![no_std]`, zero heap, zero floats, `#![forbid(unsafe_code)]`, zero `_ =>` wildcards.
 //! Synchronized with `formal/quint/cross_anchor_handoff.qnt` and `crates/meshanthrope-core/tests/cross_anchor_handoff_itf_conformance.rs`.
 
-use crate::agent::discovery_join::{
+use crate::agent::join::{
     allow_tracked_anchor_authenticated_advert_update, allow_tracked_anchor_role_update,
     select_tracked_anchor_eviction_victim, ActiveUplinkProtection, TrackedAnchorSlotView,
 };
@@ -1232,7 +1232,7 @@ impl CursorHandoffOwner {
             return false;
         }
         let view = slot.slot_view();
-        let protected = crate::agent::discovery_join::is_protected_anchor(view, prot);
+        let protected = crate::agent::join::is_protected_anchor(view, prot);
         !((protected || view.has_beacon_or_cursor)
             && slot.peer_uid != 0
             && slot.peer_uid != slot.cell_id
@@ -1312,6 +1312,52 @@ impl CursorHandoffOwner {
             return None;
         }
         Some(idx)
+    }
+
+    /// Update liveness, SNR, optional `head_seq`, and optional `next_beacon_at_ms` for an
+    /// anchor slot inserted by `upsert_advert_or_join_ack`; returns `(last_known_head_seq, leaf_cursor)`.
+    pub fn record_advert_or_join_ack_liveness(
+        &mut self,
+        idx: usize,
+        snr_db_x4: i16,
+        now_ms: u64,
+        head_seq: Option<u32>,
+        next_beacon_at_ms: Option<u64>,
+    ) -> Option<(u32, u32)> {
+        let anchor = self.anchors.get_mut(idx)?.as_mut()?;
+        anchor.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
+        anchor.last_heard_ms = now_ms;
+        if let Some(h) = head_seq {
+            if h > anchor.last_known_head_seq {
+                anchor.last_known_head_seq = h;
+            }
+        }
+        if let Some(next_bcn) = next_beacon_at_ms {
+            anchor.next_beacon_at_ms = next_bcn;
+        }
+        Some((anchor.last_known_head_seq, anchor.leaf_cursor()))
+    }
+
+    /// Tell-Don't-Ask lookup of `last_heard_ms` for a tracked `cell_id`.
+    pub fn last_heard_ms_by_cell(&self, cell_id: u32) -> Option<u64> {
+        self.anchors.iter().find_map(|slot| {
+            let anchor = slot.as_ref()?;
+            (anchor.cell_id == cell_id).then_some(anchor.last_heard_ms)
+        })
+    }
+
+    /// Record the target sequence for a pending initial cursor sync on anchor slot `idx`.
+    pub fn set_pending_cursor_target_by_cell(&mut self, cell_id: u32, target_seq: u32) {
+        let mut i = 0usize;
+        while i < MAX_TRACKED_ANCHORS {
+            if let Some(anchor) = self.anchors[i].as_mut() {
+                if anchor.cell_id == cell_id {
+                    anchor.pending_cursor_target_seq = target_seq;
+                    return;
+                }
+            }
+            i += 1;
+        }
     }
 
     // -----------------------------------------------------------------

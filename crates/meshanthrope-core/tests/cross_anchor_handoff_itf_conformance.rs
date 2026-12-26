@@ -5,7 +5,7 @@
 use meshanthrope_core::agent::cursor_handoff::{
     CoalesceRequest, CursorHandoffOwner, PendingBatchRange,
 };
-use meshanthrope_core::agent::discovery_join::ActiveUplinkProtection;
+use meshanthrope_core::agent::join::ActiveUplinkProtection;
 use meshanthrope_core::agent::leaf_sync::LeafSyncFsm;
 use meshanthrope_core::codec::{FramePayloadWriter, SyncCursorReq, SyncCursorReqBuilder};
 use meshanthrope_core::iblt::ScopeMask64;

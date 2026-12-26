@@ -539,130 +539,72 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         adv: SignedDiscoveryAdvert,
         out: &mut dyn OutputSink,
     ) {
-        if hdr.src_node == 0 {
-            return;
-        }
-        let authenticated_advert = match self.lookup_peer_pubkey(hdr.src_node) {
-            Some(peer_pk) => {
-                if !adv.verify_signature(&peer_pk, &self.crypto) {
-                    self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                    return;
-                }
-                true
-            }
-            None if self.require_signed_discovery => {
-                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                return;
-            }
-            None => false,
-        };
-        if self.cfg.role == NodeRoleKind::HilltopAnchor {
-            self.record_neighbor(hdr.src_node, true, snr_db_x4, now_ms);
-            return;
-        }
-        let is_ma = (adv.cap_bitmap & 0x02) != 0;
-        if self.cfg.role == NodeRoleKind::MicroAnchor && is_ma {
-            return; // Never chain MicroAnchor -> MicroAnchor
-        }
-        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let phase_ms = if adv.tdma_phase_ms > 0 && (adv.tdma_phase_ms as u64) <= interval_ms {
-            adv.tdma_phase_ms as u64
-        } else {
-            interval_ms
-        };
+        let ctx = self.join_rx_ctx();
+        let peer_pk = self.lookup_peer_pubkey(hdr.src_node);
         let prot = self.active_uplink_protection();
-        let Some(a_idx) = self.cursor_handoff.upsert_advert_or_join_ack(
-            adv.repeater_id,
-            hdr.src_node,
-            is_ma,
-            authenticated_advert,
-            authenticated_advert,
+        let env = join::RxFrameEnvelope {
+            now_ms,
+            rx_freq_hz: self.cfg.discovery_freq_hz,
+            snr_db_x4,
+            hdr,
+        };
+        match join::on_rx_discovery_advert(
+            &ctx,
+            env,
+            adv,
+            peer_pk,
             prot,
-        ) else {
-            return;
-        };
-        let (seen_head, known) = {
-            let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) else {
-                return;
-            };
-            anchor.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
-            anchor.last_heard_ms = now_ms;
-            if !is_ma {
-                anchor.next_beacon_at_ms = now_ms.saturating_add(phase_ms);
+            join::JoinLockState {
+                cursor_handoff: &mut self.cursor_handoff,
+                leaf_sync: &mut self.leaf_sync,
+                ulp_cache: &mut self.ulp_cache,
+            },
+            &self.crypto,
+        ) {
+            join::AdvertOutcome::Done => {}
+            join::AdvertOutcome::SpamRejected => {
+                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
-            (anchor.last_known_head_seq, anchor.leaf_cursor())
-        };
-        if self.is_infra_role() {
-            return;
-        }
-        if self.leaf_sync.phase() != RendezvousPhase::LocalWorkingSlot {
-            self.last_sync_ms = now_ms;
-            self.rtc_valid = true;
-            self.leaf_sync.reset_disc_attempts();
-            if !is_ma {
-                self.leaf_sync.lock_hilltop_on_advert_or_join_ack(
-                    adv.repeater_id,
-                    adv.working_freq_hz,
-                    adv.epoch.max(1),
-                    now_ms / 1_000,
-                    true,
-                    &mut self.ulp_cache,
-                );
-                self.schedule_next_slotted_beacon_wake(now_ms, out);
-            } else {
-                let cur_heard = self
-                    .leaf_sync
-                    .best_micro_cell_id()
-                    .and_then(|cur_cid| self.find_anchor_idx(CellId(cur_cid)))
-                    .and_then(|idx| self.cursor_handoff.slot(idx))
-                    .map(|a| a.last_heard_ms);
-                let mcid = self.leaf_sync.lock_micro_on_advert_or_join_ack(
-                    adv.repeater_id,
-                    cur_heard,
-                    now_ms,
-                    adv.working_freq_hz,
-                    adv.epoch.max(1),
-                    true,
-                    &mut self.ulp_cache,
-                );
-                self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
-                if self.has_tracked_hilltop_schedule() {
+            join::AdvertOutcome::RecordHilltopNeighbor => {
+                self.record_neighbor(hdr.src_node, true, snr_db_x4, now_ms);
+            }
+            join::AdvertOutcome::LockedInitial {
+                is_ma,
+                mcid,
+                sync_delay_ms,
+                sync_target,
+            } => {
+                self.last_sync_ms = now_ms;
+                self.rtc_valid = true;
+                if !is_ma {
                     self.schedule_next_slotted_beacon_wake(now_ms, out);
+                } else if let Some(mcid) = mcid {
+                    self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
+                    if self.has_tracked_hilltop_schedule() {
+                        self.schedule_next_slotted_beacon_wake(now_ms, out);
+                    }
+                }
+                self.open_rx_listen_kind(
+                    now_ms,
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    now_ms.saturating_add(sync_delay_ms).saturating_add(1_500),
+                    RxKind::Ordinary,
+                    out,
+                );
+                if let Some((cell_id, _seen_head)) = sync_target {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms: now_ms.saturating_add(sync_delay_ms),
+                        timer_id: TimerId::LeafCursorSync {
+                            peer_cell: CellId(cell_id),
+                            attempt: 0,
+                        },
+                    });
                 }
             }
-            // Switch RxListen to working channel for initial sync
-            let sync_delay = 90 + ((self.cfg.node_idx as u64 * 41) % 300);
-            self.open_rx_listen_kind(
-                now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                now_ms.saturating_add(sync_delay).saturating_add(1_500),
-                RxKind::Ordinary,
-                out,
-            );
-            if seen_head > known {
-                if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
-                    anchor.pending_cursor_target_seq = seen_head;
-                }
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(sync_delay),
-                    timer_id: TimerId::LeafCursorSync {
-                        peer_cell: CellId(adv.repeater_id),
-                        attempt: 0,
-                    },
-                });
+            join::AdvertOutcome::LockedSecondaryHilltop => {
+                self.schedule_next_slotted_beacon_wake(now_ms, out);
             }
-        } else if !is_ma && self.leaf_sync.best_anchor_cell_id().is_none() {
-            self.leaf_sync.lock_hilltop_on_advert_or_join_ack(
-                adv.repeater_id,
-                self.cfg.working_freq_hz,
-                adv.epoch.max(1),
-                now_ms / 1_000,
-                false,
-                &mut self.ulp_cache,
-            );
-            self.leaf_sync.reset_disc_attempts();
-            self.schedule_next_slotted_beacon_wake(now_ms, out);
         }
     }
 
@@ -675,100 +617,41 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         decoded: DecodedJoinRequest,
         out: &mut dyn OutputSink,
     ) {
-        if !self.is_infra_role() || hdr.src_node == 0 {
-            return;
-        }
-        let Some(channel) = JoinAckChannel::from_rx_freq(
-            self.cfg.region,
-            self.cfg.working_freq_hz,
-            self.cfg.discovery_freq_hz,
+        let ctx = self.join_rx_ctx();
+        let env = join::RxFrameEnvelope {
+            now_ms,
             rx_freq_hz,
-        ) else {
-            return;
-        };
-        let req = decoded.req;
-        let sender_role = decoded.sender_role;
-        let target_id = req.repeater_id;
-        if !DiscoveryJoinFsm::accepts_join_request(
-            hdr.dst_node,
-            target_id,
-            self.cfg.node_uid,
-            self.cell_id.0,
-        ) {
-            return;
-        }
-        // Enforce MicroAnchor never chains with another MicroAnchor!
-        if self.cfg.role == NodeRoleKind::MicroAnchor
-            && (sender_role == NodeRoleKind::MicroAnchor as u8
-                || sender_role == NodeRoleKind::HilltopAnchor as u8)
-        {
-            return;
-        }
-        // On US915, MicroAnchor ignores far-away untargeted broadcast JoinReq (1-hop local leaves only)
-        if self.cfg.role == NodeRoleKind::MicroAnchor
-            && self.cfg.region == SimRegime::Us915
-            && target_id == 0
-            && snr_db_x4 < demod_snr_x4(self.cfg.base_phy).saturating_add(8)
-        {
-            return;
-        }
-        let is_explicit_target = target_id != 0 || hdr.dst_node == self.cfg.node_uid;
-        // MicroAnchor yields initial hilltop-only discovery scans (`inv_micro_yields_initial_hilltop_scans`):
-        // only answer broadcast JoinReq once the leaf sets `CAP_JOIN_NEEDS_MICRO_ANCHOR`, BEFORE PoW/admission.
-        if self.cfg.role == NodeRoleKind::MicroAnchor
-            && !is_explicit_target
-            && (req.cap_bitmap & crate::discovery::CAP_JOIN_NEEDS_MICRO_ANCHOR) == 0
-        {
-            return;
-        }
-        let req_pow_bits = required_pow_bits(self.util_pct);
-        let pow_verified = verify_join_pow(&req, req_pow_bits, &self.crypto);
-        if !self.cfg.sim.skip_join_pow && !pow_verified {
-            self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-            return;
-        }
-        if self.cfg.role == NodeRoleKind::HilltopAnchor && self.cfg.enable_sync_circuit {
-            self.cell_interest_bloom.insert(hdr.src_node as u64);
-        }
-        let existing_tier = self.join_admission.lookup_tier(hdr.src_node);
-        let ack_tier = existing_tier.max(if pow_verified {
-            RepTier::PowBacked
-        } else {
-            RepTier::Unverified
-        });
-        let admission_tier = existing_tier.max(if pow_verified || self.cfg.sim.skip_join_pow {
-            RepTier::PowBacked
-        } else {
-            RepTier::Unverified
-        });
-        let _ =
-            self.join_admission
-                .admit(hdr.src_node, admission_tier, now_ms / 1_000, req.cap_bitmap);
-        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-
-        // Reply on the EXACT frequency on which `JoinReq` arrived (`inv_join_freq_symmetry`),
-        // staggered by SNR/role on EU868 so stronger HilltopAnchors win and MicroAnchors cancel
-        // upon overhearing a HilltopAnchor JoinAck.
-        let req_sched = JoinAckScheduleRequest {
-            region: self.cfg.region,
-            role: self.cfg.role,
             snr_db_x4,
-            node_idx: self.cfg.node_idx,
-            is_explicit_target,
-            dst_uid: hdr.src_node,
-            channel,
-            tier: ack_tier,
+            hdr,
         };
-        match self
-            .discovery_join
-            .schedule_join_ack_into_sink(now_ms, req_sched, out)
-        {
-            JoinAckScheduleDecision::Immediate { channel } => {
-                self.emit_join_ack(now_ms, hdr.src_node, channel, out);
+        let mut sink =
+            join::OutputSinkActionAdapter::new(out, now_ms, self.util_pct, self.radio.tx_active());
+        match join::on_rx_join_req(
+            &ctx,
+            env,
+            decoded,
+            join::JoinReqState {
+                discovery_join: &mut self.discovery_join,
+                join_admission: &mut self.join_admission,
+                cell_interest_bloom: &mut self.cell_interest_bloom,
+            },
+            &self.crypto,
+            &mut sink,
+        ) {
+            join::JoinReqOutcome::Ignored => {}
+            join::JoinReqOutcome::SpamRejected => {
+                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
             }
-            JoinAckScheduleDecision::Scheduled { .. }
-            | JoinAckScheduleDecision::QueueFullRejected
-            | JoinAckScheduleDecision::SinkRejected => {}
+            join::JoinReqOutcome::Admitted {
+                src_node,
+                snr_db_x4,
+                immediate_ack,
+            } => {
+                self.record_neighbor(src_node, false, snr_db_x4, now_ms);
+                if let Some(channel) = immediate_ack {
+                    self.emit_join_ack(now_ms, src_node, channel, out);
+                }
+            }
         }
     }
 
@@ -781,146 +664,47 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         decoded: DecodedJoinAck,
         out: &mut dyn OutputSink,
     ) {
-        if hdr.src_node == 0 {
-            return;
-        }
-        let Some(channel) = JoinAckChannel::from_rx_freq(
-            self.cfg.region,
-            self.cfg.working_freq_hz,
-            self.cfg.discovery_freq_hz,
-            rx_freq_hz,
-        ) else {
-            return;
-        };
-        let is_ma = decoded.from_micro;
-        if self.is_infra_role() {
-            // Overhearing a HilltopAnchor's JoinAck cancels redundant pending JoinAcks
-            // for the same leaf on the matching frequency (`stepMicroSuppressJoinAck` in `eu868_discovery.qnt`).
-            if !is_ma {
-                let _ = self
-                    .discovery_join
-                    .suppress_on_hilltop_overhear(hdr.dst_node, channel);
-            }
-            return;
-        }
-        if hdr.dst_node != self.cfg.node_uid && hdr.dst_node != u32::MAX {
-            return;
-        }
-        let ack = decoded.ack;
-        let head_seq = decoded.head_seq;
-        let cell_id = ack.repeater_id;
-        let working_freq_hz = ack.working_freq_hz;
-        let ms_until_bcn = ack.tdma_phase_ms as u64;
-        let active_epoch = ack.active_epoch.max(1);
-
+        let ctx = self.join_rx_ctx();
         let prot = self.active_uplink_protection();
-        let Some(a_idx) = self.cursor_handoff.upsert_advert_or_join_ack(
-            cell_id,
-            hdr.src_node,
-            is_ma,
-            false,
-            false,
+        let env = join::RxFrameEnvelope {
+            now_ms,
+            rx_freq_hz,
+            snr_db_x4,
+            hdr,
+        };
+        let outcome = join::on_rx_join_ack(
+            &ctx,
+            env,
+            decoded,
             prot,
-        ) else {
-            return;
-        };
-
-        let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let known = {
-            let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) else {
-                return;
-            };
-            anchor.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
-            anchor.last_heard_ms = now_ms;
-            if head_seq > anchor.last_known_head_seq {
-                anchor.last_known_head_seq = head_seq;
-            }
-            if !is_ma {
-                let phase_ms = if ms_until_bcn > 0 && ms_until_bcn <= bcn_interval_ms {
-                    ms_until_bcn
-                } else {
-                    bcn_interval_ms
-                };
-                anchor.next_beacon_at_ms = now_ms.saturating_add(phase_ms);
-            }
-            anchor.leaf_cursor()
-        };
-
-        let cur_heard_pair = self.leaf_sync.best_micro_cell_id().and_then(|cur_cid| {
-            self.find_anchor_idx(CellId(cur_cid))
-                .and_then(|c_idx| self.cursor_handoff.slot(c_idx))
-                .map(|a| (cur_cid, a.last_heard_ms))
-        });
-        let suppress_secondary_micro = is_ma
-            && self.leaf_sync.best_anchor_cell_id().is_none()
-            && self.leaf_sync.best_micro_cell_id().is_some_and(|cur| {
-                cur != cell_id
-                    && !crate::discovery::should_replace_micro_anchor(
-                        cur_heard_pair,
-                        cell_id,
-                        now_ms,
-                    )
-            });
-        let preserve_primary_lock = self.leaf_sync.phase() == RendezvousPhase::LocalWorkingSlot
-            && if is_ma {
-                self.leaf_sync.best_anchor_cell_id().is_some() || suppress_secondary_micro
-            } else {
-                self.leaf_sync
-                    .best_anchor_cell_id()
-                    .is_some_and(|cur| cur != cell_id)
-            };
-
-        if !preserve_primary_lock {
-            if self.cfg.channel_plan.is_eu_h17_dual_cell()
-                && (working_freq_hz == EU868_MA_SPLIT_FREQ_A_HZ
-                    || working_freq_hz == EU868_MA_SPLIT_FREQ_B_HZ)
-            {
-                self.cfg.working_freq_hz = working_freq_hz;
-            }
+            &mut self.discovery_join,
+            join::JoinLockState {
+                cursor_handoff: &mut self.cursor_handoff,
+                leaf_sync: &mut self.leaf_sync,
+                ulp_cache: &mut self.ulp_cache,
+            },
+        );
+        if let Some(freq_hz) = outcome.updated_working_freq {
+            self.cfg.working_freq_hz = freq_hz;
+        }
+        if outcome.refreshed_sync_clock {
             self.last_sync_ms = now_ms;
             self.rtc_valid = true;
-            self.leaf_sync.reset_disc_attempts();
         }
-
-        let mut pull_allowed = !is_ma || !preserve_primary_lock;
-        if is_ma {
-            if !suppress_secondary_micro {
-                let mcid = self.leaf_sync.lock_micro_on_advert_or_join_ack(
-                    cell_id,
-                    cur_heard_pair.map(|(_, h)| h),
-                    now_ms,
-                    working_freq_hz,
-                    active_epoch,
-                    !preserve_primary_lock,
-                    &mut self.ulp_cache,
-                );
-                self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
-                if self.has_tracked_hilltop_schedule() {
-                    self.schedule_next_slotted_beacon_wake(now_ms, out);
-                }
-                pull_allowed = mcid == cell_id;
-            } else {
-                pull_allowed = false;
-            }
-        } else if !preserve_primary_lock {
-            self.leaf_sync.lock_hilltop_on_advert_or_join_ack(
-                cell_id,
-                working_freq_hz,
-                active_epoch,
-                now_ms / 1_000,
-                true,
-                &mut self.ulp_cache,
-            );
+        if let Some(mcid) = outcome.ensure_micro_pull {
+            self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
+        }
+        if outcome.schedule_beacon_wake
+            && (outcome.ensure_micro_pull.is_none() || self.has_tracked_hilltop_schedule())
+        {
             self.schedule_next_slotted_beacon_wake(now_ms, out);
         }
-
-        if pull_allowed
-            && head_seq > known
-            && (!is_ma || !self.should_suppress_micro_pull_now(now_ms))
-        {
-            if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
-                anchor.pending_cursor_target_seq = head_seq;
+        if let Some((cell_id, head_seq, is_ma)) = outcome.pull_target {
+            if is_ma && self.should_suppress_micro_pull_now(now_ms) {
+                return;
             }
+            self.cursor_handoff
+                .set_pending_cursor_target_by_cell(cell_id, head_seq);
             self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
@@ -929,20 +713,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 RxKind::Ordinary,
                 out,
             );
+            let timer_id = if is_ma {
+                TimerId::MicroAnchorPull {
+                    peer_cell: CellId(cell_id),
+                    attempt: 0,
+                    periodic: false,
+                }
+            } else {
+                TimerId::LeafCursorSync {
+                    peer_cell: CellId(cell_id),
+                    attempt: 0,
+                }
+            };
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(100),
-                timer_id: if is_ma {
-                    TimerId::MicroAnchorPull {
-                        peer_cell: CellId(cell_id),
-                        attempt: 0,
-                        periodic: false,
-                    }
-                } else {
-                    TimerId::LeafCursorSync {
-                        peer_cell: CellId(cell_id),
-                        attempt: 0,
-                    }
-                },
+                timer_id,
             });
         }
     }
