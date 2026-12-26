@@ -1,7 +1,9 @@
 //! Strict, zero-wildcard Quint ITF trace conformance replay for
 //! `formal/quint/cross_anchor_handoff.qnt` against production `MmrLog`,
-//! `SyncCursorReq` 30-byte watermark codec, and `LeafSyncFsm`.
+//! `SyncCursorReq` 30-byte watermark codec, `LeafSyncFsm`, and `CursorHandoffOwner`.
 
+use meshanthrope_core::agent::cursor_handoff::{CursorHandoffOwner, PendingBatchRange};
+use meshanthrope_core::agent::discovery_join::ActiveUplinkProtection;
 use meshanthrope_core::agent::leaf_sync::LeafSyncFsm;
 use meshanthrope_core::codec::SyncCursorReq;
 use meshanthrope_core::iblt::ScopeMask64;
@@ -92,9 +94,8 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
 
     let anchor_b = build_anchor_mmr(8);
     let mut leaf_sync = LeafSyncFsm::new();
-    let mut cur_a = 0u32;
-    let mut cur_b = 0u32;
-    let mut handoff_active_b = false;
+    let mut leaf_handoff = CursorHandoffOwner::new();
+    let mut anchor_b_handoff = CursorHandoffOwner::new();
     let mut resolved_base_seq = 0u32;
     let mut delivered: BTreeSet<u32> = BTreeSet::new();
     let mut history_gap = false;
@@ -118,7 +119,17 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 assert_eq!(idx, 0);
             }
             "ActLeafSyncAnchorA" => {
-                cur_a = 6;
+                let no_prot = ActiveUplinkProtection {
+                    best_anchor_cell_id: None,
+                    best_micro_cell_id: None,
+                    micro_upstream_cell_id: None,
+                };
+                let outcome = leaf_handoff.ingest_bundle_batch(
+                    1, 101, false, 0, 6, true, false, false, true, true, no_prot,
+                );
+                assert!(outcome.role_consistent);
+                assert!(outcome.history_gap.is_none());
+                assert_eq!(outcome.new_cursor, 6);
                 for k in 1..=6 {
                     delivered.insert(k);
                 }
@@ -127,6 +138,7 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
             "ActLeafSwitchToBWithWatermark" => {
                 let since_ts = leaf_sync.handoff_since_ts_ms(2_000);
                 assert_eq!(since_ts, 4_000);
+                let cur_b = leaf_handoff.leaf_cursor(2);
                 // Round-trip through the real 30-byte SyncCursorReq watermark codec
                 let req = SyncCursorReq {
                     cell_id: 2,
@@ -135,34 +147,93 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 };
                 let mut wire = [0u8; SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
                 req.encode_body_with_watermark(ScopeMask64::ALL, 0, since_ts, &mut wire);
-                let (dec_req, _, _, dec_since_ts) =
+                let (dec_req, _, dec_sack, dec_since_ts) =
                     SyncCursorReq::decode_body_full(&wire).expect("decode 30B SyncCursorReq");
                 assert_eq!(dec_req.last_seq, 0);
                 assert_eq!(dec_since_ts, 4_000);
 
-                handoff_active_b = true;
-                resolved_base_seq = anchor_b.resolve_handoff_base_seq(cur_b, dec_since_ts);
+                let no_prot = ActiveUplinkProtection {
+                    best_anchor_cell_id: None,
+                    best_micro_cell_id: None,
+                    micro_upstream_cell_id: None,
+                };
+                let idx_b = leaf_handoff
+                    .upsert_anchor(2, 102, false, no_prot, true, true, false)
+                    .expect("slot for anchor B");
+                leaf_handoff.arm_handoff_watermark(idx_b);
+
+                resolved_base_seq =
+                    anchor_b.resolve_handoff_base_seq(dec_req.last_seq, dec_since_ts);
+                assert!(anchor_b_handoff.record_coalesce_pull(
+                    resolved_base_seq,
+                    ScopeMask64::ALL,
+                    dec_sack,
+                    dec_since_ts,
+                ));
             }
             "ActAnchorBUnrelatedPostBeaconBcast" => {
                 // Uncertified PostBeaconBroadcast (FLAG_BUNDLE_HANDOFF_SAFE = false) at base_seq=7:
-                // Leaf delivers seq 8, but MUST NOT snap cur_b forward while handoff_active_b!
+                // AnchorB MUST NOT mark base_seq=7 as handoff-safe while resolved_base_seq=3 is coalesced,
+                // and Leaf delivers seq 8 (buffered in pending_batches) without snapping cur_b!
+                assert!(!anchor_b_handoff.is_handoff_safe_for_base(7));
+                let no_prot = ActiveUplinkProtection {
+                    best_anchor_cell_id: None,
+                    best_micro_cell_id: None,
+                    micro_upstream_cell_id: None,
+                };
+                let outcome = leaf_handoff.ingest_bundle_batch(
+                    2, 102, false, 7, 8, true, false, false, true, true, no_prot,
+                );
+                assert!(outcome.role_consistent);
+                assert!(outcome.history_gap.is_none());
+                assert_eq!(outcome.new_cursor, 0);
+                let idx_b = leaf_handoff.find_idx_by_cell(2).expect("anchor B present");
+                assert_eq!(
+                    leaf_handoff.slot(idx_b).unwrap().pending_batches[0],
+                    Some(PendingBatchRange {
+                        start_seq: 7,
+                        end_seq: 8
+                    })
+                );
                 delivered.insert(8);
             }
             "ActAnchorBHandoffCertifiedBundle" => {
-                // AnchorB sends FLAG_BUNDLE_HANDOFF_SAFE bundle starting at resolved_base_seq (3):
+                // AnchorB flushes CoalesceWindow with best_cursor == 3 and handoff-safe certification:
+                let win = anchor_b_handoff.take_coalesce_window();
+                assert_eq!(win.select_max_info_gain_base(0, 8, 8), Some(3));
+                assert!(win.is_handoff_safe_for_base(resolved_base_seq));
                 assert_eq!(resolved_base_seq, 3);
+
+                let no_prot = ActiveUplinkProtection {
+                    best_anchor_cell_id: None,
+                    best_micro_cell_id: None,
+                    micro_upstream_cell_id: None,
+                };
+                let outcome = leaf_handoff.ingest_bundle_batch(
+                    2,
+                    102,
+                    false,
+                    resolved_base_seq,
+                    8,
+                    true,
+                    true,
+                    false,
+                    true,
+                    true,
+                    no_prot,
+                );
+                assert!(outcome.role_consistent);
+                assert!(outcome.history_gap.is_none());
+                assert_eq!(outcome.new_cursor, 8);
                 for seq in (resolved_base_seq + 1)..=8 {
                     delivered.insert(seq);
                 }
-                cur_b = 8;
-                handoff_active_b = false;
                 leaf_sync.advance_mesh_sync_watermark(8_000);
             }
             "ActLeafColdBoot" => {
                 leaf_sync.reset();
-                cur_a = 0;
-                cur_b = 0;
-                handoff_active_b = false;
+                leaf_handoff.reset();
+                anchor_b_handoff.reset();
                 resolved_base_seq = 0;
                 delivered.clear();
                 history_gap = false;
@@ -172,14 +243,31 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 assert_eq!(since_ts, 0);
                 resolved_base_seq = anchor_b.resolve_handoff_base_seq(0, since_ts);
                 assert_eq!(resolved_base_seq, 0);
+                let no_prot = ActiveUplinkProtection {
+                    best_anchor_cell_id: None,
+                    best_micro_cell_id: None,
+                    micro_upstream_cell_id: None,
+                };
+                let outcome = leaf_handoff.ingest_bundle_batch(
+                    2, 102, false, 0, 8, true, false, false, true, true, no_prot,
+                );
+                assert!(outcome.role_consistent);
+                assert!(outcome.history_gap.is_none());
+                assert_eq!(outcome.new_cursor, 8);
                 for seq in 1..=8 {
                     delivered.insert(seq);
                 }
-                cur_b = 8;
                 leaf_sync.advance_mesh_sync_watermark(8_000);
             }
             other => panic!("unexpected cross_anchor_handoff ITF action: {other}"),
         }
+
+        let cur_a = leaf_handoff.leaf_cursor(1);
+        let cur_b = leaf_handoff.leaf_cursor(2);
+        let handoff_active_b = leaf_handoff
+            .find_idx_by_cell(2)
+            .and_then(|i| leaf_handoff.slot(i))
+            .is_some_and(|s| s.handoff_watermark_active);
 
         assert_eq!(cur_a, exp_cur_a, "step {idx}: curA mismatch");
         assert_eq!(cur_b, exp_cur_b, "step {idx}: curB mismatch");

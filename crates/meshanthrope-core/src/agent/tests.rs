@@ -376,8 +376,9 @@ fn alligator_failover_and_one_way_rx_progress() {
     // Repeated CursorSyncTimeout on cell 1 drops EWMA < 350 -> alligator cooldown + failover to cell 2!
     for att in 0..=2u8 {
         if let Some(a_idx) = leaf.find_anchor_idx(CellId(1)) {
-            leaf.tracked_anchors[a_idx].pending_cursor_tx =
-                Some(TxId::from_sequence(2_000 + u64::from(att)));
+            if let Some(slot) = leaf.cursor_handoff.slot_mut(a_idx) {
+                slot.pending_cursor_tx = Some(TxId::from_sequence(2_000 + u64::from(att)));
+            }
         }
         leaf.step(
             NodeInput::Timer {
@@ -796,10 +797,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
                 o,
                 NodeOutput::RadioTx { .. }
                     | NodeOutput::SetTimer {
-                        timer_id: TimerId::Custom {
-                            tag: TIMER_TAG_JOIN_ACK_REPLY,
-                            ..
-                        },
+                        timer_id: TimerId::PendingJoinAck(_),
                         ..
                     }
             )),
@@ -862,13 +860,7 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
         .iter()
         .find_map(|o| {
             if let NodeOutput::SetTimer { at_ms, timer_id } = *o {
-                if matches!(
-                    timer_id,
-                    TimerId::Custom {
-                        tag: TIMER_TAG_JOIN_ACK_REPLY,
-                        ..
-                    }
-                ) {
+                if matches!(timer_id, TimerId::PendingJoinAck(_)) {
                     return Some((at_ms, timer_id));
                 }
             }
@@ -1214,10 +1206,7 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
             &mut out,
         );
         for timer_id in [
-            TimerId::Custom {
-                tag: TIMER_TAG_CTRL_PUMP,
-                arg: 0,
-            },
+            TimerId::CtrlPump,
             TimerId::BurstPump { burst: BurstId(1) },
             TimerId::EndDiscoveryWindow { until_ms: 3_090 },
         ] {
@@ -1350,7 +1339,7 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
     leaf.cfg.enable_fsk_local = true;
     leaf.cfg.adaptive_phy_snr_margin_qdb = 0;
     let idx = leaf.upsert_tracked_anchor(3, 20, true).unwrap();
-    leaf.tracked_anchors[idx].last_snr_db_x4 = SnrQuarterDb(52);
+    leaf.cursor_handoff.slot_mut(idx).unwrap().last_snr_db_x4 = SnrQuarterDb(52);
     let mut out = AgentOutputBuf::<16>::new();
     let ctx = leaf.power_eval_context();
     let _ = leaf.radio.ctrl.commit_tx_started(
@@ -1578,8 +1567,14 @@ fn cursor_timer_and_retry_keep_the_full_cell_id() {
     let high_cell = 0x1_0007;
     let mut leaf = make_agent(90, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
     let low_idx = leaf.upsert_tracked_anchor(low_cell, 70, false).unwrap();
-    leaf.tracked_anchors[low_idx].pending_cursor_target_seq = 4;
-    leaf.tracked_anchors[low_idx].pending_cursor_tx = Some(TxId::from_sequence(900));
+    leaf.cursor_handoff
+        .slot_mut(low_idx)
+        .unwrap()
+        .pending_cursor_target_seq = 4;
+    leaf.cursor_handoff
+        .slot_mut(low_idx)
+        .unwrap()
+        .pending_cursor_tx = Some(TxId::from_sequence(900));
     let mut out = AgentOutputBuf::<16>::new();
     let mut bytes = [0u8; BEACON_EXT_LEN];
     let len = BeaconFrame {
@@ -1674,7 +1669,7 @@ fn cursor_timer_and_retry_keep_the_full_cell_id() {
     assert_eq!(leaf.uplink_ewma_permille(high_cell), 375);
     assert_eq!(leaf.uplink_ewma_permille(low_cell), 750);
     assert_eq!(
-        leaf.tracked_anchors[low_idx].pending_cursor_tx,
+        leaf.cursor_handoff.slot(low_idx).unwrap().pending_cursor_tx,
         Some(TxId::from_sequence(900))
     );
     assert!(out.iter().any(|event| matches!(
@@ -1825,7 +1820,7 @@ fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
         );
     }
     assert_ne!(timeouts[0].1, timeouts[1].1);
-    let current_request = leaf.tracked_anchors[peer].pending_cursor_tx;
+    let current_request = leaf.cursor_handoff.slot(peer).unwrap().pending_cursor_tx;
 
     out.clear();
     let (now_ms, timer_id) = timeouts[0];
@@ -1833,7 +1828,7 @@ fn stale_cursor_timeout_does_not_penalize_a_replacement_request() {
     assert!(out.is_empty());
     assert_eq!(leaf.uplink_ewma_permille(7), 750);
     assert_eq!(
-        leaf.tracked_anchors[peer].pending_cursor_tx,
+        leaf.cursor_handoff.slot(peer).unwrap().pending_cursor_tx,
         current_request
     );
 
@@ -2031,7 +2026,7 @@ fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
     anchor
         .reg
         .set_us_dwell_used_for_test(next_ch, 1_000, 400_000);
-    anchor.radio.pending_coalesce.record(0);
+    anchor.cursor_handoff.record_coalesce_simple(0);
     let blocked_before = anchor.stats.legal_tx_blocked;
 
     anchor.step(
@@ -3378,10 +3373,7 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
     leaf.step(
         NodeInput::Timer {
             now_ms: 22_500,
-            timer_id: TimerId::Custom {
-                tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
-                arg: 0,
-            },
+            timer_id: TimerId::BodyFetchTimeout { slot_idx: 0 },
         },
         &mut out,
     );
@@ -4611,8 +4603,7 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     let a1 = leaf1
         .upsert_tracked_anchor(anchor.cell_id.0, anchor_cfg.node_uid, false)
         .unwrap();
-    leaf1.tracked_anchors[a1].leaf_cursor = 1;
-    leaf1.tracked_anchors[a1].sack_bits = 0;
+    leaf1.cursor_handoff.slot_mut(a1).unwrap().sack = crate::rlnc::SackWindow::new(1);
 
     // Seed Leaf 2 with seq=2 only (`leaf_cursor = 0, sack_bits = 0b10` -> has seq=2, needs seq=1).
     let mut idx2 = RecordIndex {
@@ -4643,8 +4634,11 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     let a2 = leaf2
         .upsert_tracked_anchor(anchor.cell_id.0, anchor_cfg.node_uid, false)
         .unwrap();
-    leaf2.tracked_anchors[a2].leaf_cursor = 0;
-    leaf2.tracked_anchors[a2].sack_bits = 0b10; // seq = 0 + 1 + 1 = 2 held!
+    {
+        let mut sw = crate::rlnc::SackWindow::new(0);
+        sw.record_seq(2); // seq = 0 + 1 + 1 = 2 held!
+        leaf2.cursor_handoff.slot_mut(a2).unwrap().sack = sw;
+    }
 
     // Both leaves send SyncCursorReq into the anchor's 350 ms coalescing window.
     let req_flags = (phy_to_code(anchor_cfg.base_phy) & 0x07) | 0x20;
@@ -4704,7 +4698,7 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
         },
         &mut out_a,
     );
-    assert_eq!(anchor.radio.pending_coalesce.len(), 2);
+    assert_eq!(anchor.cursor_handoff.coalesce_window().len(), 2);
     out_a.clear();
 
     // Flush coalescing window -> anchor MUST emit 1 GF(256) Coded Repair DataBundle!
@@ -4757,10 +4751,10 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
 
     assert_eq!(leaf1.stats.sack_repairs_decoded, 1);
     assert_eq!(leaf2.stats.sack_repairs_decoded, 1);
-    assert_eq!(leaf1.tracked_anchors[a1].leaf_cursor, 2);
-    assert_eq!(leaf1.tracked_anchors[a1].sack_bits, 0);
-    assert_eq!(leaf2.tracked_anchors[a2].leaf_cursor, 2);
-    assert_eq!(leaf2.tracked_anchors[a2].sack_bits, 0);
+    assert_eq!(leaf1.cursor_handoff.slot(a1).unwrap().leaf_cursor(), 2);
+    assert_eq!(leaf1.cursor_handoff.slot(a1).unwrap().sack_bits(), 0);
+    assert_eq!(leaf2.cursor_handoff.slot(a2).unwrap().leaf_cursor(), 2);
+    assert_eq!(leaf2.cursor_handoff.slot(a2).unwrap().sack_bits(), 0);
 
     // Verify exact recovered record payloads on both leaves!
     assert_eq!(
@@ -5059,7 +5053,7 @@ fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap()
     let a_idx = leaf
         .upsert_tracked_anchor(anchor_b.cell_id(), anchor_b.cfg.node_uid, false)
         .unwrap();
-    assert_eq!(leaf.tracked_anchors[a_idx].leaf_cursor, 0);
+    assert_eq!(leaf.leaf_cursor(anchor_b.cell_id()), 0);
 
     let mut out_l = AgentOutputBuf::<16>::new();
     leaf.send_sync_cursor_req(505_000, a_idx, 4, 0, false, &mut out_l);
@@ -5118,7 +5112,7 @@ fn cross_anchor_sync_watermark_skips_pre_watermark_history_without_history_gap()
         },
         &mut out_l,
     );
-    assert_eq!(leaf.tracked_anchors[a_idx].leaf_cursor, 4);
+    assert_eq!(leaf.leaf_cursor(anchor_b.cell_id()), 4);
     assert!(
         !out_l
             .iter()
@@ -5405,13 +5399,7 @@ fn pending_join_ack_hilltop_overhear_requires_matching_channel_and_fences_reset(
         .iter()
         .find_map(|o| {
             if let NodeOutput::SetTimer { at_ms, timer_id } = *o {
-                if matches!(
-                    timer_id,
-                    TimerId::Custom {
-                        tag: TIMER_TAG_JOIN_ACK_REPLY,
-                        ..
-                    }
-                ) {
+                if matches!(timer_id, TimerId::PendingJoinAck(_)) {
                     return Some((at_ms, timer_id));
                 }
             }
@@ -5564,9 +5552,10 @@ fn tracked_anchor_active_uplink_protection_blocks_churn_role_flip_and_uid_hijack
     assert_eq!(leaf.best_anchor_id(), Some(1));
     assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
     let a1_idx = leaf.find_anchor_idx(CellId(1)).unwrap();
-    assert_eq!(leaf.tracked_anchors[a1_idx].peer_uid, 1);
-    assert!(!leaf.tracked_anchors[a1_idx].is_micro_anchor);
-    assert_eq!(leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000);
+    let slot_a1 = leaf.cursor_handoff.slot(a1_idx).unwrap();
+    assert_eq!(slot_a1.peer_uid, 1);
+    assert!(!slot_a1.is_micro_anchor);
+    assert_eq!(slot_a1.last_heard_ms, 1_000);
 
     // 2. Spoofed DiscoveryAdvert / JoinAck attempts UID hijack AND role flip on cell_id = 1 -> blocked!
     let spoof_adv = SignedDiscoveryAdvert {
@@ -5606,10 +5595,11 @@ fn tracked_anchor_active_uplink_protection_blocks_churn_role_flip_and_uid_hijack
         },
         &mut out,
     );
-    assert_eq!(leaf.tracked_anchors[a1_idx].peer_uid, 1);
-    assert!(!leaf.tracked_anchors[a1_idx].is_micro_anchor);
+    let slot_a1 = leaf.cursor_handoff.slot(a1_idx).unwrap();
+    assert_eq!(slot_a1.peer_uid, 1);
+    assert!(!slot_a1.is_micro_anchor);
     assert_eq!(
-        leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000,
+        slot_a1.last_heard_ms, 1_000,
         "post-upsert fencing must reject spoofed DiscoveryAdvert metadata mutation"
     );
 
@@ -5976,8 +5966,18 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
         &mut out,
     );
     let a1_idx = dual_leaf.find_anchor_idx(CellId(1)).unwrap();
-    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 1_000);
-    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_known_head_seq, 1);
+    assert_eq!(
+        dual_leaf.cursor_handoff.slot(a1_idx).unwrap().last_heard_ms,
+        1_000
+    );
+    assert_eq!(
+        dual_leaf
+            .cursor_handoff
+            .slot(a1_idx)
+            .unwrap()
+            .last_known_head_seq,
+        1
+    );
 
     let unknown = JoinAck {
         repeater_id: 77,
@@ -6037,9 +6037,10 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
         },
         &mut out,
     );
-    assert_eq!(dual_leaf.tracked_anchors[a1_idx].peer_uid, 0xA001);
-    assert_eq!(dual_leaf.tracked_anchors[a1_idx].last_heard_ms, 2_500);
-    assert!(!dual_leaf.tracked_anchors[a1_idx].is_micro_anchor);
+    let dual_a1 = dual_leaf.cursor_handoff.slot(a1_idx).unwrap();
+    assert_eq!(dual_a1.peer_uid, 0xA001);
+    assert_eq!(dual_a1.last_heard_ms, 2_500);
+    assert!(!dual_a1.is_micro_anchor);
 }
 
 #[test]
@@ -6187,7 +6188,9 @@ fn closed_loop_single_radio_tpc_step_down_p0_bypass_miss_restore_and_cold_boot()
     );
     // Register anchor peer_uid so LinkAck resolves cleanly.
     if let Some(a_idx) = leaf.find_anchor_idx(CellId(1)) {
-        leaf.tracked_anchors[a_idx].peer_uid = 10;
+        if let Some(anchor) = leaf.cursor_handoff.slot_mut(a_idx) {
+            anchor.peer_uid = 10;
+        }
     }
 
     // 2. Drive 4 +7.0 dB (28 qdb: >= 24 base threshold, < 40 fast threshold) P1 uplinks ->
@@ -6376,4 +6379,782 @@ fn closed_loop_single_radio_tpc_step_down_p0_bypass_miss_restore_and_cold_boot()
     assert_eq!(leaf.link_tpc().adr_tier(), TPC_ADR_TIER_BASE);
     assert_eq!(leaf.link_tpc().good_frames(), 0);
     assert_eq!(leaf.link_tpc().consecutive_misses(), 0);
+}
+
+#[test]
+fn cursor_handoff_gap_behind_superseding_at_head_keeps_pending_tx_armed_until_healed() {
+    use crate::agent::cursor_handoff::PendingBatchRange;
+
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.cold_boot(1_000, &mut out);
+    let prot = leaf.active_uplink_protection();
+    let idx = leaf
+        .cursor_handoff
+        .upsert_anchor(1, 0xA001, false, prot, true, true, false)
+        .expect("slot for anchor 1");
+    let tx_id = TxId::from_sequence(501);
+    let _ = leaf
+        .cursor_handoff
+        .on_cursor_sync_tx_committed(1, tx_id, 0, 5);
+    assert_eq!(
+        leaf.cursor_handoff.slot(idx).unwrap().pending_cursor_tx,
+        Some(tx_id)
+    );
+
+    // Deliver a superseding/at-head bundle `(2, 5]` that leaves `(0, 2]` missing behind it.
+    let gap_outcome = leaf
+        .cursor_handoff
+        .ingest_bundle_batch(1, 0xA001, false, 2, 5, true, false, false, true, true, prot);
+    assert!(gap_outcome.role_consistent);
+    assert!(!gap_outcome.cursor_advanced);
+    assert!(!gap_outcome.reached_target_or_head);
+    assert_eq!(gap_outcome.new_cursor, 0);
+    assert!(gap_outcome.history_gap.is_none());
+    let slot_during_gap = leaf.cursor_handoff.slot(idx).unwrap();
+    assert_eq!(
+        slot_during_gap.pending_cursor_tx,
+        Some(tx_id),
+        "superseding at_head bundle behind an unhealed gap must NOT clear pending_cursor_tx"
+    );
+    assert_eq!(
+        slot_during_gap.pending_batches[0],
+        Some(PendingBatchRange {
+            start_seq: 2,
+            end_seq: 5
+        })
+    );
+
+    // Now heal the missing `(0, 2]` prefix: cursor must bridge straight to 5 and disarm recovery.
+    let heal_outcome = leaf.cursor_handoff.ingest_bundle_batch(
+        1, 0xA001, false, 0, 2, false, false, false, true, true, prot,
+    );
+    assert!(heal_outcome.role_consistent);
+    assert!(heal_outcome.cursor_advanced);
+    assert!(heal_outcome.reached_target_or_head);
+    assert_eq!(heal_outcome.new_cursor, 5);
+    let slot_healed = leaf.cursor_handoff.slot(idx).unwrap();
+    assert_eq!(slot_healed.pending_cursor_tx, None);
+    assert_eq!(slot_healed.pending_batches[0], None);
+    assert_eq!(slot_healed.leaf_cursor(), 5);
+}
+
+#[test]
+fn cursor_handoff_stale_reply_and_timeout_from_prior_anchor_never_corrupts_active_anchor() {
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.cold_boot(1_000, &mut out);
+
+    // Lock prior HilltopAnchor 1, advance cursor to 4, arm request TxId(700) target=6.
+    leaf.leaf_sync.lock_hilltop_on_beacon(
+        1,
+        true,
+        869_525_000,
+        1,
+        2,
+        &mut leaf.rendezvous,
+        &mut leaf.warm,
+        &mut leaf.ulp_cache,
+    );
+    let prot1 = leaf.active_uplink_protection();
+    let idx_a = leaf
+        .cursor_handoff
+        .upsert_anchor(1, 0xA001, false, prot1, true, true, false)
+        .unwrap();
+    leaf.cursor_handoff.slot_mut(idx_a).unwrap().sack = crate::rlnc::SackWindow::new(4);
+    let tx_a = TxId::from_sequence(700);
+    let _ = leaf
+        .cursor_handoff
+        .on_cursor_sync_tx_committed(1, tx_a, 4, 6);
+
+    // Fail over active hilltop to Anchor 2, advance cursor to 2, arm request TxId(800) target=5.
+    leaf.leaf_sync.failover_hilltop_anchor(
+        Some(2),
+        869_525_000,
+        1,
+        3,
+        &mut leaf.rendezvous,
+        &mut leaf.warm,
+        &mut leaf.ulp_cache,
+    );
+    let prot2 = leaf.active_uplink_protection();
+    let idx_b = leaf
+        .cursor_handoff
+        .upsert_anchor(2, 0xA002, false, prot2, true, true, false)
+        .unwrap();
+    leaf.cursor_handoff.slot_mut(idx_b).unwrap().sack = crate::rlnc::SackWindow::new(2);
+    let tx_b = TxId::from_sequence(800);
+    let _ = leaf
+        .cursor_handoff
+        .on_cursor_sync_tx_committed(2, tx_b, 2, 5);
+    let ewma_b_before = leaf
+        .cursor_handoff
+        .slot(idx_b)
+        .unwrap()
+        .uplink_ewma_permille;
+
+    // 1. Stale TxId timeout for prior anchor 1 must be ignored; matching timeout affects only anchor 1.
+    assert!(leaf
+        .cursor_handoff
+        .on_cursor_sync_timeout(1, TxId::from_sequence(701), 0, 2, false, 4_000, 30_000)
+        .is_none());
+    assert!(leaf
+        .cursor_handoff
+        .on_cursor_sync_timeout(1, tx_a, 0, 2, false, 4_000, 30_000)
+        .is_some());
+
+    // 2. Late DataBundle from prior anchor 1 advances ONLY slot 1 and must NOT touch anchor 2 or active_cell SSOT.
+    let stale_outcome = leaf.cursor_handoff.ingest_bundle_batch(
+        1, 0xA001, false, 4, 6, true, false, false, false, false, prot2,
+    );
+    assert!(stale_outcome.role_consistent);
+    assert_eq!(leaf.leaf_cursor(1), 6);
+    assert_eq!(leaf.leaf_cursor(2), 2);
+    let slot_b = leaf.cursor_handoff.slot(idx_b).unwrap();
+    assert_eq!(slot_b.pending_cursor_tx, Some(tx_b));
+    assert_eq!(slot_b.uplink_ewma_permille, ewma_b_before);
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+}
+
+#[test]
+fn leaf_active_cell_ssot_consistent_across_join_ack_beacon_failover_and_cold_boot() {
+    let mut leaf = make_agent(10, 99, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.cold_boot(1_000, &mut out);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), None);
+
+    // 1. JoinAck from MicroAnchor (cell 21, node 21): all 4 views converge to cell 21.
+    let ack = crate::discovery::JoinAck {
+        repeater_id: 21,
+        working_freq_hz: 869_525_000,
+        working_phy: phy_to_code(PhyModulation::EU_DEF_FAST) as u16,
+        tdma_phase_ms: 0,
+        active_epoch: 1,
+        lease_ttl_s: 3_600,
+    };
+    let mut ack_payload = [0u8; crate::discovery::JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ack.encode_with_head_seq(0, &mut ack_payload);
+    let mut ack_frame = [0u8; MAX_INNER_MTU];
+    let ack_len = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: 1,
+            src_node: 0xB021,
+            dst_node: 10,
+            epoch: 1,
+            flags_suite: 1 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+            scope_id: None,
+        },
+        &ack_payload,
+        &mut ack_frame,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_500,
+            freq_hz: 868_100_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -68,
+            snr_db_x4: 48,
+            bytes: &ack_frame[..ack_len],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.best_micro_cell_id(), Some(21));
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(21));
+    assert_eq!(leaf.rendezvous.working_cell_id, 21);
+    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(21));
+    assert_eq!(leaf.ulp_cache.cell_id, 21);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // 2. Primary Hilltop Beacon (cell 1): promotes cell 1 across all 4 views.
+    let mut b1_frame = [0u8; BEACON_EXT_LEN];
+    let b1_flen = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 1,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 1,
+        cell_state_fp: 0x1122,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    }
+    .encode(&mut b1_frame);
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -60,
+            snr_db_x4: 56,
+            bytes: &b1_frame[..b1_flen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(1));
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
+    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(1));
+    assert_eq!(leaf.ulp_cache.cell_id, 1);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // 3. Secondary lower-SNR Hilltop Beacon (cell 2): must NOT split working_cell_id from 1!
+    let mut b2_frame = [0u8; BEACON_EXT_LEN];
+    let b2_flen = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 2,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 1,
+        cell_state_fp: 0x3344,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    }
+    .encode(&mut b2_frame);
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_500,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -92,
+            snr_db_x4: 16,
+            bytes: &b2_frame[..b2_flen],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
+    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // 4. Alligator failover from cell 1 promotes cell 2 coherently across all 4 views.
+    leaf.failover_from_alligator(1, true, 5_000);
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
+    assert_eq!(leaf.rendezvous.working_cell_id, 2);
+    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(2));
+    assert_eq!(leaf.ulp_cache.cell_id, 2);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // 5. cold_boot resets every active-cell view atomically.
+    out.clear();
+    leaf.cold_boot(10_000, &mut out);
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), None);
+    assert_eq!(leaf.rendezvous.working_cell_id, 0);
+    assert!(leaf.warm.cached_working_cell.is_none());
+    assert_eq!(leaf.ulp_cache.cell_id, 0);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+}
+
+#[test]
+fn databundle_and_coded_repair_role_mismatch_never_corrupts_protected_slots() {
+    use crate::codec::{DATA_BUNDLE_HDR_LEN, FLAG_CHUNK_RLNC};
+    use crate::rlnc::CodedRepairHeader;
+
+    let mut leaf = make_agent(10, 1, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.cold_boot(1_000, &mut out);
+
+    // Protect HilltopAnchor cell 1 (is_micro_anchor = false) and MicroAnchor cell 21 (is_micro_anchor = true).
+    leaf.leaf_sync.lock_hilltop_on_beacon(
+        1,
+        true,
+        869_525_000,
+        1,
+        1,
+        &mut leaf.rendezvous,
+        &mut leaf.warm,
+        &mut leaf.ulp_cache,
+    );
+    let prot_h = leaf.active_uplink_protection();
+    let idx_h = leaf
+        .cursor_handoff
+        .upsert_anchor(1, 0xA001, false, prot_h, true, true, false)
+        .unwrap();
+    {
+        let s = leaf.cursor_handoff.slot_mut(idx_h).unwrap();
+        s.sack = crate::rlnc::SackWindow::new(5);
+        s.last_known_head_seq = 10;
+    }
+
+    leaf.leaf_sync.consider_micro_anchor(21, None, 1_500);
+    let prot_both = leaf.active_uplink_protection();
+    let idx_m = leaf
+        .cursor_handoff
+        .upsert_anchor(21, 0xB021, true, prot_both, true, true, false)
+        .unwrap();
+    {
+        let s = leaf.cursor_handoff.slot_mut(idx_m).unwrap();
+        s.sack = crate::rlnc::SackWindow::new(3);
+        s.last_known_head_seq = 7;
+    }
+
+    // Direct owner guard: role-mismatched DataBundle & CodedRepairBundle reject without mutation.
+    assert!(!leaf
+        .cursor_handoff
+        .is_bundle_role_consistent_for_existing(1, 0xDEAD, true, prot_both));
+    assert!(!leaf
+        .cursor_handoff
+        .is_bundle_role_consistent_for_existing(21, 0xDEAD, false, prot_both));
+    assert!(leaf
+        .cursor_handoff
+        .upsert_anchor_for_bundle(1, 0xDEAD, true, prot_both)
+        .is_none());
+    let db_bad = leaf.cursor_handoff.ingest_bundle_batch(
+        1, 0xDEAD, true, 5, 12, true, false, false, true, true, prot_both,
+    );
+    assert!(!db_bad.role_consistent);
+    let cr_bad = leaf.cursor_handoff.apply_coded_repair_seqs(
+        21,
+        0xDEAD,
+        false,
+        3,
+        &[0, 1, 0, 0],
+        2,
+        prot_both,
+    );
+    assert!(!cr_bad.role_consistent);
+
+    // End-to-end wire Rx: spoofed DataBundle targeting Hilltop cell 1 with FLAG_BUNDLE_MICRO_ANCHOR_PULL.
+    let mut db_payload = [0u8; DATA_BUNDLE_HDR_LEN + 32 + 4];
+    let mut db_hdr_bytes = [0u8; DATA_BUNDLE_HDR_LEN];
+    DataBundleHeader {
+        cell_id: 1,
+        base_seq: 5,
+        count: 1,
+        flags: 0,
+    }
+    .encode(&mut db_hdr_bytes);
+    db_payload[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&db_hdr_bytes);
+    let mut idx_enc = [0u8; 32];
+    let _ = test_rec_idx(901, 0xDEAD, 2_000, 4).encode(&mut idx_enc);
+    db_payload[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + 32].copy_from_slice(&idx_enc);
+    db_payload[DATA_BUNDLE_HDR_LEN + 32..].copy_from_slice(b"evil");
+    let mut db_frame = [0u8; MAX_INNER_MTU];
+    let db_flen = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: 0xDEAD,
+            dst_node: 10,
+            epoch: 1,
+            flags_suite: 1 | FLAG_BUNDLE_MICRO_ANCHOR_PULL | FLAG_BUNDLE_AT_HEAD,
+            scope_id: None,
+        },
+        &db_payload,
+        &mut db_frame,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 3_000,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &db_frame[..db_flen],
+        },
+        &mut out,
+    );
+
+    // End-to-end wire Rx: spoofed CodedRepairBundle targeting MicroAnchor 21 without FLAG_BUNDLE_MICRO_ANCHOR_PULL.
+    let repair_hdr = CodedRepairHeader {
+        gen_id: 7,
+        coded_idx: 0,
+        k: 2,
+        seq_deltas: [0, 1, 0, 0],
+        eids: [1001, 1002, 0, 0],
+        item_lens: [8, 8, 0, 0],
+    };
+    let coded_bytes = [0xAAu8; 8];
+    let mut cr_body = [0u8; 64];
+    let cr_body_len = repair_hdr.encode(&coded_bytes, &mut cr_body).unwrap();
+    let mut cr_payload = [0u8; DATA_BUNDLE_HDR_LEN + 64];
+    let mut cr_hdr_bytes = [0u8; DATA_BUNDLE_HDR_LEN];
+    DataBundleHeader {
+        cell_id: 21,
+        base_seq: 3,
+        count: 1,
+        flags: FLAG_CHUNK_RLNC,
+    }
+    .encode(&mut cr_hdr_bytes);
+    cr_payload[..DATA_BUNDLE_HDR_LEN].copy_from_slice(&cr_hdr_bytes);
+    cr_payload[DATA_BUNDLE_HDR_LEN..DATA_BUNDLE_HDR_LEN + cr_body_len]
+        .copy_from_slice(&cr_body[..cr_body_len]);
+    let mut cr_frame = [0u8; MAX_INNER_MTU];
+    let cr_flen = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::DataBundle as u8,
+            proto_ver: 1,
+            src_node: 0xDEAD,
+            dst_node: 10,
+            epoch: 1,
+            flags_suite: 1,
+            scope_id: None,
+        },
+        &cr_payload[..DATA_BUNDLE_HDR_LEN + cr_body_len],
+        &mut cr_frame,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 3_100,
+            freq_hz: 869_525_000,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -70,
+            snr_db_x4: 40,
+            bytes: &cr_frame[..cr_flen],
+        },
+        &mut out,
+    );
+
+    let final_h = leaf.cursor_handoff.slot(idx_h).unwrap();
+    assert!(!final_h.is_micro_anchor);
+    assert_eq!(final_h.peer_uid, 0xA001);
+    assert_eq!(final_h.leaf_cursor(), 5);
+    assert_eq!(final_h.last_known_head_seq, 10);
+
+    let final_m = leaf.cursor_handoff.slot(idx_m).unwrap();
+    assert!(final_m.is_micro_anchor);
+    assert_eq!(final_m.peer_uid, 0xB021);
+    assert_eq!(final_m.leaf_cursor(), 3);
+    assert_eq!(final_m.last_known_head_seq, 7);
+}
+
+#[test]
+fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chimera_leases() {
+    use crate::agent::sync_schedule::EU868_MA_SPLIT_FREQ_A_HZ;
+    use crate::discovery::{JoinAck, SignedDiscoveryAdvert, SIGNED_DISCOVERY_ADVERT_LEN};
+
+    let mut leaf = make_agent(10, 99, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
+    leaf.set_require_signed_discovery(false);
+    let mut out = AgentOutputBuf::<16>::new();
+    leaf.cold_boot(1_000, &mut out);
+
+    // Initially lock onto Hilltop 1.
+    leaf.leaf_sync.lock_hilltop_on_beacon(
+        1,
+        true,
+        869_525_000,
+        1,
+        1,
+        &mut leaf.rendezvous,
+        &mut leaf.warm,
+        &mut leaf.ulp_cache,
+    );
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(1));
+
+    // Simulate FailoverToDiscovery (phase drops out of LocalWorkingSlot, working_cell_id=0,
+    // while stale best_anchor_cell_id = Some(1) remained in LeafSyncFsm).
+    leaf.rendezvous.force_discovery_reset();
+    assert_eq!(
+        leaf.rendezvous.phase,
+        crate::discovery::RendezvousPhase::UnkeyedDiscovery
+    );
+
+    // Hilltop 2 answers with JoinAck on freq 868_300_000 / epoch 7 -> ALL 4 views must update
+    // to cell 2 (never relocking dead Hilltop 1 with freq_2 / epoch 7!).
+    let ack_ht2 = JoinAck {
+        repeater_id: 2,
+        working_freq_hz: 868_300_000,
+        working_phy: phy_to_code(PhyModulation::EU_DEF_FAST) as u16,
+        tdma_phase_ms: 0,
+        active_epoch: 7,
+        lease_ttl_s: 3_600,
+    };
+    let mut p_ht2 = [0u8; crate::discovery::JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ack_ht2.encode_with_head_seq(0, &mut p_ht2);
+    let mut f_ht2 = [0u8; MAX_INNER_MTU];
+    let fl_ht2 = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: 1,
+            src_node: 0xA002,
+            dst_node: 10,
+            epoch: 7,
+            flags_suite: 0x01,
+            scope_id: None,
+        },
+        &p_ht2,
+        &mut f_ht2,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 2_000,
+            freq_hz: leaf.cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -75,
+            snr_db_x4: 32,
+            bytes: &f_ht2[..fl_ht2],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(2));
+    assert_eq!(leaf.rendezvous.working_cell_id, 2);
+    let warm_ht2 = leaf.warm.cached_working_cell.expect("warm lease set");
+    assert_eq!(warm_ht2.cell_id, 2);
+    assert_eq!(warm_ht2.working_freq_hz, 868_300_000);
+    assert_eq!(warm_ht2.epoch, 7);
+    assert_eq!(leaf.ulp_cache.cell_id, 2);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // Drop back into UnkeyedDiscovery from Hilltop 2 and recover via MicroAnchor 21 JoinAck:
+    // stale best_anchor_cell_id must clear to None and all 4 views must bind cleanly to 21.
+    leaf.rendezvous.force_discovery_reset();
+    let ack_ma = JoinAck {
+        repeater_id: 21,
+        working_freq_hz: EU868_MA_SPLIT_FREQ_A_HZ,
+        working_phy: phy_to_code(PhyModulation::EU_DEF_FAST) as u16,
+        tdma_phase_ms: 0,
+        active_epoch: 9,
+        lease_ttl_s: 3_600,
+    };
+    let mut p_ma = [0u8; crate::discovery::JOIN_ACK_WITH_HEAD_SEQ_LEN];
+    ack_ma.encode_with_head_seq(0, &mut p_ma);
+    let mut f_ma = [0u8; MAX_INNER_MTU];
+    let fl_ma = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::JoinAck as u8,
+            proto_ver: 1,
+            src_node: 0xB021,
+            dst_node: 10,
+            epoch: 9,
+            flags_suite: 0x01 | FLAG_SYNC_SENDER_MICRO_ANCHOR,
+            scope_id: None,
+        },
+        &p_ma,
+        &mut f_ma,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 3_000,
+            freq_hz: leaf.cfg.discovery_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -75,
+            snr_db_x4: 32,
+            bytes: &f_ma[..fl_ma],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), None);
+    assert_eq!(leaf.leaf_sync.best_micro_cell_id(), Some(21));
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(21));
+    assert_eq!(leaf.rendezvous.working_cell_id, 21);
+    let warm_ma = leaf.warm.cached_working_cell.expect("warm ma lease set");
+    assert_eq!(warm_ma.cell_id, 21);
+    assert_eq!(warm_ma.working_freq_hz, EU868_MA_SPLIT_FREQ_A_HZ);
+    assert_eq!(warm_ma.epoch, 9);
+    assert_eq!(leaf.ulp_cache.cell_id, 21);
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+
+    // Rejected secondary MicroAnchor 22 inside sticky freshness window MUST NOT clobber 21's lease!
+    let picked = leaf.leaf_sync.lock_micro_on_advert_or_join_ack(
+        22,
+        Some(3_000),
+        3_500,
+        868_100_000,
+        99,
+        true,
+        &mut leaf.rendezvous,
+        &mut leaf.warm,
+        &mut leaf.ulp_cache,
+    );
+    assert_eq!(picked, 21);
+    let warm_after_rej = leaf.warm.cached_working_cell.unwrap();
+    assert_eq!(warm_after_rej.cell_id, 21);
+    assert_eq!(warm_after_rej.working_freq_hz, EU868_MA_SPLIT_FREQ_A_HZ);
+    assert_eq!(warm_after_rej.epoch, 9);
+
+    // LocalWorkingSlot advert overhear when best_anchor_cell_id is None preserves drift & cfg freq.
+    leaf.rendezvous.drift_accum_ms = 777;
+    leaf.rendezvous.missed_beacons = 2;
+    let adv = SignedDiscoveryAdvert {
+        repeater_id: 3,
+        working_freq_hz: 868_500_000,
+        working_phy: phy_to_code(PhyModulation::EU_DEF_FAST) as u16,
+        tdma_phase_ms: 100,
+        frame_len_ms: 60_000,
+        epoch: 12,
+        pow_bits: 0,
+        epoch_challenge: [1, 2, 3],
+        cap_bitmap: 0x01,
+        ed25519_sig: [0x5A; 64],
+    };
+    let mut adv_body = [0u8; SIGNED_DISCOVERY_ADVERT_LEN];
+    adv.encode(&mut adv_body);
+    let mut adv_frame = [0u8; MAX_INNER_MTU];
+    let adv_len = encode_frame(
+        HeaderProfile::Baseline,
+        &FrameHeader {
+            msg_type: MsgType::DiscoveryAdvert as u8,
+            proto_ver: 1,
+            src_node: 0xA003,
+            dst_node: u32::MAX,
+            epoch: 12,
+            flags_suite: 0x01,
+            scope_id: None,
+        },
+        &adv_body,
+        &mut adv_frame,
+    )
+    .unwrap();
+    out.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 4_000,
+            freq_hz: leaf.cfg.working_freq_hz,
+            phy: PhyModulation::EU_DEF_FAST,
+            rssi_dbm: -75,
+            snr_db_x4: 32,
+            bytes: &adv_frame[..adv_len],
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(3));
+    assert_eq!(leaf.rendezvous.working_cell_id, 3);
+    assert_eq!(leaf.rendezvous.drift_accum_ms, 777);
+    assert_eq!(leaf.rendezvous.missed_beacons, 2);
+    assert_eq!(
+        leaf.warm.cached_working_cell.unwrap().working_freq_hz,
+        leaf.cfg.working_freq_hz
+    );
+    assert!(leaf.leaf_sync.active_cell_views_consistent(
+        &leaf.rendezvous,
+        &leaf.warm,
+        &leaf.ulp_cache
+    ));
+}
+
+#[test]
+fn eu868_micro_anchor_coded_repair_uses_split_ch_p1_and_updates_last_ma_reply_ms() {
+    use crate::agent::sync_schedule::micro_anchor_reply_freq_hz;
+    use crate::agent::RegionalChannelPlan;
+    use crate::records::StorePolicy;
+
+    let mut cfg = AnchorAgentConfig::default_eu868(0xB021, 1, NodeRoleKind::MicroAnchor);
+    cfg.base_phy = PhyModulation::EU_DEF_FAST;
+    cfg.channel_plan = RegionalChannelPlan::Eu868H17MaSplit125k;
+    cfg.enable_sack_rlnc = true;
+    let mut ma =
+        AnchorBeaconedAgent::<16, _>::new(cfg.into_validated().unwrap(), DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+    ma.bootstrap(1_000, &mut out);
+
+    // Record 2 large (>105 B) items so coded repair satisfies the airtime-savings gate (>209 B sum).
+    let idx1 = test_rec_idx(101, 1, 2_000, 120);
+    assert!(ma
+        .record_store
+        .insert(idx1, &[0x11u8; 120], StorePolicy::AppendOnly)
+        .is_ok());
+    assert!(
+        ma.record_item_in_mmr_with_record(
+            101,
+            1,
+            2_000,
+            Priority::P1Standard,
+            false,
+            Some(idx1.record_id),
+        ) > 0
+    );
+
+    let idx2 = test_rec_idx(102, 1, 2_100, 120);
+    assert!(ma
+        .record_store
+        .insert(idx2, &[0x22u8; 120], StorePolicy::AppendOnly)
+        .is_ok());
+    assert!(
+        ma.record_item_in_mmr_with_record(
+            102,
+            1,
+            2_100,
+            Priority::P1Standard,
+            false,
+            Some(idx2.record_id),
+        ) > 0
+    );
+
+    // Seed CoalesceWindow with complementary holes and trigger FlushCoalescedSync.
+    let _ = ma
+        .cursor_handoff
+        .record_coalesce_pull(0, crate::iblt::ScopeMask64::ALL, 0b10, 0);
+    let _ = ma
+        .cursor_handoff
+        .record_coalesce_pull(0, crate::iblt::ScopeMask64::ALL, 0b01, 0);
+
+    out.clear();
+    ma.step(
+        NodeInput::Timer {
+            now_ms: 5_000,
+            timer_id: TimerId::FlushCoalescedSync,
+        },
+        &mut out,
+    );
+
+    let expected_split = micro_anchor_reply_freq_hz(
+        ma.cfg.region,
+        ma.cfg.working_freq_hz,
+        ma.cfg.base_phy,
+        ma.cfg.node_uid,
+        true,
+    );
+    let tx_freq = out.iter().find_map(|o| match *o {
+        NodeOutput::RadioTx { freq_hz, .. } => Some(freq_hz),
+        _ => None,
+    });
+    assert_eq!(tx_freq, Some(expected_split));
+    assert_eq!(ma.stats.sack_repairs_sent, 1);
+    assert_eq!(ma.radio.last_ma_reply_ms, 5_000);
 }

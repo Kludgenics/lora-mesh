@@ -294,7 +294,7 @@ REQUIRED_REG_COMMANDS = (
     "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 114
+MIN_KANI_HARNESSES = 120
 
 
 def read_all_core_rs() -> str:
@@ -955,6 +955,77 @@ def check_eu868_discovery_conformance(rust_src: str) -> list[str]:
     return errs
 
 
+def check_cursor_handoff_conformance() -> list[str]:
+    """Verify MA-61 Slice 5a CursorHandoffOwner, Option-backed TrackedAnchor, typed TimerId, and 4-way active-cell SSOT."""
+    errs: list[str] = []
+
+    cursor_path = CORE_DIR / "agent" / "cursor_handoff.rs"
+    if not cursor_path.exists():
+        return [f"Missing single-owner CursorHandoffOwner module {cursor_path}"]
+    ch_src = cursor_path.read_text(encoding="utf-8")
+    ch_code = "\n".join(line.split("//", 1)[0] for line in ch_src.splitlines())
+    if re.search(r"_\s*=>", ch_code):
+        errs.append("Forbidden wildcard fallback `_ =>` found in cursor_handoff.rs")
+    ta_m = re.search(r"pub struct TrackedAnchor\s*\{([^}]+)\}", ch_src, re.DOTALL)
+    if not ta_m:
+        errs.append("Could not locate `pub struct TrackedAnchor` in cursor_handoff.rs")
+    elif re.search(r"\boccupied\s*:\s*bool\b", ta_m.group(1)):
+        errs.append("TrackedAnchor must not carry legacy `occupied: bool` sidecar (must stay Option-backed)")
+    if "[Option<TrackedAnchor>; MAX_TRACKED_ANCHORS]" not in ch_src:
+        errs.append("CursorHandoffOwner must back anchors with `[Option<TrackedAnchor>; MAX_TRACKED_ANCHORS]`")
+
+    # Zero legacy TIMER_TAG_* / JOIN_ACK_TIMER_TAG anywhere in meshanthrope-core src/tests.
+    for scan_dir in (CORE_DIR, ROOT / "crates" / "meshanthrope-core" / "tests"):
+        for rs_file in sorted(scan_dir.rglob("*.rs")):
+            text = rs_file.read_text(encoding="utf-8")
+            if re.search(r"\b(?:TIMER_TAG_|JOIN_ACK_TIMER_TAG)", text):
+                errs.append(f"Legacy timer tag constant still referenced in {rs_file}")
+
+    agent_mod_src = (CORE_DIR / "agent" / "mod.rs").read_text(encoding="utf-8")
+    for variant in (
+        "CtrlPump",
+        "BodyFetchTimeout",
+        "BackboneStart",
+        "BackboneEnd",
+        "SyncSlotWake",
+        "PendingJoinAck",
+    ):
+        if variant not in agent_mod_src:
+            errs.append(f"TimerId missing required typed variant `{variant}` in agent/mod.rs")
+
+    leaf_sync_src = (CORE_DIR / "agent" / "leaf_sync.rs").read_text(encoding="utf-8")
+    if "pub const fn active_cell_views_consistent" not in leaf_sync_src:
+        errs.append("leaf_sync.rs missing 4-way SSOT verifier `active_cell_views_consistent`")
+    if "fn set_best_anchor(" in leaf_sync_src:
+        errs.append("Superseded uncoupled `set_best_anchor` must remain deleted in leaf_sync.rs")
+
+    handoff_itf = ROOT / "crates" / "meshanthrope-core" / "tests" / "cross_anchor_handoff_itf_conformance.rs"
+    if not handoff_itf.exists():
+        errs.append(f"Missing cross_anchor_handoff ITF test {handoff_itf}")
+    else:
+        itf_src = handoff_itf.read_text(encoding="utf-8")
+        if "#[ignore]" in itf_src:
+            errs.append("Forbidden #[ignore] found in cross_anchor_handoff_itf_conformance.rs")
+        if re.search(r"_\s*=>", itf_src):
+            errs.append("Forbidden wildcard `_ =>` found in cross_anchor_handoff_itf_conformance.rs")
+        if "CursorHandoffOwner" not in itf_src:
+            errs.append("cross_anchor_handoff_itf_conformance.rs must verify production `CursorHandoffOwner` directly")
+
+    kani_src = (CORE_DIR / "kani_proofs.rs").read_text(encoding="utf-8")
+    for harness in (
+        "proof_cursor_handoff_role_consistency_and_uid_protection",
+        "proof_cursor_handoff_bundle_role_consistency_query",
+        "proof_cursor_handoff_16_slot_eviction_protection",
+        "proof_cursor_handoff_gap_and_handoff_watermark",
+        "proof_cursor_handoff_stale_anchor_and_link_ack",
+        "proof_cursor_handoff_coalesce_sack_and_active_cell_ssot",
+    ):
+        if f"fn {harness}" not in kani_src:
+            errs.append(f"Missing required Slice 5a Kani harness `{harness}` in kani_proofs.rs")
+
+    return errs
+
+
 def find_alloy_jar() -> Path | None:
     env_jar = os.environ.get("ALLOY_JAR")
     if env_jar and Path(env_jar).exists():
@@ -1283,6 +1354,7 @@ def main(timeout_seconds: int = 30) -> int:
     errors.extend(check_rust_itf_conformance(rust_src, quint_src))
     errors.extend(check_node_agent_conformance())
     errors.extend(check_eu868_discovery_conformance(rust_src))
+    errors.extend(check_cursor_handoff_conformance())
     errors.extend(check_protocol_quint_specs(timeout_seconds=timeout_seconds))
     errors.extend(check_wire_intent_coverage())
     arch_script = ROOT / "tools" / "check_architecture_docs.py"

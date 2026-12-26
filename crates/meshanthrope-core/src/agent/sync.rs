@@ -77,481 +77,6 @@ pub const fn compute_packed_batch_end_seq(
     }
 }
 
-/// Bounded `#![no_std]` coalescing window for `SyncCursorReq` cursors arriving at an anchor.
-///
-/// Instead of blindly broadcasting from `min_seq` (which lets a single lagging straggler
-/// starve dozens of live leaves), `select_max_info_gain_base` chooses the starting cursor
-/// Maximum distinct leaf requests tracked in one `CoalesceWindow`.
-pub const COALESCE_WINDOW_CAP: usize = 6;
-
-/// Planned SACK-driven GF(256) IDNC Coded Repair codeword: `k` (`2..=RLNC_MAX_K`) anchor
-/// sequences whose linear combination instantly heals `beneficiaries.count_ones() >= 2`
-/// distinct leaves in the coalescing window (each beneficiary has `k - 1` of the `k` sequences
-/// and is missing exactly `1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CodedRepairPlan {
-    pub base_seq: u32,
-    pub k: u8,
-    pub seqs: [u32; crate::rlnc::RLNC_MAX_K],
-    pub seq_deltas: [u8; crate::rlnc::RLNC_MAX_K],
-    /// Bitmask of leaves in `CoalesceWindow` that instantly decode 1 missing sequence.
-    pub beneficiaries: u8,
-}
-
-/// Bounded coalescing window of `SyncCursorReq` cursors + SACK bitmaps + subscribed scopes.
-///
-/// Instead of blindly broadcasting from `min_seq` (which lets a single lagging straggler
-/// starve dozens of live leaves), `select_max_info_gain_base` chooses the starting cursor
-/// maximizing total newly delivered `(leaf, item)` pairs across all requesting leaves in
-/// the window (tie-breaking toward fresher live sequences), and `plan_coded_repair` finds
-/// instantly-decodable GF(256) combinations whenever leaves hold complementary SACK holes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoalesceWindow {
-    seqs: [u32; COALESCE_WINDOW_CAP],
-    sacks: [u64; COALESCE_WINDOW_CAP],
-    scopes: [crate::iblt::ScopeMask64; COALESCE_WINDOW_CAP],
-    len: u8,
-    scope_mask: crate::iblt::ScopeMask64,
-    min_handoff_base: Option<u32>,
-}
-
-impl CoalesceWindow {
-    pub const EMPTY: Self = Self {
-        seqs: [0; COALESCE_WINDOW_CAP],
-        sacks: [0; COALESCE_WINDOW_CAP],
-        scopes: [crate::iblt::ScopeMask64::ALL; COALESCE_WINDOW_CAP],
-        len: 0,
-        scope_mask: crate::iblt::ScopeMask64::EMPTY,
-        min_handoff_base: None,
-    };
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.scope_mask = crate::iblt::ScopeMask64::EMPTY;
-        self.min_handoff_base = None;
-    }
-
-    /// Record that a watermarked cross-anchor handoff request resolved to `eff_base_seq`.
-    pub fn record_handoff_base(&mut self, eff_base_seq: u32) {
-        self.min_handoff_base = Some(match self.min_handoff_base {
-            Some(cur) if cur < eff_base_seq => cur,
-            _ => eff_base_seq,
-        });
-    }
-
-    /// Returns `true` iff this window contains at least one watermarked cross-anchor handoff
-    /// request AND `chosen_base_seq` is `<=` EVERY recorded handoff floor (so snapping a
-    /// waiting leaf's `cur = 0` to `chosen_base_seq` cannot skip any post-watermark record).
-    #[inline]
-    pub const fn is_handoff_safe_for_base(&self, chosen_base_seq: u32) -> bool {
-        match self.min_handoff_base {
-            Some(min_base) => chosen_base_seq <= min_base,
-            None => false,
-        }
-    }
-
-    pub const fn scope_mask(&self) -> crate::iblt::ScopeMask64 {
-        if self.scope_mask.is_empty() {
-            crate::iblt::ScopeMask64::ALL
-        } else {
-            self.scope_mask
-        }
-    }
-
-    /// Record a requested cursor into the bounded window (unfiltered scope, empty SACK).
-    pub fn record(&mut self, seq: u32) {
-        self.record_with_scope_and_sack(seq, crate::iblt::ScopeMask64::ALL, 0);
-    }
-
-    /// Record a requested cursor together with the leaf's subscribed `ScopeMask64` (empty SACK).
-    pub fn record_with_scope(&mut self, seq: u32, scope_mask: crate::iblt::ScopeMask64) {
-        self.record_with_scope_and_sack(seq, scope_mask, 0);
-    }
-
-    /// Record a requested cursor together with `ScopeMask64` and 64-bit SACK bitmap.
-    /// If full, replaces the oldest (smallest) entry when the incoming cursor is newer so
-    /// live requests are never crowded out by old stragglers.
-    pub fn record_with_scope_and_sack(
-        &mut self,
-        seq: u32,
-        scope_mask: crate::iblt::ScopeMask64,
-        sack_bitmap: u64,
-    ) {
-        self.scope_mask = self.scope_mask.union(scope_mask);
-        let eff_scope = if scope_mask.is_empty() {
-            crate::iblt::ScopeMask64::ALL
-        } else {
-            scope_mask
-        };
-        if (self.len as usize) < COALESCE_WINDOW_CAP {
-            let idx = self.len as usize;
-            self.seqs[idx] = seq;
-            self.sacks[idx] = sack_bitmap;
-            self.scopes[idx] = eff_scope;
-            self.len += 1;
-            return;
-        }
-        let mut min_idx = 0usize;
-        let mut i = 1usize;
-        while i < COALESCE_WINDOW_CAP {
-            if self.seqs[i] < self.seqs[min_idx] {
-                min_idx = i;
-            }
-            i += 1;
-        }
-        if seq > self.seqs[min_idx] {
-            self.seqs[min_idx] = seq;
-            self.sacks[min_idx] = sack_bitmap;
-            self.scopes[min_idx] = eff_scope;
-        }
-    }
-
-    /// Returns `true` iff recorded leaf `idx` already holds anchor sequence `seq`.
-    #[inline]
-    pub const fn leaf_has_seq(&self, idx: usize, seq: u32) -> bool {
-        if idx >= self.len as usize || idx >= COALESCE_WINDOW_CAP {
-            return false;
-        }
-        let base = self.seqs[idx];
-        if seq <= base {
-            return true;
-        }
-        let delta = seq - base;
-        if delta > 64 {
-            return false;
-        }
-        (self.sacks[idx] & (1u64 << (delta - 1))) != 0
-    }
-
-    /// Aligned 64-bit mask of sequences in `(base + 1)..=(base + 64)` that leaf `idx` holds.
-    #[inline]
-    pub const fn leaf_has_mask_from(&self, idx: usize, base: u32) -> u64 {
-        if idx >= self.len as usize || idx >= COALESCE_WINDOW_CAP {
-            return 0;
-        }
-        let s = self.seqs[idx];
-        if s >= base {
-            let adv = s - base;
-            if adv >= 64 {
-                u64::MAX
-            } else {
-                let prefix = if adv == 0 { 0 } else { (1u64 << adv) - 1 };
-                prefix | (self.sacks[idx] << adv)
-            }
-        } else {
-            let lag = base - s;
-            if lag >= 64 {
-                0
-            } else {
-                self.sacks[idx] >> lag
-            }
-        }
-    }
-
-    /// Plan an instantly-decodable GF(256) Coded Repair codeword (`2 <= k <= RLNC_MAX_K`)
-    /// from the recorded `(seq, sack, scope)` leaves using `O(1)` aligned 64-bit mask
-    /// intersections (no 64-step sequence scan).
-    ///
-    /// Returns `Some(plan)` ONLY when at least 2 distinct leaves hold complementary SACK holes
-    /// such that every leaf in `plan.beneficiaries` has `k - 1` of the `k` sequences and is
-    /// missing **exactly 1** (guaranteeing 1 coded TX heals `>= 2` leaves immediately).
-    pub fn plan_coded_repair<F>(
-        &self,
-        oldest_seq: u32,
-        head_seq: u32,
-        cand_scope: F,
-    ) -> Option<CodedRepairPlan>
-    where
-        F: Fn(u32) -> Option<u32>,
-    {
-        let n = (self.len as usize).min(COALESCE_WINDOW_CAP);
-        if n < 2 || head_seq <= oldest_seq {
-            return None;
-        }
-        let mut any_sack = false;
-        let mut min_in_win = u32::MAX;
-        let mut i = 0usize;
-        while i < n {
-            if self.sacks[i] != 0 {
-                any_sack = true;
-            }
-            if self.seqs[i] >= oldest_seq && self.seqs[i] < head_seq && self.seqs[i] < min_in_win {
-                min_in_win = self.seqs[i];
-            }
-            i += 1;
-        }
-        if !any_sack || min_in_win == u32::MAX {
-            return None;
-        }
-
-        let span = head_seq - min_in_win;
-        let window_mask: u64 = if span >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << span) - 1
-        };
-        let mut has_masks = [0u64; COALESCE_WINDOW_CAP];
-        let mut idx = 0usize;
-        while idx < n {
-            has_masks[idx] = self.leaf_has_mask_from(idx, min_in_win) & window_mask;
-            idx += 1;
-        }
-
-        // O(n^2) bitwise pair search (n <= 6): leaf `a` has bit `ba` that `b` needs, and
-        // leaf `b` has bit `bb` that `a` needs -> instant 2-item IDNC codeword, then greedily
-        // check remaining leaves for a 3rd/4th complementary item.
-        let mut a = 0usize;
-        while a < n {
-            let mut b = a + 1;
-            while b < n {
-                let mut a_only = has_masks[a] & !has_masks[b];
-                let mut b_only = has_masks[b] & !has_masks[a];
-                if a_only != 0 && b_only != 0 {
-                    // Pick first eligible sequence in `a_only` (needed by `b`) and `b_only` (needed by `a`).
-                    let mut seq_a = 0u32;
-                    while a_only != 0 {
-                        let bit = a_only.trailing_zeros();
-                        a_only &= a_only - 1;
-                        let cand = min_in_win + 1 + bit;
-                        if let Some(sc) = cand_scope(cand) {
-                            if sc == 0 || self.scopes[b].contains(sc) {
-                                seq_a = cand;
-                                break;
-                            }
-                        }
-                    }
-                    let mut seq_b = 0u32;
-                    while b_only != 0 {
-                        let bit = b_only.trailing_zeros();
-                        b_only &= b_only - 1;
-                        let cand = min_in_win + 1 + bit;
-                        if let Some(sc) = cand_scope(cand) {
-                            if sc == 0 || self.scopes[a].contains(sc) {
-                                seq_b = cand;
-                                break;
-                            }
-                        }
-                    }
-                    if seq_a != 0 && seq_b != 0 {
-                        let (s0, s1) = if seq_a < seq_b {
-                            (seq_a, seq_b)
-                        } else {
-                            (seq_b, seq_a)
-                        };
-                        let bit0 = 1u64 << (s0 - min_in_win - 1);
-                        let bit1 = 1u64 << (s1 - min_in_win - 1);
-                        let mut ben = (1u8 << a) | (1u8 << b);
-                        // Also mark any other leaf in the window that has exactly 1 of {s0, s1}.
-                        let mut other = 0usize;
-                        while other < n {
-                            if other != a && other != b {
-                                let h0 = (has_masks[other] & bit0) != 0;
-                                let h1 = (has_masks[other] & bit1) != 0;
-                                if h0 ^ h1 {
-                                    ben |= 1u8 << other;
-                                }
-                            }
-                            other += 1;
-                        }
-                        let base_seq = s0.saturating_sub(1);
-                        return Some(CodedRepairPlan {
-                            base_seq,
-                            k: 2,
-                            seqs: [s0, s1, 0, 0],
-                            seq_deltas: [0, (s1 - base_seq - 1) as u8, 0, 0],
-                            beneficiaries: ben,
-                        });
-                    }
-                }
-                b += 1;
-            }
-            a += 1;
-        }
-        None
-    }
-
-    /// Advance recorded SACK windows for every leaf in `plan.beneficiaries` after broadcasting
-    /// `plan`, returning `true` iff at least one leaf in this window still needs items `< head_seq`.
-    pub fn apply_coded_repair(&mut self, plan: &CodedRepairPlan, head_seq: u32) -> bool {
-        let n = (self.len as usize).min(COALESCE_WINDOW_CAP);
-        let k = (plan.k as usize).min(crate::rlnc::RLNC_MAX_K);
-        let mut any_remaining = false;
-        let mut i = 0usize;
-        while i < n {
-            if (plan.beneficiaries & (1u8 << i)) != 0 {
-                let mut sw = crate::rlnc::SackWindow::new(self.seqs[i]);
-                let old_bits = self.sacks[i];
-                let mut bit = 0u32;
-                while bit < 64 {
-                    if (old_bits & (1u64 << bit)) != 0 {
-                        sw.record_seq(self.seqs[i].saturating_add(1).saturating_add(bit));
-                    }
-                    bit += 1;
-                }
-                let mut j = 0usize;
-                while j < k {
-                    sw.record_seq(plan.seqs[j]);
-                    j += 1;
-                }
-                self.seqs[i] = sw.cursor();
-                self.sacks[i] = sw.sack_bits();
-            }
-            if self.seqs[i] < head_seq {
-                any_remaining = true;
-            }
-            i += 1;
-        }
-        any_remaining
-    }
-
-    /// Expected contiguous cursor-advancing information gain (total newly delivered leaf-items
-    /// that actually advance each leaf's contiguous cursor) if the anchor broadcasts
-    /// `[cand_base, min(head_seq, cand_base + burst_cap)]` to all leaves in this window.
-    pub const fn info_gain_for_base(
-        &self,
-        cand_base: u32,
-        oldest_seq: u32,
-        head_seq: u32,
-        burst_cap: u32,
-    ) -> u64 {
-        if cand_base >= head_seq || burst_cap == 0 {
-            return 0;
-        }
-        let end_seq = match cand_base.checked_add(burst_cap) {
-            Some(e) if e < head_seq => e,
-            _ => head_seq,
-        };
-        let mut gain = 0u64;
-        let mut i = 0usize;
-        let n = self.len as usize;
-        while i < n && i < self.seqs.len() {
-            let req = if self.seqs[i] < oldest_seq {
-                oldest_seq
-            } else {
-                self.seqs[i]
-            };
-            if req >= cand_base && end_seq > req {
-                gain += (end_seq - req) as u64;
-            }
-            i += 1;
-        }
-        gain
-    }
-
-    /// Pick the starting cursor maximizing information gain across all recorded requests.
-    ///
-    /// - If at least one request is in-window (`>= oldest_seq`), chooses among in-window
-    ///   candidates (never letting an evicted straggler drag `base` below `oldest_seq`).
-    /// - If all requests are evicted (`< oldest_seq`), returns the newest evicted cursor so
-    ///   `collect_cursor_reply_eids` emits a single clean `HistoryGap` snap to `oldest_seq`.
-    /// - Tie-breaks toward higher (fresher) `base_seq`.
-    pub const fn select_max_info_gain_base(
-        &self,
-        oldest_seq: u32,
-        head_seq: u32,
-        burst_cap: u32,
-    ) -> Option<u32> {
-        let n = self.len as usize;
-        if n == 0 || burst_cap == 0 {
-            return None;
-        }
-        let mut any_in_window = false;
-        let mut max_evicted: Option<u32> = None;
-        let mut i = 0usize;
-        while i < n && i < self.seqs.len() {
-            let s = self.seqs[i];
-            if s < head_seq {
-                if s >= oldest_seq {
-                    any_in_window = true;
-                } else {
-                    max_evicted = match max_evicted {
-                        None => Some(s),
-                        Some(m) if s > m => Some(s),
-                        Some(m) => Some(m),
-                    };
-                }
-            }
-            i += 1;
-        }
-        if !any_in_window {
-            return max_evicted;
-        }
-
-        let mut best_base = 0u32;
-        let mut best_gain = 0u64;
-        let mut found = false;
-        let mut j = 0usize;
-        while j < n && j < self.seqs.len() {
-            let s = self.seqs[j];
-            if s >= oldest_seq && s < head_seq {
-                let g = self.info_gain_for_base(s, oldest_seq, head_seq, burst_cap);
-                if !found || g > best_gain || (g == best_gain && s > best_base) {
-                    best_base = s;
-                    best_gain = g;
-                    found = true;
-                }
-            }
-            j += 1;
-        }
-        if found {
-            Some(best_base)
-        } else {
-            None
-        }
-    }
-}
-
-/// Resolve the effective starting cursor and per-chunk `is_sparse_fallback` flag for
-/// a `CursorReply` chunk given the requested `base` and the MMR ring's `oldest_base`.
-///
-/// If `base < oldest_base`, snaps forward to `oldest_base` and sets `is_sparse_fallback = true`
-/// for this chunk only; subsequent chunks with `base >= oldest_base` return `(base, false)`
-/// so a burst can never loop on `oldest_base`.
-pub const fn resolve_cursor_reply_base(base: u32, oldest_base: u32) -> (u32, bool) {
-    if base < oldest_base {
-        (oldest_base, true)
-    } else {
-        (base, false)
-    }
-}
-
-/// Authoritative coalescing policy for `SyncCursorReq` cursors within an anchor's
-/// `pending_coalesce` window.
-///
-/// Guards against a history-evicted straggler (`seq < oldest_seq`) dragging `min_seq`
-/// below the retained MMR ring window and forcing repeated sparse-fallback replays,
-/// while preserving normal `min` coalescing for all in-window catching-up leaves.
-pub const fn coalesce_cursor_seq(existing_min: u32, incoming_seq: u32, oldest_seq: u32) -> u32 {
-    let existing_in_window = existing_min >= oldest_seq;
-    let incoming_in_window = incoming_seq >= oldest_seq;
-    match (existing_in_window, incoming_in_window) {
-        (true, true) => {
-            if incoming_seq < existing_min {
-                incoming_seq
-            } else {
-                existing_min
-            }
-        }
-        (true, false) => existing_min,
-        (false, true) => incoming_seq,
-        (false, false) => {
-            if incoming_seq > existing_min {
-                incoming_seq
-            } else {
-                existing_min
-            }
-        }
-    }
-}
-
 pub(super) struct DecodedRepairItem<'a> {
     pub(super) meta: CompactItemMeta,
     pub(super) record: (RecordIndex, &'a [u8]),
@@ -706,14 +231,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         is_micro_anchor_pull: bool,
         out: &mut dyn OutputSink,
     ) {
-        let peer_uid = self.tracked_anchors[anchor_idx].peer_uid;
-        let peer_cell_id = self.tracked_anchors[anchor_idx].cell_id;
-        let known_seq = self.tracked_anchors[anchor_idx].leaf_cursor;
-        let sack_bitmap = self.tracked_anchors[anchor_idx].sack_bits;
-        let mmr_tip_trunc = (self.tracked_anchors[anchor_idx].last_beacon_fp & 0xFFFF) as u16;
-        let snr_x4 = self.tracked_anchors[anchor_idx].last_snr_db_x4;
+        let Some(anchor) = self.cursor_handoff.slot(anchor_idx) else {
+            return;
+        };
+        let peer_uid = anchor.peer_uid;
+        let peer_cell_id = anchor.cell_id;
+        let known_seq = anchor.leaf_cursor();
+        let sack_bitmap = anchor.sack_bits();
+        let mmr_tip_trunc = (anchor.last_beacon_fp & 0xFFFF) as u16;
+        let snr_x4 = anchor.last_snr_db_x4;
         let seq_diff = target_seq.saturating_sub(known_seq);
-        let unknown_diff = self.tracked_anchors[anchor_idx].last_known_head_seq <= known_seq;
+        let unknown_diff = anchor.last_known_head_seq <= known_seq;
         let candidate_phy = if is_micro_anchor_pull {
             self.select_link_phy(snr_x4)
         } else {
@@ -768,7 +296,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             0
         };
         if handoff_since_ts_ms > 0 {
-            self.tracked_anchors[anchor_idx].handoff_watermark_active = true;
+            self.cursor_handoff.arm_handoff_watermark(anchor_idx);
         }
         let mut req_buf = [0u8; MAX_INNER_MTU];
         let req_len = if handoff_since_ts_ms > 0 {
@@ -1555,7 +1083,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) else {
             return PhyLeaseToken::Base;
         };
-        let anchor = &self.tracked_anchors[a_idx];
+        let Some(anchor) = self.cursor_handoff.slot(a_idx) else {
+            return PhyLeaseToken::Base;
+        };
         if !anchor.is_concentrator {
             return PhyLeaseToken::Base;
         }
@@ -1662,10 +1192,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.cfg.sim.sim_duration_ms == 0 || next_start < self.cfg.sim.sim_duration_ms {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: next_start,
-                timer_id: TimerId::Custom {
-                    tag: TIMER_TAG_BACKBONE_START,
-                    arg: next_start,
-                },
+                timer_id: TimerId::BackboneStart { at_ms: next_start },
             });
         }
         // Never interrupt an active TX, PostBeaconBroadcast, or pending burst on base_phy.
@@ -1682,10 +1209,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.open_rx_listen(now_ms, self.cfg.working_freq_hz, bphy, until_ms, false, out);
         let _ = out.push(NodeOutput::SetTimer {
             at_ms: until_ms,
-            timer_id: TimerId::Custom {
-                tag: TIMER_TAG_BACKBONE_END,
-                arg: until_ms,
-            },
+            timer_id: TimerId::BackboneEnd { until_ms },
         });
         let stagger = 60 + ((self.cfg.node_idx as u64 * 173) % (win_ms / 2).max(1));
         let ia_at = now_ms.saturating_add(stagger);
@@ -1877,15 +1401,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
         }
-        if matches!(phy_token, PhyLeaseToken::Base) {
-            let was_empty = self.radio.pending_coalesce.is_empty();
-            self.radio.pending_coalesce.record(base_seq);
-            if was_empty {
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(120),
-                    timer_id: TimerId::FlushCoalescedSync,
-                });
-            }
+        if matches!(phy_token, PhyLeaseToken::Base)
+            && self.cursor_handoff.record_coalesce_simple(base_seq)
+        {
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms: now_ms.saturating_add(120),
+                timer_id: TimerId::FlushCoalescedSync,
+            });
         }
     }
 
@@ -1900,7 +1422,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         // In `NextBeaconEpoch` / `Hybrid`, flush any full-epoch accumulated `pending_coalesce`
         // requests right here while the entire cell is awake in `PostBeaconSnoop`!
-        if !self.radio.pending_coalesce.is_empty()
+        if !self.cursor_handoff.is_coalesce_empty()
             && self.cfg.coalesce_schedule.flushes_on_next_beacon()
         {
             let new_head = self.bcast_hist[0].max(self.mmr.head_seq);
@@ -1949,9 +1471,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                 }
             }
-            let was_empty = self.radio.pending_coalesce.is_empty();
-            self.radio.pending_coalesce.record(base_seq);
-            if was_empty {
+            if self.cursor_handoff.record_coalesce_simple(base_seq) {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(120),
                     timer_id: TimerId::FlushCoalescedSync,
@@ -1985,8 +1505,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub(super) fn on_flush_coalesced_sync(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        let mut win = self.radio.pending_coalesce;
-        self.radio.pending_coalesce.clear();
+        let mut win = self.cursor_handoff.take_coalesce_window();
         if win.is_empty() || !self.is_infra_role() {
             return;
         }
@@ -2001,8 +1520,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 win.plan_coded_repair(oldest_seq, head, |s| self.repair_candidate_scope(s))
             {
                 if self.send_coded_repair_frame(now_ms, &plan, out) {
+                    if self.cfg.role == NodeRoleKind::MicroAnchor {
+                        self.radio.last_ma_reply_ms = now_ms;
+                    }
                     if win.apply_coded_repair(&plan, head) {
-                        self.radio.pending_coalesce = win;
+                        self.cursor_handoff.restore_coalesce_window(win);
                         let _ = out.push(NodeOutput::SetTimer {
                             at_ms: now_ms.saturating_add(200),
                             timer_id: TimerId::FlushCoalescedSync,
@@ -2048,7 +1570,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                 }
             }
-            self.radio.pending_coalesce = win;
+            self.cursor_handoff.restore_coalesce_window(win);
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(120),
                 timer_id: TimerId::FlushCoalescedSync,
@@ -2065,24 +1587,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             self.cfg.bundle_burst_cap
         };
-        let flush_token = if is_ma && self.cfg.channel_plan.is_eu_ma_split_ch() {
-            let split_freq = micro_anchor_reply_freq_hz(
-                self.cfg.region,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                self.cfg.node_uid,
-                true,
-            );
-            if split_freq != self.cfg.working_freq_hz {
-                PhyLeaseToken::MicroAnchorSplitChannel {
-                    freq_hz: split_freq,
-                }
-            } else {
-                PhyLeaseToken::Base
-            }
-        } else {
-            PhyLeaseToken::Base
-        };
+        let flush_token = self.coalesce_flush_phy_token(is_ma);
         let handoff_safe = win.is_handoff_safe_for_base(base_seq);
         if self.start_bundle_burst_with_handoff(
             now_ms,
@@ -2514,21 +2019,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 timer_id: TimerId::FerrySync,
             });
         }
-        let mut best: Option<(u32, i16)> = None;
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            let a = &self.tracked_anchors[i];
-            if a.occupied
-                && !a.is_micro_anchor
-                && now_ms.saturating_sub(a.last_heard_ms) <= 60_000
-                && a.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
-                && best.is_none_or(|(_, bs)| a.last_snr_db_x4.0 > bs)
-            {
-                best = Some((a.peer_uid, a.last_snr_db_x4.0));
-            }
-            i += 1;
-        }
-        let Some((dst_uid, _)) = best else {
+        let Some(dst_uid) = self
+            .cursor_handoff
+            .best_ferry_hilltop_uid(now_ms, demod_snr_x4(self.cfg.base_phy))
+        else {
             return;
         };
         let hi_ts = ((now_ms as u32).saturating_add(10)).min(MAX_EPOCH_TS_DELTA_MS);
@@ -2885,6 +2379,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         Some(0)
     }
 
+    fn coalesce_flush_phy_token(&self, is_ma: bool) -> PhyLeaseToken {
+        if is_ma && self.cfg.channel_plan.is_eu_ma_split_ch() {
+            let split_freq = micro_anchor_reply_freq_hz(
+                self.cfg.region,
+                self.cfg.working_freq_hz,
+                self.cfg.base_phy,
+                self.cfg.node_uid,
+                true,
+            );
+            if split_freq != self.cfg.working_freq_hz {
+                return PhyLeaseToken::MicroAnchorSplitChannel {
+                    freq_hz: split_freq,
+                };
+            }
+        }
+        PhyLeaseToken::Base
+    }
+
     /// Encode and broadcast 1 SACK-driven GF(256) IDNC Coded Repair `DataBundle` frame
     /// (`FLAG_CHUNK_RLNC` with `FLAG_CHUNKED` clear) healing `>= 2` leaves simultaneously.
     pub(super) fn send_coded_repair_frame(
@@ -2965,13 +2477,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return false;
         };
         let body_len = bh_len + r_len;
+        let is_ma = self.cfg.role == NodeRoleKind::MicroAnchor;
+        let mut flags_suite = 0x01u8;
+        if is_ma {
+            flags_suite |= FLAG_BUNDLE_MICRO_ANCHOR_PULL;
+        }
         let hdr = FrameHeader {
             msg_type: MsgType::DataBundle as u8,
             proto_ver: 1,
             src_node: self.cfg.node_uid,
             dst_node: u32::MAX,
             epoch: self.active_epoch,
-            flags_suite: 0x01,
+            flags_suite,
             scope_id: None,
         };
         let mut frame = [0u8; MAX_INNER_MTU];
@@ -2979,11 +2496,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         else {
             return false;
         };
+        let phy_token = self.coalesce_flush_phy_token(is_ma);
         if self
             .try_transmit_immediate_frame(
                 tx_idle,
                 now_ms,
-                PhyLeaseToken::Base,
+                phy_token,
                 false,
                 false,
                 TxTrafficClass::P1,

@@ -8,6 +8,7 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+pub mod cursor_handoff;
 pub mod discovery_join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
@@ -18,12 +19,18 @@ pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
 pub mod uplink_attempt;
+pub use cursor_handoff::{
+    coalesce_cursor_seq, resolve_cursor_reply_base, BundleBatchIngestOutcome, CoalesceWindow,
+    CodedRepairIngestOutcome, CodedRepairPlan, CursorHandoffOwner, CursorTimeoutOutcome,
+    HistoryGapNotice, PendingBatchRange, SnrQuarterDb, TrackedAnchor, COALESCE_WINDOW_CAP,
+    MAX_PENDING_BATCHES_PER_ANCHOR, MAX_TRACKED_ANCHORS,
+};
 pub use discovery_join::{
     allow_tracked_anchor_authenticated_advert_update, allow_tracked_anchor_role_update,
     is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
     DiscoveryBeaconPlan, DiscoveryJoinFsm, JoinAckChannel, JoinAckScheduleDecision,
     JoinAckScheduleRequest, JoinAckTimerToken, LeafDiscoveryScanPlan, PendingJoinAck,
-    TrackedAnchorSlotView, JOIN_ACK_TIMER_TAG, MAX_PENDING_JOIN_ACKS,
+    TrackedAnchorSlotView, MAX_PENDING_JOIN_ACKS,
 };
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use link_tpc::{
@@ -64,10 +71,7 @@ pub const NEG_MODE2_MAX_DEPTH: u8 = 4;
 
 #[cfg(kani)]
 pub(crate) use regulatory_gate::resolve_tx_subband_or_ch;
-pub use sync::{
-    coalesce_cursor_seq, compute_packed_batch_end_seq, resolve_cursor_reply_base, CoalesceWindow,
-    CodedRepairPlan, COALESCE_WINDOW_CAP, SINGLE_FRAME_BUNDLE_PAYLOAD_MAX,
-};
+pub use sync::{compute_packed_batch_end_seq, SINGLE_FRAME_BUNDLE_PAYLOAD_MAX};
 #[cfg(kani)]
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
@@ -131,7 +135,6 @@ const _: () = assert!(MAX_SLOTTED_BEACON_GUARD_MS <= 2_500);
 const _: () = assert!(crate::codec::DATA_BUNDLE_MAX_ITEM_COUNT == 0x3F);
 
 pub const DEFAULT_AGENT_OUT_CAP: usize = 16;
-pub const MAX_TRACKED_ANCHORS: usize = 16;
 pub const MAX_NEIGHBORS: usize = 16;
 pub const MAX_ACTIVE_REASSEMBLERS: usize = 4;
 pub const FLAG_BEACON_POST_BCAST: u8 = 0x01;
@@ -291,13 +294,6 @@ pub const fn compute_continuation_rx_ext_ms(is_multi_chunk: bool, enable_cad_wak
 const ITEM_FLAG_IS_PLI: u8 = 0x04;
 const ITEM_FLAG_SUPERSEDED: u8 = 0x08;
 
-const TIMER_TAG_CTRL_PUMP: u16 = 2;
-const TIMER_TAG_BODY_FETCH_TIMEOUT: u16 = 3;
-const TIMER_TAG_BACKBONE_START: u16 = 4;
-const TIMER_TAG_BACKBONE_END: u16 = 5;
-const TIMER_TAG_SYNC_SLOT_WAKE: u16 = 6;
-const TIMER_TAG_JOIN_ACK_REPLY: u16 = JOIN_ACK_TIMER_TAG;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioMode {
     Sleep,
@@ -388,6 +384,20 @@ pub enum TimerId {
     LocalGroupWake {
         scope_id: u32,
     },
+    CtrlPump,
+    BodyFetchTimeout {
+        slot_idx: u8,
+    },
+    BackboneStart {
+        at_ms: u64,
+    },
+    BackboneEnd {
+        until_ms: u64,
+    },
+    SyncSlotWake {
+        wake_at_ms: u64,
+    },
+    PendingJoinAck(JoinAckTimerToken),
     Custom {
         tag: u16,
         arg: u64,
@@ -1285,61 +1295,6 @@ impl EventSeenBitmap {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TrackedAnchor {
-    occupied: bool,
-    cell_id: u32,
-    peer_uid: u32,
-    is_micro_anchor: bool,
-    is_concentrator: bool,
-    last_beacon_had_post_bcast: bool,
-    last_snr_db_x4: SnrQuarterDb,
-    last_heard_ms: u64,
-    last_beacon_seq: u16,
-    last_beacon_at_ms: u64,
-    next_beacon_at_ms: u64,
-    last_beacon_fp: u64,
-    last_known_head_seq: u32,
-    leaf_cursor: u32,
-    sack_bits: u64,
-    pending_batches: [(u32, u32); 4],
-    uplink_ewma_permille: u16,
-    alligator_cooldown_until_ms: u64,
-    pending_cursor_tx: Option<TxId>,
-    pending_cursor_start_seq: u32,
-    pending_cursor_target_seq: u32,
-    sync_retry_count: u8,
-    handoff_watermark_active: bool,
-}
-
-impl TrackedAnchor {
-    const EMPTY: Self = Self {
-        occupied: false,
-        cell_id: 0,
-        peer_uid: 0,
-        is_micro_anchor: false,
-        is_concentrator: false,
-        last_beacon_had_post_bcast: false,
-        last_snr_db_x4: SnrQuarterDb(i16::MIN),
-        last_heard_ms: 0,
-        last_beacon_seq: 0,
-        last_beacon_at_ms: 0,
-        next_beacon_at_ms: 0,
-        last_beacon_fp: 0,
-        last_known_head_seq: 0,
-        leaf_cursor: 0,
-        sack_bits: 0,
-        pending_batches: [(0, 0); 4],
-        uplink_ewma_permille: 750,
-        alligator_cooldown_until_ms: 0,
-        pending_cursor_tx: None,
-        pending_cursor_start_seq: 0,
-        pending_cursor_target_seq: 0,
-        sync_retry_count: 0,
-        handoff_watermark_active: false,
-    };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NeighborEntry {
     occupied: bool,
     uid: u32,
@@ -1769,7 +1724,6 @@ struct VolatileRadioState {
     ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
     ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
     pending_burst: PendingBurst<ActiveBurst>,
-    pending_coalesce: CoalesceWindow,
     inter_anchor_sync_timer: sync_schedule::SingleFlightTimer,
     dtn_drain_timer: sync_schedule::SingleFlightTimer,
     ferry_sync_timer: sync_schedule::SingleFlightTimer,
@@ -1791,7 +1745,6 @@ impl VolatileRadioState {
             ctrl: RadioController::new_sleep_with_power(power_state),
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
-            pending_coalesce: CoalesceWindow::EMPTY,
             inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
             dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
             ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
@@ -1820,7 +1773,6 @@ impl VolatileRadioState {
             ),
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
-            pending_coalesce: CoalesceWindow::EMPTY,
             inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
             dtn_drain_timer: sync_schedule::SingleFlightTimer::new(),
             ferry_sync_timer: sync_schedule::SingleFlightTimer::new(),
@@ -1872,15 +1824,6 @@ pub struct CellId(u32);
 impl CellId {
     pub const fn from_wire(value: u32) -> Self {
         Self(value)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct SnrQuarterDb(i16);
-
-impl SnrQuarterDb {
-    fn mean(self, other: Self) -> Self {
-        Self(((i32::from(self.0) + i32::from(other.0)) / 2) as i16)
     }
 }
 
@@ -1980,7 +1923,7 @@ pub struct AnchorBeaconedAgent<
     last_airtime_sec: u64,
     forced_util_pct: Option<u8>,
     util_pct: u8,
-    tracked_anchors: [TrackedAnchor; MAX_TRACKED_ANCHORS],
+    cursor_handoff: CursorHandoffOwner,
     leaf_sync: LeafSyncFsm,
     discovery_join: DiscoveryJoinFsm,
     micro_upstream_cell_id: Option<u32>,
@@ -2115,7 +2058,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_airtime_sec: 0,
             forced_util_pct: None,
             util_pct: 0,
-            tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
+            cursor_handoff: CursorHandoffOwner::new(),
             leaf_sync: LeafSyncFsm::new(),
             discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
@@ -2279,7 +2222,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_airtime_sec: 0,
             forced_util_pct: None,
             util_pct: 0,
-            tracked_anchors: [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS],
+            cursor_handoff: CursorHandoffOwner::new(),
             leaf_sync: LeafSyncFsm::new(),
             discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
@@ -2387,7 +2330,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.last_airtime_sec = 0;
         self.forced_util_pct = None;
         self.util_pct = 0;
-        self.tracked_anchors = [TrackedAnchor::EMPTY; MAX_TRACKED_ANCHORS];
+        self.cursor_handoff.reset();
         self.leaf_sync.reset();
         self.discovery_join.reset();
         self.micro_upstream_cell_id = None;
@@ -2458,10 +2401,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let period = (self.cfg.backbone_period_ms as u64).max(4_000);
                     let _ = out.push(NodeOutput::SetTimer {
                         at_ms: period,
-                        timer_id: TimerId::Custom {
-                            tag: TIMER_TAG_BACKBONE_START,
-                            arg: period,
-                        },
+                        timer_id: TimerId::BackboneStart { at_ms: period },
                     });
                 } else {
                     let ia_at = now_ms
@@ -2531,10 +2471,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms / 1_000,
         );
         self.rtc_valid = false;
-        self.rendezvous.force_discovery_reset();
+        self.leaf_sync
+            .reset_with_views(&mut self.rendezvous, &mut self.warm, &mut self.ulp_cache);
         self.rendezvous.phase = rec.next_phase;
-        self.ulp_cache = RtcBeaconCache::EMPTY;
-        self.leaf_sync.reset();
         self.discovery_join.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
@@ -2543,13 +2482,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
         self.link_tpc.cold_boot_reset(0);
-        for anchor in &mut self.tracked_anchors {
-            anchor.pending_cursor_tx = None;
-            anchor.pending_cursor_target_seq = 0;
-            anchor.sync_retry_count = 0;
-            anchor.sack_bits = 0;
-            anchor.pending_batches = [(0, 0); 4];
-        }
+        self.cursor_handoff.clear_volatile_on_cold_boot();
         self.reg.clear_dtn_queue();
         self.deferred_records.clear();
         self.state_plane.clear();
@@ -3081,73 +3014,26 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn leaf_cursor(&self, peer_cell_id: u32) -> u32 {
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == peer_cell_id {
-                return self.tracked_anchors[i].leaf_cursor;
-            }
-            i += 1;
-        }
-        0
+        self.cursor_handoff.leaf_cursor(peer_cell_id)
     }
 
     pub fn max_leaf_cursor(&self) -> u32 {
-        let mut best = 0u32;
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].leaf_cursor > best {
-                best = self.tracked_anchors[i].leaf_cursor;
-            }
-            i += 1;
-        }
-        best
+        self.cursor_handoff.max_leaf_cursor()
     }
 
     /// Number of out-of-order `DataBundle` batches currently buffered behind an unhealed RF hole
     /// across tracked anchors (non-zero indicates transient gap-healing is in progress).
     pub fn pending_gap_count(&self) -> usize {
-        let mut count = 0usize;
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied {
-                let cur = self.tracked_anchors[i].leaf_cursor;
-                let mut b = 0;
-                while b < 4 {
-                    let (b_start, b_end) = self.tracked_anchors[i].pending_batches[b];
-                    if b_end > cur && b_start > cur {
-                        count += 1;
-                    }
-                    b += 1;
-                }
-            }
-            i += 1;
-        }
-        count
+        self.cursor_handoff.pending_gap_count()
     }
 
     pub fn alligator_cooldown_until_ms(&self, peer_cell_id: u32) -> u64 {
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == peer_cell_id {
-                return self.tracked_anchors[i].alligator_cooldown_until_ms;
-            }
-            i += 1;
-        }
-        0
+        self.cursor_handoff
+            .alligator_cooldown_until_ms(peer_cell_id)
     }
 
     pub fn max_alligator_cooldown_until_ms(&self) -> u64 {
-        let mut max_cd = 0u64;
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied
-                && self.tracked_anchors[i].alligator_cooldown_until_ms > max_cd
-            {
-                max_cd = self.tracked_anchors[i].alligator_cooldown_until_ms;
-            }
-            i += 1;
-        }
-        max_cd
+        self.cursor_handoff.max_alligator_cooldown_until_ms()
     }
 
     pub fn best_anchor_id(&self) -> Option<u32> {
@@ -3163,14 +3049,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn uplink_ewma_permille(&self, peer_cell_id: u32) -> u16 {
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == peer_cell_id {
-                return self.tracked_anchors[i].uplink_ewma_permille;
-            }
-            i += 1;
-        }
-        750
+        self.cursor_handoff.uplink_ewma_permille(peer_cell_id)
     }
 
     pub fn is_event_delivered(&self, event_id: u32) -> bool {
@@ -3190,17 +3069,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn pending_retry_count(&self) -> u8 {
-        let mut max_att = self.uplinks.max_pending_retry_attempt();
-        let mut j = 0;
-        while j < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[j].occupied
-                && self.tracked_anchors[j].sync_retry_count > max_att
-            {
-                max_att = self.tracked_anchors[j].sync_retry_count;
-            }
-            j += 1;
-        }
-        max_att
+        self.uplinks
+            .max_pending_retry_attempt()
+            .max(self.cursor_handoff.max_sync_retry_count())
     }
 
     pub fn set_observed_util_pct(&mut self, util_pct: u8) {
@@ -3218,12 +3089,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn set_warm_working_lease(&mut self, cell_id: u32, issued_at_s: u64, ttl_s: u32) {
-        self.warm.cached_working_cell = Some(WorkingCellLease {
+        self.leaf_sync.set_warm_working_lease_with_views(
             cell_id,
-            working_freq_hz: self.cfg.working_freq_hz,
-            epoch: self.active_epoch,
-            meta: TtlLeaseMeta { issued_at_s, ttl_s },
-        });
+            self.cfg.working_freq_hz,
+            self.active_epoch,
+            issued_at_s,
+            ttl_s,
+            &mut self.rendezvous,
+            &mut self.warm,
+            &mut self.ulp_cache,
+        );
     }
 
     pub fn advance_crystal_drift_ms(
@@ -3685,132 +3560,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn tracked_anchor_slot_view(a: &TrackedAnchor) -> TrackedAnchorSlotView {
-        TrackedAnchorSlotView {
-            occupied: a.occupied,
-            cell_id: a.cell_id,
-            peer_uid: a.peer_uid,
-            is_micro_anchor: a.is_micro_anchor,
-            has_beacon_or_cursor: a.last_beacon_at_ms > 0
-                || a.last_beacon_seq > 0
-                || a.leaf_cursor > 0
-                || a.sack_bits != 0
-                || a.pending_cursor_tx.is_some()
-                || a.pending_batches != [(0, 0); 4],
-            has_pending_cursor_tx: a.pending_cursor_tx.is_some(),
-            last_heard_ms: a.last_heard_ms,
-        }
-    }
-
     #[cfg(test)]
     fn upsert_tracked_anchor(&mut self, cell_id: u32, peer_uid: u32, is_ma: bool) -> Option<usize> {
-        self.upsert_tracked_anchor_with_context(cell_id, peer_uid, is_ma, true, false, false)
-    }
-
-    fn upsert_tracked_anchor_with_context(
-        &mut self,
-        cell_id: u32,
-        peer_uid: u32,
-        is_ma: bool,
-        allow_evict_beacon_backed: bool,
-        from_discovery_or_join: bool,
-        authenticated_advert: bool,
-    ) -> Option<usize> {
         let prot = self.active_uplink_protection();
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == cell_id {
-                let existing = Self::tracked_anchor_slot_view(&self.tracked_anchors[i]);
-                let (allow_uid, allow_ma) = if authenticated_advert {
-                    allow_tracked_anchor_authenticated_advert_update(
-                        existing, prot, peer_uid, is_ma,
-                    )
-                } else {
-                    allow_tracked_anchor_role_update(
-                        existing,
-                        prot,
-                        peer_uid,
-                        is_ma,
-                        from_discovery_or_join,
-                    )
-                };
-                if allow_uid && peer_uid != 0 {
-                    self.tracked_anchors[i].peer_uid = peer_uid;
-                }
-                if allow_ma {
-                    self.tracked_anchors[i].is_micro_anchor = is_ma;
-                }
-                return Some(i);
-            }
-            i += 1;
-        }
-        let mut j = 0;
-        while j < MAX_TRACKED_ANCHORS {
-            if !self.tracked_anchors[j].occupied {
-                self.tracked_anchors[j] = TrackedAnchor {
-                    occupied: true,
-                    cell_id,
-                    peer_uid: if peer_uid != 0 { peer_uid } else { cell_id },
-                    is_micro_anchor: is_ma,
-                    ..TrackedAnchor::EMPTY
-                };
-                return Some(j);
-            }
-            j += 1;
-        }
-        let mut views = [TrackedAnchorSlotView {
-            occupied: false,
-            cell_id: 0,
-            peer_uid: 0,
-            is_micro_anchor: false,
-            has_beacon_or_cursor: false,
-            has_pending_cursor_tx: false,
-            last_heard_ms: 0,
-        }; MAX_TRACKED_ANCHORS];
-        let mut k = 0;
-        while k < MAX_TRACKED_ANCHORS {
-            views[k] = Self::tracked_anchor_slot_view(&self.tracked_anchors[k]);
-            k += 1;
-        }
-        if let Some(idx) =
-            select_tracked_anchor_eviction_victim(&views, prot, allow_evict_beacon_backed)
-        {
-            self.tracked_anchors[idx] = TrackedAnchor {
-                occupied: true,
-                cell_id,
-                peer_uid: if peer_uid != 0 { peer_uid } else { cell_id },
-                is_micro_anchor: is_ma,
-                ..TrackedAnchor::EMPTY
-            };
-            Some(idx)
-        } else {
-            None
-        }
+        self.cursor_handoff
+            .upsert_anchor(cell_id, peer_uid, is_ma, prot, true, false, false)
     }
 
     fn find_anchor_idx(&self, cell_id: CellId) -> Option<usize> {
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied && self.tracked_anchors[i].cell_id == cell_id.0 {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        self.cursor_handoff.find_idx_by_cell(cell_id.0)
     }
 
     fn find_anchor_idx_by_uid(&self, uid: u32) -> Option<usize> {
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            if self.tracked_anchors[i].occupied
-                && (self.tracked_anchors[i].peer_uid == uid
-                    || self.tracked_anchors[i].cell_id == uid)
-            {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
+        self.cursor_handoff.find_idx_by_uid(uid)
     }
 
     fn record_neighbor(&mut self, uid: u32, is_hilltop: bool, snr_db_x4: i16, now_ms: u64) {
@@ -3906,93 +3668,54 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         )
     }
 
-    fn anchor_score_x4(SnrQuarterDb(snr_db_x4): SnrQuarterDb, ewma_permille: u16) -> i32 {
-        // score = snr_db + 12.0 * (ewma - 0.5), scaled *4: snr_x4 + (48 * (ewma - 500)) / 1000
-        let ewma_diff = (ewma_permille as i32) - 500;
-        (snr_db_x4 as i32) + ((48 * ewma_diff) / 1_000)
-    }
-
     fn penalize_uplink_ewma(&mut self, cell_id: u32, now_ms: u64, halve: bool) {
-        let cooldown_ms = self.cfg.alligator_cooldown_ms;
-        if let Some(idx) = self.find_anchor_idx(CellId(cell_id)) {
-            let cur = self.tracked_anchors[idx].uplink_ewma_permille as u32;
-            let next = if halve {
-                (cur / 2).max(50)
-            } else {
-                ((cur * 7) / 10).max(50)
-            } as u16;
-            self.tracked_anchors[idx].uplink_ewma_permille = next;
-            if next < 350 {
-                self.tracked_anchors[idx].alligator_cooldown_until_ms =
-                    now_ms.saturating_add(cooldown_ms);
-                self.failover_from_alligator(cell_id, now_ms);
-            }
+        if self.cursor_handoff.penalize_uplink_ewma(
+            cell_id,
+            now_ms,
+            self.cfg.alligator_cooldown_ms,
+            halve,
+        ) {
+            self.failover_from_alligator(cell_id, true, now_ms);
         }
     }
 
     fn reward_uplink_ewma(&mut self, cell_id: u32) {
-        if let Some(idx) = self.find_anchor_idx(CellId(cell_id)) {
-            let cur = self.tracked_anchors[idx].uplink_ewma_permille as u32;
-            let next = ((cur * 7 + 3_000) / 10).min(1_000) as u16;
-            self.tracked_anchors[idx].uplink_ewma_permille = next;
-            if next >= 350 {
-                self.tracked_anchors[idx].alligator_cooldown_until_ms = 0;
-            }
-        }
+        self.cursor_handoff.reward_uplink_ewma(cell_id);
     }
 
-    fn failover_from_alligator(&mut self, failed_cell_id: u32, now_ms: u64) {
+    pub(super) fn failover_from_alligator(
+        &mut self,
+        failed_cell_id: u32,
+        allow_micro_fallback: bool,
+        now_ms: u64,
+    ) {
         if self.leaf_sync.best_anchor_cell_id() == Some(failed_cell_id) {
-            let mut best_cand: Option<(u32, i32)> = None;
-            let mut i = 0;
-            while i < MAX_TRACKED_ANCHORS {
-                let a = &self.tracked_anchors[i];
-                if a.occupied
-                    && !a.is_micro_anchor
-                    && a.cell_id != failed_cell_id
-                    && a.alligator_cooldown_until_ms <= now_ms
-                    && a.uplink_ewma_permille >= 350
-                {
-                    let sc = Self::anchor_score_x4(a.last_snr_db_x4, a.uplink_ewma_permille);
-                    if best_cand.is_none_or(|(_, bsc)| sc > bsc) {
-                        best_cand = Some((a.cell_id, sc));
-                    }
-                }
-                i += 1;
-            }
-            if let Some((cid, _)) = best_cand {
-                self.leaf_sync.set_best_anchor(Some(cid));
-                self.ulp_cache.cell_id = cid;
-            } else if self.leaf_sync.best_micro_cell_id().is_some() {
-                self.leaf_sync.set_best_anchor(None);
+            let next_cid = self
+                .cursor_handoff
+                .select_healthy_hilltop_fallback(failed_cell_id, now_ms)
+                .map(|(cid, _)| cid);
+            if next_cid.is_some()
+                || (allow_micro_fallback && self.leaf_sync.best_micro_cell_id().is_some())
+            {
+                self.leaf_sync.failover_hilltop_anchor(
+                    next_cid,
+                    self.cfg.working_freq_hz,
+                    self.active_epoch,
+                    now_ms / 1_000,
+                    &mut self.rendezvous,
+                    &mut self.warm,
+                    &mut self.ulp_cache,
+                );
             }
         }
         if self.cfg.role == NodeRoleKind::MicroAnchor
             && self.micro_upstream_cell_id == Some(failed_cell_id)
         {
-            let mut best_cand: Option<(u32, i32)> = None;
-            let mut i = 0;
-            while i < MAX_TRACKED_ANCHORS {
-                let a = &self.tracked_anchors[i];
-                if a.occupied
-                    && !a.is_micro_anchor
-                    && a.cell_id != failed_cell_id
-                    && a.alligator_cooldown_until_ms <= now_ms
-                    && a.uplink_ewma_permille >= 350
-                {
-                    let sc = Self::anchor_score_x4(a.last_snr_db_x4, a.uplink_ewma_permille);
-                    if best_cand.is_none_or(|(_, bsc)| sc > bsc) {
-                        best_cand = Some((a.cell_id, sc));
-                    }
-                }
-                i += 1;
-            }
-            if let Some((cid, _)) = best_cand {
+            if let Some((cid, up_uid)) = self
+                .cursor_handoff
+                .select_healthy_hilltop_fallback(failed_cell_id, now_ms)
+            {
                 self.micro_upstream_cell_id = Some(cid);
-                let up_uid = self
-                    .find_anchor_idx(CellId(cid))
-                    .map(|idx| self.tracked_anchors[idx].peer_uid)
-                    .unwrap_or(cid);
                 self.micro_policy = Some(MicroAnchorProxyPolicy::new_micro_anchor(
                     self.cfg.node_uid,
                     up_uid,
@@ -4002,40 +3725,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn best_healthy_anchor_uid(&self, now_ms: u64) -> u32 {
-        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
-            if let Some(idx) = self.find_anchor_idx(CellId(cid)) {
-                let a = &self.tracked_anchors[idx];
-                if a.alligator_cooldown_until_ms <= now_ms && a.uplink_ewma_permille >= 350 {
-                    return a.peer_uid;
-                }
-            }
-        }
-        // Check other healthy hilltop anchors
-        let mut best_hilltop: Option<(u32, i32)> = None;
-        let mut i = 0;
-        while i < MAX_TRACKED_ANCHORS {
-            let a = &self.tracked_anchors[i];
-            if a.occupied
-                && !a.is_micro_anchor
-                && a.alligator_cooldown_until_ms <= now_ms
-                && a.uplink_ewma_permille >= 350
-            {
-                let sc = Self::anchor_score_x4(a.last_snr_db_x4, a.uplink_ewma_permille);
-                if best_hilltop.is_none_or(|(_, bsc)| sc > bsc) {
-                    best_hilltop = Some((a.peer_uid, sc));
-                }
-            }
-            i += 1;
-        }
-        if let Some((uid, _)) = best_hilltop {
-            return uid;
-        }
-        if let Some(mcid) = self.leaf_sync.best_micro_cell_id() {
-            if let Some(idx) = self.find_anchor_idx(CellId(mcid)) {
-                return self.tracked_anchors[idx].peer_uid;
-            }
-        }
-        u32::MAX
+        self.cursor_handoff.best_healthy_anchor_uid(
+            self.leaf_sync.best_anchor_cell_id(),
+            self.leaf_sync.best_micro_cell_id(),
+            now_ms,
+        )
     }
 
     /// Direct `RadioRx` entry point (equivalent to `NodeAgent::step(NodeInput::RadioRx { .. })`).

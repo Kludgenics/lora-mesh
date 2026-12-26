@@ -4967,10 +4967,23 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
     assert!(failover == ma2);
     assert!(fsm.best_micro_cell_id() == Some(ma2));
 
-    // 4. Hilltop beacon wake arming & atomic consumption.
+    // 4. Hilltop beacon wake arming & atomic consumption (with active-cell SSOT views).
     let hilltop: u32 = kani::any();
     kani::assume(hilltop != 0);
-    fsm.set_best_anchor(Some(hilltop));
+    let mut rv = crate::discovery::RendezvousState::new(false);
+    let mut warm = crate::persistence::WarmState::empty();
+    let mut ulp_cache = crate::ulp::RtcBeaconCache::EMPTY;
+    fsm.lock_hilltop_on_beacon(
+        hilltop,
+        true,
+        869_525_000,
+        1,
+        now_ms / 1_000,
+        &mut rv,
+        &mut warm,
+        &mut ulp_cache,
+    );
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp_cache));
     assert!(fsm.arm_beacon_wake(now_ms, now_ms + 60_000));
     assert!(matches!(
         fsm.mode(now_ms, true),
@@ -7854,7 +7867,6 @@ fn proof_discovery_join_fsm_scan_and_stagger_invariants() {
     use crate::agent::discovery_join::{
         is_protected_anchor, select_tracked_anchor_eviction_victim, ActiveUplinkProtection,
         DiscoveryJoinFsm, JoinAckChannel, JoinAckTimerToken, TrackedAnchorSlotView,
-        JOIN_ACK_TIMER_TAG,
     };
     use crate::agent::{NodeOutput, OutputSink, TimerId, MAX_TRACKED_ANCHORS};
     use crate::discovery::EU868_MIN_DISC_DWELL_MS;
@@ -8017,19 +8029,12 @@ fn proof_discovery_join_fsm_scan_and_stagger_invariants() {
         }
     }
 
-    // JoinAckTimerToken bijection
+    // JoinAckTimerToken timer variant bijection
     let tok = JoinAckTimerToken {
         dst_uid: kani::any(),
         gen: kani::any(),
     };
-    assert!(JoinAckTimerToken::from_u64(tok.to_u64()) == tok);
-    assert!(
-        tok.timer_id()
-            == TimerId::Custom {
-                tag: JOIN_ACK_TIMER_TAG,
-                arg: tok.to_u64(),
-            }
-    );
+    assert!(tok.timer_id() == TimerId::PendingJoinAck(tok));
 
     // JoinAckChannel::from_rx_freq symmetry
     let ch_disc =
@@ -8398,6 +8403,8 @@ fn proof_link_tpc_owner_bounds_bypass_restore_and_reset() {
     if fast_snr_branch {
         assert!(tpc.adr_tier() == TPC_ADR_TIER_FAST);
         assert!(tpc.current_power_cb() == full_legal);
+    } else {
+        assert!(tpc.adr_tier() == TPC_ADR_TIER_BASE);
     }
     let stepped_pwr = tpc.current_power_cb();
     kani::cover!(
@@ -8515,4 +8522,735 @@ fn proof_link_tpc_owner_bounds_bypass_restore_and_reset() {
     kani::cover!(trigger % 4 == 1, "concentrator peer switch");
     kani::cover!(trigger % 4 == 2, "deep sleep restore");
     kani::cover!(trigger % 4 == 3, "cold boot reset");
+}
+
+/// Proof #81a: `CursorHandoffOwner` `[Option<TrackedAnchor>; MAX_TRACKED_ANCHORS]` `DataBundle` /
+/// `CodedRepairBundle` role & UID consistency (`is_micro_anchor == is_micro_pull`), failing closed
+/// with non-mutation (`slot_after == slot_before`).
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_cursor_handoff_role_consistency_and_uid_protection() {
+    use crate::agent::cursor_handoff::CursorHandoffOwner;
+    use crate::agent::discovery_join::ActiveUplinkProtection;
+    use crate::rlnc::SackWindow;
+
+    let mut owner = CursorHandoffOwner::new();
+    let existing_is_ma: bool = kani::any();
+    let existing_cell: u32 = kani::any();
+    let existing_uid: u32 = kani::any();
+    kani::assume(existing_cell != 0 && existing_uid != 0 && existing_uid != existing_cell);
+    let prot = if existing_is_ma {
+        ActiveUplinkProtection {
+            best_anchor_cell_id: None,
+            best_micro_cell_id: Some(existing_cell),
+            micro_upstream_cell_id: None,
+        }
+    } else {
+        ActiveUplinkProtection {
+            best_anchor_cell_id: Some(existing_cell),
+            best_micro_cell_id: None,
+            micro_upstream_cell_id: None,
+        }
+    };
+    let Some(idx0) = owner.upsert_anchor(
+        existing_cell,
+        existing_uid,
+        existing_is_ma,
+        prot,
+        false,
+        true,
+        false,
+    ) else {
+        panic!("empty slot must accept initial anchor");
+    };
+    assert!(idx0 == 0);
+    {
+        let Some(s) = owner.slot_mut(0) else {
+            panic!("slot must be occupied");
+        };
+        s.sack = SackWindow::new(4);
+        s.last_known_head_seq = 8;
+        s.last_beacon_at_ms = 1_000;
+    }
+
+    let incoming_src: u32 = kani::any();
+    let incoming_is_micro_pull: bool = kani::any();
+    let expected_ok = incoming_src == existing_uid && incoming_is_micro_pull == existing_is_ma;
+
+    let upserted =
+        owner.upsert_anchor_for_bundle(existing_cell, incoming_src, incoming_is_micro_pull, prot);
+    assert!(upserted.is_some() == expected_ok);
+    if !expected_ok {
+        let Some(after) = owner.slot(0) else {
+            panic!("slot preserved");
+        };
+        assert!(after.cell_id == existing_cell);
+        assert!(after.peer_uid == existing_uid);
+        assert!(after.is_micro_anchor == existing_is_ma);
+        assert!(after.sack == SackWindow::new(4));
+        assert!(after.last_known_head_seq == 8);
+        assert!(after.last_beacon_at_ms == 1_000);
+    }
+    kani::cover!(incoming_src == 0, "zero src rejected");
+    kani::cover!(
+        incoming_is_micro_pull != existing_is_ma,
+        "role mismatch blocked"
+    );
+    kani::cover!(
+        incoming_src != 0
+            && incoming_src != existing_uid
+            && incoming_is_micro_pull == existing_is_ma,
+        "uid hijack blocked"
+    );
+    kani::cover!(expected_ok, "matching role and uid admitted");
+}
+
+/// Proof #81c: `CursorHandoffOwner::is_bundle_role_consistent_for_existing` rejects `src_node == 0`,
+/// mismatched `is_micro_anchor != is_micro_pull`, and UID hijacks on protected/beacon-backed slots
+/// while admitting valid peers and unknown cells with `src_node != 0`.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_cursor_handoff_bundle_role_consistency_query() {
+    use crate::agent::cursor_handoff::CursorHandoffOwner;
+    use crate::agent::discovery_join::ActiveUplinkProtection;
+
+    let mut owner = CursorHandoffOwner::new();
+    let existing_is_ma: bool = kani::any();
+    let existing_cell: u32 = 100;
+    let existing_uid: u32 = kani::any();
+    kani::assume(existing_uid != 0 && existing_uid != existing_cell);
+    let prot = if existing_is_ma {
+        ActiveUplinkProtection {
+            best_anchor_cell_id: None,
+            best_micro_cell_id: Some(existing_cell),
+            micro_upstream_cell_id: None,
+        }
+    } else {
+        ActiveUplinkProtection {
+            best_anchor_cell_id: Some(existing_cell),
+            best_micro_cell_id: None,
+            micro_upstream_cell_id: None,
+        }
+    };
+    assert!(owner
+        .upsert_anchor(
+            existing_cell,
+            existing_uid,
+            existing_is_ma,
+            prot,
+            false,
+            true,
+            false,
+        )
+        .is_some());
+
+    let query_cell: u32 = if kani::any() {
+        existing_cell
+    } else {
+        let other: u32 = kani::any();
+        kani::assume(other != existing_cell);
+        other
+    };
+    let incoming_src: u32 = kani::any();
+    let incoming_is_micro_pull: bool = kani::any();
+    let ok = owner.is_bundle_role_consistent_for_existing(
+        query_cell,
+        incoming_src,
+        incoming_is_micro_pull,
+        prot,
+    );
+    let expected = if query_cell == existing_cell {
+        incoming_src == existing_uid && incoming_is_micro_pull == existing_is_ma
+    } else {
+        incoming_src != 0
+    };
+    assert!(ok == expected);
+    kani::cover!(
+        query_cell == existing_cell && !ok,
+        "existing slot rejects mismatch/zero"
+    );
+    kani::cover!(
+        query_cell == existing_cell && ok,
+        "existing slot accepts matching peer"
+    );
+    kani::cover!(
+        query_cell != existing_cell && incoming_src != 0 && ok,
+        "unknown cell allowed"
+    );
+}
+
+/// Proof #81b: Full 16-slot (`MAX_TRACKED_ANCHORS`) `CursorHandoffOwner::upsert_anchor` eviction
+/// NEVER evicts any protected slot (`best_anchor`, `best_micro`, `micro_upstream`, `pending_cursor_tx`).
+#[kani::proof]
+#[kani::unwind(18)]
+#[kani::solver(kissat)]
+fn proof_cursor_handoff_16_slot_eviction_protection() {
+    use crate::agent::cursor_handoff::{CursorHandoffOwner, MAX_TRACKED_ANCHORS};
+    use crate::agent::discovery_join::{is_protected_anchor, ActiveUplinkProtection};
+    use crate::agent::TxId;
+
+    let best_anchor: u32 = 100;
+    let best_micro: u32 = 200;
+    let micro_up: u32 = 300;
+    let prot = ActiveUplinkProtection {
+        best_anchor_cell_id: Some(best_anchor),
+        best_micro_cell_id: Some(best_micro),
+        micro_upstream_cell_id: Some(micro_up),
+    };
+
+    let mut full = CursorHandoffOwner::new();
+    let mut i = 0usize;
+    while i < MAX_TRACKED_ANCHORS {
+        let cid = 1_000 + i as u32;
+        let p = if i == 0 {
+            best_anchor
+        } else if i == 1 {
+            best_micro
+        } else if i == 2 {
+            micro_up
+        } else {
+            cid
+        };
+        let is_ma = i == 1;
+        let Some(sidx) = full.upsert_anchor(p, 0xB000 + p, is_ma, prot, false, true, false) else {
+            panic!("fill 16 slots");
+        };
+        if let Some(s) = full.slot_mut(sidx) {
+            if i == 3 {
+                s.pending_cursor_tx = Some(TxId::from_sequence(77));
+            }
+            if i < 8 {
+                s.last_beacon_at_ms = 5_000 + i as u64;
+            }
+            s.last_heard_ms = 1_000 + (MAX_TRACKED_ANCHORS - i) as u64;
+        }
+        i += 1;
+    }
+
+    let allow_beacon_evict: bool = kani::any();
+    let new_cid: u32 = 9_999;
+    let evicted = full.upsert_anchor(
+        new_cid,
+        0x9999,
+        false,
+        prot,
+        allow_beacon_evict,
+        true,
+        false,
+    );
+    assert!(full.find_idx_by_cell(best_anchor) == Some(0));
+    assert!(full.find_idx_by_cell(best_micro) == Some(1));
+    assert!(full.find_idx_by_cell(micro_up) == Some(2));
+    assert!(full.find_idx_by_cell(1_003) == Some(3));
+    let Some(victim_slot) = evicted else {
+        panic!("non-protected slots exist");
+    };
+    assert!(victim_slot >= 4);
+    if !allow_beacon_evict {
+        assert!(victim_slot >= 8);
+    }
+    let Some(s) = full.slot(victim_slot) else {
+        panic!("new slot present");
+    };
+    assert!(s.cell_id == new_cid);
+    assert!(!is_protected_anchor(s.slot_view(), prot));
+    kani::cover!(!allow_beacon_evict, "discovery victim evicted");
+    kani::cover!(allow_beacon_evict, "beacon-backed allowed eviction");
+
+    // When all 16 slots are protected/beacon-backed and `!allow_beacon_evict`, admission MUST
+    // reject with `None` and zero mutation (`full_protected_after == full_protected_before`).
+    let mut full_prot = CursorHandoffOwner::new();
+    let mut j = 0usize;
+    while j < MAX_TRACKED_ANCHORS {
+        let cid = 2_000 + j as u32;
+        let Some(sidx) =
+            full_prot.upsert_anchor(cid, 0xC000 + cid, false, prot, false, true, false)
+        else {
+            panic!("fill 16 protected/beacon slots");
+        };
+        if let Some(slot) = full_prot.slot_mut(sidx) {
+            slot.last_beacon_at_ms = 1_000 + j as u64;
+        }
+        j += 1;
+    }
+    let full_before = full_prot;
+    let rej = full_prot.upsert_anchor(9_999, 0x9999, false, prot, false, true, false);
+    assert!(rej.is_none());
+    let mut k = 0usize;
+    while k < MAX_TRACKED_ANCHORS {
+        assert!(full_prot.slot(k) == full_before.slot(k));
+        k += 1;
+    }
+    kani::cover!(
+        rej.is_none(),
+        "all-beacon table rejects !allow_beacon_evict without mutation"
+    );
+}
+
+/// Proof #82a: `TrackedAnchor` single-slot gap-behind-superseding `at_head` safety, coded repair
+/// SACK healing, & watermarked cross-anchor handoff gating.
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::solver(kissat)]
+fn proof_cursor_handoff_gap_and_handoff_watermark() {
+    use crate::agent::cursor_handoff::{PendingBatchRange, TrackedAnchor};
+    use crate::agent::TxId;
+
+    // 1. Gap behind superseding `at_head` keeps `pending_cursor_tx` armed until healed.
+    let mut slot = TrackedAnchor::new(2, 0xA002, false);
+    let tx_b = TxId::from_sequence(20);
+    slot.pending_cursor_tx = Some(tx_b);
+    slot.pending_cursor_start_seq = 0;
+    slot.pending_cursor_target_seq = 4;
+
+    let gap_end: u32 = kani::any();
+    let head_seq: u32 = kani::any();
+    kani::assume(gap_end >= 1 && gap_end <= 3);
+    kani::assume(head_seq > gap_end && head_seq <= 5);
+
+    let o_gap = slot.ingest_batch(gap_end, head_seq, true, false, false, true, true);
+    assert!(o_gap.role_consistent);
+    assert!(!o_gap.cursor_advanced);
+    assert!(!o_gap.reached_target_or_head);
+    assert!(o_gap.new_cursor == 0);
+    assert!(slot.pending_cursor_tx == Some(tx_b));
+    assert!((slot.sack_bits() & 1) == 0);
+    assert!(
+        slot.pending_batches[0]
+            == Some(PendingBatchRange {
+                start_seq: gap_end,
+                end_seq: head_seq
+            })
+    );
+
+    let use_coded_heal: bool = kani::any();
+    let healed_cursor = if use_coded_heal && gap_end == 2 {
+        let cr = slot.apply_coded_repair(0, &[0, 1, 0, 0], 2);
+        if head_seq >= 4 {
+            assert!(cr.cleared_pending_cursor_tx);
+        } else {
+            assert!(!cr.cleared_pending_cursor_tx);
+        }
+        cr.new_cursor
+    } else {
+        let o_heal = slot.ingest_batch(0, gap_end, false, false, false, true, true);
+        assert!(o_heal.cursor_advanced);
+        assert!(o_heal.reached_target_or_head == (head_seq >= 4));
+        o_heal.new_cursor
+    };
+    assert!(healed_cursor == head_seq);
+    assert!((slot.sack_bits() & 1) == 0);
+    if head_seq >= 4 {
+        assert!(slot.pending_cursor_tx.is_none());
+    } else {
+        assert!(slot.pending_cursor_tx == Some(tx_b));
+    }
+    kani::cover!(
+        head_seq >= 4 && !use_coded_heal,
+        "batch gap heal reaches target"
+    );
+    kani::cover!(
+        head_seq >= 4 && use_coded_heal && gap_end == 2,
+        "coded repair gap heal reaches target"
+    );
+    kani::cover!(head_seq < 4, "gap heal short of target keeps armed");
+
+    // 2. Watermarked cross-anchor handoff: uncertified broadcast never snaps; certified snaps.
+    let mut slot_c = TrackedAnchor::new(3, 0xA003, false);
+    slot_c.handoff_watermark_active = true;
+    let cert: bool = kani::any();
+    let o_c = slot_c.ingest_batch(2, 4, true, cert, false, true, true);
+    assert!((slot_c.sack_bits() & 1) == 0);
+    if cert {
+        assert!(o_c.new_cursor == 4);
+        assert!(!slot_c.handoff_watermark_active);
+    } else {
+        assert!(o_c.new_cursor == 0);
+        assert!(slot_c.handoff_watermark_active);
+    }
+    kani::cover!(!cert, "uncertified broadcast leaves watermark active");
+    kani::cover!(cert, "certified handoff snaps cursor");
+}
+
+/// Proof #82b: Stale prior-anchor timeouts fence wrong `TxId` & never mutate active anchor,
+/// and `TrackedAnchor::record_link_ack` preserves normalized `SackWindow` `(sack_bits & 1) == 0`.
+#[kani::proof]
+#[kani::unwind(18)]
+#[kani::solver(kissat)]
+fn proof_cursor_handoff_stale_anchor_and_link_ack() {
+    use crate::agent::cursor_handoff::{CursorHandoffOwner, TrackedAnchor};
+    use crate::agent::discovery_join::ActiveUplinkProtection;
+    use crate::agent::TxId;
+
+    let mut owner = CursorHandoffOwner::new();
+    let prot = ActiveUplinkProtection {
+        best_anchor_cell_id: Some(2),
+        best_micro_cell_id: None,
+        micro_upstream_cell_id: None,
+    };
+
+    let Some(idx_a) = owner.upsert_anchor(1, 0xA001, false, prot, true, true, false) else {
+        panic!("slot A");
+    };
+    let Some(idx_b) = owner.upsert_anchor(2, 0xA002, false, prot, true, true, false) else {
+        panic!("slot B");
+    };
+
+    let tx_a = TxId::from_sequence(10);
+    let tx_b = TxId::from_sequence(20);
+    let _ = owner.on_cursor_sync_tx_committed(1, tx_a, 0, 5);
+    let _ = owner.on_cursor_sync_tx_committed(2, tx_b, 0, 4);
+    let Some(sb_ref) = owner.slot(idx_b) else {
+        panic!("slot B");
+    };
+    let sb_before = *sb_ref;
+
+    let bad_tx_seq: u64 = kani::any();
+    kani::assume(bad_tx_seq != 10);
+    let res = owner.on_cursor_sync_timeout(1, tx_a, 0, 2, false, 5_000, 30_000);
+    assert!(res.is_some());
+    let Some(sa_after) = owner.slot(idx_a) else {
+        panic!("slot A");
+    };
+    assert!(sa_after.pending_cursor_tx.is_none());
+    let Some(sb_after) = owner.slot(idx_b) else {
+        panic!("slot B");
+    };
+    assert!(*sb_after == sb_before);
+
+    let mut stale_slot = TrackedAnchor::new(1, 0xA001, false);
+    stale_slot.pending_cursor_tx = Some(tx_a);
+    let stale_before = stale_slot;
+    assert!(stale_slot
+        .on_cursor_timeout(
+            TxId::from_sequence(bad_tx_seq),
+            0,
+            2,
+            false,
+            false,
+            5_000,
+            30_000
+        )
+        .is_none());
+    assert!(stale_slot == stale_before);
+
+    let mut gap_slot = TrackedAnchor::new(1, 0xA001, false);
+    gap_slot.pending_cursor_tx = Some(tx_a);
+    gap_slot.pending_cursor_start_seq = 0;
+    gap_slot.pending_cursor_target_seq = 5;
+    gap_slot.last_known_head_seq = 5;
+    let gap_ingest = gap_slot.ingest_batch(2, 5, true, false, false, true, true);
+    assert!(!gap_ingest.reached_target_or_head);
+    assert!(gap_ingest.reward_ewma);
+    assert!(gap_slot.uplink_ewma_permille == 825);
+    assert!(gap_slot.pending_cursor_tx == Some(tx_a));
+    // Empty `at_head` reply while buffered gap remains MUST keep `pending_cursor_tx` armed.
+    let empty_while_gapped = gap_slot.ingest_batch(0, 0, true, false, false, true, true);
+    assert!(!empty_while_gapped.reached_target_or_head);
+    assert!(gap_slot.pending_cursor_tx == Some(tx_a));
+    // `StateSync` `at_head` while buffered gap remains MUST keep `pending_cursor_tx` armed.
+    let ss_while_gapped = gap_slot.on_state_sync_at_head(true);
+    assert!(ss_while_gapped.role_consistent && !ss_while_gapped.caught_up);
+    assert!(gap_slot.pending_cursor_tx == Some(tx_a));
+    // When this in-flight sync received an out-of-order batch, timeout uses `ContinueCatchup`
+    // even if a healthy hilltop fallback exists.
+    let Some(gap_to) = gap_slot.on_cursor_timeout(tx_a, 0, 2, false, true, 5_000, 30_000) else {
+        panic!("buffered gap timeout");
+    };
+    assert!(!gap_to.penalized_ewma);
+    assert!(!gap_to.trigger_failover);
+    assert!(gap_to.has_buffered_batches);
+    assert!(gap_slot.uplink_ewma_permille == 825);
+    assert!(matches!(
+        gap_to.decision,
+        crate::agent::CursorTimeoutDecision::ContinueCatchup { next_attempt: 1 }
+    ));
+    // On retry `attempt >= 1` receiving ZERO new batches AND a healthy hilltop fallback
+    // exists (even with stale gap buffered), timeout penalizes EWMA normally.
+    gap_slot.pending_cursor_tx = Some(tx_a);
+    let Some(gap_fb) = gap_slot.on_cursor_timeout(tx_a, 1, 2, false, true, 5_500, 30_000) else {
+        panic!("stale gap timeout");
+    };
+    assert!(gap_fb.penalized_ewma);
+    assert!(gap_fb.has_buffered_batches);
+    assert!(gap_slot.uplink_ewma_permille == 412);
+    assert!(matches!(
+        gap_fb.decision,
+        crate::agent::CursorTimeoutDecision::PenalizeAndRetry { next_attempt: 2 }
+    ));
+
+    // Empty `at_head` reply (`batch_end_seq == 0`) with zero buffered gaps clears `pending_cursor_tx`.
+    let mut empty_head_slot = TrackedAnchor::new(3, 0xA003, false);
+    empty_head_slot.pending_cursor_tx = Some(tx_b);
+    empty_head_slot.pending_cursor_target_seq = 4;
+    let empty_head = empty_head_slot.ingest_batch(0, 0, true, false, false, true, true);
+    assert!(empty_head.reached_target_or_head);
+    assert!(empty_head_slot.pending_cursor_tx.is_none());
+
+    // Caught-up `StateSync` `at_head` reply (`leaf_cursor >= target`, no gap) clears `pending_cursor_tx`.
+    let mut ss_caught_up = TrackedAnchor::new(4, 0xA004, false);
+    ss_caught_up.sack = crate::rlnc::SackWindow::new(4);
+    ss_caught_up.last_known_head_seq = 4;
+    ss_caught_up.pending_cursor_tx = Some(tx_b);
+    ss_caught_up.pending_cursor_target_seq = 4;
+    let ss_ok = ss_caught_up.on_state_sync_at_head(true);
+    assert!(ss_ok.role_consistent && ss_ok.caught_up && ss_ok.cleared_pending_cursor_tx);
+    assert!(ss_caught_up.pending_cursor_tx.is_none());
+
+    // Symbolic LinkAck proof: symbolic base cursor `c`, buffered batch `(c + 1, end]` ahead,
+    // and symbolic `ack_head` covering `<= c`, `== c + 1` (bridging to `end`), and `> c + 1` (no skip).
+    let base_c: u32 = kani::any();
+    let gap_end_ack: u32 = kani::any();
+    let ack_head: u32 = kani::any();
+    kani::assume((1..=16).contains(&base_c));
+    kani::assume(gap_end_ack >= base_c + 2 && gap_end_ack <= base_c + 6);
+    kani::assume(ack_head <= base_c + 8);
+    let mut ack_slot = TrackedAnchor::new(1, 0xA001, false);
+    ack_slot.sack = crate::rlnc::SackWindow::new(base_c);
+    let o_buf = ack_slot.ingest_batch(base_c + 1, gap_end_ack, false, false, false, true, true);
+    assert!(!o_buf.cursor_advanced);
+    assert!(ack_slot.leaf_cursor() == base_c);
+
+    ack_slot.record_link_ack(ack_head);
+    assert!((ack_slot.sack_bits() & 1) == 0);
+    if ack_head == base_c + 1 {
+        assert!(ack_slot.leaf_cursor() == gap_end_ack);
+    } else {
+        assert!(ack_slot.leaf_cursor() == base_c);
+    }
+    kani::cover!(ack_head <= base_c, "stale/duplicate link_ack no-op");
+    kani::cover!(
+        ack_head == base_c + 1 && !gap_to.trigger_failover,
+        "link_ack advances c+1 and bridges buffered gap"
+    );
+    kani::cover!(ack_head > base_c + 1, "future link_ack does not skip gap");
+}
+
+/// Proof #83: `CoalesceWindow` + `FLAG_BUNDLE_HANDOFF_SAFE` certification, independent
+/// `info_gain_for_base` oracle, and inductive `LeafSyncFsm::active_cell_views_consistent`
+/// across hilltop beacon locks, secondary beacons, advert/JoinAck, failover, warm lease, and reset.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
+    use crate::agent::cursor_handoff::resolve_cursor_reply_base;
+    use crate::agent::LeafSyncFsm;
+    use crate::discovery::RendezvousState;
+    use crate::iblt::ScopeMask64;
+    use crate::persistence::WarmState;
+    use crate::ulp::RtcBeaconCache;
+
+    // 1. CoalesceWindow handoff certification & resolve_cursor_reply_base
+    let req_base: u32 = kani::any();
+    let oldest_base: u32 = kani::any();
+    let (eff, sparse) = resolve_cursor_reply_base(req_base, oldest_base);
+    assert!(sparse == (req_base < oldest_base));
+    assert!(
+        eff == if req_base < oldest_base {
+            oldest_base
+        } else {
+            req_base
+        }
+    );
+
+    let mut ch = crate::agent::cursor_handoff::CursorHandoffOwner::new();
+    let seq1: u32 = kani::any();
+    let seq2: u32 = kani::any();
+    let since_ts_1: u32 = kani::any();
+    let since_ts_2: u32 = kani::any();
+    kani::assume(seq1 >= 1 && seq1 <= 8);
+    kani::assume(seq2 >= 1 && seq2 <= 8);
+    assert!(ch.record_coalesce_pull(seq1, ScopeMask64::ALL, 0, since_ts_1));
+    assert!(!ch.record_coalesce_pull(seq2, ScopeMask64::ALL, 0b10, since_ts_2));
+
+    let cand_base: u32 = kani::any();
+    kani::assume(cand_base <= 10);
+    let safe = ch.is_handoff_safe_for_base(cand_base);
+    let min_floor = match (since_ts_1 > 0, since_ts_2 > 0) {
+        (true, true) => Some(if seq1 < seq2 { seq1 } else { seq2 }),
+        (true, false) => Some(seq1),
+        (false, true) => Some(seq2),
+        (false, false) => None,
+    };
+    assert!(safe == matches!(min_floor, Some(f) if cand_base <= f));
+
+    // Independent oracle for `info_gain_for_base` over 2 requests `[seq1, seq2]`
+    let head_seq: u32 = 10;
+    let burst_cap: u32 = 4;
+    let gain = ch
+        .coalesce_window()
+        .info_gain_for_base(cand_base, 0, head_seq, burst_cap);
+    let end_seq = if cand_base + burst_cap < head_seq {
+        cand_base + burst_cap
+    } else {
+        head_seq
+    };
+    let g1 = if cand_base < head_seq && seq1 >= cand_base && end_seq > seq1 {
+        (end_seq - seq1) as u64
+    } else {
+        0
+    };
+    let g2 = if cand_base < head_seq && seq2 >= cand_base && end_seq > seq2 {
+        (end_seq - seq2) as u64
+    } else {
+        0
+    };
+    assert!(gain == g1 + g2);
+    kani::cover!(
+        matches!(min_floor, Some(f) if cand_base <= f) && safe,
+        "handoff certified"
+    );
+    kani::cover!(
+        matches!(min_floor, Some(f) if cand_base > f) && !safe,
+        "higher base not certified"
+    );
+
+    // 2. Inductive active-cell 4-way SSOT consistency across LeafSyncFsm transitions
+    let mut fsm = LeafSyncFsm::new();
+    let mut rv = RendezvousState::new(false);
+    let mut warm = WarmState::empty();
+    let mut ulp = RtcBeaconCache::EMPTY;
+    fsm.reset_with_views(&mut rv, &mut warm, &mut ulp);
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+
+    let micro_cid: u32 = kani::any();
+    let micro2_cid: u32 = kani::any();
+    let ht1_cid: u32 = kani::any();
+    let ht2_cid: u32 = kani::any();
+    kani::assume(
+        micro_cid != 0
+            && micro2_cid != 0
+            && micro_cid != micro2_cid
+            && ht1_cid != 0
+            && ht2_cid != 0
+            && ht1_cid != ht2_cid,
+    );
+
+    let m_picked = fsm.lock_micro_on_advert_or_join_ack(
+        micro_cid,
+        None,
+        1_000,
+        869_525_000,
+        1,
+        true,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(m_picked == micro_cid);
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+
+    // Rejected secondary MicroAnchor candidate MUST NOT clobber active `warm.cached_working_cell`.
+    let m_rej = fsm.lock_micro_on_advert_or_join_ack(
+        micro2_cid,
+        Some(1_000),
+        1_500,
+        868_100_000,
+        99,
+        true,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(m_rej == micro_cid);
+    if let Some(wl) = warm.cached_working_cell {
+        assert!(wl.cell_id == micro_cid);
+        assert!(wl.working_freq_hz == 869_525_000);
+        assert!(wl.epoch == 1);
+    } else {
+        panic!("warm lease must remain present");
+    }
+
+    let switch_ht1: bool = kani::any();
+    fsm.lock_hilltop_on_beacon(
+        ht1_cid,
+        switch_ht1,
+        869_525_000,
+        1,
+        2,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(fsm.primary_cell_id() == Some(ht1_cid));
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+
+    // UnkeyedDiscovery advert/JoinAck handoff from ht1_cid to ht2_cid on distinct freq/epoch
+    // MUST overwrite best_anchor_cell_id and update all 4 views with zero Chimera lease.
+    fsm.lock_hilltop_on_advert_or_join_ack(
+        ht2_cid,
+        868_300_000,
+        7,
+        2,
+        true,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(fsm.primary_cell_id() == Some(ht2_cid));
+    assert!(rv.working_cell_id == ht2_cid);
+    assert!(ulp.cell_id == ht2_cid);
+    if let Some(wl2) = warm.cached_working_cell {
+        assert!(wl2.cell_id == ht2_cid && wl2.working_freq_hz == 868_300_000 && wl2.epoch == 7);
+    } else {
+        panic!("warm lease must update to ht2_cid");
+    }
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+
+    // Explicit `set_warm_working_lease_with_views` keeps all 4 views + exact lease tuple aligned.
+    fsm.set_warm_working_lease_with_views(
+        ht1_cid,
+        869_525_000,
+        3,
+        10,
+        120,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(fsm.primary_cell_id() == Some(ht1_cid));
+    if let Some(w_set) = warm.cached_working_cell {
+        assert!(
+            w_set.cell_id == ht1_cid && w_set.working_freq_hz == 869_525_000 && w_set.epoch == 3
+        );
+    } else {
+        panic!("warm lease set");
+    }
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+
+    // Secondary hilltop beacon without switch MUST keep ht1_cid across all 4 views!
+    let switch_ht2: bool = kani::any();
+    fsm.lock_hilltop_on_beacon(
+        ht2_cid,
+        switch_ht2,
+        869_525_000,
+        3,
+        11,
+        &mut rv,
+        &mut warm,
+        &mut ulp,
+    );
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    if !switch_ht2 {
+        assert!(fsm.primary_cell_id() == Some(ht1_cid));
+        assert!(rv.working_cell_id == ht1_cid);
+        assert!(ulp.cell_id == ht1_cid);
+    }
+    kani::cover!(!switch_ht2, "secondary beacon keeps primary SSOT");
+
+    let fail_next: Option<u32> = if kani::any() { Some(ht2_cid) } else { None };
+    fsm.failover_hilltop_anchor(fail_next, 869_525_000, 3, 12, &mut rv, &mut warm, &mut ulp);
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    let expected_after_fail = match fail_next {
+        Some(c) => Some(c),
+        None => Some(micro_cid),
+    };
+    assert!(fsm.primary_cell_id() == expected_after_fail);
+    kani::cover!(fail_next.is_none(), "failover falls back to micro cell");
+
+    fsm.reset_with_views(&mut rv, &mut warm, &mut ulp);
+    assert!(fsm.primary_cell_id().is_none());
+    assert!(rv.working_cell_id == 0);
+    assert!(warm.cached_working_cell.is_none());
+    assert!(ulp.cell_id == 0);
+    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
 }

@@ -76,13 +76,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             TimerId::LeafCursorSync { peer_cell, attempt } => {
                 if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
-                    if self.tracked_anchors[a_idx].is_micro_anchor
-                        && self.should_suppress_micro_pull_now(now_ms)
-                    {
+                    let Some(anchor) = self.cursor_handoff.slot(a_idx) else {
+                        return;
+                    };
+                    if anchor.is_micro_anchor && self.should_suppress_micro_pull_now(now_ms) {
                         return;
                     }
-                    let known = self.tracked_anchors[a_idx].leaf_cursor;
-                    let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
+                    let known = anchor.leaf_cursor();
+                    let target = anchor.pending_cursor_target_seq;
                     // Sibling DataBundle overhearing suppression!
                     if known >= target && target > 0 {
                         return;
@@ -95,76 +96,94 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 request_tx,
                 attempt,
             } => {
-                if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
-                    if self.tracked_anchors[a_idx].pending_cursor_tx != Some(request_tx) {
-                        return;
-                    }
-                    self.tracked_anchors[a_idx].pending_cursor_tx = None;
-                    self.stats.cursor_timeouts = self.stats.cursor_timeouts.saturating_add(1);
-                    let is_ma = self.tracked_anchors[a_idx].is_micro_anchor;
-                    let known = self.tracked_anchors[a_idx].leaf_cursor;
-                    let start = self.tracked_anchors[a_idx].pending_cursor_start_seq;
-                    let target = self.tracked_anchors[a_idx].pending_cursor_target_seq;
-                    let seen_head = self.tracked_anchors[a_idx].last_known_head_seq;
-                    if is_ma && seen_head <= known && known > 0 {
-                        return;
-                    }
-                    let decision = evaluate_cursor_sync_timeout(
-                        known,
-                        start,
-                        target,
-                        is_ma,
-                        self.is_always_on(),
-                        attempt,
-                        self.cfg.uplink_retry_limit,
+                let Some(outcome) = self.cursor_handoff.on_cursor_sync_timeout(
+                    peer_cell.0,
+                    request_tx,
+                    attempt,
+                    self.cfg.uplink_retry_limit,
+                    self.is_always_on(),
+                    now_ms,
+                    self.cfg.alligator_cooldown_ms,
+                ) else {
+                    return;
+                };
+                self.stats.cursor_timeouts = self.stats.cursor_timeouts.saturating_add(1);
+                let active_tpc_peer = self.link_tpc.active_peer();
+                if self.cfg.enable_tpc
+                    && outcome.penalized_ewma
+                    && active_tpc_peer != 0
+                    && (outcome.peer_uid == active_tpc_peer || peer_cell.0 == active_tpc_peer)
+                {
+                    let _ = self.link_tpc.timeout_restore();
+                }
+                if outcome.trigger_failover {
+                    self.failover_from_alligator(
+                        peer_cell.0,
+                        !outcome.has_buffered_batches,
+                        now_ms,
                     );
-                    match decision {
-                        CursorTimeoutDecision::AlreadyCaughtUp => {}
-                        CursorTimeoutDecision::ContinueCatchup { next_attempt } => {
-                            self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
+                }
+                // Redirect stalled idle-leaf cursor retries away from an alligator anchor after
+                // failover (non-CAD leaves only: CAD-wake leaves wake passively on preambles),
+                // while leaving active-chat/in-flight uplink leaves undisturbed.
+                let failed_over_away = self.cfg.enable_cell_tdma
+                    && !self.cfg.enable_cad_wake
+                    && outcome.trigger_failover
+                    && self.leaf_sync.best_anchor_cell_id() != Some(peer_cell.0)
+                    && self.active_chat_until_ms.is_none_or(|u| now_ms >= u)
+                    && !self.uplinks.has_awaiting_rx_ack();
+                let failover_target_cell = if failed_over_away && !self.cfg.enable_fsk_local {
+                    self.leaf_sync.best_anchor_cell_id().and_then(|new_cid| {
+                        let idx = self.find_anchor_idx(CellId(new_cid))?;
+                        let a = self.cursor_handoff.slot(idx)?;
+                        let beacon_far_or_unknown = a.next_beacon_at_ms == 0
+                            || a.next_beacon_at_ms.saturating_sub(now_ms) > 10_000;
+                        (a.pending_cursor_tx.is_none()
+                            && a.last_known_head_seq > a.leaf_cursor()
+                            && beacon_far_or_unknown)
+                            .then_some(CellId(new_cid))
+                    })
+                } else {
+                    None
+                };
+                match outcome.decision {
+                    CursorTimeoutDecision::AlreadyCaughtUp => {}
+                    CursorTimeoutDecision::ContinueCatchup { next_attempt }
+                    | CursorTimeoutDecision::PenalizeAndRetry { next_attempt } => {
+                        let target_cell = if failed_over_away {
+                            failover_target_cell.or(Some(peer_cell))
+                        } else {
+                            Some(peer_cell)
+                        };
+                        let redirected_to_new = failed_over_away && failover_target_cell.is_some();
+                        if let Some(target_cell) = target_cell {
+                            if redirected_to_new {
+                                if let Some(a_idx) = self.find_anchor_idx(target_cell) {
+                                    if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
+                                        if anchor.last_known_head_seq
+                                            > anchor.pending_cursor_target_seq
+                                        {
+                                            anchor.pending_cursor_target_seq =
+                                                anchor.last_known_head_seq;
+                                        }
+                                    }
+                                }
+                            }
                             let r_backoff = 900
                                 + (((self.cfg.node_idx as u64)
                                     .wrapping_mul(173)
                                     .wrapping_add(now_ms))
                                     % 1_600);
-                            let latest_target = if seen_head > 0 { seen_head } else { target };
-                            self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
                             let _ = out.push(NodeOutput::SetTimer {
                                 at_ms: now_ms.saturating_add(r_backoff),
                                 timer_id: TimerId::LeafCursorSync {
-                                    peer_cell,
+                                    peer_cell: target_cell,
                                     attempt: next_attempt,
                                 },
                             });
-                        }
-                        CursorTimeoutDecision::PenalizeAndRetry { next_attempt } => {
-                            self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
-                            if self.cfg.enable_tpc {
-                                let _ = self.link_tpc.timeout_restore();
-                            }
-                            self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
-                            let r_backoff = 900
-                                + (((self.cfg.node_idx as u64)
-                                    .wrapping_mul(173)
-                                    .wrapping_add(now_ms))
-                                    % 1_600);
-                            let latest_target = if seen_head > 0 { seen_head } else { target };
-                            self.tracked_anchors[a_idx].pending_cursor_target_seq = latest_target;
-                            let _ = out.push(NodeOutput::SetTimer {
-                                at_ms: now_ms.saturating_add(r_backoff),
-                                timer_id: TimerId::LeafCursorSync {
-                                    peer_cell,
-                                    attempt: next_attempt,
-                                },
-                            });
-                        }
-                        CursorTimeoutDecision::PenalizeAndGiveUp => {
-                            self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
-                            if self.cfg.enable_tpc {
-                                let _ = self.link_tpc.timeout_restore();
-                            }
                         }
                     }
+                    CursorTimeoutDecision::PenalizeAndGiveUp => {}
                 }
             }
             TimerId::MicroAnchorPull {
@@ -207,10 +226,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return;
                 }
                 if let Some(a_idx) = self.find_anchor_idx(peer_cell) {
-                    let target = self.tracked_anchors[a_idx]
-                        .last_known_head_seq
-                        .max(self.tracked_anchors[a_idx].leaf_cursor.saturating_add(1));
-                    self.send_sync_cursor_req(now_ms, a_idx, target, attempt, true, out);
+                    if let Some(anchor) = self.cursor_handoff.slot(a_idx) {
+                        let target = anchor
+                            .last_known_head_seq
+                            .max(anchor.leaf_cursor().saturating_add(1));
+                        self.send_sync_cursor_req(now_ms, a_idx, target, attempt, true, out);
+                    }
                 }
             }
             TimerId::MicroAnchorUpstreamSync => {
@@ -221,10 +242,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     return;
                 };
                 if let Some(a_idx) = self.find_anchor_idx(CellId(up_cid)) {
-                    let known = self.tracked_anchors[a_idx].leaf_cursor;
-                    let head = self.tracked_anchors[a_idx].last_known_head_seq;
-                    if head > known {
-                        self.send_sync_cursor_req(now_ms, a_idx, head, 0, false, out);
+                    if let Some(anchor) = self.cursor_handoff.slot(a_idx) {
+                        let known = anchor.leaf_cursor();
+                        let head = anchor.last_known_head_seq;
+                        if head > known {
+                            self.send_sync_cursor_req(now_ms, a_idx, head, 0, false, out);
+                        }
                     }
                 }
             }
@@ -433,26 +456,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.maybe_enter_sleep(now_ms, out);
                 }
             }
-            TimerId::Custom {
-                tag: TIMER_TAG_CTRL_PUMP,
-                ..
-            } => self.pump_queues(now_ms, out),
-            TimerId::Custom {
-                tag: TIMER_TAG_BODY_FETCH_TIMEOUT,
-                arg,
-            } => self.on_body_fetch_timeout(now_ms, arg as usize, out),
-            TimerId::Custom {
-                tag: TIMER_TAG_BACKBONE_START,
-                ..
-            } => self.on_backbone_window_start(now_ms, out),
-            TimerId::Custom {
-                tag: TIMER_TAG_BACKBONE_END,
-                arg,
-            } => self.on_backbone_window_end(now_ms, arg, out),
-            TimerId::Custom {
-                tag: TIMER_TAG_SYNC_SLOT_WAKE,
-                ..
-            } => {
+            TimerId::CtrlPump => self.pump_queues(now_ms, out),
+            TimerId::BodyFetchTimeout { slot_idx } => {
+                self.on_body_fetch_timeout(now_ms, slot_idx as usize, out)
+            }
+            TimerId::BackboneStart { .. } => self.on_backbone_window_start(now_ms, out),
+            TimerId::BackboneEnd { until_ms } => self.on_backbone_window_end(now_ms, until_ms, out),
+            TimerId::SyncSlotWake { .. } => {
                 if !self.is_always_on()
                     && self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
                 {
@@ -470,14 +480,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     );
                 }
             }
-            TimerId::Custom {
-                tag: TIMER_TAG_JOIN_ACK_REPLY,
-                arg,
-            } => {
-                if let Some(pending) = self
-                    .discovery_join
-                    .take_due_join_ack(JoinAckTimerToken::from_u64(arg), now_ms)
-                {
+            TimerId::PendingJoinAck(token) => {
+                if let Some(pending) = self.discovery_join.take_due_join_ack(token, now_ms) {
                     self.emit_join_ack(now_ms, pending.dst_uid, pending.channel, out);
                 }
             }
@@ -491,23 +495,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             || (self.cfg.sim.sim_duration_ms > 0
                 && now_ms.saturating_add(bcn_interval_ms) >= self.cfg.sim.sim_duration_ms);
         let has_healthy_hilltop = self.leaf_sync.best_anchor_cell_id().is_some_and(|cid| {
-            self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
-                crate::discovery::is_hilltop_sync_healthy(
-                    has_active_or_terminal_wake,
-                    self.tracked_anchors[idx].last_heard_ms,
-                    now_ms,
-                    bcn_interval_ms,
-                    self.tracked_anchors[idx].uplink_ewma_permille,
-                    self.tracked_anchors[idx].alligator_cooldown_until_ms,
-                )
-            })
+            self.find_anchor_idx(CellId(cid))
+                .and_then(|idx| self.cursor_handoff.slot(idx))
+                .is_some_and(|anchor| {
+                    crate::discovery::is_hilltop_sync_healthy(
+                        has_active_or_terminal_wake,
+                        anchor.last_heard_ms,
+                        now_ms,
+                        bcn_interval_ms,
+                        anchor.uplink_ewma_permille,
+                        anchor.alligator_cooldown_until_ms,
+                    )
+                })
         });
         let has_recent_hilltop_beacon = self.leaf_sync.best_anchor_cell_id().is_some_and(|cid| {
-            self.find_anchor_idx(CellId(cid)).is_some_and(|idx| {
-                self.tracked_anchors[idx].last_heard_ms > 0
-                    && now_ms.saturating_sub(self.tracked_anchors[idx].last_heard_ms)
-                        <= bcn_interval_ms.saturating_mul(3)
-            })
+            self.find_anchor_idx(CellId(cid))
+                .and_then(|idx| self.cursor_handoff.slot(idx))
+                .is_some_and(|anchor| {
+                    anchor.last_heard_ms > 0
+                        && now_ms.saturating_sub(anchor.last_heard_ms)
+                            <= bcn_interval_ms.saturating_mul(3)
+                })
         });
         should_suppress_micro_pull(
             self.cfg.ma_suppress_when_hilltop_heard,
@@ -558,15 +566,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if proactive_sync {
                 if let Some(best_cid) = self.leaf_sync.best_anchor_cell_id() {
                     if let Some(a_idx) = self.find_anchor_idx(CellId(best_cid)) {
-                        let in_cooldown =
-                            self.tracked_anchors[a_idx].alligator_cooldown_until_ms > now_ms;
-                        if !in_cooldown {
-                            let known = self.tracked_anchors[a_idx].leaf_cursor;
-                            let target = self.tracked_anchors[a_idx]
-                                .last_known_head_seq
-                                .max(known.saturating_add(1));
-                            self.tracked_anchors[a_idx].pending_cursor_target_seq = target;
-                            self.tracked_anchors[a_idx].sync_retry_count = 0;
+                        let target_to_arm = self.cursor_handoff.slot(a_idx).and_then(|anchor| {
+                            if anchor.alligator_cooldown_until_ms > now_ms {
+                                None
+                            } else {
+                                let known = anchor.leaf_cursor();
+                                Some(anchor.last_known_head_seq.max(known.saturating_add(1)))
+                            }
+                        });
+                        if let Some(target) = target_to_arm {
+                            if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
+                                anchor.pending_cursor_target_seq = target;
+                                anchor.sync_retry_count = 0;
+                            }
                             let jitter = 80 + ((self.cfg.node_idx as u64 * 97) % 350);
                             let _ = out.push(NodeOutput::SetTimer {
                                 at_ms: now_ms.saturating_add(win).saturating_add(jitter),
@@ -620,7 +632,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let latest_bcast = self.bcast_hist[0];
         let raw_base = self.bcast_hist[overlap_idx];
         let has_state_work = !self.state_plane.is_empty();
-        let has_deferred_coalesce = !self.radio.pending_coalesce.is_empty()
+        let has_deferred_coalesce = !self.cursor_handoff.is_coalesce_empty()
             && self.cfg.coalesce_schedule.flushes_on_next_beacon();
         let bcast_base_seq = if self.cfg.enable_cell_tdma
             && (head_seq > latest_bcast

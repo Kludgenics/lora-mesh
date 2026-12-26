@@ -18,8 +18,8 @@ use std::path::PathBuf;
 
 use meshanthrope_core::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, DiscoveryJoinFsm, JoinAckChannel,
-    JoinAckScheduleDecision, JoinAckScheduleRequest, JoinAckTimerToken, NodeAgent, NodeInput,
-    NodeOutput, RadioMode, TimerId, TxId, JOIN_ACK_TIMER_TAG,
+    JoinAckScheduleDecision, JoinAckScheduleRequest, NodeAgent, NodeInput, NodeOutput, RadioMode,
+    TimerId, TxId,
 };
 use meshanthrope_core::codec::{decode_frame, HeaderProfile, MAX_INNER_MTU};
 use meshanthrope_core::discovery::{
@@ -399,10 +399,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                             ev,
                             NodeOutput::RadioTx { .. }
                                 | NodeOutput::SetTimer {
-                                    timer_id: TimerId::Custom {
-                                        tag: JOIN_ACK_TIMER_TAG,
-                                        ..
-                                    },
+                                    timer_id: TimerId::PendingJoinAck(_),
                                     ..
                                 }
                         )),
@@ -460,13 +457,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 );
                 let timer = out.iter().find_map(|ev| {
                     if let NodeOutput::SetTimer { at_ms, timer_id } = *ev {
-                        if matches!(
-                            timer_id,
-                            TimerId::Custom {
-                                tag: JOIN_ACK_TIMER_TAG,
-                                ..
-                            }
-                        ) {
+                        if matches!(timer_id, TimerId::PendingJoinAck(_)) {
                             return Some((at_ms, timer_id));
                         }
                     }
@@ -559,13 +550,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 );
                 let timer = out.iter().find_map(|ev| {
                     if let NodeOutput::SetTimer { at_ms, timer_id } = *ev {
-                        if matches!(
-                            timer_id,
-                            TimerId::Custom {
-                                tag: JOIN_ACK_TIMER_TAG,
-                                ..
-                            }
-                        ) {
+                        if matches!(timer_id, TimerId::PendingJoinAck(_)) {
                             return Some((at_ms, timer_id));
                         }
                     }
@@ -610,14 +595,9 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 let (at_ms, tid) = ht_ack_timer[hilltop_idx]
                     .take()
                     .expect("hilltop JoinAck timer armed");
-                let TimerId::Custom {
-                    tag: JOIN_ACK_TIMER_TAG,
-                    arg,
-                } = tid
-                else {
+                let TimerId::PendingJoinAck(token) = tid else {
                     panic!("step {idx}: unexpected timer id for hilltop JoinAck: {tid:?}");
                 };
-                let token = JoinAckTimerToken::from_u64(arg);
                 let taken = ht_disc[hilltop_idx]
                     .take_due_join_ack(token, at_ms)
                     .expect("ht_disc must yield due JoinAck");
@@ -780,14 +760,9 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                 let (at_ms, tid) = micro_ack_timer
                     .take()
                     .expect("MicroAnchor JoinAck timer armed");
-                let TimerId::Custom {
-                    tag: JOIN_ACK_TIMER_TAG,
-                    arg,
-                } = tid
-                else {
+                let TimerId::PendingJoinAck(token) = tid else {
                     panic!("step {idx}: unexpected timer id for MicroAnchor JoinAck: {tid:?}");
                 };
-                let token = JoinAckTimerToken::from_u64(arg);
                 let taken = ma_disc
                     .take_due_join_ack(token, at_ms)
                     .expect("ma_disc must yield due JoinAck");

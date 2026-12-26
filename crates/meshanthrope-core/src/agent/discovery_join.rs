@@ -18,7 +18,6 @@ use crate::regulatory::SimRegime;
 use crate::toa::PhyModulation;
 
 pub const MAX_PENDING_JOIN_ACKS: usize = 4;
-pub const JOIN_ACK_TIMER_TAG: u16 = 7;
 
 const _: () = assert!(MAX_PENDING_JOIN_ACKS == 4);
 const _: () = assert!(HILLTOP_JOIN_ACK_MAX_DELAY_MS < MICRO_JOIN_ACK_MIN_DELAY_MS);
@@ -64,30 +63,16 @@ pub struct PendingJoinAck {
     pub gen: u32,
 }
 
-/// Generation-fenced timer correlation token packed into `TimerId::Custom { tag: 7, arg }`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Generation-fenced timer correlation token carried directly by [`TimerId::PendingJoinAck`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JoinAckTimerToken {
     pub dst_uid: u32,
     pub gen: u32,
 }
 
 impl JoinAckTimerToken {
-    pub const fn from_u64(arg: u64) -> Self {
-        Self {
-            dst_uid: (arg & 0xFFFF_FFFF) as u32,
-            gen: ((arg >> 32) & 0xFFFF_FFFF) as u32,
-        }
-    }
-
-    pub const fn to_u64(self) -> u64 {
-        ((self.gen as u64) << 32) | (self.dst_uid as u64)
-    }
-
     pub const fn timer_id(self) -> TimerId {
-        TimerId::Custom {
-            tag: JOIN_ACK_TIMER_TAG,
-            arg: self.to_u64(),
-        }
+        TimerId::PendingJoinAck(self)
     }
 }
 
@@ -170,7 +155,7 @@ impl DiscoveryJoinFsm {
     }
 
     /// Clear all pending `JoinAck` slots, disarm the discovery beacon timer, and bump `next_ack_gen`
-    /// so any pre-reset `TIMER_TAG_JOIN_ACK_REPLY` timers remain permanently fenced.
+    /// so any pre-reset `TimerId::PendingJoinAck` timers remain permanently fenced.
     pub fn reset(&mut self) {
         self.pending_join_acks = [None; MAX_PENDING_JOIN_ACKS];
         self.discovery_beacon_timer.disarm();
@@ -583,17 +568,16 @@ pub const fn allow_tracked_anchor_role_update(
         return (true, true);
     }
     let same_role = existing.is_micro_anchor == incoming_is_ma;
-    let allow_update_is_ma = if from_discovery_or_join || protected {
-        same_role
-    } else {
-        true
-    };
+    let allow_update_is_ma = same_role;
     let allow_update_peer_uid = if !allow_update_is_ma {
         false
     } else if from_discovery_or_join {
         existing.peer_uid == 0 || incoming_peer_uid == existing.peer_uid
     } else {
-        true
+        !protected
+            || existing.peer_uid == 0
+            || existing.peer_uid == existing.cell_id
+            || incoming_peer_uid == existing.peer_uid
     };
     (allow_update_peer_uid, allow_update_is_ma)
 }

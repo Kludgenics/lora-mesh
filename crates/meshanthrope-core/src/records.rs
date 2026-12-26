@@ -1117,7 +1117,11 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         if MAX_RECORDS == 0 {
             return Err(RecordError::StoreFull);
         }
-        let effective_body: &[u8] = if index.is_tombstone() { &[] } else { body };
+        let effective_body: &[u8] = if index.is_tombstone() && index.body_len == 0 {
+            &[]
+        } else {
+            body
+        };
         if effective_body.len() > MAX_RECORD_BODY_BYTES || effective_body.len() > ARENA_BYTES {
             self.stats.oversize_rejects = self.stats.oversize_rejects.saturating_add(1);
             return Err(RecordError::BodyTooLarge);
@@ -1513,6 +1517,48 @@ mod tests {
         let (tomb_idx, tomb_body) = store.get_latest(10, 4, 1, 10).unwrap();
         assert!(tomb_idx.is_tombstone());
         assert!(tomb_body.is_empty());
+        assert!(store.invariants_hold());
+    }
+
+    #[test]
+    fn tombstone_preserves_sealed_body_and_strips_zero_len_body() {
+        let mut store: ScopedRecordStore<4, 256> = ScopedRecordStore::new();
+        let idx_empty = make_index(
+            10,
+            4,
+            1,
+            11,
+            1,
+            None,
+            RECORD_FLAG_LATEST_WINS | RECORD_FLAG_TOMBSTONE,
+            0,
+        );
+        store
+            .insert(idx_empty, &[0xAA; 12], StorePolicy::LatestWins)
+            .unwrap();
+        let (got_empty_idx, got_empty_body) = store.get_latest(10, 4, 1, 11).unwrap();
+        assert!(got_empty_idx.is_tombstone());
+        assert_eq!(got_empty_idx.body_len, 0);
+        assert!(got_empty_body.is_empty());
+
+        let sealed_tomb = [0x5Au8; 33];
+        let idx_sealed = make_index(
+            10,
+            4,
+            1,
+            11,
+            2,
+            None,
+            RECORD_FLAG_LATEST_WINS | RECORD_FLAG_TOMBSTONE | RECORD_FLAG_INLINE_BODY,
+            sealed_tomb.len() as u16,
+        );
+        store
+            .insert(idx_sealed, &sealed_tomb, StorePolicy::LatestWins)
+            .unwrap();
+        let (got_sealed_idx, got_sealed_body) = store.get_latest(10, 4, 1, 11).unwrap();
+        assert!(got_sealed_idx.is_tombstone());
+        assert_eq!(got_sealed_idx.body_len as usize, sealed_tomb.len());
+        assert_eq!(got_sealed_body, &sealed_tomb);
         assert!(store.invariants_hold());
     }
 

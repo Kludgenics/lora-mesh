@@ -415,15 +415,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     };
                 let anchor_idx = self.find_anchor_idx_by_uid(dst);
                 let is_concentrator = anchor_idx
-                    .map(|i| self.tracked_anchors[i].is_concentrator)
-                    .unwrap_or(false);
+                    .and_then(|i| self.cursor_handoff.slot(i))
+                    .is_some_and(|a| a.is_concentrator);
                 let preferred_upstream_cell = match self.cfg.role {
                     NodeRoleKind::MicroAnchor => self.micro_upstream_cell_id,
                     _ => self.leaf_sync.primary_cell_id(),
                 };
-                let is_preferred_upstream = anchor_idx.is_some_and(|i| {
-                    preferred_upstream_cell == Some(self.tracked_anchors[i].cell_id)
-                });
+                let is_preferred_upstream = anchor_idx
+                    .and_then(|i| self.cursor_handoff.slot(i))
+                    .is_some_and(|a| preferred_upstream_cell == Some(a.cell_id));
                 if dst == self.link_tpc.active_peer() {
                     if expects_link_ack {
                         tpc_commit = Some(TpcCommit::Unicast);
@@ -561,17 +561,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 is_micro_anchor_pull,
             } => {
-                let mut beacon_ctx = (0u64, false, 0u64);
-                if let Some(a_idx) = self.find_anchor_idx(CellId(peer_cell_id)) {
-                    self.tracked_anchors[a_idx].pending_cursor_tx = Some(tx_id);
-                    self.tracked_anchors[a_idx].pending_cursor_start_seq = known_seq;
-                    self.tracked_anchors[a_idx].pending_cursor_target_seq = target_seq;
-                    beacon_ctx = (
-                        self.tracked_anchors[a_idx].last_beacon_at_ms,
-                        self.tracked_anchors[a_idx].last_beacon_had_post_bcast,
-                        self.tracked_anchors[a_idx].next_beacon_at_ms,
-                    );
-                }
+                let beacon_ctx = self.cursor_handoff.on_cursor_sync_tx_committed(
+                    peer_cell_id,
+                    tx_id,
+                    known_seq,
+                    target_seq,
+                );
                 let wait_plan = plan_leaf_cursor_wait(
                     self.cfg.coalesce_schedule,
                     !is_micro_anchor_pull && self.cfg.enable_cell_tdma,
@@ -603,10 +598,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         LeafRxPlan::SleepAndWakeAt { wake_at_ms, .. } => {
                             let _ = out.push(NodeOutput::SetTimer {
                                 at_ms: wake_at_ms,
-                                timer_id: TimerId::Custom {
-                                    tag: TIMER_TAG_SYNC_SLOT_WAKE,
-                                    arg: wake_at_ms,
-                                },
+                                timer_id: TimerId::SyncSlotWake { wake_at_ms },
                             });
                             None
                         }

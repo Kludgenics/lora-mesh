@@ -397,7 +397,7 @@ pub enum AnchorFlushPlan {
 pub enum LeafRxPlan {
     /// Keep `RxListen` open continuously until `until_ms`.
     StayAwakeUntil(u64),
-    /// Sleep immediately after TX and arm `TIMER_TAG_SYNC_SLOT_WAKE` at `wake_at_ms`
+    /// Sleep immediately after TX and arm `TimerId::SyncSlotWake` at `wake_at_ms`
     /// (which opens `RxListen` for [`LEAF_SLOT_RX_WINDOW_MS`]).
     SleepAndWakeAt { wake_at_ms: u64, rx_until_ms: u64 },
     /// Sleep immediately after TX; reply arrives in the next Beacon's `PostBeaconSnoop`.

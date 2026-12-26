@@ -10,7 +10,11 @@
 
 use super::{NodeOutput, OutputSink, TimerId};
 use crate::agent::sync_schedule::SingleFlightTimer;
-use crate::discovery::{should_replace_micro_anchor, ScheduledMicroPull};
+use crate::discovery::{
+    should_replace_micro_anchor, RendezvousPhase, RendezvousState, ScheduledMicroPull,
+};
+use crate::persistence::{TtlLeaseMeta, WarmState, WorkingCellLease, MAX_WORKING_CELL_TTL_S};
+use crate::ulp::RtcBeaconCache;
 
 // A rejected timer is still owed to the driver, never logically armed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,93 @@ impl LeafSyncFsm {
     /// Atomically clear all volatile leaf sync bindings and wake timers (`reset` / `cold_boot`).
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Atomically clear `LeafSyncFsm` AND all companion active-cell views
+    /// (`RendezvousState::working_cell_id`, `WarmState::cached_working_cell`, `RtcBeaconCache`).
+    pub fn reset_with_views(
+        &mut self,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        self.reset();
+        rendezvous.force_discovery_reset();
+        warm.cached_working_cell = None;
+        *ulp_cache = RtcBeaconCache::EMPTY;
+    }
+
+    /// Synchronize `RendezvousState::working_cell_id`, `WarmState::cached_working_cell`,
+    /// and `RtcBeaconCache::cell_id` from this FSM's authoritative `primary_cell_id()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_active_cell_views(
+        &self,
+        working_freq_hz: u32,
+        epoch: u16,
+        now_s: u64,
+        ttl_s: u32,
+        lock_rendezvous: bool,
+        mint_warm_lease: bool,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        match self.primary_cell_id() {
+            Some(primary_cid) => {
+                if lock_rendezvous {
+                    rendezvous.record_beacon_lock(primary_cid, epoch);
+                } else if rendezvous.phase == RendezvousPhase::LocalWorkingSlot {
+                    rendezvous.working_cell_id = primary_cid;
+                }
+                if mint_warm_lease || warm.cached_working_cell.is_some() {
+                    warm.cached_working_cell = Some(WorkingCellLease {
+                        cell_id: primary_cid,
+                        working_freq_hz,
+                        epoch,
+                        meta: TtlLeaseMeta {
+                            issued_at_s: now_s,
+                            ttl_s,
+                        },
+                    });
+                }
+                if ulp_cache.cell_id != primary_cid {
+                    ulp_cache.cell_id = primary_cid;
+                    ulp_cache.cached_state_fp = 0;
+                }
+            }
+            None => {
+                rendezvous.working_cell_id = 0;
+                warm.cached_working_cell = None;
+                ulp_cache.cell_id = 0;
+                ulp_cache.cached_state_fp = 0;
+            }
+        }
+    }
+
+    /// Authoritative active-cell invariant check across all four leaf copies.
+    pub const fn active_cell_views_consistent(
+        &self,
+        rendezvous: &RendezvousState,
+        warm: &WarmState,
+        ulp_cache: &RtcBeaconCache,
+    ) -> bool {
+        match self.primary_cell_id() {
+            Some(cid) => {
+                let rv_ok = !matches!(rendezvous.phase, RendezvousPhase::LocalWorkingSlot)
+                    || rendezvous.working_cell_id == cid;
+                let warm_ok = match warm.cached_working_cell {
+                    Some(w) => w.cell_id == cid,
+                    None => true,
+                };
+                let ulp_ok = ulp_cache.cell_id == cid;
+                rv_ok && warm_ok && ulp_ok
+            }
+            None => {
+                rendezvous.working_cell_id == 0
+                    && warm.cached_working_cell.is_none()
+                    && ulp_cache.cell_id == 0
+            }
+        }
     }
 
     /// Clear wake timers and discovery counter while preserving cached cell IDs (e.g., bootstrap).
@@ -264,14 +355,160 @@ impl LeafSyncFsm {
         }
     }
 
-    #[inline]
-    pub fn set_best_anchor(&mut self, cell_id: Option<u32>) {
-        self.best_anchor_cell_id = cell_id;
+    /// Authoritative hilltop beacon lock transition: updates `best_anchor_cell_id` ONLY when
+    /// `switch_to_candidate || self.best_anchor_cell_id.is_none()`, then atomically synchronizes
+    /// `RendezvousState::working_cell_id`, `WarmState::cached_working_cell`, and `ulp_cache.cell_id`
+    /// to `primary_cell_id()` (preventing secondary beacons from splitting `working_cell_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_hilltop_on_beacon(
+        &mut self,
+        beacon_cell_id: u32,
+        switch_to_candidate: bool,
+        working_freq_hz: u32,
+        epoch: u16,
+        now_s: u64,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        if switch_to_candidate || self.best_anchor_cell_id.is_none() {
+            self.best_anchor_cell_id = Some(beacon_cell_id);
+        }
+        self.sync_active_cell_views(
+            working_freq_hz,
+            epoch,
+            now_s,
+            MAX_WORKING_CELL_TTL_S,
+            true,
+            true,
+            rendezvous,
+            warm,
+            ulp_cache,
+        );
     }
 
-    #[inline]
-    pub fn set_best_anchor_if_none(&mut self, cell_id: u32) {
-        self.best_anchor_cell_id.get_or_insert(cell_id);
+    /// Authoritative hilltop lock transition on `SignedDiscoveryAdvert` or `JoinAck`:
+    /// overwrites `best_anchor_cell_id` during unkeyed/fallback recovery (`lock_rendezvous == true`)
+    /// or binds if unset (`get_or_insert`) during local-slot overhear, then synchronizes all 4 views
+    /// to `primary_cell_id()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_hilltop_on_advert_or_join_ack(
+        &mut self,
+        cell_id: u32,
+        working_freq_hz: u32,
+        epoch: u16,
+        now_s: u64,
+        lock_rendezvous: bool,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        if lock_rendezvous {
+            self.best_anchor_cell_id = Some(cell_id);
+        } else {
+            self.best_anchor_cell_id.get_or_insert(cell_id);
+        }
+        self.sync_active_cell_views(
+            working_freq_hz,
+            epoch,
+            now_s,
+            MAX_WORKING_CELL_TTL_S,
+            lock_rendezvous,
+            lock_rendezvous,
+            rendezvous,
+            warm,
+            ulp_cache,
+        );
+    }
+
+    /// Authoritative `MicroAnchor` lock transition on `SignedDiscoveryAdvert` or `JoinAck`:
+    /// evaluates `consider_micro_anchor` anti-churn and, when `lock_if_allowed && active_ma == cand_cell_id`,
+    /// clears any stale dead hilltop primary lock and synchronizes all 4 views to `primary_cell_id()`
+    /// (never clobbering an active `MicroAnchor` lease with a rejected candidate's freq/epoch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_micro_on_advert_or_join_ack(
+        &mut self,
+        cand_cell_id: u32,
+        current_last_heard_ms: Option<u64>,
+        now_ms: u64,
+        working_freq_hz: u32,
+        epoch: u16,
+        lock_if_allowed: bool,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) -> u32 {
+        let active_ma = self.consider_micro_anchor(cand_cell_id, current_last_heard_ms, now_ms);
+        if lock_if_allowed && active_ma == cand_cell_id {
+            self.best_anchor_cell_id = None;
+            self.sync_active_cell_views(
+                working_freq_hz,
+                epoch,
+                now_ms / 1_000,
+                MAX_WORKING_CELL_TTL_S,
+                true,
+                true,
+                rendezvous,
+                warm,
+                ulp_cache,
+            );
+        }
+        active_ma
+    }
+
+    /// Authoritative alligator failover setter: transitions `best_anchor_cell_id` to
+    /// `next_hilltop_cell_id` (or `None`, falling back to `best_micro_cell_id`) and
+    /// synchronizes all 4 active-cell copies atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn failover_hilltop_anchor(
+        &mut self,
+        next_hilltop_cell_id: Option<u32>,
+        working_freq_hz: u32,
+        epoch: u16,
+        now_s: u64,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        self.best_anchor_cell_id = next_hilltop_cell_id;
+        self.sync_active_cell_views(
+            working_freq_hz,
+            epoch,
+            now_s,
+            MAX_WORKING_CELL_TTL_S,
+            false,
+            false,
+            rendezvous,
+            warm,
+            ulp_cache,
+        );
+    }
+
+    /// Synchronize all 4 active-cell views when explicitly setting a warm working lease.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_warm_working_lease_with_views(
+        &mut self,
+        cell_id: u32,
+        working_freq_hz: u32,
+        epoch: u16,
+        issued_at_s: u64,
+        ttl_s: u32,
+        rendezvous: &mut RendezvousState,
+        warm: &mut WarmState,
+        ulp_cache: &mut RtcBeaconCache,
+    ) {
+        self.best_anchor_cell_id = Some(cell_id);
+        self.sync_active_cell_views(
+            working_freq_hz,
+            epoch,
+            issued_at_s,
+            ttl_s,
+            false,
+            true,
+            rendezvous,
+            warm,
+            ulp_cache,
+        );
     }
 
     /// Evaluate a candidate `MicroAnchor` through [`should_replace_micro_anchor`] so
