@@ -1138,6 +1138,27 @@ impl CursorHandoffOwner {
         Some((a.cell_id, a.is_concentrator))
     }
 
+    /// Tell-Don't-Ask check: returns `true` iff `uid` is tracked as a non-micro hilltop anchor.
+    pub fn is_tracked_hilltop_uid(&self, uid: u32) -> bool {
+        self.find_idx_by_uid(uid)
+            .and_then(|idx| self.anchors[idx].as_ref())
+            .is_some_and(|a| !a.is_micro_anchor)
+    }
+
+    /// Tell-Don't-Ask lookup returning the tracked `peer_uid` for `cell_id`.
+    pub fn peer_uid_for_cell(&self, cell_id: u32) -> Option<u32> {
+        let mut i = 0usize;
+        while i < MAX_TRACKED_ANCHORS {
+            if let Some(a) = self.anchors[i].as_ref() {
+                if a.cell_id == cell_id {
+                    return Some(a.peer_uid);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_anchor(
         &mut self,
@@ -1824,6 +1845,44 @@ impl CursorHandoffOwner {
         self.find_idx_by_cell(peer_cell_id)
             .and_then(|i| self.slot(i))
             .map_or(750, |a| a.uplink_ewma_permille)
+    }
+
+    /// Tell-Don't-Ask lookup of `(cell_id, is_concentrator)` for a tracked anchor `uid`.
+    pub fn link_ack_target_by_uid(&self, uid: u32) -> Option<(u32, bool)> {
+        self.anchors.iter().find_map(|slot| {
+            let anchor = slot.as_ref()?;
+            (anchor.peer_uid == uid).then_some((anchor.cell_id, anchor.is_concentrator))
+        })
+    }
+
+    /// Record `LINK_ACK` `head_seq` progress for the anchor matching `uid` without leaking slot indices.
+    pub fn record_link_ack_progress_by_uid(&mut self, uid: u32, head_seq: u32) {
+        if let Some(idx) = self.find_idx_by_uid(uid) {
+            self.record_link_ack_progress(idx, head_seq);
+        }
+    }
+
+    /// Update `last_known_head_seq` on a MicroAnchor's upstream cell when matching `sender_uid`
+    /// and return `true` iff `head_seq > leaf_cursor()`.
+    pub fn micro_upstream_needs_sync(
+        &mut self,
+        up_cid: u32,
+        sender_uid: u32,
+        head_seq: u32,
+    ) -> bool {
+        let Some(idx) = self.find_idx_by_cell(up_cid) else {
+            return false;
+        };
+        let Some(anchor) = self.anchors[idx].as_mut() else {
+            return false;
+        };
+        if anchor.peer_uid != sender_uid && anchor.cell_id != sender_uid {
+            return false;
+        }
+        if head_seq > anchor.last_known_head_seq {
+            anchor.last_known_head_seq = head_seq;
+        }
+        head_seq > anchor.leaf_cursor()
     }
 
     pub fn max_sync_retry_count(&self) -> u8 {

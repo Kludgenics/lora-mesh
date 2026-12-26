@@ -258,31 +258,35 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 gen,
             } => {
-                if let Some(plan) = self.uplinks.take_retry_if_due(event_id, attempt, gen) {
-                    let fetched = self.record_store.get(&plan.record_id).map(|(idx, body)| {
-                        let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
-                        let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
-                        buf[..n].copy_from_slice(&body[..n]);
-                        (*idx, buf, n)
-                    });
-                    if let Some((idx, buf, n)) = fetched {
-                        self.handle_record_tx_attempt(
-                            now_ms,
-                            event_id,
-                            Some(plan.gen),
-                            plan.priority,
-                            plan.dst_uid,
-                            idx,
-                            &buf[..n],
-                            attempt,
-                            out,
-                        );
-                    } else {
-                        // Record evicted before retry: fail loudly via terminal UplinkStatus.
-                        self.uplinks
-                            .mark_attempt_failed(event_id, plan.gen, attempt);
-                        self.uplinks.flush_obligations(out);
-                    }
+                let mut sink = join::OutputSinkActionAdapter::new(
+                    out,
+                    now_ms,
+                    self.util_pct,
+                    self.radio.tx_active(),
+                );
+                let mut body_buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                if let Some(p) = uplink::on_timer_app_origin_retry(
+                    event_id,
+                    attempt,
+                    gen,
+                    &mut self.uplinks,
+                    &self.record_store,
+                    &mut body_buf,
+                    &mut sink,
+                ) {
+                    self.handle_record_tx_attempt(
+                        now_ms,
+                        uplink::RecordTxAttempt {
+                            event_id: p.event_id,
+                            existing_gen: p.existing_gen,
+                            priority: p.priority,
+                            dst: p.dst_uid,
+                            index: p.index,
+                            body: &body_buf[..p.body_len],
+                            attempt: p.attempt,
+                        },
+                        out,
+                    );
                 }
             }
             TimerId::UplinkAckCheck {
@@ -290,33 +294,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 gen,
             } => {
-                let backoff =
-                    350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
-                match self.uplinks.on_ack_check_timeout(
-                    event_id,
-                    attempt,
-                    gen,
-                    self.cfg.uplink_retry_limit,
-                    now_ms.saturating_add(backoff),
+                let mut sink = join::OutputSinkActionAdapter::new(
+                    out,
+                    now_ms,
+                    self.util_pct,
+                    self.radio.tx_active(),
+                );
+                if uplink::on_timer_uplink_ack_check(
+                    uplink::AckCheckTimerCtx {
+                        event_id,
+                        attempt,
+                        gen,
+                        now_ms,
+                        node_idx: self.cfg.node_idx,
+                        uplink_retry_limit: self.cfg.uplink_retry_limit,
+                        enable_tpc: self.cfg.enable_tpc,
+                    },
+                    &mut self.uplinks,
+                    &mut self.link_tpc,
+                    &mut sink,
                 ) {
-                    AckCheckDecision::Ignored => {}
-                    AckCheckDecision::ScheduleRetry { .. } => {
-                        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
-                            self.penalize_uplink_ewma(cid, now_ms, false);
-                        }
-                        if self.cfg.enable_tpc {
-                            let _ = self.link_tpc.observe_missed_ack();
-                        }
-                        self.uplinks.flush_obligations(out);
-                    }
-                    AckCheckDecision::TerminalFailed => {
-                        if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
-                            self.penalize_uplink_ewma(cid, now_ms, false);
-                        }
-                        if self.cfg.enable_tpc {
-                            let _ = self.link_tpc.observe_missed_ack();
-                        }
-                        self.uplinks.flush_obligations(out);
+                    if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
+                        self.penalize_uplink_ewma(cid, now_ms, false);
                     }
                 }
                 if now_ms >= self.radio.rx_until_ms() {
@@ -324,80 +323,82 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
             TimerId::P2pFallbackCheck { event_id, gen } => {
-                let fallback_retry_at = now_ms
-                    .saturating_add(350)
-                    .saturating_add((self.cfg.node_idx as u64 * 131) % 1_100);
-                let Some(plan) =
-                    self.uplinks
-                        .on_p2p_fallback_check(event_id, gen, fallback_retry_at)
-                else {
-                    self.finish_rx_listen(now_ms, out);
-                    return;
-                };
-                if self.cfg.enable_tpc {
-                    let _ = self.link_tpc.timeout_restore();
-                }
-                let fetched = self.record_store.get(&plan.record_id).map(|(idx, body)| {
-                    let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
-                    let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
-                    buf[..n].copy_from_slice(&body[..n]);
-                    (*idx, buf, n)
-                });
-                if let Some((idx, buf, n)) = fetched {
-                    self.handle_record_tx_attempt(
-                        now_ms,
+                let mut sink = join::OutputSinkActionAdapter::new(
+                    out,
+                    now_ms,
+                    self.util_pct,
+                    self.radio.tx_active(),
+                );
+                let mut body_buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                match uplink::on_timer_p2p_fallback_check(
+                    uplink::P2pFallbackTimerCtx {
                         event_id,
-                        Some(plan.gen),
-                        plan.priority,
-                        None,
-                        idx,
-                        &buf[..n],
-                        0,
-                        out,
-                    );
-                } else {
-                    self.uplinks.mark_attempt_failed(event_id, plan.gen, 0);
-                    self.uplinks.flush_obligations(out);
+                        gen,
+                        now_ms,
+                        node_idx: self.cfg.node_idx,
+                        enable_tpc: self.cfg.enable_tpc,
+                    },
+                    &mut self.uplinks,
+                    &mut self.link_tpc,
+                    &self.record_store,
+                    &mut body_buf,
+                    &mut sink,
+                ) {
+                    uplink::P2pFallbackTimerOutcome::FinishRxListen => {
+                        self.finish_rx_listen(now_ms, out);
+                    }
+                    uplink::P2pFallbackTimerOutcome::Retry(p) => {
+                        self.handle_record_tx_attempt(
+                            now_ms,
+                            uplink::RecordTxAttempt {
+                                event_id: p.event_id,
+                                existing_gen: p.existing_gen,
+                                priority: p.priority,
+                                dst: p.dst_uid,
+                                index: p.index,
+                                body: &body_buf[..p.body_len],
+                                attempt: p.attempt,
+                            },
+                            out,
+                        );
+                    }
+                    uplink::P2pFallbackTimerOutcome::EvictedTerminal => {}
                 }
             }
             TimerId::DtnDrain => {
-                if !self.radio.dtn_drain_timer.try_fire_or_unarmed(now_ms) {
-                    return;
-                }
-                if let Some(item) = self.reg.pop_dtn_admitted(self.util_pct) {
-                    if let Some(def) = self.deferred_records.take_by_event_id(item.event_id) {
-                        let fetched = self.record_store.get(&def.record_id).map(|(idx, body)| {
-                            let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
-                            let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);
-                            buf[..n].copy_from_slice(&body[..n]);
-                            (*idx, buf, n)
-                        });
-                        if let Some((idx, buf, n)) = fetched {
-                            self.handle_record_tx_attempt(
-                                now_ms,
-                                def.event_id,
-                                None,
-                                def.priority,
-                                def.dst_uid,
-                                idx,
-                                &buf[..n],
-                                0,
-                                out,
-                            );
-                        }
-                    }
-                } else if !self.reg.dtn_queue_is_empty()
-                    && (self.cfg.sim.sim_duration_ms == 0
-                        || now_ms.saturating_add(self.cfg.p2_defer_backoff_ms)
-                            < self.cfg.sim.sim_duration_ms)
-                {
-                    let next_at = now_ms.saturating_add(self.cfg.p2_defer_backoff_ms);
-                    if self.radio.dtn_drain_timer.try_arm_earlier(now_ms, next_at) {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: next_at,
-                            timer_id: TimerId::DtnDrain,
-                        });
-                    }
+                let mut sink = join::OutputSinkActionAdapter::new(
+                    out,
+                    now_ms,
+                    self.util_pct,
+                    self.radio.tx_active(),
+                );
+                let mut body_buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
+                if let Some(p) = uplink::on_timer_dtn_drain(
+                    uplink::DtnDrainCtx {
+                        now_ms,
+                        p2_defer_backoff_ms: self.cfg.p2_defer_backoff_ms,
+                        sim_duration_ms: self.cfg.sim.sim_duration_ms,
+                    },
+                    &mut self.radio.dtn_drain_timer,
+                    &mut self.reg,
+                    &mut self.deferred_records,
+                    &self.record_store,
+                    &mut body_buf,
+                    &mut sink,
+                ) {
+                    self.handle_record_tx_attempt(
+                        now_ms,
+                        uplink::RecordTxAttempt {
+                            event_id: p.event_id,
+                            existing_gen: p.existing_gen,
+                            priority: p.priority,
+                            dst: p.dst_uid,
+                            index: p.index,
+                            body: &body_buf[..p.body_len],
+                            attempt: p.attempt,
+                        },
+                        out,
+                    );
                 }
             }
             TimerId::SleepLockReap => {

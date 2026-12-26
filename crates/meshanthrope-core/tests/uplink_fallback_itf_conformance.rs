@@ -10,7 +10,7 @@
 //! - Table-exhaustion admission backpressure (`UplinkTableFull`) preserving unaccepted terminal statuses
 //! - Monotonic `gen` fencing across slot reset and same-`event_id` reuse
 
-use meshanthrope_core::agent::uplink_attempt::{UplinkAttemptTable, UplinkPhase, UplinkTableFull};
+use meshanthrope_core::agent::uplink::{UplinkAttemptTable, UplinkPhase, UplinkTableFull};
 use meshanthrope_core::agent::{
     AgentOutputBuf, AnchorAgentConfig, AnchorBeaconedAgent, NodeAgent, NodeInput, NodeOutput,
     OutputSink, TimerId, UplinkDeliveryStatus, FLAG_BEACON_POST_BCAST,

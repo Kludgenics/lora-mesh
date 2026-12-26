@@ -3,7 +3,15 @@ use super::*;
 /// Authorization from a decoded, addressed cursor request with work to send.
 /// See design note 11, Cursor-pull PHY selection.
 #[derive(Clone, Copy)]
-pub(super) struct PeerTxLease {
+struct RxAirMeta {
+    now_ms: u64,
+    rx_freq_hz: u32,
+    rx_phy: PhyModulation,
+    snr_db_x4: i16,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PeerTxLease {
     freq_hz: u32,
     phy: PhyModulation,
     peer: NodeUid,
@@ -157,7 +165,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
             }
             WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(up_frame)) => {
-                self.on_rx_app_uplink(now_ms, freq_hz, phy, snr_db_x4, &hdr, up_frame, out);
+                self.on_rx_app_uplink(
+                    RxAirMeta {
+                        now_ms,
+                        rx_freq_hz: freq_hz,
+                        rx_phy: phy,
+                        snr_db_x4,
+                    },
+                    &hdr,
+                    up_frame,
+                    out,
+                );
             }
             WireDecodeOutcome::Decoded(DecodedWireFrame::Beacon(_))
             | WireDecodeOutcome::EncryptedOpaque { .. }
@@ -2251,46 +2269,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) {
         self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-        let is_target = hdr.dst_node == self.cfg.node_uid;
-        let event_id = decoded.event_id;
-        let head_seq = decoded.head_seq;
-        if is_target {
-            let acked_live = self.uplinks.on_link_ack(event_id, hdr.src_node);
-            if acked_live {
-                self.uplinks.flush_obligations(out);
-            }
-            let anchor_idx = self.find_anchor_idx_by_uid(hdr.src_node);
-            // Update LinkTpcOwner BEFORE `finish_rx_listen` / `maybe_enter_sleep` so a leaf
-            // entering `DeepSleep` when `active_chat_hold_ms == 0` processes the ACK first;
-            // require `acked_live` so stale/duplicate/forged `event_id`s never advance TPC.
-            if self.cfg.enable_tpc {
-                let is_conc = anchor_idx
-                    .and_then(|i| self.cursor_handoff.slot(i))
-                    .is_some_and(|a| a.is_concentrator);
-                if !acked_live
-                    || hdr.src_node != self.link_tpc.active_peer()
-                    || !self.link_tpc.awaiting_unicast_ack()
-                {
-                    self.link_tpc.ignore_stale_or_wrong_peer_ack();
-                } else if is_conc {
-                    if !self.link_tpc.is_concentrator_peer() {
-                        let _ = self.link_tpc.switch_peer(hdr.src_node, true);
-                    } else if decoded.adr_tpc_byte.is_some() {
-                        let _ = self.link_tpc.observe_uplink_snr_ack(0);
-                    } else {
-                        let _ = self.link_tpc.observe_ack_no_uplink_snr();
-                    }
-                } else if let Some(obs_snr_qdb) = decoded
-                    .adr_tpc_byte
-                    .and_then(decode_single_radio_tpc_snr_qdb)
-                {
-                    let _ = self.link_tpc.observe_uplink_snr_ack(obs_snr_qdb);
-                } else {
-                    let _ = self.link_tpc.observe_ack_no_uplink_snr();
-                }
-            }
+        let ctx = uplink::LinkAckRxCtx {
+            node_uid: self.cfg.node_uid,
+            node_idx: self.cfg.node_idx,
+            role: self.cfg.role,
+            enable_tpc: self.cfg.enable_tpc,
+            micro_upstream_cell_id: self.micro_upstream_cell_id,
+            last_ma_sync_sched_ms: self.last_ma_sync_sched_ms,
+        };
+        let mut sink =
+            join::OutputSinkActionAdapter::new(out, now_ms, self.util_pct, self.radio.tx_active());
+        let outcome = uplink::on_rx_link_ack(
+            &ctx,
+            now_ms,
+            hdr,
+            decoded,
+            uplink::LinkAckRxState {
+                uplinks: &mut self.uplinks,
+                cursor_handoff: &mut self.cursor_handoff,
+                link_tpc: &mut self.link_tpc,
+            },
+            &mut sink,
+        );
+        if hdr.dst_node == self.cfg.node_uid {
             if !self.is_always_on()
-                && acked_live
+                && outcome.acked_live
                 && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
                 && self
                     .active_chat_until_ms
@@ -2303,276 +2306,161 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else if now_ms >= self.radio.rx_until_ms() {
                 self.maybe_enter_sleep(now_ms, out);
             }
-            if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {
-                if let Some((cid, is_conc)) = self
-                    .cursor_handoff
-                    .slot(a_idx)
-                    .map(|a| (a.cell_id, a.is_concentrator))
-                {
-                    self.reward_uplink_ewma(cid);
-                    if is_conc {
-                        if let Some(adr_byte) = decoded.adr_tpc_byte {
-                            let (tier, backoff_cb) = decode_concentrator_adr_tpc(adr_byte);
-                            self.concentrator_adr_tier = tier;
-                            self.concentrator_adr_backoff_2db = (backoff_cb / 200) as u8;
-                        }
-                    }
-                    if head_seq > 0 {
-                        self.cursor_handoff
-                            .record_link_ack_progress(a_idx, head_seq);
-                    }
-                }
+            if let Some(cid) = outcome.reward_cell_id {
+                self.reward_uplink_ewma(cid);
+            }
+            if let Some((tier, backoff)) = outcome.concentrator_adr {
+                self.concentrator_adr_tier = tier;
+                self.concentrator_adr_backoff_2db = backoff;
             }
         }
-        if head_seq > 0 && self.cfg.role == NodeRoleKind::MicroAnchor {
-            if let Some(up_cid) = self.micro_upstream_cell_id {
-                if let Some(a_idx) = self.find_anchor_idx(CellId(up_cid)) {
-                    let should_sched = if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
-                        if anchor.peer_uid == hdr.src_node || anchor.cell_id == hdr.src_node {
-                            if head_seq > anchor.last_known_head_seq {
-                                anchor.last_known_head_seq = head_seq;
-                            }
-                            head_seq > anchor.leaf_cursor()
-                                && now_ms.saturating_sub(self.last_ma_sync_sched_ms) >= 3_000
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if should_sched {
-                        self.last_ma_sync_sched_ms = now_ms;
-                        let delay = 1_200 + ((self.cfg.node_idx as u64 * 173) % 2_500);
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(delay),
-                            timer_id: TimerId::MicroAnchorUpstreamSync,
-                        });
-                    }
-                }
-            }
+        if let Some(at_ms) = outcome.schedule_ma_upstream_sync_at {
+            self.last_ma_sync_sched_ms = now_ms;
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::MicroAnchorUpstreamSync,
+            });
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn maybe_piggyback_rx1_bundle(
+        &mut self,
+        air: RxAirMeta,
+        src_node: u32,
+        last_seq: u32,
+        rx1_token: PhyLeaseToken,
+        out: &mut dyn OutputSink,
+    ) {
+        let beacon_interval_ms = self.cfg.beacon_interval_s.saturating_mul(1_000);
+        let last_bcn_ms = self.next_beacon_at_ms.saturating_sub(beacon_interval_ms);
+        let in_post_beacon_rush =
+            air.now_ms >= last_bcn_ms && air.now_ms < last_bcn_ms.saturating_add(3_000);
+        let near_next_beacon =
+            self.next_beacon_at_ms > air.now_ms && self.next_beacon_at_ms - air.now_ms < 1_000;
+        if !(self.cfg.is_concentrator
+            && matches!(rx1_token, PhyLeaseToken::ConcentratorRx1 { .. })
+            && last_seq > 1
+            && !in_post_beacon_rush
+            && !near_next_beacon
+            && phy_toa_ms_ceil(air.rx_phy, MAX_INNER_MTU) <= 400
+            && self.radio.post_beacon.is_none()
+            && self.radio.pending_burst.is_none()
+            && self.cursor_handoff.is_coalesce_empty())
+        {
+            return;
+        }
+        let end_seq = last_seq.saturating_sub(1);
+        let _ = self.start_bundle_burst(
+            air.now_ms,
+            end_seq.saturating_sub(8),
+            end_seq,
+            1,
+            src_node,
+            rx1_token,
+            false,
+            crate::iblt::ScopeMask64::ALL,
+            out,
+        );
+    }
+
     fn on_rx_app_uplink(
         &mut self,
-        now_ms: u64,
-        rx_freq_hz: u32,
-        rx_phy: PhyModulation,
-        snr_db_x4: i16,
+        air: RxAirMeta,
         hdr: &FrameHeader,
         decoded: DecodedAppUplink<'_>,
         out: &mut dyn OutputSink,
     ) {
         let up = decoded.header;
-        let idx = decoded.index;
-        let rec_body = decoded.record_body;
-        let always_on = self.is_infra_role();
-        let is_hilltop = self.cfg.role == NodeRoleKind::HilltopAnchor;
-        let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;
-        let track_mmr = always_on || self.cfg.role == NodeRoleKind::MobileFerry;
-        let is_target = hdr.dst_node == self.cfg.node_uid;
-        let is_uplink = (hdr.flags_suite & FLAG_BUNDLE_UPLINK) != 0;
-
-        self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
-
-        // Mailbox anti-DoS enforcement on HilltopAnchor for leaf uplinks
-        if is_hilltop && is_uplink {
-            let tier = self.join_admission.lookup_tier(hdr.src_node);
-            let is_p0 = u8_to_priority(up.prio_flags) == Priority::P0Sos;
-            if !insert_mailbox_generic(
-                &mut self.mailbox,
-                hdr.src_node,
-                hdr.dst_node as u64,
-                is_p0,
-                tier,
-            ) {
-                self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
-                return;
-            }
-            if hdr.dst_node != u32::MAX && hdr.dst_node != 0 {
-                self.mailbox_bloom.insert(hdr.dst_node as u64);
-            }
+        self.record_neighbor(hdr.src_node, false, air.snr_db_x4, air.now_ms);
+        let rx_ctx = uplink::AppUplinkRxCtx {
+            now_ms: air.now_ms,
+            rx_freq_hz: air.rx_freq_hz,
+            rx_phy: air.rx_phy,
+            snr_db_x4: air.snr_db_x4,
+            node_uid: self.cfg.node_uid,
+            node_idx: self.cfg.node_idx,
+            role: self.cfg.role,
+            is_infra_role: self.is_infra_role(),
+            enable_sync_circuit: self.cfg.enable_sync_circuit,
+            enable_uplink_ack: self.cfg.enable_uplink_ack,
+            enable_fast_backbone: self.cfg.enable_fast_backbone,
+            inter_anchor_sync_interval_s: self.cfg.inter_anchor_sync_interval_s,
+            last_inter_anchor_sync_ms: self.last_inter_anchor_sync_ms,
+            micro_upstream_cell_id: self.micro_upstream_cell_id,
+        };
+        let outcome = uplink::on_rx_app_uplink(
+            &self.cfg,
+            &rx_ctx,
+            hdr,
+            decoded,
+            uplink::AppUplinkRxState {
+                join_admission: &self.join_admission,
+                mailbox: &mut self.mailbox,
+                mailbox_bloom: &mut self.mailbox_bloom,
+                cell_interest_bloom: &mut self.cell_interest_bloom,
+                record_store: &mut self.record_store,
+                cursor_handoff: &self.cursor_handoff,
+                stats: &mut self.stats,
+            },
+        );
+        if outcome.rejected_spam {
+            return;
         }
-
-        let mut stored_record_id: Option<[u8; 16]> = None;
-        let mut needs_body_fetch = false;
-        if !idx.is_tombstone() && rec_body.len() < idx.body_len as usize {
-            // Index-only uplink for a multi-chunk record (> single AppUplink):
-            // fetch full body via BODY_REQ/BODY_CHUNK before advertising in MMR or delivering!
-            // Anti-DoS: cap P2Backfill body fetches to half the table so P2 spam floods
-            // cannot exhaust `pending_body_fetches` and starve P0/P1 records.
-            needs_body_fetch = true;
-            let is_addressed_to_me = idx.has_recipient() && idx.recipient_tag == self.cfg.node_uid;
-            // Only the intended destination (`is_target`), the record's explicit recipient
-            // (`is_addressed_to_me`), or infra nodes on broadcast frames (`dst == u32::MAX`)
-            // should send BODY_REQ against an overheard index-only AppUplink. Otherwise 15+
-            // bystander anchors/micro-anchors simultaneously BODY_REQ-storm the sleeping leaf.
-            let should_fetch =
-                is_target || is_addressed_to_me || (always_on && hdr.dst_node == u32::MAX);
-            if should_fetch && !self.record_store.contains(&idx.record_id) {
-                let prio = u8_to_priority(up.prio_flags);
-                self.enqueue_pending_body_fetch(hdr.src_node, up.event_id, idx, prio);
-                self.pump_next_body_fetch(now_ms, out);
-            }
-        } else {
-            let policy = if idx.is_latest_wins() {
-                StorePolicy::LatestWins
-            } else {
-                StorePolicy::AppendOnly
-            };
-            let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
-                || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
-            {
-                Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
-            } else {
-                None
-            };
-            let tier = record_retention_tier(u8_to_priority(up.prio_flags), &idx, trusted);
-            let _ = self.record_store.insert(idx, rec_body, policy, tier);
-            stored_record_id = Some(idx.record_id);
-            if idx.has_recipient() && idx.recipient_tag != 0 {
-                self.mailbox_bloom.insert(idx.recipient_tag as u64);
-            }
-            self.emit_record_deliver(up.event_id, idx, rec_body, out);
+        if outcome.enqueue_body_fetch {
+            let prio = u8_to_priority(up.prio_flags);
+            self.enqueue_pending_body_fetch(hdr.src_node, up.event_id, decoded.index, prio);
+            self.pump_next_body_fetch(air.now_ms, out);
+        } else if outcome.delivered_inline {
+            self.emit_record_deliver(up.event_id, decoded.index, decoded.record_body, out);
         }
-
-        if is_hilltop && self.cfg.enable_sync_circuit {
-            self.cell_interest_bloom.insert(hdr.src_node as u64);
-            if hdr.dst_node != u32::MAX && hdr.dst_node != 0 {
-                self.cell_interest_bloom.insert(hdr.dst_node as u64);
-            }
-        }
-        let mut last_seq = self.mmr.head_seq;
-        if track_mmr && !needs_body_fetch {
+        let last_seq = if outcome.track_mmr {
             let prio = u8_to_priority(up.prio_flags);
             let is_pli = (up.prio_flags & ITEM_FLAG_IS_PLI) != 0;
-            last_seq = self.record_item_in_mmr_with_record(
+            self.record_item_in_mmr_with_record(
                 up.event_id,
                 hdr.src_node,
                 up.ts_delta_ms,
                 prio,
                 is_pli,
-                stored_record_id,
+                outcome.stored_record_id,
+            )
+        } else {
+            self.mmr.head_seq
+        };
+        if let Some((rx1_token, adr_tpc)) = outcome.send_ack {
+            self.send_link_ack(
+                air.now_ms,
+                hdr.src_node,
+                up.event_id,
+                last_seq,
+                false,
+                rx1_token,
+                adr_tpc,
+                out,
             );
+            self.maybe_piggyback_rx1_bundle(air, hdr.src_node, last_seq, rx1_token, out);
         }
-
-        if always_on && is_uplink {
-            if !needs_body_fetch
-                && self.cfg.enable_uplink_ack
-                && is_target
-                && matches!(
-                    u8_to_priority(up.prio_flags),
-                    Priority::P0Sos | Priority::P1Standard
-                )
+        if let Some(at_ms) = outcome.schedule_inter_anchor_at {
+            self.last_inter_anchor_sync_ms = air.now_ms;
+            if self
+                .radio
+                .inter_anchor_sync_timer
+                .try_arm_earlier(air.now_ms, at_ms)
             {
-                let (rx1_token, adr_tpc) = if self.cfg.is_concentrator
-                    && (rx_freq_hz != self.cfg.working_freq_hz || rx_phy != self.cfg.base_phy)
-                {
-                    (
-                        PhyLeaseToken::ConcentratorRx1 {
-                            phy: rx_phy,
-                            freq_hz: rx_freq_hz,
-                        },
-                        encode_concentrator_adr_tpc(self.cfg.region, snr_db_x4),
-                    )
-                } else if !self.cfg.is_concentrator && self.cfg.enable_tpc {
-                    (
-                        PhyLeaseToken::Base,
-                        encode_single_radio_tpc_snr_byte(snr_db_x4),
-                    )
-                } else {
-                    (PhyLeaseToken::Base, 0)
-                };
-                self.send_link_ack(
-                    now_ms,
-                    hdr.src_node,
-                    up.event_id,
-                    last_seq,
-                    false,
-                    rx1_token,
-                    adr_tpc,
-                    out,
-                );
-                // Piggyback a 1-frame compact delta bundle right behind the RX1 LinkAck ONLY
-                // during quiet inter-beacon idle periods and on fast PHYs (ToA <= 400 ms) so
-                // the concentrator's half-duplex TX chain never deafens its 8 RX channels during
-                // a post-beacon TDMA rush or for slow SF8/SF9 uplinks.
-                let beacon_interval_ms = self.cfg.beacon_interval_s.saturating_mul(1_000);
-                let last_bcn_ms = self.next_beacon_at_ms.saturating_sub(beacon_interval_ms);
-                let in_post_beacon_rush =
-                    now_ms >= last_bcn_ms && now_ms < last_bcn_ms.saturating_add(3_000);
-                let near_next_beacon =
-                    self.next_beacon_at_ms > now_ms && self.next_beacon_at_ms - now_ms < 1_000;
-                let rx1_bundle_toa_ms = phy_toa_ms_ceil(rx_phy, MAX_INNER_MTU);
-                if self.cfg.is_concentrator
-                    && matches!(rx1_token, PhyLeaseToken::ConcentratorRx1 { .. })
-                    && last_seq > 1
-                    && !in_post_beacon_rush
-                    && !near_next_beacon
-                    && rx1_bundle_toa_ms <= 400
-                    && self.radio.post_beacon.is_none()
-                    && self.radio.pending_burst.is_none()
-                    && self.cursor_handoff.is_coalesce_empty()
-                {
-                    let end_seq = last_seq.saturating_sub(1);
-                    let base_seq = end_seq.saturating_sub(8);
-                    let _ = self.start_bundle_burst(
-                        now_ms,
-                        base_seq,
-                        end_seq,
-                        1,
-                        hdr.src_node,
-                        rx1_token,
-                        false,
-                        crate::iblt::ScopeMask64::ALL,
-                        out,
-                    );
-                }
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms,
+                    timer_id: TimerId::InterAnchorSync,
+                });
             }
-
-            if is_hilltop && !self.cfg.enable_fast_backbone {
-                let min_gap = self
-                    .cfg
-                    .inter_anchor_sync_interval_s
-                    .saturating_mul(1_000)
-                    .max(6_000);
-                if now_ms.saturating_sub(self.last_inter_anchor_sync_ms) >= min_gap {
-                    self.last_inter_anchor_sync_ms = now_ms;
-                    let delay = 300 + ((self.cfg.node_idx as u64 * 430) % 2_000);
-                    let at_ms = now_ms.saturating_add(delay);
-                    if self
-                        .radio
-                        .inter_anchor_sync_timer
-                        .try_arm_earlier(now_ms, at_ms)
-                    {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms,
-                            timer_id: TimerId::InterAnchorSync,
-                        });
-                    }
-                }
-            } else if is_micro && is_target {
-                let sender_is_anchor = self
-                    .find_anchor_idx_by_uid(hdr.src_node)
-                    .and_then(|idx| self.cursor_handoff.slot(idx))
-                    .is_some_and(|a| !a.is_micro_anchor);
-                if !sender_is_anchor {
-                    if let Some(up_cid) = self.micro_upstream_cell_id {
-                        let up_uid = self
-                            .find_anchor_idx(CellId(up_cid))
-                            .and_then(|idx| self.cursor_handoff.slot(idx))
-                            .map_or(up_cid, |a| a.peer_uid);
-                        self.send_single_item_bundle_now_or_coalesce(
-                            now_ms,
-                            last_seq,
-                            up_uid,
-                            PhyLeaseToken::Base,
-                            out,
-                        );
-                    }
-                }
-            }
+        }
+        if let Some(up_uid) = outcome.forward_micro_to_uid {
+            self.send_single_item_bundle_now_or_coalesce(
+                air.now_ms,
+                last_seq,
+                up_uid,
+                PhyLeaseToken::Base,
+                out,
+            );
         }
     }
 

@@ -7052,7 +7052,7 @@ fn proof_anchor_config_validate_invariants() {
 #[kani::unwind(4)]
 #[kani::solver(kissat)]
 fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
-    use crate::agent::uplink_attempt::{AckCheckDecision, UplinkAttemptTable, UplinkPhase};
+    use crate::agent::uplink::{AckCheckDecision, UplinkAttemptTable, UplinkPhase};
     use crate::agent::{NodeOutput, OutputSink, UplinkDeliveryStatus};
     use crate::dtn::Priority;
 
@@ -7201,7 +7201,7 @@ fn proof_uplink_attempt_fsm_no_silent_drop_or_p2p_bounce() {
 #[kani::unwind(18)]
 #[kani::solver(kissat)]
 fn proof_uplink_attempt_pre_tx_deferral_and_gen_isolation() {
-    use crate::agent::uplink_attempt::{AckCheckDecision, UplinkAttemptTable};
+    use crate::agent::uplink::{AckCheckDecision, UplinkAttemptTable};
     use crate::agent::{NodeOutput, OutputSink};
     use crate::dtn::Priority;
 
@@ -7304,7 +7304,7 @@ fn proof_uplink_attempt_pre_tx_deferral_and_gen_isolation() {
 #[kani::unwind(18)]
 #[kani::solver(kissat)]
 fn proof_uplink_attempt_table_backpressure_preserves_obligations() {
-    use crate::agent::uplink_attempt::{UplinkAttemptTable, UplinkTableFull};
+    use crate::agent::uplink::{UplinkAttemptTable, UplinkTableFull};
     use crate::agent::{NodeOutput, OutputSink};
     use crate::dtn::Priority;
 

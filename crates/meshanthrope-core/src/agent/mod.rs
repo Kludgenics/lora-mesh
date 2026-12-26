@@ -20,7 +20,7 @@ pub mod radio_session;
 pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
-pub mod uplink_attempt;
+pub mod uplink;
 pub use body_transfer::{
     ActiveReassembler, BodyChunkOutcome, BodyFetchStage, BodyPumpAction, BodyTransferFsm,
     LeaseRenewOutcome, PendingBodyFetch, ReasmIngestOutcome, RxPhyLease, BODY_FETCH_MAX_RETRIES,
@@ -68,7 +68,7 @@ pub use sync_schedule::{
 pub use tx_scheduler::{
     BurstPreemptError, CtrlTxQueue, PendingBurst, TxRejectReason, TxSubmitOutcome,
 };
-pub use uplink_attempt::{
+pub use uplink::{
     AckCheckDecision, DeferredRecordItem, DeferredRecordTable, PendingUplinkTimer,
     UplinkAttemptTable, UplinkFallbackPlan, UplinkPhase, UplinkRetryPlan, UplinkSlot,
     UplinkTableFull,
@@ -99,7 +99,7 @@ use crate::discovery::{
     JoinAdmissionTable, RendezvousPhase, ScheduledMicroPull, SignedDiscoveryAdvert,
     SIGNED_DISCOVERY_ADVERT_LEN,
 };
-use crate::dtn::{Priority, P2_UTIL_SUPPRESS_PCT};
+use crate::dtn::Priority;
 use crate::identity::{CryptoHash, CryptoVerifier, DeviceId};
 use crate::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier};
 use crate::mission_sleep::{
@@ -114,9 +114,8 @@ use crate::reconcile::{
     NegentropyStore, NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use crate::records::{
-    encode_inline_record, BodyChunk, BodyReq, BundleEntry, RecordEnvelope, RecordIndex,
-    ScopedRecordStore, StorePolicy, BODY_CHUNK_HDR_LEN, BODY_REQ_LEN, INLINE_BODY_MAX_LEN,
-    MAX_RECORD_BODY_BYTES, RECORD_FLAG_INLINE_BODY,
+    BodyChunk, BodyReq, BundleEntry, RecordEnvelope, RecordIndex, ScopedRecordStore, StorePolicy,
+    BODY_CHUNK_HDR_LEN, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, MAX_RECORD_BODY_BYTES,
 };
 use crate::regulatory::{
     legal_fhss_channels_for_phy, phy_max_frame_bytes, select_tx_channel, SimRegime,
@@ -1322,7 +1321,7 @@ struct NeighborEntry {
 }
 
 #[derive(Clone, Copy)]
-enum PhyLeaseToken {
+pub(crate) enum PhyLeaseToken {
     Base,
     Discovery,
     Pull {
@@ -3694,10 +3693,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn find_anchor_idx(&self, cell_id: CellId) -> Option<usize> {
         self.cursor_handoff.find_idx_by_cell(cell_id.0)
-    }
-
-    fn find_anchor_idx_by_uid(&self, uid: u32) -> Option<usize> {
-        self.cursor_handoff.find_idx_by_uid(uid)
     }
 
     fn record_neighbor(&mut self, uid: u32, is_hilltop: bool, snr_db_x4: i16, now_ms: u64) {
