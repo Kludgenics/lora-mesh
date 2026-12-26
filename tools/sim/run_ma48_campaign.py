@@ -17,7 +17,6 @@ import datetime as dt
 import hashlib
 import json
 import math
-import os
 import random
 import shutil
 import subprocess
@@ -164,7 +163,7 @@ def _quantile_sorted(vals: list[float], q: float) -> float:
     if n == 1:
         return vals[0]
     pos = q * (n - 1)
-    lo = int(math.floor(pos))
+    lo = math.floor(pos)
     hi = min(lo + 1, n - 1)
     frac = pos - lo
     return vals[lo] + frac * (vals[hi] - vals[lo])
@@ -355,7 +354,7 @@ def parse_run_file(path: Path, is_controls_json: bool) -> dict[str, Any]:
     }
 
 
-def _ratio_pct(num: float | int | None, den: float | int | None) -> float | None:
+def _ratio_pct(num: float | None, den: float | None) -> float | None:
     if num is None or den is None or float(den) <= 0.0:
         return None
     return (float(num) / float(den)) * 100.0
@@ -622,7 +621,7 @@ def aggregate_campaign(entries_by_tr_mode: dict[str, dict[str, list[dict[str, An
                     m: summarize_numeric_with_censoring([r.get(m) for r in rows]) for m in key_metrics
                 }
                 worst_sq_vals = [r["worst_squad"]["delivery_pct"] for r in rows]
-                cohort_names = sorted({cn for r in rows for cn in r["cohort_energy"].keys()})
+                cohort_names = sorted({cn for r in rows for cn in r["cohort_energy"]})
                 cohort_agg = {}
                 for cn in cohort_names:
                     cohort_agg[cn] = {
@@ -829,7 +828,7 @@ def evaluate_phase0_decisions(summary_stats: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fmt_num(val: float | int | None, digits: int = 2) -> str:
+def _fmt_num(val: float | None, digits: int = 2) -> str:
     if val is None:
         return "N/A"
     if isinstance(val, int):
@@ -856,8 +855,8 @@ def render_decision_report(
     lines.append(f"- **Seeds:** `{manifest.get('seeds')}`")
     lines.append(f"- **Archive Directory:** `{campaign_dir}`")
     lines.append(
-        f"- **Default IBLT Baseline:** `RoleTuningProfileSet::for_region` defaults to "
-        f"`reconcile_mode = rateless_iblt` in both US915 and EU868."
+        "- **Default IBLT Baseline:** `RoleTuningProfileSet::for_region` defaults to "
+        "`reconcile_mode = rateless_iblt` in both US915 and EU868."
     )
     lines.append(
         f"- **Total Wall-Clock Runtime:** `{_fmt_num(manifest.get('total_wall_s'), 1)} s` "
@@ -1118,30 +1117,33 @@ def build_jobs(
                         "parquet": bool(mode["parquet_on_seed42"] and seed == 42),
                     }
                 )
-        if tr["key"] == "austin_us915" and replay_path.is_file():
-            if not modes_filter or "replay_local_180n" in modes_filter:
-                for seed in seeds:
-                    jobs.append(
-                        {
-                            "id": f"{tr['key']}/replay_local_180n/seed_{seed}",
-                            "terrain_region": tr["key"],
-                            "terrain": tr["terrain"],
-                            "expected_terrain_source": tr["expected_terrain_source"],
-                            "region": tr["region"],
-                            "phy": tr["phy"],
-                            "mode": "replay_local_180n",
-                            "duration_s": replay_duration_s,
-                            "seed": seed,
-                            "flags": [
-                                "--trace-replay",
-                                str(replay_path),
-                                "--pair-loss",
-                                "--repair-observer",
-                            ],
-                            "is_controls_json": False,
-                            "parquet": seed == 42,
-                        }
-                    )
+        if (
+            tr["key"] == "austin_us915"
+            and replay_path.is_file()
+            and (not modes_filter or "replay_local_180n" in modes_filter)
+        ):
+            for seed in seeds:
+                jobs.append(
+                    {
+                        "id": f"{tr['key']}/replay_local_180n/seed_{seed}",
+                        "terrain_region": tr["key"],
+                        "terrain": tr["terrain"],
+                        "expected_terrain_source": tr["expected_terrain_source"],
+                        "region": tr["region"],
+                        "phy": tr["phy"],
+                        "mode": "replay_local_180n",
+                        "duration_s": replay_duration_s,
+                        "seed": seed,
+                        "flags": [
+                            "--trace-replay",
+                            str(replay_path),
+                            "--pair-loss",
+                            "--repair-observer",
+                        ],
+                        "is_controls_json": False,
+                        "parquet": seed == 42,
+                    }
+                )
     return jobs
 
 
@@ -1187,9 +1189,9 @@ def execute_job(
     proc = subprocess.run(
         cmd,
         cwd=str(data_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
+        check=False,
     )
     elapsed_s = time.monotonic() - t0
     if proc.returncode != 0:
@@ -1239,9 +1241,9 @@ def execute_job(
 def _git_rev(repo_dir: Path) -> str:
     out = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
+        check=False,
     )
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else "unknown"
 
@@ -1353,7 +1355,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     manifest = {
         "schema_version": 1,
-        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "generated_utc": dt.datetime.now(dt.UTC).isoformat(),
         "git_commit": revision,
         "binary_path": str(bin_path),
         "data_root": str(data_root),

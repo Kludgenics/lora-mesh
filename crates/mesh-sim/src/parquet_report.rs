@@ -345,10 +345,15 @@ pub(crate) fn parse_databundle_raw_spans(
     Some(spans)
 }
 
+/// Minimum chunk count for a multi-chunk `DataBundle` tracked by `TxMultiChunkTracker`.
+const MIN_TRACKED_CHUNKS: u8 = 2;
+/// Maximum chunk count tracked per multi-chunk `DataBundle` (bounds `TxBundleRecord::chunks`).
+const MAX_TRACKED_CHUNKS: usize = 4;
+
 #[derive(Clone, Debug)]
 struct TxBundleRecord {
     total_chunks: u8,
-    chunks: [Option<Vec<u8>>; 4],
+    chunks: [Option<Vec<u8>>; MAX_TRACKED_CHUNKS],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -404,7 +409,9 @@ impl TxMultiChunkTracker {
         let Ok(ch) = ChunkHeader::decode(&body[DATA_BUNDLE_HDR_LEN..]) else {
             return false;
         };
-        if !(2..=4).contains(&ch.total_chunks) || ch.chunk_idx >= ch.total_chunks {
+        if !(MIN_TRACKED_CHUNKS..=MAX_TRACKED_CHUNKS as u8).contains(&ch.total_chunks)
+            || ch.chunk_idx >= ch.total_chunks
+        {
             return false;
         }
         let chunk_payload = &body[DATA_BUNDLE_HDR_LEN + CHUNK_HDR_LEN..];
@@ -424,7 +431,7 @@ impl TxMultiChunkTracker {
                 let bid = self.bundles.len();
                 self.bundles.push(TxBundleRecord {
                     total_chunks: ch.total_chunks,
-                    chunks: [None, None, None, None],
+                    chunks: std::array::from_fn(|_| None),
                 });
                 self.active.insert(key, bid);
                 bid

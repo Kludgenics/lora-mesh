@@ -18,6 +18,7 @@ class CiPolicyTests(unittest.TestCase):
     def test_solver_checks_enforce_individual_30_second_limits(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("--harness-timeout 30s", workflow)
+        self.assertIn("cargo kani -p meshanthrope-device", workflow)
         self.assertIn("cargo kani -p mesh-forwarding-api", workflow)
         self.assertIn("cargo kani -p meshtastic-forwarding", workflow)
         self.assertIn("cargo kani -p mesh-sim-scoring", workflow)

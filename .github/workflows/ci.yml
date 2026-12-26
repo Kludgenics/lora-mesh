@@ -59,6 +59,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Sync Optuna Python environment
+        run: uv sync --locked --project tools/optuna
       - name: Test and replay conformance traces
         run: cargo test --locked --workspace
       - name: Replay decoded Meshtastic oracle captures
@@ -97,7 +100,8 @@ jobs:
           infra/scripts/proof_changes.py
       - name: Python tests and CI policy
         run: |
-          python -m unittest discover -s tools/mqtt-capture -p 'test_*.py'
+          uv run --with 'pyarrow>=15.0' python -m unittest discover -s tools/mqtt-capture -p 'test_*.py'
+          python -m unittest discover -s tools/sim -p 'test_*.py'
           python -m unittest formal/quint/test_itf_replay.py
           python -m unittest discover -s infra/tests -p 'test_*.py'
       - name: JavaScript syntax
@@ -125,10 +129,9 @@ jobs:
         run: npm ci --ignore-scripts --prefix formal/quint
       - name: Typecheck Quint models
         run: |
-          formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_reconcile.qnt
-          formal/quint/node_modules/.bin/quint typecheck formal/quint/lora_inductive_proofs.qnt
-          formal/quint/node_modules/.bin/quint typecheck formal/quint/wire_sync_fix_proofs.qnt
-          formal/quint/node_modules/.bin/quint typecheck formal/quint/meshtastic_forwarding.qnt
+          for spec in formal/quint/*.qnt; do
+            formal/quint/node_modules/.bin/quint typecheck "$spec"
+          done
       - name: Install verified Apalache distribution
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/apalache.tgz" https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz
@@ -139,17 +142,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p _apalache-out/server
-          pids=()
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_power_sleep_config --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8824 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8825 formal/quint/lora_inductive_proofs.qnt & pids+=($!)
-          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8826 formal/quint/lora_reconcile.qnt & pids+=($!)
-          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=10 --invariant=inv_all --server-endpoint=localhost:8827 formal/quint/meshtastic_forwarding.qnt & pids+=($!)
-          formal/quint/node_modules/.bin/quint test formal/quint/wire_sync_fix_proofs.qnt & pids+=($!)
-          for pid in "${pids[@]}"; do
-            wait "$pid"
-          done
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_power_sleep_config --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8824 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8825 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8826 formal/quint/lora_reconcile.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=10 --invariant=inv_all --server-endpoint=localhost:8827 formal/quint/meshtastic_forwarding.qnt
+          formal/quint/node_modules/.bin/quint test formal/quint/wire_sync_fix_proofs.qnt
 
   quint-sim:
     needs: proof-plan
@@ -212,6 +211,7 @@ jobs:
           args: -p meshanthrope-core -j 2 --output-format=terse -Z unstable-options --harness-timeout 30s
       - name: Check forwarding Kani proofs with per-harness limits
         run: |
+          cargo kani -p meshanthrope-device -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
           cargo kani -p mesh-forwarding-api -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
           cargo kani -p meshtastic-forwarding -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
           cargo kani -p mesh-sim-scoring -j 2 -Z unstable-options --harness-timeout 30s --output-format=terse
@@ -245,7 +245,7 @@ jobs:
       - name: Scan Git history for secrets
         run: |
           go install github.com/zricethezav/gitleaks/v8@v8.30.0
-          "$(go env GOPATH)/bin/gitleaks" git --redact --exit-code 1 .
+          "$(go env GOPATH)/bin/gitleaks" git --redact --exit-code 1 -v .
       - name: Audit Rust dependencies
         run: |
           cargo install cargo-audit --locked --version 0.23.0
@@ -278,7 +278,7 @@ jobs:
         language: [python, javascript-typescript]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
-      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

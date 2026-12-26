@@ -16,7 +16,7 @@ use crate::location::{
     PositionFix, HEADING_DEG_X100_MAX, HEADING_UNKNOWN, LAT_1E7_MAX, LAT_1E7_MIN, LON_1E7_MAX,
     LON_1E7_MIN, POSITION_FIX_WIRE_LEN,
 };
-use crate::roster::{NodeInfoCard, MAX_LONG_NAME_LEN, NODE_INFO_MIN_WIRE_LEN};
+use crate::roster::{NodeInfoCard, NODE_INFO_MIN_WIRE_LEN};
 use crate::telemetry::{
     OwnerDiagnostics, PublicVitals, TelemetryRequest, TelemetryResponse, OWNER_DIAG_WIRE_LEN,
     PUBLIC_VITALS_WIRE_LEN, TELEMETRY_REQ_OWNER_LEN, TELEMETRY_REQ_PUBLIC_LEN,
@@ -342,7 +342,7 @@ fn proof_board_chat_bijective_canonical() {
     let ts_ms: u64 = kani::any();
     let text: [u8; 4] = kani::any();
 
-    let Ok(mut msg) = ChatMessage::new(scope_id, origin_uid, msg_seq, ts_ms, &text) else {
+    let Ok(msg) = ChatMessage::new(scope_id, origin_uid, msg_seq, ts_ms, &text) else {
         panic!("valid chat");
     };
     let rec = BoardRecord::Chat(msg);

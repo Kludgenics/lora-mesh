@@ -1203,13 +1203,13 @@ def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
                         break
                     act = st.get("lastAction")
                     tag = act.get("tag") if isinstance(act, dict) else None
-                    if tag in expected_actions:
+                    if isinstance(tag, str) and tag in expected_actions:
                         observed_actions.add(tag)
                 if expected_actions and observed_actions != expected_actions:
                     errs.append(
                         f"{name} ITF missing action coverage: {sorted(expected_actions - observed_actions)}"
                     )
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError) as exc:
                 errs.append(f"Invalid {name} ITF JSON: {exc}")
 
         if not rs_path.exists():

@@ -1161,11 +1161,6 @@ fn cli_and_batch_defaults_match_across_all_reconcile_modes_and_canonicalize_lega
 
 #[test]
 fn adversarial_optuna_sampling_validates_across_every_region_and_phy() {
-    let py_bin = if std::path::Path::new("../../tools/optuna/.venv/bin/python").exists() {
-        "../../tools/optuna/.venv/bin/python"
-    } else {
-        "python3"
-    };
     let script = r#"
 import json, sys, optuna
 sys.path.insert(0, "../../tools/optuna")
@@ -1183,11 +1178,31 @@ for region in ("us915", "eu868"):
         out.append({"region": region, "phy": phy, "candidates": cands})
 print(json.dumps(out))
 "#;
-    let output = Command::new(py_bin)
-        .arg("-c")
-        .arg(script)
+    let output = if std::path::Path::new("../../tools/optuna/.venv/bin/python").exists() {
+        Command::new("../../tools/optuna/.venv/bin/python")
+            .arg("-c")
+            .arg(script)
+            .output()
+    } else if Command::new("uv")
+        .arg("--version")
         .output()
-        .expect("failed to invoke Python Optuna sampler");
+        .is_ok_and(|o| o.status.success())
+    {
+        Command::new("uv")
+            .args([
+                "run",
+                "--locked",
+                "--project",
+                "../../tools/optuna",
+                "python",
+                "-c",
+                script,
+            ])
+            .output()
+    } else {
+        Command::new("python3").arg("-c").arg(script).output()
+    }
+    .expect("failed to invoke Python Optuna sampler");
     assert!(
         output.status.success(),
         "Optuna sampler script failed: {}",

@@ -1523,3 +1523,56 @@ fn multichunk_databundle_sim_ether_attributes_exact_bytes_and_excludes_infra_ene
     assert_eq!(civic.median_leaf_mah_per_day, Some(3.0));
     assert_eq!(civic.p95_leaf_mah_per_day, Some(4.0));
 }
+
+#[test]
+fn ma57_us915_cohorts_burst_smoke_unknown_share_below_5pct_and_zero_conservation_violations() {
+    let terrain = TerrainGrid::procedural_hill_country(12_000.0, 12_000.0, 48, 48);
+    let bundle = build_cohort_scenario(
+        &terrain,
+        &CohortScenarioOptions {
+            seed: 42,
+            duration_s: 300,
+            ..CohortScenarioOptions::default()
+        },
+    )
+    .expect("build US915 CohortsBurst smoke scenario");
+    let cfg = SimConfig::for_region(RegionConfig::Us915, PhyPreset::ShortFast);
+    let res =
+        run_head_to_head_with_audience(&terrain, &bundle.scenario, &cfg, &bundle.audience, &[]);
+    assert_eq!(res.runs.len(), 3);
+    for run in &res.runs {
+        let sc = run
+            .scoped_score
+            .as_ref()
+            .expect("scoped_score must be populated");
+        let ext = sc
+            .extended_metrics
+            .as_ref()
+            .expect("extended_metrics must be populated");
+        let rx = &ext.rx_attribution;
+        let bucket_sum = rx.relevant_app_bytes
+            + rx.irrelevant_app_bytes
+            + rx.mixed_frame_overhead_bytes
+            + rx.control_bytes
+            + rx.unknown_bytes;
+        assert_eq!(
+            bucket_sum, rx.total_all_rx_bytes,
+            "{:?}: RX 5-bucket byte conservation violation ({bucket_sum} != {})",
+            run.summary.protocol, rx.total_all_rx_bytes
+        );
+        if run.summary.protocol == ProtocolKind::AnchorBeaconed {
+            assert!(
+                rx.total_all_rx_bytes > 0,
+                "AnchorBeaconed smoke must observe RX bytes"
+            );
+            let unknown_share_pct =
+                (rx.unknown_bytes as f64) * 100.0 / (rx.total_all_rx_bytes as f64);
+            assert!(
+                unknown_share_pct < 5.0,
+                "MA-57: AnchorBeaconed unknown_share_pct {unknown_share_pct:.3}% >= 5.0% (unknown={}, total={})",
+                rx.unknown_bytes,
+                rx.total_all_rx_bytes
+            );
+        }
+    }
+}

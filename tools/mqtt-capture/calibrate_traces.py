@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import itertools
 import json
 import math
 import struct
@@ -65,7 +66,7 @@ class InjectiveAnonymizer:
     """Deterministic HMAC-SHA256 anonymizer guaranteed collision-free on node IDs."""
 
     def __init__(self, seed: int = 42) -> None:
-        self._salt = hashlib.sha256(f"ma47-replay-anonymizer-seed-{seed}".encode("utf-8")).digest()
+        self._salt = hashlib.sha256(f"ma47-replay-anonymizer-seed-{seed}".encode()).digest()
         self._raw_to_pseudo: dict[int, int] = {BROADCAST_NODE_ID: BROADCAST_NODE_ID}
         self._used_pseudo: set[int] = {BROADCAST_NODE_ID}
         self._channel_map: dict[str, str] = {}
@@ -95,7 +96,7 @@ class InjectiveAnonymizer:
         existing = self._channel_map.get(raw_channel)
         if existing is not None:
             return existing
-        digest = hmac.new(self._salt, f"ch:{raw_channel}".encode("utf-8"), hashlib.sha256).hexdigest()
+        digest = hmac.new(self._salt, f"ch:{raw_channel}".encode(), hashlib.sha256).hexdigest()
         label = f"ch_{digest[:12]}"
         self._channel_map[raw_channel] = label
         return label
@@ -104,7 +105,7 @@ class InjectiveAnonymizer:
         existing = self._gw_map.get(raw_gw)
         if existing is not None:
             return existing
-        digest = hmac.new(self._salt, f"gw:{raw_gw}".encode("utf-8"), hashlib.sha256).hexdigest()
+        digest = hmac.new(self._salt, f"gw:{raw_gw}".encode(), hashlib.sha256).hexdigest()
         tag = f"gw_{digest[:10]}"
         self._gw_map[raw_gw] = tag
         return tag
@@ -276,7 +277,7 @@ def compute_local_gaps(
             continue
         group_sizes.append(len(pkt_map))
         times = sorted(pkt_map.values())
-        for t0, t1 in zip(times, times[1:]):
+        for t0, t1 in itertools.pairwise(times):
             gaps_s.append((t1 - t0) / 1000.0)
 
     n = len(gaps_s)

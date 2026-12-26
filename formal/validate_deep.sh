@@ -18,14 +18,14 @@ run() {
     if (( status != 0 )); then failures=$((failures + 1)); fi
 }
 
-for package in meshanthrope-core meshanthrope-apps mesh-forwarding-api meshtastic-forwarding mesh-sim-scoring; do
+for package in meshanthrope-core meshanthrope-device meshanthrope-apps mesh-forwarding-api meshtastic-forwarding mesh-sim-scoring; do
     run cargo kani -p "$package" -j 2 --output-format=terse -Z unstable-options --harness-timeout "${budget}s"
 done
 run python3 formal/verify_formal_sync.py --alloy-timeout "$budget"
 
 quint=formal/quint/node_modules/.bin/quint
-for model in lora_reconcile lora_inductive_proofs wire_sync_fix_proofs meshtastic_forwarding scoped_records; do
-    run "$quint" typecheck "formal/quint/${model}.qnt"
+for spec in formal/quint/*.qnt; do
+    run "$quint" typecheck "$spec"
 done
 for main in ind_regulatory_storm ind_reconcile_ferry_micro ind_power_sleep_config ind_identity_acl; do
     run timeout "${budget}s" "$quint" verify "--main=$main" --inductive-invariant=ind_all --invariant=inv_all \
