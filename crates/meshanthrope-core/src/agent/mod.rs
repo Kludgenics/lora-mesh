@@ -1902,7 +1902,7 @@ pub struct AnchorBeaconedAgent<
     nonce_guard: RebootNonceGuard,
     rx_replay: ReplayWindow,
     seen_bitmap: EventSeenBitmap,
-    mailbox: [MailboxSlot; 16],
+    mailbox: [Option<MailboxSlot>; 16],
     mailbox_bloom: RecipientBloom64,
     cell_interest_bloom: RecipientBloom64,
     peer_interest_blooms: [u32; MAX_NEIGHBORS],
@@ -2028,7 +2028,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
             seen_bitmap: EventSeenBitmap::new(),
-            mailbox: [MailboxSlot::EMPTY; 16],
+            mailbox: [None; 16],
             mailbox_bloom: RecipientBloom64::new(),
             cell_interest_bloom: RecipientBloom64::new(),
             peer_interest_blooms: [0u32; MAX_NEIGHBORS],
@@ -2089,7 +2089,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ///     fn verify_ed25519(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> bool { false }
     /// }
     /// impl AeadCipher for DocCrypto {
-    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> [u8; 16] { [0; 16] }
+    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> Result<[u8; 16], CryptoError> { Ok([0; 16]) }
     ///     fn decrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 16]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
     ///     fn decrypt_in_place_truncated_4b(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 4]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
     /// }
@@ -2114,7 +2114,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ///     fn verify_ed25519(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> bool { false }
     /// }
     /// impl AeadCipher for DocCrypto {
-    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> [u8; 16] { [0; 16] }
+    ///     fn encrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8]) -> Result<[u8; 16], CryptoError> { Ok([0; 16]) }
     ///     fn decrypt_in_place_detached(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 16]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
     ///     fn decrypt_in_place_truncated_4b(&self, _: &[u8; 32], _: &[u8; 12], _: &[u8], _: &mut [u8], _: &[u8; 4]) -> Result<(), CryptoError> { Err(CryptoError::AuthenticationFailed) }
     /// }
@@ -2192,7 +2192,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             nonce_guard: RebootNonceGuard::new(1),
             rx_replay: ReplayWindow::new(),
             seen_bitmap: EventSeenBitmap::new(),
-            mailbox: [MailboxSlot::EMPTY; 16],
+            mailbox: [None; 16],
             mailbox_bloom: RecipientBloom64::new(),
             cell_interest_bloom: RecipientBloom64::new(),
             peer_interest_blooms: [0u32; MAX_NEIGHBORS],
@@ -2305,7 +2305,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.nonce_guard = RebootNonceGuard::new(1);
         self.rx_replay = ReplayWindow::new();
         self.seen_bitmap = EventSeenBitmap::new();
-        self.mailbox = [MailboxSlot::EMPTY; 16];
+        self.mailbox = [None; 16];
         self.mailbox_bloom = RecipientBloom64::new();
         self.join_admission = JoinAdmissionTable::new();
         self.cold = cold;
@@ -2462,7 +2462,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         );
         self.rtc_valid = false;
         self.reg.wake_from_deep_sleep(now_ms, false);
-        self.leaf_sync.reset_with_views(&mut self.ulp_cache);
+        self.leaf_sync.reset(&mut self.ulp_cache);
         self.discovery_join.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
@@ -3088,7 +3088,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub fn set_warm_working_lease(&mut self, cell_id: u32, issued_at_s: u64, ttl_s: u32) {
-        self.leaf_sync.set_warm_working_lease_with_views(
+        self.leaf_sync.set_warm_working_lease(
             cell_id,
             self.cfg.working_freq_hz,
             self.active_epoch,

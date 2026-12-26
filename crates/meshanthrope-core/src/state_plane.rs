@@ -13,7 +13,6 @@ pub const STATE_PLANE_BUCKETS: usize = 16;
 /// One bounded slot in [`LatestStateTable`] (`32 B` compact `#![no_std]` layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatestStateSlot {
-    pub occupied: bool,
     pub dirty: bool,
     pub kind_tag: u8,
     pub priority_flags: u8,
@@ -25,7 +24,6 @@ pub struct LatestStateSlot {
 
 impl LatestStateSlot {
     pub const EMPTY: Self = Self {
-        occupied: false,
         dirty: false,
         kind_tag: 0,
         priority_flags: 0,
@@ -61,7 +59,7 @@ const fn slot_fingerprint(origin_uid: u32, kind_tag: u8, event_id: u32, ts_delta
 /// Bounded `#![no_std]` latest-wins state table keyed by `(origin_uid, kind_tag)`.
 #[derive(Clone, Copy, Debug)]
 pub struct LatestStateTable<const CAP: usize> {
-    slots: [LatestStateSlot; CAP],
+    slots: [Option<LatestStateSlot>; CAP],
     len: usize,
     dirty_bucket_mask: u16,
     state_fp: u64,
@@ -76,7 +74,7 @@ impl<const CAP: usize> Default for LatestStateTable<CAP> {
 impl<const CAP: usize> LatestStateTable<CAP> {
     pub const fn new() -> Self {
         Self {
-            slots: [LatestStateSlot::EMPTY; CAP],
+            slots: [None; CAP],
             len: 0,
             dirty_bucket_mask: 0,
             state_fp: 0,
@@ -85,7 +83,7 @@ impl<const CAP: usize> LatestStateTable<CAP> {
 
     /// Clear all volatile state atomically on `cold_boot()` / `reset()`.
     pub fn clear(&mut self) {
-        self.slots = [LatestStateSlot::EMPTY; CAP];
+        self.slots = [None; CAP];
         self.len = 0;
         self.dirty_bucket_mask = 0;
         self.state_fp = 0;
@@ -116,15 +114,19 @@ impl<const CAP: usize> LatestStateTable<CAP> {
     pub fn lookup_by_event_id(&self, event_id: u32) -> Option<&LatestStateSlot> {
         let mut i = 0;
         while i < CAP {
-            if self.slots[i].occupied && self.slots[i].event_id == event_id {
-                return Some(&self.slots[i]);
+            if let Some(ref s) = self.slots[i] {
+                if s.event_id == event_id {
+                    return Some(s);
+                }
             }
             i += 1;
         }
         None
     }
 
-    /// Upsert a latest-wins state item keyed by `(origin_uid, kind_tag)`.
+    /// Upsert a latest-wins state item keyed by `(origin_uid, kind_tag)` carrying its
+    /// optional `ScopedRecordStore` `record_id` so `FLAG_BUNDLE_STATE_SYNC` bursts transmit full
+    /// indexed records rather than metadata-only stubs.
     ///
     /// - Strictly monotonic on `(ts_delta_ms, event_id)`: older or duplicate updates are
     ///   rejected with `StateUpsertOutcome::StaleOrDuplicate` and never overwrite newer state.
@@ -139,41 +141,16 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         ts_delta_ms: u32,
         priority_flags: u8,
         mark_dirty: bool,
-    ) -> StateUpsertOutcome {
-        self.upsert_with_record(
-            origin_uid,
-            kind_tag,
-            event_id,
-            ts_delta_ms,
-            priority_flags,
-            mark_dirty,
-            None,
-        )
-    }
-
-    /// Upsert a latest-wins state item keyed by `(origin_uid, kind_tag)` carrying its
-    /// `ScopedRecordStore` `record_id` so `FLAG_BUNDLE_STATE_SYNC` bursts transmit full
-    /// indexed records rather than metadata-only stubs.
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_with_record(
-        &mut self,
-        origin_uid: u32,
-        kind_tag: u8,
-        event_id: u32,
-        ts_delta_ms: u32,
-        priority_flags: u8,
-        mark_dirty: bool,
         record_id: Option<[u8; 16]>,
     ) -> StateUpsertOutcome {
         if CAP == 0 {
             return StateUpsertOutcome::StaleOrDuplicate;
         }
         let mut free_idx: Option<usize> = None;
-        let mut oldest_idx = 0usize;
+        let mut oldest: Option<(usize, LatestStateSlot)> = None;
         let mut i = 0;
         while i < CAP {
-            let s = &self.slots[i];
-            if s.occupied {
+            if let Some(s) = self.slots[i] {
                 if s.origin_uid == origin_uid && s.kind_tag == kind_tag {
                     let is_newer = ts_delta_ms > s.ts_delta_ms
                         || (ts_delta_ms == s.ts_delta_ms && event_id > s.event_id);
@@ -184,8 +161,7 @@ impl<const CAP: usize> LatestStateTable<CAP> {
                         slot_fingerprint(s.origin_uid, s.kind_tag, s.event_id, s.ts_delta_ms);
                     let new_fp = slot_fingerprint(origin_uid, kind_tag, event_id, ts_delta_ms);
                     self.state_fp ^= old_fp ^ new_fp;
-                    self.slots[i] = LatestStateSlot {
-                        occupied: true,
+                    self.slots[i] = Some(LatestStateSlot {
                         dirty: mark_dirty,
                         kind_tag,
                         priority_flags,
@@ -193,14 +169,18 @@ impl<const CAP: usize> LatestStateTable<CAP> {
                         event_id,
                         ts_delta_ms,
                         record_id,
-                    };
+                    });
                     if mark_dirty {
                         self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);
                     }
                     return StateUpsertOutcome::Superseded;
                 }
-                if s.ts_delta_ms < self.slots[oldest_idx].ts_delta_ms {
-                    oldest_idx = i;
+                match oldest {
+                    None => oldest = Some((i, s)),
+                    Some((_, cur_old)) if s.ts_delta_ms < cur_old.ts_delta_ms => {
+                        oldest = Some((i, s));
+                    }
+                    Some(_) => {}
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(i);
@@ -213,22 +193,19 @@ impl<const CAP: usize> LatestStateTable<CAP> {
             self.len += 1;
             self.state_fp ^= new_fp;
             idx
-        } else {
-            let evicted = self.slots[oldest_idx];
-            if evicted.occupied {
-                let old_fp = slot_fingerprint(
-                    evicted.origin_uid,
-                    evicted.kind_tag,
-                    evicted.event_id,
-                    evicted.ts_delta_ms,
-                );
-                self.state_fp ^= old_fp;
-            }
-            self.state_fp ^= new_fp;
+        } else if let Some((oldest_idx, evicted)) = oldest {
+            let old_fp = slot_fingerprint(
+                evicted.origin_uid,
+                evicted.kind_tag,
+                evicted.event_id,
+                evicted.ts_delta_ms,
+            );
+            self.state_fp ^= old_fp ^ new_fp;
             oldest_idx
+        } else {
+            return StateUpsertOutcome::StaleOrDuplicate;
         };
-        self.slots[target] = LatestStateSlot {
-            occupied: true,
+        self.slots[target] = Some(LatestStateSlot {
             dirty: mark_dirty,
             kind_tag,
             priority_flags,
@@ -236,7 +213,7 @@ impl<const CAP: usize> LatestStateTable<CAP> {
             event_id,
             ts_delta_ms,
             record_id,
-        };
+        });
         if mark_dirty {
             self.dirty_bucket_mask |= 1u16 << state_bucket_for_origin(origin_uid);
         }
@@ -249,10 +226,12 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         let mut written = 0usize;
         let mut i = 0;
         while i < CAP && written < out.len() {
-            if self.slots[i].occupied && self.slots[i].dirty {
-                self.slots[i].dirty = false;
-                out[written] = self.slots[i];
-                written += 1;
+            if let Some(ref mut s) = self.slots[i] {
+                if s.dirty {
+                    s.dirty = false;
+                    out[written] = *s;
+                    written += 1;
+                }
             }
             i += 1;
         }
@@ -260,8 +239,10 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         let mut rem_mask = 0u16;
         let mut j = 0;
         while j < CAP {
-            if self.slots[j].occupied && self.slots[j].dirty {
-                rem_mask |= 1u16 << state_bucket_for_origin(self.slots[j].origin_uid);
+            if let Some(s) = self.slots[j] {
+                if s.dirty {
+                    rem_mask |= 1u16 << state_bucket_for_origin(s.origin_uid);
+                }
             }
             j += 1;
         }
@@ -274,10 +255,10 @@ impl<const CAP: usize> LatestStateTable<CAP> {
         let mut written = 0usize;
         let mut i = 0;
         while i < CAP && written < out.len() {
-            if self.slots[i].occupied {
-                let bit = 1u16 << state_bucket_for_origin(self.slots[i].origin_uid);
+            if let Some(s) = self.slots[i] {
+                let bit = 1u16 << state_bucket_for_origin(s.origin_uid);
                 if (bucket_mask & bit) != 0 {
-                    out[written] = self.slots[i];
+                    out[written] = s;
                     written += 1;
                 }
             }
@@ -299,15 +280,15 @@ mod tests {
 
         // Insert two distinct kinds for same origin (0x12 -> bucket 2) and one for origin 0x25 (bucket 5)
         assert_eq!(
-            t.upsert(0x12, 1, 10, 100, 0x05, true),
+            t.upsert(0x12, 1, 10, 100, 0x05, true, None),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(
-            t.upsert(0x12, 2, 11, 100, 0x05, true),
+            t.upsert(0x12, 2, 11, 100, 0x05, true, None),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(
-            t.upsert(0x25, 1, 12, 110, 0x05, true),
+            t.upsert(0x25, 1, 12, 110, 0x05, true, None),
             StateUpsertOutcome::Inserted
         );
         assert_eq!(t.len(), 3);
@@ -316,18 +297,18 @@ mod tests {
         // Stale or duplicate must be rejected without modifying state_fp
         let fp_before = t.state_fp();
         assert_eq!(
-            t.upsert(0x12, 1, 9, 99, 0x05, true),
+            t.upsert(0x12, 1, 9, 99, 0x05, true, None),
             StateUpsertOutcome::StaleOrDuplicate
         );
         assert_eq!(
-            t.upsert(0x12, 1, 10, 100, 0x05, true),
+            t.upsert(0x12, 1, 10, 100, 0x05, true, None),
             StateUpsertOutcome::StaleOrDuplicate
         );
         assert_eq!(t.state_fp(), fp_before);
 
         // Strictly newer supersedes in place without growing len
         assert_eq!(
-            t.upsert(0x12, 1, 20, 200, 0x05, true),
+            t.upsert(0x12, 1, 20, 200, 0x05, true, None),
             StateUpsertOutcome::Superseded
         );
         assert_eq!(t.len(), 3);
@@ -357,10 +338,10 @@ mod tests {
     fn state_fp_is_order_independent() {
         let mut a: LatestStateTable<8> = LatestStateTable::new();
         let mut b: LatestStateTable<8> = LatestStateTable::new();
-        a.upsert(1, 0, 100, 500, 0x05, true);
-        a.upsert(2, 0, 200, 600, 0x05, true);
-        b.upsert(2, 0, 200, 600, 0x05, true);
-        b.upsert(1, 0, 100, 500, 0x05, true);
+        a.upsert(1, 0, 100, 500, 0x05, true, None);
+        a.upsert(2, 0, 200, 600, 0x05, true, None);
+        b.upsert(2, 0, 200, 600, 0x05, true, None);
+        b.upsert(1, 0, 100, 500, 0x05, true, None);
         assert_eq!(a.state_fp(), b.state_fp());
     }
 }

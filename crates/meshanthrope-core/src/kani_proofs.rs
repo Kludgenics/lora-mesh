@@ -32,9 +32,9 @@ use crate::crypto::{
 use crate::discovery::{drift_guard_ms, RendezvousPhase};
 use crate::dtn::{AirtimeBucket, Priority, DC_RESERVE_PCT, P2_UTIL_SUPPRESS_PCT};
 use crate::identity::{
-    authorize_owner_command, authorize_owner_command_with_approvals, verify_sender_binding,
-    ControlAction, CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceIdentityState,
-    DeviceOwnerAcl, IdentityError, OwnerApproval, OwnerControlCmd, OwnerId, OwnerRole,
+    authorize_owner_command, verify_sender_binding, ControlAction, CryptoHash, CryptoVerifier,
+    DeviceCert, DeviceId, DeviceIdentityState, DeviceOwnerAcl, IdentityError, OwnerApproval,
+    OwnerControlCmd, OwnerId, OwnerRole,
 };
 use crate::mailbox::{
     insert_mailbox, MailboxSlot, RecipientBloom64, RepTier, MAX_MAILBOXES, P0_PER_PUBKEY_QUOTA,
@@ -106,7 +106,7 @@ impl AeadCipher for KaniMockHash {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], CryptoError> {
         KaniMockAead.encrypt_in_place_detached(key, nonce12, aad, buffer)
     }
 
@@ -169,13 +169,13 @@ impl AeadCipher for KaniMockAead {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], CryptoError> {
         let mut i = 0usize;
         while i < buffer.len() {
             buffer[i] ^= Self::keystream_byte(key, nonce12, i);
             i += 1;
         }
-        Self::mac(key, nonce12, aad, buffer)
+        Ok(Self::mac(key, nonce12, aad, buffer))
     }
 
     fn decrypt_in_place_detached(
@@ -365,18 +365,17 @@ fn proof_negentropy_range_split_terminates_and_fits_mtu() {
 #[kani::proof]
 #[kani::unwind(17)]
 fn proof_mailbox_per_pubkey_quota_anti_dos() {
-    let mut slots = [MailboxSlot::EMPTY; MAX_MAILBOXES];
+    let mut slots: [Option<MailboxSlot>; MAX_MAILBOXES] = [None; MAX_MAILBOXES];
     let attacker: u32 = 0xDEAD_BEEF;
 
     for i in 0..PER_PUBKEY_QUOTA {
-        slots[i] = MailboxSlot {
-            occupied: true,
+        slots[i] = Some(MailboxSlot {
             sender_hash: attacker,
             recipient_tag: 0,
             is_p0: false,
             tier: RepTier::Unverified,
             age: i as u16,
-        };
+        });
     }
     assert!(!insert_mailbox(
         &mut slots,
@@ -405,30 +404,34 @@ fn proof_mailbox_per_pubkey_quota_anti_dos() {
     ));
     let attacker_p0 = slots
         .iter()
-        .filter(|s| s.occupied && s.sender_hash == attacker && s.is_p0)
+        .filter_map(|s| *s)
+        .filter(|s| s.sender_hash == attacker && s.is_p0)
         .count();
     assert!(attacker_p0 <= P0_PER_PUBKEY_QUOTA);
 
-    let mut full = [MailboxSlot {
-        occupied: true,
+    let mut full = [Some(MailboxSlot {
         sender_hash: 1,
         recipient_tag: 0,
         is_p0: false,
         tier: RepTier::Allowlisted,
         age: 10,
-    }; MAX_MAILBOXES];
-    full[0].tier = RepTier::PowBacked;
-    full[0].age = 50;
-    full[1].tier = RepTier::Unverified;
-    full[1].age = 1;
+    }); MAX_MAILBOXES];
+    if let Some(s) = full[0].as_mut() {
+        s.tier = RepTier::PowBacked;
+        s.age = 50;
+    }
+    if let Some(s) = full[1].as_mut() {
+        s.tier = RepTier::Unverified;
+        s.age = 1;
+    }
     assert!(insert_mailbox(
         &mut full,
         0xCAFE_BABE,
         false,
         RepTier::PowBacked
     ));
-    assert!(full[1].sender_hash == 0xCAFE_BABE);
-    assert!(full[0].tier == RepTier::PowBacked);
+    assert!(full[1].is_some_and(|s| s.sender_hash == 0xCAFE_BABE));
+    assert!(full[0].is_some_and(|s| s.tier == RepTier::PowBacked));
 }
 
 #[kani::proof]
@@ -795,7 +798,7 @@ fn proof_identity_user_device_separation_and_anti_spoofing() {
         sig,
     };
     assert!(matches!(
-        authorize_owner_command(&self_cmd, &mut id_state, 110, &verifier),
+        authorize_owner_command(&self_cmd, &[], &mut id_state, 110, &verifier),
         Err(IdentityError::DeviceCannotSelfAuthorize)
     ));
 
@@ -903,7 +906,7 @@ fn proof_multi_owner_acl_monotonic_cmd_and_threshold() {
 
     // 1-of-2 MUST fail threshold
     assert!(matches!(
-        authorize_owner_command(&cmd, &mut state, 60, &verifier),
+        authorize_owner_command(&cmd, &[], &mut state, 60, &verifier),
         Err(IdentityError::InsufficientThresholdApprovals)
     ));
 
@@ -914,11 +917,9 @@ fn proof_multi_owner_acl_monotonic_cmd_and_threshold() {
         owner_id: owner_b,
         sig: sig_b,
     };
-    assert!(
-        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier).is_ok()
-    );
+    assert!(authorize_owner_command(&cmd, &[appr_b], &mut state, 60, &verifier).is_ok());
     assert!(matches!(
-        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier),
+        authorize_owner_command(&cmd, &[appr_b], &mut state, 60, &verifier),
         Err(IdentityError::StaleOrReplayedCmdSeq)
     ));
 
@@ -927,7 +928,7 @@ fn proof_multi_owner_acl_monotonic_cmd_and_threshold() {
     state.owner_acl.revoke_owner(owner_b).expect("revoke");
     assert!(state.owner_acl.acl_epoch > old_epoch);
     assert!(matches!(
-        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut state, 60, &verifier),
+        authorize_owner_command(&cmd, &[appr_b], &mut state, 60, &verifier),
         Err(IdentityError::AclEpochMismatch)
     ));
 }
@@ -3693,7 +3694,7 @@ fn proof_mailbox_epoch_drain_prevents_lifetime_ban_while_blocking_spam() {
 
     let sender: u32 = kani::any();
     kani::assume(sender != 0);
-    let mut slots = [MailboxSlot::EMPTY; 8];
+    let mut slots: [Option<MailboxSlot>; 8] = [None; 8];
     let mut bloom = RecipientBloom64::new();
 
     // Within one beacon epoch, up to PER_PUBKEY_QUOTA (4) uplinks succeed...
@@ -3955,9 +3956,9 @@ fn proof_coalesce_window_maximizes_info_gain_and_prevents_straggler_starvation()
     kani::assume(s2 >= oldest_seq && s2 < head_seq);
 
     let mut win = CoalesceWindow::EMPTY;
-    win.record(s0);
-    win.record(s1);
-    win.record(s2);
+    win.record(crate::agent::cursor_handoff::CoalesceRequest::simple(s0));
+    win.record(crate::agent::cursor_handoff::CoalesceRequest::simple(s1));
+    win.record(crate::agent::cursor_handoff::CoalesceRequest::simple(s2));
 
     let chosen = win
         .select_max_info_gain_base(oldest_seq, head_seq, burst_cap)
@@ -3971,7 +3972,7 @@ fn proof_coalesce_window_maximizes_info_gain_and_prevents_straggler_starvation()
     // 2. Zero starvation: once live leaves catch up and only a lone straggler remains,
     //    the straggler is served immediately.
     let mut lone = CoalesceWindow::EMPTY;
-    lone.record(s0);
+    lone.record(crate::agent::cursor_handoff::CoalesceRequest::simple(s0));
     assert_eq!(
         lone.select_max_info_gain_base(oldest_seq, head_seq, burst_cap),
         Some(s0)
@@ -4032,7 +4033,7 @@ fn proof_latest_state_table_monotonic_dirty_and_clear() {
     kani::assume(uid1 != uid2);
 
     assert_eq!(
-        t.upsert(uid1, kind, eid1, ts1, 0x05, true),
+        t.upsert(uid1, kind, eid1, ts1, 0x05, true, None),
         StateUpsertOutcome::Inserted
     );
     assert_eq!(t.len(), 1);
@@ -4044,14 +4045,14 @@ fn proof_latest_state_table_monotonic_dirty_and_clear() {
     let stale_eid: u32 = kani::any();
     kani::assume(stale_ts < ts1 || (stale_ts == ts1 && stale_eid <= eid1));
     assert_eq!(
-        t.upsert(uid1, kind, stale_eid, stale_ts, 0x05, true),
+        t.upsert(uid1, kind, stale_eid, stale_ts, 0x05, true, None),
         StateUpsertOutcome::StaleOrDuplicate
     );
     assert_eq!(t.state_fp(), fp_after_1);
 
     // Second distinct origin inserts cleanly.
     assert_eq!(
-        t.upsert(uid2, kind, eid2, ts2, 0x05, true),
+        t.upsert(uid2, kind, eid2, ts2, 0x05, true, None),
         StateUpsertOutcome::Inserted
     );
     assert_eq!(t.len(), 2);
@@ -5070,7 +5071,8 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
     assert!(fsm.try_consume_beacon_wake(now_ms + 60_000).is_none());
 
     // 5. Reset atomically clears every volatile binding and timer.
-    fsm.reset();
+    let mut ulp_cache = crate::ulp::RtcBeaconCache::EMPTY;
+    fsm.reset(&mut ulp_cache);
     assert!(fsm.best_anchor_cell_id().is_none());
     assert!(fsm.best_micro_cell_id().is_none());
     assert!(fsm.scheduled_beacon_wake_ms() == 0);
@@ -5121,9 +5123,12 @@ fn proof_scoped_iblt20_and_sync_cursor_mask_bijection() {
     assert!(SyncCursorReq::decode_body_with_scope_mask(&b10) == Ok((req, ScopeMask64::ALL)));
 
     let mask = ScopeMask64::from_raw(kani::any());
-    let mut b18 = [0u8; SyncCursorReq::BODY_WITH_SCOPE_LEN];
-    req.encode_body_with_scope_mask(mask, &mut b18);
-    assert!(SyncCursorReq::decode_body_with_scope_mask(&b18) == Ok((req, mask)));
+    let mut w18 = crate::codec::FramePayloadWriter::<{ SyncCursorReq::BODY_WITH_SCOPE_LEN }>::new();
+    let _ = crate::codec::SyncCursorReqBuilder::new(req.cell_id, req.last_seq, req.mmr_tip_trunc)
+        .with_scope(mask)
+        .encode_body_into(&mut w18);
+    let b18 = w18.as_slice();
+    assert!(SyncCursorReq::decode_body_with_scope_mask(b18) == Ok((req, mask)));
     // Independent pinned wire-offset oracle for the 8 B LE scope_mask trailer.
     assert!(
         u64::from_le_bytes([
@@ -5398,9 +5403,13 @@ fn proof_sack_window_and_sync_cursor_extended_bijection() {
     };
     let mask = ScopeMask64::from_raw(kani::any());
     let sack: u64 = kani::any();
-    let mut wire = [0u8; SyncCursorReq::BODY_WITH_SCOPE_AND_SACK_LEN];
-    req.encode_body_with_scope_and_sack(mask, sack, &mut wire);
-    let Ok((dec_req, dec_mask, dec_sack)) = SyncCursorReq::decode_body_extended(&wire) else {
+    let mut w26 =
+        crate::codec::FramePayloadWriter::<{ SyncCursorReq::BODY_WITH_SCOPE_AND_SACK_LEN }>::new();
+    let _ = crate::codec::SyncCursorReqBuilder::new(req.cell_id, req.last_seq, req.mmr_tip_trunc)
+        .with_scope_and_sack(mask, sack)
+        .encode_body_into(&mut w26);
+    let wire = w26.as_slice();
+    let Ok((dec_req, dec_mask, dec_sack)) = SyncCursorReq::decode_body_extended(wire) else {
         panic!("26 B decode must succeed");
     };
     assert!(dec_req == req && dec_mask == mask && dec_sack == sack);
@@ -5545,8 +5554,16 @@ fn proof_coalesce_window_idnc_planner_soundness() {
     kani::assume(s0 <= 3 && s1 <= 3);
     let sack0 = (sack0_raw & 0b0000_1110) as u64;
     let sack1 = (sack1_raw & 0b0000_1110) as u64;
-    win.record_with_scope_and_sack(s0, ScopeMask64::ALL, sack0);
-    win.record_with_scope_and_sack(s1, ScopeMask64::ALL, sack1);
+    win.record(crate::agent::cursor_handoff::CoalesceRequest {
+        seq: s0,
+        scope_mask: ScopeMask64::ALL,
+        sack_bitmap: sack0,
+    });
+    win.record(crate::agent::cursor_handoff::CoalesceRequest {
+        seq: s1,
+        scope_mask: ScopeMask64::ALL,
+        sack_bitmap: sack1,
+    });
 
     let plan_opt = win.plan_coded_repair(0, 4, |_| Some(0));
     if let Some(plan) = plan_opt {
@@ -6058,9 +6075,14 @@ fn proof_mmr_handoff_base_seq_and_watermark_codec_soundness() {
     let mask = ScopeMask64::from_raw(kani::any());
     let sack: u64 = kani::any();
     let since_ts_ms: u32 = kani::any();
-    let mut body = [0u8; SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
-    req.encode_body_with_watermark(mask, sack, since_ts_ms, &mut body);
-    let Ok((d_req, d_mask, d_sack, d_ts)) = SyncCursorReq::decode_body_full(&body) else {
+    let mut w30 = crate::codec::FramePayloadWriter::<
+        { SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN },
+    >::new();
+    let _ = crate::codec::SyncCursorReqBuilder::new(req.cell_id, req.last_seq, req.mmr_tip_trunc)
+        .with_watermark(mask, sack, since_ts_ms)
+        .encode_body_into(&mut w30);
+    let body = w30.as_slice();
+    let Ok((d_req, d_mask, d_sack, d_ts)) = SyncCursorReq::decode_body_full(body) else {
         panic!("30 B SyncCursorReq must decode");
     };
     assert!(d_req == req && d_mask == mask && d_sack == sack && d_ts == since_ts_ms);
@@ -9153,8 +9175,22 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     let since_ts_2: u32 = kani::any();
     kani::assume(seq1 >= 1 && seq1 <= 8);
     kani::assume(seq2 >= 1 && seq2 <= 8);
-    assert!(ch.record_coalesce_pull(seq1, ScopeMask64::ALL, 0, since_ts_1));
-    assert!(!ch.record_coalesce_pull(seq2, ScopeMask64::ALL, 0b10, since_ts_2));
+    assert!(ch.record_coalesce_pull(
+        crate::agent::cursor_handoff::CoalesceRequest {
+            seq: seq1,
+            scope_mask: ScopeMask64::ALL,
+            sack_bitmap: 0,
+        },
+        since_ts_1,
+    ));
+    assert!(!ch.record_coalesce_pull(
+        crate::agent::cursor_handoff::CoalesceRequest {
+            seq: seq2,
+            scope_mask: ScopeMask64::ALL,
+            sack_bitmap: 0b10,
+        },
+        since_ts_2,
+    ));
 
     let cand_base: u32 = kani::any();
     kani::assume(cand_base <= 10);
@@ -9201,7 +9237,7 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     // 2. Inductive active-cell SSOT consistency across LeafSyncFsm transitions
     let mut fsm = LeafSyncFsm::new();
     let mut ulp = RtcBeaconCache::EMPTY;
-    fsm.reset_with_views(&mut ulp);
+    fsm.reset(&mut ulp);
     assert!(fsm.active_cell_views_consistent(&ulp));
 
     let micro_cid: u32 = kani::any();
@@ -9265,8 +9301,8 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     }
     assert!(fsm.active_cell_views_consistent(&ulp));
 
-    // Explicit `set_warm_working_lease_with_views` keeps all views + exact lease tuple aligned.
-    fsm.set_warm_working_lease_with_views(ht1_cid, 869_525_000, 3, 10, 120, &mut ulp);
+    // Explicit `set_warm_working_lease` keeps all views + exact lease tuple aligned.
+    fsm.set_warm_working_lease(ht1_cid, 869_525_000, 3, 10, 120, &mut ulp);
     assert!(fsm.primary_cell_id() == Some(ht1_cid));
     if let Some(w_set) = fsm.working_lease() {
         assert!(
@@ -9297,7 +9333,7 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     assert!(fsm.primary_cell_id() == expected_after_fail);
     kani::cover!(fail_next.is_none(), "failover falls back to micro cell");
 
-    fsm.reset_with_views(&mut ulp);
+    fsm.reset(&mut ulp);
     assert!(fsm.primary_cell_id().is_none());
     assert!(fsm.working_lease().is_none());
     assert!(ulp.cell_id == 0);

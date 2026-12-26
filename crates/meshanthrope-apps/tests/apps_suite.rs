@@ -694,7 +694,8 @@ fn keys_announce_binding_dm_and_wrapped_scope_key() {
         &dm_key_ab,
         [0x24u8; 12],
         &crypto,
-    );
+    )
+    .unwrap();
     let mut wk_wire = [0u8; WRAPPED_SCOPE_KEY_WIRE_LEN];
     let wn = wrapped.encode(&mut wk_wire).unwrap();
     assert_eq!(wn, WRAPPED_SCOPE_KEY_WIRE_LEN);

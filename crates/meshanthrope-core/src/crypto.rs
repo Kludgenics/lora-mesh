@@ -163,7 +163,7 @@ pub trait AeadCipher {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16];
+    ) -> Result<[u8; 16], CryptoError>;
 
     fn decrypt_in_place_detached(
         &self,
@@ -382,7 +382,7 @@ pub fn seal_frame_header(
     let mut nonce12 = [0u8; 12];
     nonce12[0..4].copy_from_slice(&aad[2..6]);
     nonce12[4..12].copy_from_slice(&aad[17..25]);
-    let tag = cipher.encrypt_in_place_detached(key, &nonce12, &aad, &mut out[hlen..total]);
+    let tag = cipher.encrypt_in_place_detached(key, &nonce12, &aad, &mut out[hlen..total])?;
 
     match profile {
         HeaderProfile::Baseline => {
@@ -650,11 +650,11 @@ pub(crate) mod tests {
             nonce12: &[u8; 12],
             aad: &[u8],
             buffer: &mut [u8],
-        ) -> [u8; 16] {
+        ) -> Result<[u8; 16], CryptoError> {
             for (i, b) in buffer.iter_mut().enumerate() {
                 *b ^= Self::ks(key, nonce12, i);
             }
-            Self::mac(key, nonce12, aad, buffer)
+            Ok(Self::mac(key, nonce12, aad, buffer))
         }
 
         fn decrypt_in_place_detached(

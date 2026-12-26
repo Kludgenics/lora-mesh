@@ -165,14 +165,9 @@ impl LeafSyncFsm {
         fsm
     }
 
-    /// Atomically clear all volatile leaf sync bindings and wake timers (`reset` / `cold_boot`).
-    pub fn reset(&mut self) {
+    /// Atomically clear `LeafSyncFsm` AND `RtcBeaconCache` (`reset` / `cold_boot`).
+    pub fn reset(&mut self, ulp_cache: &mut RtcBeaconCache) {
         *self = Self::new();
-    }
-
-    /// Atomically clear `LeafSyncFsm` AND `RtcBeaconCache`.
-    pub fn reset_with_views(&mut self, ulp_cache: &mut RtcBeaconCache) {
-        self.reset();
         *ulp_cache = RtcBeaconCache::EMPTY;
     }
 
@@ -715,7 +710,7 @@ impl LeafSyncFsm {
 
     /// Set an explicit [`WorkingCellLease`] and synchronize [`RtcBeaconCache`].
     #[allow(clippy::too_many_arguments)]
-    pub fn set_warm_working_lease_with_views(
+    pub fn set_warm_working_lease(
         &mut self,
         cell_id: u32,
         working_freq_hz: u32,

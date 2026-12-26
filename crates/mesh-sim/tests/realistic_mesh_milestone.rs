@@ -293,7 +293,8 @@ impl RealisticAppAgent {
             &dm_key,
             [0x77; 12],
             &RustCryptoProvider,
-        );
+        )
+        .expect("wrap scope key");
         let mut wrap_wire = [0u8; 128];
         let wrap_len = wrapped.encode(&mut wrap_wire).expect("encode wrapped key");
         let wrap_idx = meshanthrope_apps::build_record_index(

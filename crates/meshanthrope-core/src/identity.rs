@@ -139,7 +139,7 @@ impl crate::crypto::AeadCipher for DeterministicTestHash {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], crate::crypto::CryptoError> {
         crate::crypto::tests::DeterministicTestAead
             .encrypt_in_place_detached(key, nonce12, aad, buffer)
     }
@@ -500,18 +500,8 @@ pub struct DeviceIdentityState<const MAX_OWNERS: usize> {
     pub owner_acl: DeviceOwnerAcl<MAX_OWNERS>,
 }
 
-/// Fail-closed authorization of a remote `OwnerControlCmd` (single-owner `1`-of-`N`).
-pub fn authorize_owner_command<const MAX_OWNERS: usize>(
-    cmd: &OwnerControlCmd,
-    device_state: &mut DeviceIdentityState<MAX_OWNERS>,
-    now_s: u64,
-    verifier: &dyn CryptoVerifier,
-) -> Result<(), IdentityError> {
-    authorize_owner_command_with_approvals(cmd, &[], device_state, now_s, verifier)
-}
-
 /// Fail-closed authorization of a remote `OwnerControlCmd` with optional `M`-of-`N` co-approvals.
-pub fn authorize_owner_command_with_approvals<const MAX_OWNERS: usize>(
+pub fn authorize_owner_command<const MAX_OWNERS: usize>(
     cmd: &OwnerControlCmd,
     co_approvals: &[OwnerApproval],
     device_state: &mut DeviceIdentityState<MAX_OWNERS>,
@@ -705,7 +695,7 @@ mod tests {
 
         // Fails with only 1-of-2
         assert_eq!(
-            authorize_owner_command(&cmd, &mut dev_state, 120, &verifier),
+            authorize_owner_command(&cmd, &[], &mut dev_state, 120, &verifier),
             Err(IdentityError::InsufficientThresholdApprovals)
         );
 
@@ -714,18 +704,11 @@ mod tests {
             owner_id: owner_b,
             sig: DeterministicTestVerifier::sign(&owner_b.0, &cmd.canonical_body()),
         };
-        assert!(authorize_owner_command_with_approvals(
-            &cmd,
-            &[appr_b],
-            &mut dev_state,
-            120,
-            &verifier
-        )
-        .is_ok());
+        assert!(authorize_owner_command(&cmd, &[appr_b], &mut dev_state, 120, &verifier).is_ok());
 
         // Replay rejected
         assert_eq!(
-            authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut dev_state, 120, &verifier),
+            authorize_owner_command(&cmd, &[appr_b], &mut dev_state, 120, &verifier),
             Err(IdentityError::StaleOrReplayedCmdSeq)
         );
     }

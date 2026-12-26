@@ -152,14 +152,15 @@ impl SimDevice {
             } else {
                 None
             };
-            sleep_ctrl.evaluate_with_autonomous_rx(
-                0,
-                None,
-                sleep_lock.min_power_state(),
+            sleep_ctrl.evaluate(&meshanthrope_device::sleep_controller::SleepEvalInput {
+                now_ms: 0,
+                radio_floor: None,
+                sleep_lock_floor: sleep_lock.min_power_state(),
+                is_always_on: false,
                 radio_rx_autonomous,
-                false,
-                true,
-            )
+                warm_cache_retained: false,
+                rtc_armed: true,
+            })
         };
 
         let initial_clock_source =
@@ -320,14 +321,17 @@ impl SimDevice {
         } else {
             None
         };
-        let plan = self.sleep_ctrl.evaluate_with_autonomous_rx(
-            now_ms,
-            radio_floor,
-            self.sleep_lock.min_power_state(),
-            self.radio_rx_autonomous,
-            false,
-            timer_armed,
-        );
+        let plan =
+            self.sleep_ctrl
+                .evaluate(&meshanthrope_device::sleep_controller::SleepEvalInput {
+                    now_ms,
+                    radio_floor,
+                    sleep_lock_floor: self.sleep_lock.min_power_state(),
+                    is_always_on: false,
+                    radio_rx_autonomous: self.radio_rx_autonomous,
+                    warm_cache_retained: false,
+                    rtc_armed: timer_armed,
+                });
         self.last_plan = plan;
         plan
     }
@@ -432,14 +436,16 @@ impl SimDevice {
             } else {
                 None
             };
-            self.sleep_ctrl.evaluate_with_autonomous_rx(
-                now_ms,
-                Some(PowerState::Active),
-                self.sleep_lock.min_power_state(),
-                self.radio_rx_autonomous,
-                false,
-                timer_armed,
-            )
+            self.sleep_ctrl
+                .evaluate(&meshanthrope_device::sleep_controller::SleepEvalInput {
+                    now_ms,
+                    radio_floor: Some(PowerState::Active),
+                    sleep_lock_floor: self.sleep_lock.min_power_state(),
+                    is_always_on: false,
+                    radio_rx_autonomous: self.radio_rx_autonomous,
+                    warm_cache_retained: false,
+                    rtc_armed: timer_armed,
+                })
         };
         self.last_plan = plan;
         self.add_active_span_us(

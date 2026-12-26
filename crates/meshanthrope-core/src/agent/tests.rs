@@ -2043,7 +2043,9 @@ fn coalesced_sync_flush_enforces_dwell_bucket_at_current_now_ms() {
     anchor
         .reg
         .set_us_dwell_used_for_test(next_ch, 1_000, 400_000);
-    anchor.cursor_handoff.record_coalesce_simple(0);
+    anchor
+        .cursor_handoff
+        .record_coalesce_pull(crate::agent::cursor_handoff::CoalesceRequest::simple(0), 0);
     let blocked_before = anchor.stats.legal_tx_blocked;
 
     anchor.step(
@@ -4280,21 +4282,10 @@ fn scoped_sync_filters_anchor_cursor_reply_and_advances_past_out_of_scope_seqs()
     );
 
     // Squad 1 leaf sends scoped SyncCursorReq (`18 B` body carrying ScopeMask64::from_scope(101)).
-    let req = SyncCursorReq {
-        cell_id: anchor.cell_id.0,
-        last_seq: 0,
-        mmr_tip_trunc: 0,
-    };
     let mut req_frame = [0u8; MAX_INNER_MTU];
-    let req_len = req
-        .encode_full_with_scope_mask(
-            ScopeMask64::from_scope(101),
-            200,
-            10,
-            1,
-            0x20,
-            &mut req_frame,
-        )
+    let req_len = crate::codec::SyncCursorReqBuilder::new(anchor.cell_id.0, 0, 0)
+        .with_scope(ScopeMask64::from_scope(101))
+        .encode_frame(200, 10, 1, 0x20, &mut req_frame)
         .unwrap();
     anchor.step(
         NodeInput::RadioRx {
@@ -4681,36 +4672,15 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     // Both leaves send SyncCursorReq into the anchor's 350 ms coalescing window.
     let req_flags = (phy_to_code(anchor_cfg.base_phy) & 0x07) | 0x20;
     let mut f1 = [0u8; MAX_INNER_MTU];
-    let l1 = SyncCursorReq {
-        cell_id: anchor.cell_id.0,
-        last_seq: 1,
-        mmr_tip_trunc: 0,
-    }
-    .encode_full_with_scope_mask(
-        ScopeMask64::from_scope(1),
-        101,
-        anchor_cfg.node_uid,
-        1,
-        req_flags,
-        &mut f1,
-    )
-    .unwrap();
+    let l1 = crate::codec::SyncCursorReqBuilder::new(anchor.cell_id.0, 1, 0)
+        .with_scope(ScopeMask64::from_scope(1))
+        .encode_frame(101, anchor_cfg.node_uid, 1, req_flags, &mut f1)
+        .unwrap();
     let mut f2 = [0u8; MAX_INNER_MTU];
-    let l2 = SyncCursorReq {
-        cell_id: anchor.cell_id.0,
-        last_seq: 0,
-        mmr_tip_trunc: 0,
-    }
-    .encode_full_with_scope_and_sack(
-        ScopeMask64::from_scope(1),
-        0b10,
-        102,
-        anchor_cfg.node_uid,
-        1,
-        req_flags,
-        &mut f2,
-    )
-    .unwrap();
+    let l2 = crate::codec::SyncCursorReqBuilder::new(anchor.cell_id.0, 0, 0)
+        .with_scope_and_sack(ScopeMask64::from_scope(1), 0b10)
+        .encode_frame(102, anchor_cfg.node_uid, 1, req_flags, &mut f2)
+        .unwrap();
     assert_eq!(l1, 37);
     assert_eq!(l2, 45);
 
@@ -7100,12 +7070,22 @@ fn eu868_micro_anchor_coded_repair_uses_split_ch_p1_and_updates_last_ma_reply_ms
     );
 
     // Seed CoalesceWindow with complementary holes and trigger FlushCoalescedSync.
-    let _ = ma
-        .cursor_handoff
-        .record_coalesce_pull(0, crate::iblt::ScopeMask64::ALL, 0b10, 0);
-    let _ = ma
-        .cursor_handoff
-        .record_coalesce_pull(0, crate::iblt::ScopeMask64::ALL, 0b01, 0);
+    let _ = ma.cursor_handoff.record_coalesce_pull(
+        crate::agent::cursor_handoff::CoalesceRequest {
+            seq: 0,
+            scope_mask: crate::iblt::ScopeMask64::ALL,
+            sack_bitmap: 0b10,
+        },
+        0,
+    );
+    let _ = ma.cursor_handoff.record_coalesce_pull(
+        crate::agent::cursor_handoff::CoalesceRequest {
+            seq: 0,
+            scope_mask: crate::iblt::ScopeMask64::ALL,
+            sack_bitmap: 0b01,
+        },
+        0,
+    );
 
     out.clear();
     ma.step(

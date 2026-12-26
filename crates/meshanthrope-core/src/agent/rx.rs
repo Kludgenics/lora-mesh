@@ -1015,9 +1015,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 0
             };
             let was_empty = self.cursor_handoff.record_coalesce_pull(
-                eff_last_seq,
-                eff_scope,
-                eff_sack,
+                crate::agent::cursor_handoff::CoalesceRequest {
+                    seq: eff_last_seq,
+                    scope_mask: eff_scope,
+                    sack_bitmap: eff_sack,
+                },
                 req_since_ts_ms,
             );
             let tuning = self.cfg.sync_schedule_tuning();

@@ -858,6 +858,7 @@ impl MeshConformanceCluster {
                 };
                 if authorize_owner_command(
                     &cmd,
+                    &[],
                     &mut id_state,
                     nd.now_s,
                     &DeterministicTestVerifier,

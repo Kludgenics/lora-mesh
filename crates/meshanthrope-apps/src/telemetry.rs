@@ -549,7 +549,7 @@ impl<const MAX_PENDING: usize> TelemetryRpcApp<MAX_PENDING> {
                     self.acl_rejections = self.acl_rejections.saturating_add(1);
                     return Err(AppError::Unauthorized);
                 };
-                if let Err(e) = authorize_owner_command(&cmd, device_state, now_s, verifier) {
+                if let Err(e) = authorize_owner_command(&cmd, &[], device_state, now_s, verifier) {
                     self.acl_rejections = self.acl_rejections.saturating_add(1);
                     return Err(AppError::Identity(e));
                 }

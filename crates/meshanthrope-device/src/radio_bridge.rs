@@ -12,6 +12,40 @@ use meshanthrope_core::agent::{NodeOutput, OutputSink, RadioMode, TimerId, TxId}
 use meshanthrope_core::codec::MAX_INNER_MTU;
 use meshanthrope_core::toa::PhyModulation;
 
+/// Private-field bounded byte buffer preventing out-of-bounds `len` or dirty tails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundedFrame<const MAX: usize> {
+    bytes: [u8; MAX],
+    len: usize,
+}
+
+impl<const MAX: usize> BoundedFrame<MAX> {
+    /// Construct from a backing array and validated length (`len <= MAX`),
+    /// scrubbing any trailing bytes in `bytes[len..MAX]` so equality is canonical.
+    pub fn try_new(mut bytes: [u8; MAX], len: usize) -> Option<Self> {
+        if len > MAX {
+            return None;
+        }
+        bytes[len..].fill(0);
+        Some(Self { bytes, len })
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 /// Single staged radio transmit frame owned by [`RadioBridge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxFrame {
@@ -20,8 +54,7 @@ pub struct TxFrame {
     pub phy: PhyModulation,
     /// Regulatory-admitted TX power in centibels (`0.01 dBm`, e.g. `2_000` = `+20.00 dBm`).
     pub tx_power_cb: i16,
-    pub bytes: [u8; MAX_INNER_MTU],
-    pub len: usize,
+    pub payload: BoundedFrame<MAX_INNER_MTU>,
 }
 
 /// Compact radio/timer command handed to an MCU driver task.
@@ -162,10 +195,10 @@ impl<const CAP: usize> RadioBridge<CAP> {
 
     /// Submits a transmit frame, committing `in_flight_tx` only after queue acceptance.
     ///
-    /// Rejects without mutating existing state when a TX is already in flight, a retry is
-    /// already staged, or `frame.len > MAX_INNER_MTU`.
+    /// Rejects without mutating existing state when a TX is already in flight or a retry is
+    /// already staged.
     pub fn submit_tx(&mut self, frame: TxFrame) -> bool {
-        if self.in_flight_tx.is_some() || self.pending_retry || frame.len > MAX_INNER_MTU {
+        if self.in_flight_tx.is_some() || self.pending_retry {
             return false;
         }
         let tx_id = frame.tx_id;
@@ -245,14 +278,16 @@ impl<const CAP: usize> OutputSink for RadioBridge<CAP> {
                 tx_power_cb,
                 bytes,
                 len,
-            } => self.submit_tx(TxFrame {
-                tx_id,
-                freq_hz,
-                phy,
-                tx_power_cb,
-                bytes,
-                len,
-            }),
+            } => match BoundedFrame::try_new(bytes, len) {
+                Some(payload) => self.submit_tx(TxFrame {
+                    tx_id,
+                    freq_hz,
+                    phy,
+                    tx_power_cb,
+                    payload,
+                }),
+                None => false,
+            },
             NodeOutput::SetRadioMode(mode) => self.submit_control(DriverCommand::SetMode(mode)),
             NodeOutput::SetTimer { at_ms, timer_id } => {
                 self.submit_control(DriverCommand::ArmTimer { at_ms, timer_id })
@@ -358,5 +393,20 @@ mod tests {
         assert_eq!(bridge.tx_load_seq(), 0);
         assert!(!bridge.has_pending_retry());
         assert!(bridge.staged_tx().is_none());
+    }
+
+    #[test]
+    fn bounded_frame_try_new_scrubs_dirty_tail_bytes() {
+        let mut a = [0xAAu8; 8];
+        a[0] = 1;
+        a[1] = 2;
+        let mut b = [0x55u8; 8];
+        b[0] = 1;
+        b[1] = 2;
+        let fa = BoundedFrame::try_new(a, 2).expect("valid len");
+        let fb = BoundedFrame::try_new(b, 2).expect("valid len");
+        assert_eq!(fa, fb);
+        assert_eq!(fa.as_slice(), &[1, 2]);
+        assert!(BoundedFrame::try_new(a, 9).is_none());
     }
 }

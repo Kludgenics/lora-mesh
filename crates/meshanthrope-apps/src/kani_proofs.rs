@@ -41,8 +41,8 @@ impl AeadCipher for UnusedCipher {
         _nonce12: &[u8; 12],
         _aad: &[u8],
         _buf: &mut [u8],
-    ) -> [u8; 16] {
-        [0u8; 16]
+    ) -> Result<[u8; 16], CryptoError> {
+        Ok([0u8; 16])
     }
 
     fn decrypt_in_place_detached(

@@ -23,10 +23,9 @@ use meshanthrope_core::crypto::{
 };
 use meshanthrope_core::discovery::RendezvousPhase;
 use meshanthrope_core::identity::{
-    authorize_owner_command, authorize_owner_command_with_approvals, verify_sender_binding,
-    ControlAction, DeterministicTestVerifier, DeviceCert, DeviceId, DeviceIdentityState,
-    DeviceOwnerAcl, IdentityError, OwnerApproval, OwnerControlCmd, OwnerDeviceBinding, OwnerId,
-    OwnerRole,
+    authorize_owner_command, verify_sender_binding, ControlAction, DeterministicTestVerifier,
+    DeviceCert, DeviceId, DeviceIdentityState, DeviceOwnerAcl, IdentityError, OwnerApproval,
+    OwnerControlCmd, OwnerDeviceBinding, OwnerId, OwnerRole,
 };
 use meshanthrope_core::persistence::{
     restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
@@ -598,6 +597,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
                 1,
                 ControlAction::StatusPing
             ),
+            &[],
             &mut st,
             110,
             &verifier
@@ -612,6 +612,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
                 1,
                 ControlAction::StatusPing
             ),
+            &[],
             &mut st,
             110,
             &verifier
@@ -626,7 +627,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
         ControlAction::StageChannelPlan,
     );
     assert_eq!(
-        authorize_owner_command(&cmd, &mut st, 110, &verifier),
+        authorize_owner_command(&cmd, &[], &mut st, 110, &verifier),
         Err(IdentityError::InsufficientThresholdApprovals)
     );
     let dup_a = OwnerApproval {
@@ -638,7 +639,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
         sig: DeterministicTestVerifier::sign(&owner_c.0, &cmd.canonical_body()),
     };
     assert_eq!(
-        authorize_owner_command_with_approvals(&cmd, &[dup_a, viewer_c], &mut st, 110, &verifier),
+        authorize_owner_command(&cmd, &[dup_a, viewer_c], &mut st, 110, &verifier),
         Err(IdentityError::InsufficientThresholdApprovals)
     );
 
@@ -646,11 +647,9 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
         owner_id: owner_b,
         sig: DeterministicTestVerifier::sign(&owner_b.0, &cmd.canonical_body()),
     };
-    assert!(
-        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut st, 110, &verifier).is_ok()
-    );
+    assert!(authorize_owner_command(&cmd, &[appr_b], &mut st, 110, &verifier).is_ok());
     assert_eq!(
-        authorize_owner_command_with_approvals(&cmd, &[appr_b], &mut st, 110, &verifier),
+        authorize_owner_command(&cmd, &[appr_b], &mut st, 110, &verifier),
         Err(IdentityError::StaleOrReplayedCmdSeq)
     );
 
@@ -666,7 +665,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
         sig: DeterministicTestVerifier::sign(&owner_b.0, &cmd2.canonical_body()),
     };
     assert_eq!(
-        authorize_owner_command_with_approvals(&cmd2, &[appr_b2], &mut st, 161, &verifier),
+        authorize_owner_command(&cmd2, &[appr_b2], &mut st, 161, &verifier),
         Err(IdentityError::ExpiredCommandTtl)
     );
     st.owner_acl.revoke_owner(owner_a).unwrap();
@@ -677,7 +676,7 @@ fn identity_anti_spoofing_multi_owner_downgrade_and_mqtt_isolation() {
         ControlAction::StatusPing,
     );
     assert_eq!(
-        authorize_owner_command(&cmd3, &mut st, 110, &verifier),
+        authorize_owner_command(&cmd3, &[], &mut st, 110, &verifier),
         Err(IdentityError::OwnerRevoked)
     );
 

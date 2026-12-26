@@ -556,7 +556,15 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
             .is_ok());
     }
 
-    let plan = ctrl.evaluate(now_ms, None, false, false, true);
+    let plan = ctrl.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     if ctrl.supports_rail(PowerRail::Wifi) {
         if wifi_active {
             assert!(plan.wifi == WifiPowerMode::Active && plan.mcu_state == PowerState::Active);
@@ -591,7 +599,15 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
     }
     assert!(projected.evaluate_power_state(now_ms, false, false, true) == plan.mcu_state);
 
-    let settled = ctrl.evaluate(now_ms + 6_000, None, false, false, true);
+    let settled = ctrl.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: now_ms + 6_000,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     let can_timer_deep = ctrl.sleep_capabilities().deep_sleep_timer_wake;
     if can_timer_deep {
         assert!(settled.mcu_state == PowerState::DeepSleep && settled.apply_amnesia);
@@ -611,12 +627,28 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
     assert!(ctrl
         .acquire_rail(PowerRail::Ble, RailDemand::LowPower, now_ms + 6_100, 1_000)
         .is_ok());
-    let still_active = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
+    let still_active = ctrl.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: now_ms + 8_000,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     assert!(
         still_active.ble == BlePowerMode::Active && still_active.mcu_state == PowerState::Active
     );
     ctrl.reset();
-    let after_reset = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
+    let after_reset = ctrl.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: now_ms + 8_000,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     if can_timer_deep {
         assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.apply_amnesia);
     } else {
@@ -1202,14 +1234,15 @@ fn proof_sleep_controller_autonomous_rx_allows_warm_sleep_and_forbids_deep_sleep
         _ => Some(PowerState::Active),
     };
 
-    let plan = ctrl.evaluate_with_autonomous_rx(
-        1_000,
+    let plan = ctrl.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: 1_000,
         radio_floor,
         sleep_lock_floor,
-        autonomous_rx,
+        is_always_on: false,
+        radio_rx_autonomous: autonomous_rx,
         warm_cache_retained,
         rtc_armed,
-    );
+    });
     assert!(plan.radio_rx_autonomous == autonomous_rx);
     assert!(plan.apply_gpio_holds == plan.mcu_state.is_low_power());
     // Critical RF safety invariant: radio switch / TCXO holds MUST NOT assert while SX1262 listens autonomously!
@@ -1496,7 +1529,15 @@ fn proof_ble_companion_controller_idle_policy_and_sleep_capabilities() {
     assert!(sc
         .acquire_rail(PowerRail::Ble, RailDemand::LowPower, 1_000, 5_000)
         .is_ok());
-    let plan = sc.evaluate(1_000, None, false, false, true);
+    let plan = sc.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: 1_000,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: false,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     assert!(plan.ble == BlePowerMode::LowPower);
     assert!(plan.mcu_state >= PowerState::WarmSleep && !plan.apply_amnesia);
     assert!(plan.cpu_clock == CpuClockProfile::LowMhz);
@@ -1513,7 +1554,15 @@ fn proof_ble_companion_controller_idle_policy_and_sleep_capabilities() {
         sc.capabilities(),
         no_dio1_caps,
     );
-    let plan_no_dio1 = sc_no_dio1.evaluate_with_autonomous_rx(1_000, None, None, true, false, true);
+    let plan_no_dio1 = sc_no_dio1.evaluate(&crate::sleep_controller::SleepEvalInput {
+        now_ms: 1_000,
+        radio_floor: None,
+        sleep_lock_floor: None,
+        is_always_on: false,
+        radio_rx_autonomous: true,
+        warm_cache_retained: false,
+        rtc_armed: true,
+    });
     assert!(plan_no_dio1.mcu_state == PowerState::Active && !plan_no_dio1.apply_amnesia);
 
     kani::cover!(

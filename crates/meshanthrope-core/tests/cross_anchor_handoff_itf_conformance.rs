@@ -2,12 +2,15 @@
 //! `formal/quint/cross_anchor_handoff.qnt` against production `MmrLog`,
 //! `SyncCursorReq` 30-byte watermark codec, `LeafSyncFsm`, and `CursorHandoffOwner`.
 
-use meshanthrope_core::agent::cursor_handoff::{CursorHandoffOwner, PendingBatchRange};
+use meshanthrope_core::agent::cursor_handoff::{
+    CoalesceRequest, CursorHandoffOwner, PendingBatchRange,
+};
 use meshanthrope_core::agent::discovery_join::ActiveUplinkProtection;
 use meshanthrope_core::agent::leaf_sync::LeafSyncFsm;
-use meshanthrope_core::codec::SyncCursorReq;
+use meshanthrope_core::codec::{FramePayloadWriter, SyncCursorReq, SyncCursorReqBuilder};
 use meshanthrope_core::iblt::ScopeMask64;
 use meshanthrope_core::reconcile::{MmrLog, SyncItem};
+use meshanthrope_core::ulp::RtcBeaconCache;
 use meshanthrope_crypto::RustCryptoProvider;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -94,6 +97,7 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
 
     let anchor_b = build_anchor_mmr(8);
     let mut leaf_sync = LeafSyncFsm::new();
+    let mut ulp_cache = RtcBeaconCache::EMPTY;
     let mut leaf_handoff = CursorHandoffOwner::new();
     let mut anchor_b_handoff = CursorHandoffOwner::new();
     let mut resolved_base_seq = 0u32;
@@ -140,15 +144,16 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 assert_eq!(since_ts, 4_000);
                 let cur_b = leaf_handoff.leaf_cursor(2);
                 // Round-trip through the real 30-byte SyncCursorReq watermark codec
-                let req = SyncCursorReq {
-                    cell_id: 2,
-                    last_seq: cur_b,
-                    mmr_tip_trunc: 0,
-                };
-                let mut wire = [0u8; SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
-                req.encode_body_with_watermark(ScopeMask64::ALL, 0, since_ts, &mut wire);
+                let mut writer = FramePayloadWriter::<
+                    { SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN },
+                >::new();
+                SyncCursorReqBuilder::new(2, cur_b, 0)
+                    .with_watermark(ScopeMask64::ALL, 0, since_ts)
+                    .encode_body_into(&mut writer)
+                    .expect("encode 30B SyncCursorReq");
                 let (dec_req, _, dec_sack, dec_since_ts) =
-                    SyncCursorReq::decode_body_full(&wire).expect("decode 30B SyncCursorReq");
+                    SyncCursorReq::decode_body_full(writer.as_slice())
+                        .expect("decode 30B SyncCursorReq");
                 assert_eq!(dec_req.last_seq, 0);
                 assert_eq!(dec_since_ts, 4_000);
 
@@ -165,9 +170,11 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 resolved_base_seq =
                     anchor_b.resolve_handoff_base_seq(dec_req.last_seq, dec_since_ts);
                 assert!(anchor_b_handoff.record_coalesce_pull(
-                    resolved_base_seq,
-                    ScopeMask64::ALL,
-                    dec_sack,
+                    CoalesceRequest {
+                        seq: resolved_base_seq,
+                        scope_mask: ScopeMask64::ALL,
+                        sack_bitmap: dec_sack,
+                    },
                     dec_since_ts,
                 ));
             }
@@ -231,7 +238,7 @@ fn replay_cross_anchor_handoff_itf_trace_strict() {
                 leaf_sync.advance_mesh_sync_watermark(8_000);
             }
             "ActLeafColdBoot" => {
-                leaf_sync.reset();
+                leaf_sync.reset(&mut ulp_cache);
                 leaf_handoff.reset();
                 anchor_b_handoff.reset();
                 resolved_base_seq = 0;

@@ -79,7 +79,7 @@ impl AeadCipher for RustCryptoProvider {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], CryptoError> {
         hw::chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer)
     }
 
@@ -469,7 +469,9 @@ mod tests {
             0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
         ];
         let mut buf = *b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let tag = RustCryptoProvider.encrypt_in_place_detached(&key, &nonce, &aad, &mut buf);
+        let tag = RustCryptoProvider
+            .encrypt_in_place_detached(&key, &nonce, &aad, &mut buf)
+            .unwrap();
         let expected_tag: [u8; 16] = [
             0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60,
             0x06, 0x91,

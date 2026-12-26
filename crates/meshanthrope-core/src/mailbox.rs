@@ -19,7 +19,6 @@ pub enum RepTier {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MailboxSlot {
-    pub occupied: bool,
     pub sender_hash: u32,
     pub recipient_tag: u64,
     pub is_p0: bool,
@@ -27,21 +26,10 @@ pub struct MailboxSlot {
     pub age: u16,
 }
 
-impl MailboxSlot {
-    pub const EMPTY: Self = Self {
-        occupied: false,
-        sender_hash: 0,
-        recipient_tag: 0,
-        is_p0: false,
-        tier: RepTier::Unverified,
-        age: 0,
-    };
-}
-
 /// Insert an entry into a fixed-size repeater mailbox buffer with anti-DoS per-pubkey quotas
 /// (`PER_PUBKEY_QUOTA`, `P0_PER_PUBKEY_QUOTA`) and reputation-tier eviction ordering.
 pub fn insert_mailbox_generic<const N: usize>(
-    slots: &mut [MailboxSlot; N],
+    slots: &mut [Option<MailboxSlot>; N],
     sender_hash: u32,
     recipient_tag: u64,
     is_p0: bool,
@@ -51,12 +39,13 @@ pub fn insert_mailbox_generic<const N: usize>(
     let mut p0_count = 0usize;
     let mut i = 0;
     while i < N {
-        let s = &slots[i];
-        if s.occupied && s.sender_hash == sender_hash {
-            if s.is_p0 {
-                p0_count += 1;
-            } else {
-                std_count += 1;
+        if let Some(s) = slots[i] {
+            if s.sender_hash == sender_hash {
+                if s.is_p0 {
+                    p0_count += 1;
+                } else {
+                    std_count += 1;
+                }
             }
         }
         i += 1;
@@ -70,17 +59,17 @@ pub fn insert_mailbox_generic<const N: usize>(
         return false;
     }
 
+    let entry = MailboxSlot {
+        sender_hash,
+        recipient_tag,
+        is_p0,
+        tier,
+        age: 0,
+    };
     let mut j = 0;
     while j < N {
-        if !slots[j].occupied {
-            slots[j] = MailboxSlot {
-                occupied: true,
-                sender_hash,
-                recipient_tag,
-                is_p0,
-                tier,
-                age: 0,
-            };
+        if slots[j].is_none() {
+            slots[j] = Some(entry);
             return true;
         }
         j += 1;
@@ -88,34 +77,27 @@ pub fn insert_mailbox_generic<const N: usize>(
 
     // Evict lowest-RepTier non-P0 entry first (Unverified < PowBacked < Allowlisted),
     // breaking ties by oldest age; never evict P0 or displace a strictly higher tier with non-P0.
-    let mut victim: Option<usize> = None;
+    let mut victim: Option<(usize, MailboxSlot)> = None;
     let mut k = 0;
     while k < N {
-        let s = &slots[k];
-        if !s.is_p0 && (is_p0 || s.tier <= tier) {
-            let better = match victim {
-                None => true,
-                Some(v) => {
-                    (s.tier, core::cmp::Reverse(s.age))
-                        < (slots[v].tier, core::cmp::Reverse(slots[v].age))
+        if let Some(s) = slots[k] {
+            if !s.is_p0 && (is_p0 || s.tier <= tier) {
+                let better = match victim {
+                    None => true,
+                    Some((_, v)) => {
+                        (s.tier, core::cmp::Reverse(s.age)) < (v.tier, core::cmp::Reverse(v.age))
+                    }
+                };
+                if better {
+                    victim = Some((k, s));
                 }
-            };
-            if better {
-                victim = Some(k);
             }
         }
         k += 1;
     }
 
-    if let Some(idx) = victim {
-        slots[idx] = MailboxSlot {
-            occupied: true,
-            sender_hash,
-            recipient_tag,
-            is_p0,
-            tier,
-            age: 0,
-        };
+    if let Some((idx, _)) = victim {
+        slots[idx] = Some(entry);
         true
     } else {
         false
@@ -124,7 +106,7 @@ pub fn insert_mailbox_generic<const N: usize>(
 
 /// Bounded-size entry point matching Note 07 Kani harness (`MAX_MAILBOXES = 16`).
 pub fn insert_mailbox(
-    slots: &mut [MailboxSlot; MAX_MAILBOXES],
+    slots: &mut [Option<MailboxSlot>; MAX_MAILBOXES],
     sender_hash: u32,
     is_p0: bool,
     tier: RepTier,
@@ -198,10 +180,10 @@ impl RecipientBloom64 {
 /// *within* each beacon epoch while preventing legitimate users from being permanently banned
 /// after their 4th lifetime message. Leaves `RecipientBloom64` intact so sleeping addressed
 /// recipients still wake on the next beacon.
-pub fn drain_mailbox_epoch<const N: usize>(slots: &mut [MailboxSlot; N]) {
+pub fn drain_mailbox_epoch<const N: usize>(slots: &mut [Option<MailboxSlot>; N]) {
     let mut i = 0;
     while i < N {
-        slots[i] = MailboxSlot::EMPTY;
+        slots[i] = None;
         i += 1;
     }
 }

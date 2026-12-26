@@ -430,7 +430,7 @@ pub fn seal_board_record(
                 nonce12,
                 &aad,
                 &mut out[BOARD_ENCRYPTED_OUTER_LEN..BOARD_ENCRYPTED_OUTER_LEN + inner_len],
-            );
+            )?;
             out[18..34].copy_from_slice(&tag);
             Ok(BOARD_ENCRYPTED_OUTER_LEN + inner_len)
         }

@@ -57,30 +57,29 @@ fn compute_merged_rx_window<RxMeta: Copy>(
 ) -> RxWindow<RxMeta> {
     let target_until = until_ms.max(now_ms);
     // Never merge a temporary window's duration onto an AlwaysOn sentinel (`sim_duration_ms`).
-    let same_active_channel = cur_win.is_some_and(|cur| {
-        cur.freq_hz == freq_hz
-            && cur.phy == phy
-            && cur.until_ms >= now_ms
-            && cur.kind != RxKind::AlwaysOn
-    });
-    let eff_until = if same_active_channel {
-        cur_win.unwrap().until_ms.max(target_until)
-    } else {
-        target_until
-    };
     // Preserve `PostBeaconSnoop` / `Discovery` ONLY when the incoming `Ordinary` request fits
     // strictly inside the existing deadline (`target_until <= cur.until_ms`). Letting `Ordinary`
     // requests extend `PostBeaconSnoop` past its original deadline creates an infinite uplink-
     // deferral livelock (`BODY_REQ` loop pinning `PostBeaconSnoop` forever).
-    let eff_kind = if same_active_channel
-        && kind == RxKind::Ordinary
-        && cur_win.is_some_and(|cur| {
-            matches!(cur.kind, RxKind::PostBeaconSnoop | RxKind::Discovery)
+    let (eff_until, eff_kind) = match cur_win {
+        Some(cur)
+            if cur.freq_hz == freq_hz
+                && cur.phy == phy
+                && cur.until_ms >= now_ms
+                && cur.kind != RxKind::AlwaysOn =>
+        {
+            let eff_until = cur.until_ms.max(target_until);
+            let eff_kind = if kind == RxKind::Ordinary
+                && matches!(cur.kind, RxKind::PostBeaconSnoop | RxKind::Discovery)
                 && target_until <= cur.until_ms
-        }) {
-        cur_win.unwrap().kind
-    } else {
-        kind
+            {
+                cur.kind
+            } else {
+                kind
+            };
+            (eff_until, eff_kind)
+        }
+        _ => (target_until, kind),
     };
     let next_meta = meta_update(cur_win.map(|w| w.meta));
     RxWindow::new(now_ms, freq_hz, phy, eff_until, eff_kind, next_meta)

@@ -792,13 +792,14 @@ mod tests {
         );
 
         // 2. 30 B SyncCursorReq with watermark + invalid length rejection
-        let req = SyncCursorReq {
-            cell_id: 2,
-            last_seq: 0,
-            mmr_tip_trunc: 0,
-        };
-        let mut req_body = [0u8; SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
-        req.encode_body_with_watermark(ScopeMask64::ALL, 0, 4_000, &mut req_body);
+        let mut w = crate::codec::FramePayloadWriter::<
+            { SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN },
+        >::new();
+        crate::codec::SyncCursorReqBuilder::new(2, 0, 0)
+            .with_watermark(ScopeMask64::ALL, 0, 4_000)
+            .encode_body_into(&mut w)
+            .unwrap();
+        let req_body = w.as_slice();
         let hdr_req = FrameHeader {
             msg_type: MsgType::SyncCursorReq as u8,
             proto_ver: PROTO_VER_BASELINE,
@@ -808,7 +809,7 @@ mod tests {
             flags_suite: 0x01,
             scope_id: None,
         };
-        let n = encode_frame(HeaderProfile::Baseline, &hdr_req, &req_body, &mut frame).unwrap();
+        let n = encode_frame(HeaderProfile::Baseline, &hdr_req, req_body, &mut frame).unwrap();
         assert_eq!(
             classify_raw_wire_frame(&frame[..n]),
             WireIntentTag::SyncCursorPull {

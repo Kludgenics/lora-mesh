@@ -303,19 +303,19 @@ impl WrappedScopeKey {
         pairwise_dm_key: &[u8; 32],
         nonce12: [u8; 12],
         cipher: &impl AeadCipher,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         let mut ciphertext = *scope_key;
         let aad = Self::aad(scope_id, key_epoch, recipient_tag, &nonce12);
         let tag =
-            cipher.encrypt_in_place_detached(pairwise_dm_key, &nonce12, &aad, &mut ciphertext);
-        Self {
+            cipher.encrypt_in_place_detached(pairwise_dm_key, &nonce12, &aad, &mut ciphertext)?;
+        Ok(Self {
             scope_id,
             key_epoch,
             recipient_tag,
             nonce12,
             ciphertext,
             tag,
-        }
+        })
     }
 
     pub fn unwrap(
@@ -414,7 +414,7 @@ pub fn seal_pairwise_dm(
         nonce12,
         &aad,
         &mut out[DM_ENVELOPE_OVERHEAD..needed],
-    );
+    )?;
     out[23..39].copy_from_slice(&tag);
     Ok(needed)
 }

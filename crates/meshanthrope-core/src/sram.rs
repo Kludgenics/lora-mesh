@@ -45,8 +45,8 @@ impl AeadCipher for SramHashStub {
         _nonce12: &[u8; 12],
         _aad: &[u8],
         _buffer: &mut [u8],
-    ) -> [u8; 16] {
-        [0u8; 16]
+    ) -> Result<[u8; 16], CryptoError> {
+        Ok([0u8; 16])
     }
 
     fn decrypt_in_place_detached(
@@ -95,7 +95,7 @@ pub struct DesyncTdmaTable {
 pub struct LeafProtocolFootprint<const W: usize, const M: usize> {
     pub mmr: MmrLog<W>,
     pub neg: NegentropyStore<W>,
-    pub mailboxes: [MailboxSlot; M],
+    pub mailboxes: [Option<MailboxSlot>; M],
     pub cold: ColdState,
     pub warm: WarmState,
     pub sleep_locks: SleepLockTable<8>,

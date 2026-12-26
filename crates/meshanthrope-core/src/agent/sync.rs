@@ -140,7 +140,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let kind_tag = record_id
                 .and_then(|rid| self.record_store.get(&rid).map(|(idx, _)| idx.kind))
                 .unwrap_or(0);
-            let _ = self.state_plane.upsert_with_record(
+            let _ = self.state_plane.upsert(
                 origin_uid, kind_tag, event_id, clamped_ts, pf, mark_dirty, record_id,
             );
             return self.mmr.head_seq;
@@ -1358,7 +1358,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         }
         if matches!(phy_token, PhyLeaseToken::Base)
-            && self.cursor_handoff.record_coalesce_simple(base_seq)
+            && self.cursor_handoff.record_coalesce_pull(
+                crate::agent::cursor_handoff::CoalesceRequest::simple(base_seq),
+                0,
+            )
         {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(120),
@@ -1427,7 +1430,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                 }
             }
-            if self.cursor_handoff.record_coalesce_simple(base_seq) {
+            if self.cursor_handoff.record_coalesce_pull(
+                crate::agent::cursor_handoff::CoalesceRequest::simple(base_seq),
+                0,
+            ) {
                 let _ = out.push(NodeOutput::SetTimer {
                     at_ms: now_ms.saturating_add(120),
                     timer_id: TimerId::FlushCoalescedSync,

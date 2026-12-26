@@ -301,15 +301,15 @@ pub fn aes256_gcm_encrypt_in_place_detached(
     nonce12: &[u8; 12],
     aad: &[u8],
     buffer: &mut [u8],
-) -> [u8; 16] {
+) -> Result<[u8; 16], CryptoError> {
     let cipher = AesGcm::<KeyedAes256BlockCipher<'_>, U12>::from(KeyedAes256BlockCipher {
         engine,
         key: *key,
     });
     let tag = cipher
         .encrypt_in_place_detached(nonce12.into(), aad, buffer)
-        .expect("AES-256-GCM encryption cannot fail on bounded <=237B payload");
-    tag.into()
+        .map_err(|_| CryptoError::Codec(meshanthrope_core::codec::CodecError::PayloadExceedsMtu))?;
+    Ok(tag.into())
 }
 
 /// Authenticates the full 16-byte tag and decrypts `buffer` in place under AES-256-GCM,
@@ -507,12 +507,12 @@ pub(crate) fn chacha20_poly1305_encrypt_in_place_detached(
     nonce12: &[u8; 12],
     aad: &[u8],
     buffer: &mut [u8],
-) -> [u8; 16] {
+) -> Result<[u8; 16], CryptoError> {
     let cipher = ChaCha20Poly1305::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached(ChaChaNonce::from_slice(nonce12), aad, buffer)
-        .expect("ChaCha20-Poly1305 encryption cannot fail on bounded <=237B payload");
-    tag.into()
+        .map_err(|_| CryptoError::Codec(meshanthrope_core::codec::CodecError::PayloadExceedsMtu))?;
+    Ok(tag.into())
 }
 
 #[cfg(feature = "sw-chacha")]
@@ -611,7 +611,7 @@ impl<A: Aes256BlockEngine> AeadCipher for Aes256GcmCipher<A> {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], CryptoError> {
         aes256_gcm_encrypt_in_place_detached(self.aes256.as_dyn(), key, nonce12, aad, buffer)
     }
 
@@ -782,21 +782,21 @@ impl<S, A: Aes256BlockEngine> AcceleratedCryptoProvider<S, A> {
     ) -> Result<[u8; 16], CryptoError> {
         match suite {
             #[cfg(feature = "sw-chacha")]
-            CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => Ok(
-                chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer),
-            ),
+            CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
+                chacha20_poly1305_encrypt_in_place_detached(key, nonce12, aad, buffer)
+            }
             #[cfg(not(feature = "sw-chacha"))]
             CipherSuite::X25519ChaCha20Poly1305 | CipherSuite::HybridX25519MlKem768 => {
                 let _ = (key, nonce12, aad, buffer);
                 Err(CryptoError::UnsupportedSuite)
             }
-            CipherSuite::X25519Aes256Gcm => Ok(aes256_gcm_encrypt_in_place_detached(
+            CipherSuite::X25519Aes256Gcm => aes256_gcm_encrypt_in_place_detached(
                 self.aes256.as_dyn(),
                 key,
                 nonce12,
                 aad,
                 buffer,
-            )),
+            ),
             CipherSuite::LegacyPskAesCtrHmac => Err(CryptoError::UnsupportedSuite),
         }
     }
@@ -886,7 +886,7 @@ impl<S, A: Aes256BlockEngine> AeadCipher for AcceleratedCryptoProvider<S, A> {
         nonce12: &[u8; 12],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> [u8; 16] {
+    ) -> Result<[u8; 16], CryptoError> {
         match self.suite {
             #[cfg(feature = "sw-chacha")]
             AeadSuite::ChaCha20Poly1305 => {
@@ -1043,7 +1043,10 @@ pub fn verify_aes256_engine_kat(hw: &dyn Aes256BlockEngine) -> bool {
     ];
 
     let mut hw_buf = PT;
-    let hw_tag = aes256_gcm_encrypt_in_place_detached(hw, &KEY, &NONCE, &AAD, &mut hw_buf);
+    let Ok(hw_tag) = aes256_gcm_encrypt_in_place_detached(hw, &KEY, &NONCE, &AAD, &mut hw_buf)
+    else {
+        return false;
+    };
     if hw_buf != EXPECTED_CT || hw_tag != EXPECTED_TAG {
         return false;
     }
@@ -1095,7 +1098,13 @@ pub fn verify_aes256_engine_matches_software(hw: &dyn Aes256BlockEngine) -> bool
     let aad = b"mesh-sw-parity";
     let mut hw_buf = *b"aes256-gcm-parity-check";
     let mut sw_buf = hw_buf;
-    let hw_tag = aes256_gcm_encrypt_in_place_detached(hw, &key, &nonce, aad, &mut hw_buf);
-    let sw_tag = aes256_gcm_encrypt_in_place_detached(&sw, &key, &nonce, aad, &mut sw_buf);
+    let Ok(hw_tag) = aes256_gcm_encrypt_in_place_detached(hw, &key, &nonce, aad, &mut hw_buf)
+    else {
+        return false;
+    };
+    let Ok(sw_tag) = aes256_gcm_encrypt_in_place_detached(&sw, &key, &nonce, aad, &mut sw_buf)
+    else {
+        return false;
+    };
     hw_buf == sw_buf && hw_tag == sw_tag
 }

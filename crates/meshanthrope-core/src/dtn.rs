@@ -111,41 +111,28 @@ impl AirtimeBucket {
 /// Bounded zero-heap deferred DTN queue entry so shed `P2` items wait for recovery rather than dropping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtnQueueItem {
-    pub occupied: bool,
     pub prio: Priority,
     pub toa_ms: u16,
     pub event_id: u32,
     pub enqueued_ms: u64,
 }
 
-impl DtnQueueItem {
-    pub const EMPTY: Self = Self {
-        occupied: false,
-        prio: Priority::P2Backfill,
-        toa_ms: 0,
-        event_id: 0,
-        enqueued_ms: 0,
-    };
-}
-
 /// Fixed-capacity priority-ordered DTN queue (`P0 > P1 > P2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtnPriorityQueue<const CAP: usize> {
-    items: [DtnQueueItem; CAP],
+    items: [Option<DtnQueueItem>; CAP],
 }
 
 impl<const CAP: usize> DtnPriorityQueue<CAP> {
     pub const fn new() -> Self {
-        Self {
-            items: [DtnQueueItem::EMPTY; CAP],
-        }
+        Self { items: [None; CAP] }
     }
 
     pub fn len(&self) -> usize {
         let mut c = 0;
         let mut i = 0;
         while i < CAP {
-            if self.items[i].occupied {
+            if self.items[i].is_some() {
                 c += 1;
             }
             i += 1;
@@ -164,48 +151,42 @@ impl<const CAP: usize> DtnPriorityQueue<CAP> {
         event_id: u32,
         enqueued_ms: u64,
     ) -> bool {
+        let new_item = DtnQueueItem {
+            prio,
+            toa_ms,
+            event_id,
+            enqueued_ms,
+        };
         let mut i = 0;
         while i < CAP {
-            if !self.items[i].occupied {
-                self.items[i] = DtnQueueItem {
-                    occupied: true,
-                    prio,
-                    toa_ms,
-                    event_id,
-                    enqueued_ms,
-                };
+            if self.items[i].is_none() {
+                self.items[i] = Some(new_item);
                 return true;
             }
             i += 1;
         }
         // Evict lowest-priority (highest Priority discriminant), oldest entry if new item is strictly higher priority
-        let mut victim: Option<usize> = None;
+        let mut victim: Option<(usize, DtnQueueItem)> = None;
         let mut j = 0;
         while j < CAP {
-            let cur = &self.items[j];
-            if cur.prio > prio {
-                let better = match victim {
-                    None => true,
-                    Some(v) => {
-                        cur.prio > self.items[v].prio
-                            || (cur.prio == self.items[v].prio
-                                && cur.enqueued_ms < self.items[v].enqueued_ms)
+            if let Some(cur) = self.items[j] {
+                if cur.prio > prio {
+                    let better = match victim {
+                        None => true,
+                        Some((_, v)) => {
+                            cur.prio > v.prio
+                                || (cur.prio == v.prio && cur.enqueued_ms < v.enqueued_ms)
+                        }
+                    };
+                    if better {
+                        victim = Some((j, cur));
                     }
-                };
-                if better {
-                    victim = Some(j);
                 }
             }
             j += 1;
         }
-        if let Some(idx) = victim {
-            self.items[idx] = DtnQueueItem {
-                occupied: true,
-                prio,
-                toa_ms,
-                event_id,
-                enqueued_ms,
-            };
+        if let Some((idx, _)) = victim {
+            self.items[idx] = Some(new_item);
             true
         } else {
             false
@@ -218,33 +199,30 @@ impl<const CAP: usize> DtnPriorityQueue<CAP> {
         bucket: &mut AirtimeBucket,
         util_pct: u8,
     ) -> Option<DtnQueueItem> {
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, DtnQueueItem)> = None;
         let mut i = 0;
         while i < CAP {
-            let cur = &self.items[i];
-            if cur.occupied {
+            if let Some(cur) = self.items[i] {
                 // Dry-run check on a copy before mutating bucket
                 let mut probe = *bucket;
                 if probe.admit(cur.prio, cur.toa_ms as u32, util_pct) {
                     let take = match best {
                         None => true,
-                        Some(b) => {
-                            cur.prio < self.items[b].prio
-                                || (cur.prio == self.items[b].prio
-                                    && cur.enqueued_ms < self.items[b].enqueued_ms)
+                        Some((_, b)) => {
+                            cur.prio < b.prio
+                                || (cur.prio == b.prio && cur.enqueued_ms < b.enqueued_ms)
                         }
                     };
                     if take {
-                        best = Some(i);
+                        best = Some((i, cur));
                     }
                 }
             }
             i += 1;
         }
-        if let Some(idx) = best {
-            let item = self.items[idx];
+        if let Some((idx, item)) = best {
             if bucket.admit(item.prio, item.toa_ms as u32, util_pct) {
-                self.items[idx] = DtnQueueItem::EMPTY;
+                self.items[idx] = None;
                 return Some(item);
             }
         }

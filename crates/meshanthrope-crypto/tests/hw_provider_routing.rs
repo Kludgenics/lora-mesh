@@ -276,7 +276,9 @@ fn aes256_gcm_nist_sp800_38d_vectors_and_all_header_profiles_route_through_count
     let key13 = [0u8; 32];
     let nonce13 = [0u8; 12];
     let mut empty = [];
-    let tag13 = provider.encrypt_in_place_detached(&key13, &nonce13, &[], &mut empty);
+    let tag13 = provider
+        .encrypt_in_place_detached(&key13, &nonce13, &[], &mut empty)
+        .unwrap();
     assert_eq!(
         tag13,
         [
@@ -293,7 +295,9 @@ fn aes256_gcm_nist_sp800_38d_vectors_and_all_header_profiles_route_through_count
 
     // NIST SP 800-38D GCM Test Case 14 (256-bit zero key, zero IV, 16-byte zero PT, empty AAD).
     let mut pt14 = [0u8; 16];
-    let tag14 = provider.encrypt_in_place_detached(&key13, &nonce13, &[], &mut pt14);
+    let tag14 = provider
+        .encrypt_in_place_detached(&key13, &nonce13, &[], &mut pt14)
+        .unwrap();
     assert_eq!(
         pt14,
         [
@@ -381,8 +385,12 @@ fn chacha20_parity_with_rustcrypto_provider_and_suite_dispatch_fail_closed() {
     let mut buf_hw = *b"chacha20-poly1305-parity-check-payload";
     let mut buf_sw = buf_hw;
 
-    let tag_hw = chacha_provider.encrypt_in_place_detached(&key, &nonce, aad, &mut buf_hw);
-    let tag_sw = RustCryptoProvider.encrypt_in_place_detached(&key, &nonce, aad, &mut buf_sw);
+    let tag_hw = chacha_provider
+        .encrypt_in_place_detached(&key, &nonce, aad, &mut buf_hw)
+        .unwrap();
+    let tag_sw = RustCryptoProvider
+        .encrypt_in_place_detached(&key, &nonce, aad, &mut buf_sw)
+        .unwrap();
     assert_eq!(buf_hw, buf_sw);
     assert_eq!(tag_hw, tag_sw);
     assert_eq!(aes.blocks(), 0, "ChaCha20-Poly1305 must not invoke AES-256");

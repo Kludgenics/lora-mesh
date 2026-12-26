@@ -1392,45 +1392,6 @@ impl SyncCursorReq {
         out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
     }
 
-    pub fn encode_body_with_scope_mask(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        out: &mut [u8; Self::BODY_WITH_SCOPE_LEN],
-    ) {
-        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
-        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
-        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
-        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
-    }
-
-    pub fn encode_body_with_scope_and_sack(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        sack_bitmap: u64,
-        out: &mut [u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN],
-    ) {
-        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
-        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
-        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
-        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
-        out[18..26].copy_from_slice(&sack_bitmap.to_le_bytes());
-    }
-
-    pub fn encode_body_with_watermark(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        sack_bitmap: u64,
-        since_ts_ms: u32,
-        out: &mut [u8; Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN],
-    ) {
-        out[0..4].copy_from_slice(&self.cell_id.to_le_bytes());
-        out[4..8].copy_from_slice(&self.last_seq.to_le_bytes());
-        out[8..10].copy_from_slice(&self.mmr_tip_trunc.to_le_bytes());
-        out[10..18].copy_from_slice(&scope_mask.raw().to_le_bytes());
-        out[18..26].copy_from_slice(&sack_bitmap.to_le_bytes());
-        out[26..30].copy_from_slice(&since_ts_ms.to_le_bytes());
-    }
-
     pub fn decode_body(buf: &[u8]) -> Result<Self, CodecError> {
         if buf.len() != Self::BODY_LEN {
             return Err(CodecError::TruncatedInput);
@@ -1534,76 +1495,6 @@ impl SyncCursorReq {
             scope_id: None,
         };
         encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
-    }
-
-    /// Encode full `39 B` baseline `SYNC_CURSOR_REQ` frame carrying an explicit `ScopeMask64`.
-    pub fn encode_full_with_scope_mask(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        src_node: u32,
-        dst_node: u32,
-        epoch: u16,
-        flags_suite: u8,
-        out: &mut [u8; MAX_INNER_MTU],
-    ) -> Result<usize, CodecError> {
-        let mut body = [0u8; Self::BODY_WITH_SCOPE_LEN];
-        self.encode_body_with_scope_mask(scope_mask, &mut body);
-        let hdr = FrameHeader {
-            msg_type: MsgType::SyncCursorReq as u8,
-            proto_ver: 1,
-            src_node,
-            dst_node,
-            epoch,
-            flags_suite,
-            scope_id: None,
-        };
-        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
-    }
-
-    /// Encode full `47 B` baseline `SYNC_CURSOR_REQ` frame carrying both `ScopeMask64` and a
-    /// 64-bit SACK bitmap of out-of-order sequences received above `last_seq`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_full_with_scope_and_sack(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        sack_bitmap: u64,
-        src_node: u32,
-        dst_node: u32,
-        epoch: u16,
-        flags_suite: u8,
-        out: &mut [u8; MAX_INNER_MTU],
-    ) -> Result<usize, CodecError> {
-        let mut body = [0u8; Self::BODY_WITH_SCOPE_AND_SACK_LEN];
-        self.encode_body_with_scope_and_sack(scope_mask, sack_bitmap, &mut body);
-        let hdr = FrameHeader {
-            msg_type: MsgType::SyncCursorReq as u8,
-            proto_ver: 1,
-            src_node,
-            dst_node,
-            epoch,
-            flags_suite,
-            scope_id: None,
-        };
-        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
-    }
-
-    /// Encode full `51 B` baseline `SYNC_CURSOR_REQ` frame carrying `ScopeMask64`, SACK bitmap,
-    /// and a 4-byte cross-anchor `since_ts_ms` mesh-sync watermark.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_full_with_watermark(
-        &self,
-        scope_mask: crate::iblt::ScopeMask64,
-        sack_bitmap: u64,
-        since_ts_ms: u32,
-        src_node: u32,
-        dst_node: u32,
-        epoch: u16,
-        flags_suite: u8,
-        out: &mut [u8; MAX_INNER_MTU],
-    ) -> Result<usize, CodecError> {
-        SyncCursorReqBuilder::new(self.cell_id, self.last_seq, self.mmr_tip_trunc)
-            .with_watermark(scope_mask, sack_bitmap, since_ts_ms)
-            .encode_frame(src_node, dst_node, epoch, flags_suite, out)
     }
 }
 

@@ -265,7 +265,7 @@ fn telemetry_and_keys_bijection_and_trailing_rejection() {
     let dm_key = [0x77; 32];
     let scope_key = [0x88; 32];
     let nonce = [0x12; 12];
-    let wrapped = WrappedScopeKey::wrap(9, 2, 0xABCD, &scope_key, &dm_key, nonce, &crypto);
+    let wrapped = WrappedScopeKey::wrap(9, 2, 0xABCD, &scope_key, &dm_key, nonce, &crypto).unwrap();
     assert_eq!(wrapped.encode(&mut rb), Ok(WRAPPED_SCOPE_KEY_WIRE_LEN));
     let wdec = WrappedScopeKey::decode(&rb[..WRAPPED_SCOPE_KEY_WIRE_LEN]).unwrap();
     assert_eq!(wdec, wrapped);

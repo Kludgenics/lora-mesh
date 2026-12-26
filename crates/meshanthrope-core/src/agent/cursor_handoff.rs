@@ -70,6 +70,26 @@ pub struct CoalesceWindow {
     min_handoff_base: Option<u32>,
 }
 
+/// Typed cursor request entry recorded into [`CoalesceWindow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoalesceRequest {
+    pub seq: u32,
+    pub scope_mask: ScopeMask64,
+    pub sack_bitmap: u64,
+}
+
+impl CoalesceRequest {
+    /// Construct an unfiltered cursor request with an empty SACK bitmap.
+    #[inline]
+    pub const fn simple(seq: u32) -> Self {
+        Self {
+            seq,
+            scope_mask: ScopeMask64::ALL,
+            sack_bitmap: 0,
+        }
+    }
+}
+
 impl CoalesceWindow {
     pub const EMPTY: Self = Self {
         seqs: [0; COALESCE_WINDOW_CAP],
@@ -121,25 +141,15 @@ impl CoalesceWindow {
         }
     }
 
-    /// Record a requested cursor into the bounded window (unfiltered scope, empty SACK).
-    pub fn record(&mut self, seq: u32) {
-        self.record_with_scope_and_sack(seq, ScopeMask64::ALL, 0);
-    }
-
-    /// Record a requested cursor together with the leaf's subscribed `ScopeMask64` (empty SACK).
-    pub fn record_with_scope(&mut self, seq: u32, scope_mask: ScopeMask64) {
-        self.record_with_scope_and_sack(seq, scope_mask, 0);
-    }
-
     /// Record a requested cursor together with `ScopeMask64` and 64-bit SACK bitmap.
     /// If full, replaces the oldest (smallest) entry when the incoming cursor is newer so
     /// live requests are never crowded out by old stragglers.
-    pub fn record_with_scope_and_sack(
-        &mut self,
-        seq: u32,
-        scope_mask: ScopeMask64,
-        sack_bitmap: u64,
-    ) {
+    pub fn record(&mut self, req: CoalesceRequest) {
+        let CoalesceRequest {
+            seq,
+            scope_mask,
+            sack_bitmap,
+        } = req;
         self.scope_mask = self.scope_mask.union(scope_mask);
         let eff_scope = if scope_mask.is_empty() {
             ScopeMask64::ALL
@@ -1042,28 +1052,14 @@ impl CursorHandoffOwner {
         &self.pending_coalesce
     }
 
-    /// Record a simple cursor base into the coalescing window; returns `true` iff it was empty.
-    pub fn record_coalesce_simple(&mut self, base_seq: u32) -> bool {
-        let was_empty = self.pending_coalesce.is_empty();
-        self.pending_coalesce.record(base_seq);
-        was_empty
-    }
-
     /// Record an inbound `SyncCursorReq` into the coalescing window, certifying
-    /// `min_handoff_base` whenever `since_ts_ms > 0 && eff_last_seq > 0`.
+    /// `min_handoff_base` whenever `since_ts_ms > 0 && req.seq > 0`.
     /// Returns `true` iff the window was previously empty.
-    pub fn record_coalesce_pull(
-        &mut self,
-        eff_last_seq: u32,
-        scope_mask: ScopeMask64,
-        sack_bitmap: u64,
-        since_ts_ms: u32,
-    ) -> bool {
+    pub fn record_coalesce_pull(&mut self, req: CoalesceRequest, since_ts_ms: u32) -> bool {
         let was_empty = self.pending_coalesce.is_empty();
-        self.pending_coalesce
-            .record_with_scope_and_sack(eff_last_seq, scope_mask, sack_bitmap);
-        if since_ts_ms > 0 && eff_last_seq > 0 {
-            self.pending_coalesce.record_handoff_base(eff_last_seq);
+        self.pending_coalesce.record(req);
+        if since_ts_ms > 0 && req.seq > 0 {
+            self.pending_coalesce.record_handoff_base(req.seq);
         }
         was_empty
     }
