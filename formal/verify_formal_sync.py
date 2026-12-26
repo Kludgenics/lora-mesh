@@ -294,7 +294,7 @@ REQUIRED_REG_COMMANDS = (
     "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 124
+MIN_KANI_HARNESSES = 130
 
 
 def read_all_core_rs() -> str:
@@ -1037,6 +1037,41 @@ def check_cursor_handoff_conformance() -> list[str]:
     ):
         if f"fn {harness}" not in kani_src:
             errs.append(f"Missing required Slice 5a Kani harness `{harness}` in kani_proofs.rs")
+
+    # MA-61 Slice 5b: BodyTransferFsm, ActiveUplinkState, typed builders, & 5 anti-DoS Kani proofs.
+    body_transfer_path = CORE_DIR / "agent" / "body_transfer.rs"
+    if not body_transfer_path.exists():
+        errs.append(f"Missing BodyTransferFsm owner module {body_transfer_path}")
+    else:
+        bt_src = body_transfer_path.read_text(encoding="utf-8")
+        if "pub struct BodyTransferFsm" not in bt_src:
+            errs.append("body_transfer.rs missing `pub struct BodyTransferFsm`")
+        if re.search(r"^\s*(?:pub\s+)?occupied\s*:\s*bool", bt_src, re.MULTILINE):
+            errs.append("Forbidden `occupied: bool` sidecar found in body_transfer.rs")
+    if "struct SharedScratch" in agent_mod_src or "enum SharedScratch" in agent_mod_src:
+        errs.append("Superseded `SharedScratch` must remain deleted in agent/mod.rs")
+
+    leased_itf = ROOT / "crates" / "meshanthrope-core" / "tests" / "leased_phy_turnaround_itf_conformance.rs"
+    if not leased_itf.exists():
+        errs.append(f"Missing leased_phy_turnaround ITF test {leased_itf}")
+    else:
+        litf_src = leased_itf.read_text(encoding="utf-8")
+        if "#[ignore]" in litf_src:
+            errs.append("Forbidden #[ignore] found in leased_phy_turnaround_itf_conformance.rs")
+        if re.search(r"_\s*=>", litf_src):
+            errs.append("Forbidden wildcard `_ =>` found in leased_phy_turnaround_itf_conformance.rs")
+        if "BodyTransferFsm" not in litf_src:
+            errs.append("leased_phy_turnaround_itf_conformance.rs must verify production `BodyTransferFsm` directly")
+
+    for harness in (
+        "proof_body_transfer_no_scratch_crosstalk_and_p2_isolation",
+        "proof_reasm_slot_anti_thrash_and_rx_lease_hard_ceiling",
+        "proof_scoped_record_store_tier_and_p0_reservation",
+        "proof_ctrl_tx_queue_priority_reservation",
+        "proof_nonce_guard_no_burn_on_rejected_tx",
+    ):
+        if f"fn {harness}" not in kani_src:
+            errs.append(f"Missing required Slice 5b Kani harness `{harness}` in kani_proofs.rs")
 
     return errs
 

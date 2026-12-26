@@ -386,8 +386,8 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
     // 2. Real production state machines driven by the trace.
     let mut latest_store: ScopedRecordStore<8, 1024> = ScopedRecordStore::new();
     let mut anchor_store: ScopedRecordStore<3, 512> = ScopedRecordStore::new();
-    let mut leaf1_store: ScopedRecordStore<4, 512> = ScopedRecordStore::new();
-    let mut leaf2_store: ScopedRecordStore<4, 512> = ScopedRecordStore::new();
+    let mut leaf1_store: ScopedRecordStore<5, 512> = ScopedRecordStore::new();
+    let mut leaf2_store: ScopedRecordStore<5, 512> = ScopedRecordStore::new();
 
     // Real Ed25519 owner ACL + TelemetryRpcApp (requester + responder).
     let crypto = RustCryptoProvider;
@@ -454,6 +454,7 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                     idx,
                     if is_tomb { &[] } else { &body },
                     StorePolicy::LatestWins,
+                    meshanthrope_core::records::RecordRetentionTier::Standard,
                 );
                 assert!(
                     res.is_ok(),
@@ -485,7 +486,12 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                 // Distinct record_id so we specifically exercise StaleVersion (not DuplicateRecord).
                 let (mut idx, body) = make_latest_wins_record(target_key, stale_ver, false);
                 idx.record_id[15] = (step_idx as u8).wrapping_add(0x70);
-                let res = latest_store.insert(idx, &body, StorePolicy::LatestWins);
+                let res = latest_store.insert(
+                    idx,
+                    &body,
+                    StorePolicy::LatestWins,
+                    meshanthrope_core::records::RecordRetentionTier::Standard,
+                );
                 assert_eq!(
                     res,
                     Err(RecordError::StaleVersion),
@@ -512,7 +518,12 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                 let rid = added[0];
                 let (idx, body) = make_scoped_record(rid, anchor_insert_seq);
                 anchor_insert_seq += 1;
-                let res = anchor_store.insert(idx, &body, StorePolicy::AppendOnly);
+                let res = anchor_store.insert(
+                    idx,
+                    &body,
+                    StorePolicy::AppendOnly,
+                    meshanthrope_core::records::RecordRetentionTier::Standard,
+                );
                 assert!(
                     res.is_ok(),
                     "step {step_idx}: anchor_store.insert(rid={rid}) failed: {res:?}"
@@ -539,7 +550,12 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                 let (idx, body) = make_scoped_record(rid, anchor_insert_seq);
                 anchor_insert_seq += 1;
                 let evictions_before = anchor_store.stats().evictions_capacity;
-                let res = anchor_store.insert(idx, &body, StorePolicy::AppendOnly);
+                let res = anchor_store.insert(
+                    idx,
+                    &body,
+                    StorePolicy::AppendOnly,
+                    meshanthrope_core::records::RecordRetentionTier::Standard,
+                );
                 assert!(
                     res.is_ok(),
                     "step {step_idx}: anchor_store bounded eviction insert failed: {res:?}"
@@ -569,7 +585,12 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                 let (idx, body) = make_scoped_record(rid, anchor_insert_seq);
                 anchor_insert_seq += 1;
                 assert!(leaf1_store
-                    .insert(idx, &body, StorePolicy::AppendOnly)
+                    .insert(
+                        idx,
+                        &body,
+                        StorePolicy::AppendOnly,
+                        meshanthrope_core::records::RecordRetentionTier::Standard,
+                    )
                     .is_ok());
             }
             RecordAction::ActReconcileLeaf2 => {
@@ -586,7 +607,12 @@ fn scoped_records_itf_replay_matches_real_store_and_telemetry_rpc() {
                 let (idx, body) = make_scoped_record(rid, anchor_insert_seq);
                 anchor_insert_seq += 1;
                 assert!(leaf2_store
-                    .insert(idx, &body, StorePolicy::AppendOnly)
+                    .insert(
+                        idx,
+                        &body,
+                        StorePolicy::AppendOnly,
+                        meshanthrope_core::records::RecordRetentionTier::Standard,
+                    )
                     .is_ok());
             }
             RecordAction::ActTelemetryReq => {

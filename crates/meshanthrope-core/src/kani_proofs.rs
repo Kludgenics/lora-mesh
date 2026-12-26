@@ -3236,7 +3236,12 @@ fn proof_scoped_record_store_latest_wins_monotonic() {
         body_len: len1 as u16,
     };
     assert!(store
-        .insert(idx1, &body1[..len1], StorePolicy::LatestWins)
+        .insert(
+            idx1,
+            &body1[..len1],
+            StorePolicy::LatestWins,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store.invariants_hold());
 
@@ -3249,8 +3254,12 @@ fn proof_scoped_record_store_latest_wins_monotonic() {
         ..idx1
     };
     assert!(
-        store.insert(idx_stale, &body1[..len1], StorePolicy::LatestWins)
-            == Err(RecordError::StaleVersion)
+        store.insert(
+            idx_stale,
+            &body1[..len1],
+            StorePolicy::LatestWins,
+            crate::records::RecordRetentionTier::Standard,
+        ) == Err(RecordError::StaleVersion)
     );
     assert!(store.invariants_hold());
 
@@ -3265,7 +3274,12 @@ fn proof_scoped_record_store_latest_wins_monotonic() {
         ..idx1
     };
     assert!(store
-        .insert(idx2, &body2[..len2], StorePolicy::LatestWins)
+        .insert(
+            idx2,
+            &body2[..len2],
+            StorePolicy::LatestWins,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store.invariants_hold());
     assert!(store.live_count() == 1);
@@ -3302,13 +3316,28 @@ fn proof_scoped_record_store_arena_compaction_and_eviction() {
     };
 
     assert!(store
-        .insert(mk(1, len1), &b1[..len1], StorePolicy::AppendOnly)
+        .insert(
+            mk(1, len1),
+            &b1[..len1],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store
-        .insert(mk(2, len2), &b2[..len2], StorePolicy::AppendOnly)
+        .insert(
+            mk(2, len2),
+            &b2[..len2],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store
-        .insert(mk(3, len3), &b3[..len3], StorePolicy::AppendOnly)
+        .insert(
+            mk(3, len3),
+            &b3[..len3],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store.invariants_hold());
     assert!(store.arena_used() <= 8);
@@ -3422,14 +3451,29 @@ fn proof_compact_record_index_roundtrip_and_lru() {
         ..r1
     };
     assert!(store
-        .insert(r1, &[0xAA, 0xBB], StorePolicy::AppendOnly)
+        .insert(
+            r1,
+            &[0xAA, 0xBB],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store
-        .insert(r2, &[0xCC, 0xDD], StorePolicy::AppendOnly)
+        .insert(
+            r2,
+            &[0xCC, 0xDD],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store.get_lru(&r1.record_id).is_some());
     assert!(store
-        .insert(r3, &[0xEE, 0xFF], StorePolicy::AppendOnly)
+        .insert(
+            r3,
+            &[0xEE, 0xFF],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(store.contains(&r1.record_id));
     assert!(!store.contains(&r2.record_id));
@@ -3503,7 +3547,7 @@ fn proof_rtc_margin_and_local_group_schedule_bounds() {
 }
 
 /// Proof #37: Sleepy `BatteryLeaf` missed-beacon recovery against the authoritative production
-/// transition owner [`RendezvousState::evaluate_leaf_beacon_wake`] (`< 1 s`).
+/// transition owner [`LeafSyncFsm::evaluate_leaf_beacon_wake`] (`< 1 s`).
 /// Proves for ALL valid beacon intervals (`30..=600 s`), crystal tolerances (`20..=60 ppm`),
 /// and prior missed-beacon counts (`0..MAX_MISSED_BEACONS_BEFORE_FALLBACK`):
 /// 1. Misses `< MAX_MISSED_BEACONS_BEFORE_FALLBACK` NEVER silently stall — they always increment
@@ -3513,10 +3557,11 @@ fn proof_rtc_margin_and_local_group_schedule_bounds() {
 /// 3. Consecutive wakes advance drift linearly (incremental `delta_s`), never quadratically.
 #[kani::proof]
 fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
+    use crate::agent::leaf_sync::LeafSyncFsm;
     use crate::discovery::{
-        LeafBeaconWakeDecision, RendezvousPhase, RendezvousState,
-        MAX_MISSED_BEACONS_BEFORE_FALLBACK,
+        LeafBeaconWakeDecision, RendezvousPhase, MAX_MISSED_BEACONS_BEFORE_FALLBACK,
     };
+    use crate::ulp::RtcBeaconCache;
 
     let interval_s: u64 = kani::any();
     let xtal_ppm: u32 = kani::any();
@@ -3528,19 +3573,20 @@ fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
     kani::assume((1_000..=1_000_000).contains(&last_sync_ms));
 
     let interval_ms = interval_s * 1_000;
-    let mut rv = RendezvousState::new(false);
-    rv.record_beacon_lock(0xA000, 1);
-    rv.missed_beacons = prior_misses;
+    let mut fsm = LeafSyncFsm::new();
+    let mut ulp = RtcBeaconCache::EMPTY;
+    fsm.lock_hilltop_on_beacon(0xA000, true, 906_875_000, 1, last_sync_ms / 1_000, &mut ulp);
+    fsm.set_drift_for_test(0, prior_misses);
 
     let prev_wake_ms = last_sync_ms + (prior_misses as u64) * interval_ms;
     let now_ms = prev_wake_ms + interval_ms + 500;
     let decision =
-        rv.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, xtal_ppm);
+        fsm.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, xtal_ppm);
 
     let total_misses = prior_misses + 1;
     if total_misses < MAX_MISSED_BEACONS_BEFORE_FALLBACK {
-        assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
-        assert!(rv.missed_beacons == total_misses);
+        assert!(fsm.phase() == RendezvousPhase::LocalWorkingSlot);
+        assert!(fsm.missed_beacons() == total_misses);
         assert!(matches!(
             decision,
             LeafBeaconWakeDecision::Listen {
@@ -3549,11 +3595,12 @@ fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
             } if extra_window_ms >= 150
         ));
         // Incremental drift check: a second consecutive wake adds at most 1x interval drift, never 2x.
-        let drift_1 = rv.drift_accum_ms;
+        let drift_1 = fsm.drift_accum_ms();
         let now_2 = now_ms + interval_ms;
-        let dec_2 = rv.evaluate_leaf_beacon_wake(now_2, last_sync_ms, now_ms, interval_s, xtal_ppm);
+        let dec_2 =
+            fsm.evaluate_leaf_beacon_wake(now_2, last_sync_ms, now_ms, interval_s, xtal_ppm);
         if total_misses + 1 < MAX_MISSED_BEACONS_BEFORE_FALLBACK {
-            assert!(rv.drift_accum_ms <= drift_1.saturating_mul(2).saturating_add(4));
+            assert!(fsm.drift_accum_ms() <= drift_1.saturating_mul(2).saturating_add(4));
             match dec_2 {
                 LeafBeaconWakeDecision::Listen {
                     extra_window_ms,
@@ -3564,8 +3611,7 @@ fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
                 }
                 LeafBeaconWakeDecision::FailoverToDiscovery => {
                     // Only legal before MAX_MISSED_BEACONS if crystal drift exceeded max_guard_ms.
-                    assert!(rv.drift_accum_ms > rv.max_guard_ms);
-                    assert!(rv.phase == RendezvousPhase::SyncLostFallback);
+                    assert!(fsm.drift_accum_ms() > fsm.max_guard_ms());
                 }
             }
         } else {
@@ -3576,7 +3622,6 @@ fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
             decision,
             LeafBeaconWakeDecision::FailoverToDiscovery
         ));
-        assert!(rv.phase == RendezvousPhase::SyncLostFallback);
     }
 }
 
@@ -4940,9 +4985,9 @@ fn proof_pending_burst_fsm_and_ctrl_queue_invariants() {
     let x1: u8 = kani::any();
     let x2: u8 = kani::any();
     assert!(q.is_empty());
-    assert!(q.push(x0));
-    assert!(q.push(x1));
-    assert!(!q.push(x2)); // full: must reject without overwriting x0/x1
+    assert!(q.push(x0, 0, |_| false));
+    assert!(q.push(x1, 0, |_| false));
+    assert!(!q.push(x2, 0, |_| false)); // full: must reject without overwriting x0/x1
     let Some((idx0, v0)) = q.first_occupied() else {
         panic!("first occupied");
     };
@@ -4998,8 +5043,6 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
     // 4. Hilltop beacon wake arming & atomic consumption (with active-cell SSOT views).
     let hilltop: u32 = kani::any();
     kani::assume(hilltop != 0);
-    let mut rv = crate::discovery::RendezvousState::new(false);
-    let mut warm = crate::persistence::WarmState::empty();
     let mut ulp_cache = crate::ulp::RtcBeaconCache::EMPTY;
     fsm.lock_hilltop_on_beacon(
         hilltop,
@@ -5007,11 +5050,9 @@ fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
         869_525_000,
         1,
         now_ms / 1_000,
-        &mut rv,
-        &mut warm,
         &mut ulp_cache,
     );
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp_cache));
+    assert!(fsm.active_cell_views_consistent(&ulp_cache));
     assert!(fsm.arm_beacon_wake(now_ms, now_ms + 60_000));
     assert!(matches!(
         fsm.mode(now_ms, true),
@@ -5969,7 +6010,8 @@ fn proof_single_flight_timer_prevents_zombie_chain_multiplication() {
     kani::assume(ma != 0);
     let _ = fsm.consider_micro_anchor(ma, None, t0);
     assert!(fsm.arm_micro_pull(t0, ma, old_t));
-    let _ = fsm.begin_discovery_scan();
+    let mut ulp = crate::ulp::RtcBeaconCache::EMPTY;
+    let _ = fsm.begin_discovery_scan(&mut ulp);
     // Stale old_t firing while unscheduled MUST be rejected.
     assert!(!fsm.try_consume_micro_pull(old_t, ma, true));
     // Re-joining same MicroAnchor arms new_t (< old_t), fires once at new_t, re-arms next_t.
@@ -9088,9 +9130,7 @@ fn proof_cursor_handoff_stale_anchor_and_link_ack() {
 fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     use crate::agent::cursor_handoff::resolve_cursor_reply_base;
     use crate::agent::LeafSyncFsm;
-    use crate::discovery::RendezvousState;
     use crate::iblt::ScopeMask64;
-    use crate::persistence::WarmState;
     use crate::ulp::RtcBeaconCache;
 
     // 1. CoalesceWindow handoff certification & resolve_cursor_reply_base
@@ -9158,13 +9198,11 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
         "higher base not certified"
     );
 
-    // 2. Inductive active-cell 4-way SSOT consistency across LeafSyncFsm transitions
+    // 2. Inductive active-cell SSOT consistency across LeafSyncFsm transitions
     let mut fsm = LeafSyncFsm::new();
-    let mut rv = RendezvousState::new(false);
-    let mut warm = WarmState::empty();
     let mut ulp = RtcBeaconCache::EMPTY;
-    fsm.reset_with_views(&mut rv, &mut warm, &mut ulp);
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    fsm.reset_with_views(&mut ulp);
+    assert!(fsm.active_cell_views_consistent(&ulp));
 
     let micro_cid: u32 = kani::any();
     let micro2_cid: u32 = kani::any();
@@ -9186,14 +9224,12 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
         869_525_000,
         1,
         true,
-        &mut rv,
-        &mut warm,
         &mut ulp,
     );
     assert!(m_picked == micro_cid);
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    assert!(fsm.active_cell_views_consistent(&ulp));
 
-    // Rejected secondary MicroAnchor candidate MUST NOT clobber active `warm.cached_working_cell`.
+    // Rejected secondary MicroAnchor candidate MUST NOT clobber active `working_lease()`.
     let m_rej = fsm.lock_micro_on_advert_or_join_ack(
         micro2_cid,
         Some(1_000),
@@ -9201,12 +9237,10 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
         868_100_000,
         99,
         true,
-        &mut rv,
-        &mut warm,
         &mut ulp,
     );
     assert!(m_rej == micro_cid);
-    if let Some(wl) = warm.cached_working_cell {
+    if let Some(wl) = fsm.working_lease() {
         assert!(wl.cell_id == micro_cid);
         assert!(wl.working_freq_hz == 869_525_000);
         assert!(wl.epoch == 1);
@@ -9215,85 +9249,47 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     }
 
     let switch_ht1: bool = kani::any();
-    fsm.lock_hilltop_on_beacon(
-        ht1_cid,
-        switch_ht1,
-        869_525_000,
-        1,
-        2,
-        &mut rv,
-        &mut warm,
-        &mut ulp,
-    );
+    fsm.lock_hilltop_on_beacon(ht1_cid, switch_ht1, 869_525_000, 1, 2, &mut ulp);
     assert!(fsm.primary_cell_id() == Some(ht1_cid));
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    assert!(fsm.active_cell_views_consistent(&ulp));
 
     // UnkeyedDiscovery advert/JoinAck handoff from ht1_cid to ht2_cid on distinct freq/epoch
-    // MUST overwrite best_anchor_cell_id and update all 4 views with zero Chimera lease.
-    fsm.lock_hilltop_on_advert_or_join_ack(
-        ht2_cid,
-        868_300_000,
-        7,
-        2,
-        true,
-        &mut rv,
-        &mut warm,
-        &mut ulp,
-    );
+    // MUST overwrite best_anchor_cell_id and update all views with zero Chimera lease.
+    fsm.lock_hilltop_on_advert_or_join_ack(ht2_cid, 868_300_000, 7, 2, true, &mut ulp);
     assert!(fsm.primary_cell_id() == Some(ht2_cid));
-    assert!(rv.working_cell_id == ht2_cid);
     assert!(ulp.cell_id == ht2_cid);
-    if let Some(wl2) = warm.cached_working_cell {
+    if let Some(wl2) = fsm.working_lease() {
         assert!(wl2.cell_id == ht2_cid && wl2.working_freq_hz == 868_300_000 && wl2.epoch == 7);
     } else {
         panic!("warm lease must update to ht2_cid");
     }
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    assert!(fsm.active_cell_views_consistent(&ulp));
 
-    // Explicit `set_warm_working_lease_with_views` keeps all 4 views + exact lease tuple aligned.
-    fsm.set_warm_working_lease_with_views(
-        ht1_cid,
-        869_525_000,
-        3,
-        10,
-        120,
-        &mut rv,
-        &mut warm,
-        &mut ulp,
-    );
+    // Explicit `set_warm_working_lease_with_views` keeps all views + exact lease tuple aligned.
+    fsm.set_warm_working_lease_with_views(ht1_cid, 869_525_000, 3, 10, 120, &mut ulp);
     assert!(fsm.primary_cell_id() == Some(ht1_cid));
-    if let Some(w_set) = warm.cached_working_cell {
+    if let Some(w_set) = fsm.working_lease() {
         assert!(
             w_set.cell_id == ht1_cid && w_set.working_freq_hz == 869_525_000 && w_set.epoch == 3
         );
     } else {
         panic!("warm lease set");
     }
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    assert!(fsm.active_cell_views_consistent(&ulp));
 
-    // Secondary hilltop beacon without switch MUST keep ht1_cid across all 4 views!
+    // Secondary hilltop beacon without switch MUST keep ht1_cid across all views!
     let switch_ht2: bool = kani::any();
-    fsm.lock_hilltop_on_beacon(
-        ht2_cid,
-        switch_ht2,
-        869_525_000,
-        3,
-        11,
-        &mut rv,
-        &mut warm,
-        &mut ulp,
-    );
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    fsm.lock_hilltop_on_beacon(ht2_cid, switch_ht2, 869_525_000, 3, 11, &mut ulp);
+    assert!(fsm.active_cell_views_consistent(&ulp));
     if !switch_ht2 {
         assert!(fsm.primary_cell_id() == Some(ht1_cid));
-        assert!(rv.working_cell_id == ht1_cid);
         assert!(ulp.cell_id == ht1_cid);
     }
     kani::cover!(!switch_ht2, "secondary beacon keeps primary SSOT");
 
     let fail_next: Option<u32> = if kani::any() { Some(ht2_cid) } else { None };
-    fsm.failover_hilltop_anchor(fail_next, 869_525_000, 3, 12, &mut rv, &mut warm, &mut ulp);
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    fsm.failover_hilltop_anchor(fail_next, 869_525_000, 3, 12, &mut ulp);
+    assert!(fsm.active_cell_views_consistent(&ulp));
     let expected_after_fail = match fail_next {
         Some(c) => Some(c),
         None => Some(micro_cid),
@@ -9301,12 +9297,739 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     assert!(fsm.primary_cell_id() == expected_after_fail);
     kani::cover!(fail_next.is_none(), "failover falls back to micro cell");
 
-    fsm.reset_with_views(&mut rv, &mut warm, &mut ulp);
+    fsm.reset_with_views(&mut ulp);
     assert!(fsm.primary_cell_id().is_none());
-    assert!(rv.working_cell_id == 0);
-    assert!(warm.cached_working_cell.is_none());
+    assert!(fsm.working_lease().is_none());
     assert!(ulp.cell_id == 0);
-    assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+    assert!(fsm.active_cell_views_consistent(&ulp));
+}
+
+// =========================================================================
+// MA-61 Slice 5b Resource-Exhaustion & Anti-DoS Guardrail Proofs (`< 30 s`)
+// =========================================================================
+
+/// Proof #82a: `BodyTransferFsm` `P2Backfill` anti-starvation cap (`MAX_PENDING_BODY_FETCHES / 2`)
+/// and priority eviction of lower-tier `Queued` slots when full (`< 2 s`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_body_transfer_p2_anti_starvation() {
+    use crate::agent::body_transfer::BodyTransferFsm;
+    use crate::dtn::Priority;
+    use crate::records::{RecordIndex, RECORD_FLAG_PRIORITY_P0};
+
+    let local_uid: u32 = 0x1001;
+    let make_idx = |id_byte: u8, flags: u8, body_len: u16| -> RecordIndex {
+        let mut rid = [0u8; 16];
+        rid[0] = id_byte;
+        RecordIndex {
+            record_id: rid,
+            origin_uid: 0x2000 + u32::from(id_byte),
+            ts_delta_ms: 100 + u32::from(id_byte),
+            kind: 2,
+            scope_id: 1,
+            key: 0,
+            version: 1,
+            recipient_tag: 0,
+            flags,
+            body_len,
+        }
+    };
+
+    let mut fsm = BodyTransferFsm::new();
+    assert!(fsm.enqueue_fetch(
+        0xA1,
+        1,
+        make_idx(1, 0, 512),
+        local_uid,
+        Priority::P2Backfill,
+        |_| true
+    ));
+    assert!(fsm.enqueue_fetch(
+        0xA1,
+        2,
+        make_idx(2, 0, 512),
+        local_uid,
+        Priority::P2Backfill,
+        |_| true
+    ));
+    let p2_third = fsm.enqueue_fetch(
+        0xA1,
+        3,
+        make_idx(3, 0, 512),
+        local_uid,
+        Priority::P2Backfill,
+        |_| true,
+    );
+    assert!(!p2_third);
+    kani::cover!(!p2_third, "third unaddressed P2 fetch rejected");
+
+    let p0_idx = make_idx(10, RECORD_FLAG_PRIORITY_P0, 512);
+    let p1_idx = make_idx(11, 0, 512);
+    assert!(fsm.enqueue_fetch(0xA1, 10, p0_idx, local_uid, Priority::P0Sos, |_| true));
+    assert!(fsm.enqueue_fetch(0xA1, 11, p1_idx, local_uid, Priority::P1Standard, |_| true));
+
+    let p0_idx2 = make_idx(12, RECORD_FLAG_PRIORITY_P0, 300);
+    let p0_evicted = fsm.enqueue_fetch(0xA1, 12, p0_idx2, local_uid, Priority::P0Sos, |_| true);
+    assert!(p0_evicted);
+    kani::cover!(p0_evicted, "P0 evicts lower-tier Queued slot when full");
+
+    // 0-byte chunk and spoofed 1-byte / 1-chunk claims for a 512 B record MUST be ignored
+    // (never prematurely complete or poison EventSeenBitmap, `AGENTS.md` §5.9.3).
+    fsm.mark_fetch_in_flight(2, 1_000);
+    let empty_res = fsm.on_rx_body_chunk(
+        1_050,
+        crate::records::BodyChunk {
+            record_id: p0_idx.record_id,
+            chunk_idx: 0,
+            total_chunks: 3,
+            total_body_len: 512,
+        },
+        &[],
+    );
+    assert!(matches!(
+        empty_res,
+        crate::agent::body_transfer::BodyChunkOutcome::Ignored
+    ));
+    let spoof_short_res = fsm.on_rx_body_chunk(
+        1_060,
+        crate::records::BodyChunk {
+            record_id: p0_idx.record_id,
+            chunk_idx: 0,
+            total_chunks: 1,
+            total_body_len: 512,
+        },
+        &[0xAA],
+    );
+    assert!(matches!(
+        spoof_short_res,
+        crate::agent::body_transfer::BodyChunkOutcome::Ignored
+    ));
+    kani::cover!(
+        matches!(
+            empty_res,
+            crate::agent::body_transfer::BodyChunkOutcome::Ignored
+        ) && matches!(
+            spoof_short_res,
+            crate::agent::body_transfer::BodyChunkOutcome::Ignored
+        ),
+        "0-byte and spoofed 1-byte/1-chunk claims on 512 B fetch rejected"
+    );
+}
+
+/// Proof #82b: `BodyTransferFsm` per-slot isolated `512 B` body assembly (zero `SharedScratch`
+/// cross-talk across concurrent slots with universal symbolic index `w < 512`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_body_transfer_no_scratch_crosstalk_and_p2_isolation() {
+    use crate::agent::body_transfer::{
+        BodyChunkOutcome, BodyTransferFsm, MAX_PENDING_BODY_FETCHES,
+    };
+    use crate::dtn::Priority;
+    use crate::records::{BodyChunk, RecordIndex, MAX_RECORD_BODY_BYTES, RECORD_FLAG_PRIORITY_P0};
+
+    let local_uid: u32 = 0x1001;
+    let make_idx = |id_byte: u8, flags: u8, body_len: u16| -> RecordIndex {
+        let mut rid = [0u8; 16];
+        rid[0] = id_byte;
+        RecordIndex {
+            record_id: rid,
+            origin_uid: 0x2000 + u32::from(id_byte),
+            ts_delta_ms: 100 + u32::from(id_byte),
+            kind: 2,
+            scope_id: 1,
+            key: 0,
+            version: 1,
+            recipient_tag: 0,
+            flags,
+            body_len,
+        }
+    };
+
+    let mut fsm = BodyTransferFsm::new();
+    let idx_a = make_idx(20, RECORD_FLAG_PRIORITY_P0, 512);
+    let idx_b = make_idx(21, RECORD_FLAG_PRIORITY_P0, 512);
+    assert!(fsm.enqueue_fetch(0xA1, 20, idx_a, local_uid, Priority::P0Sos, |_| true));
+    assert!(fsm.enqueue_fetch(0xA2, 21, idx_b, local_uid, Priority::P0Sos, |_| true));
+    fsm.mark_fetch_in_flight(0, 1_000);
+    fsm.mark_fetch_in_flight(1, 1_000);
+
+    let byte_a0: u8 = 0xA0;
+    let byte_a1: u8 = 0xA1;
+    let byte_a2: u8 = 0xA2;
+    let byte_b0: u8 = 0xB0;
+    let chunk_a0 = [byte_a0; 192];
+    let chunk_a1 = [byte_a1; 192];
+    let chunk_a2 = [byte_a2; 128];
+    let chunk_b0 = [byte_b0; 192];
+
+    let r0 = fsm.on_rx_body_chunk(
+        1_100,
+        BodyChunk {
+            record_id: idx_a.record_id,
+            chunk_idx: 0,
+            total_chunks: 3,
+            total_body_len: 512,
+        },
+        &chunk_a0,
+    );
+    assert!(matches!(
+        r0,
+        BodyChunkOutcome::RequestNextChunk { next_chunk: 1, .. }
+    ));
+
+    // Interleave chunk 0 for slot 1 (record B) before slot 0 finishes.
+    let rb0 = fsm.on_rx_body_chunk(
+        1_150,
+        BodyChunk {
+            record_id: idx_b.record_id,
+            chunk_idx: 0,
+            total_chunks: 3,
+            total_body_len: 512,
+        },
+        &chunk_b0,
+    );
+    assert!(matches!(
+        rb0,
+        BodyChunkOutcome::RequestNextChunk { next_chunk: 1, .. }
+    ));
+
+    let r1 = fsm.on_rx_body_chunk(
+        1_200,
+        BodyChunk {
+            record_id: idx_a.record_id,
+            chunk_idx: 1,
+            total_chunks: 3,
+            total_body_len: 512,
+        },
+        &chunk_a1,
+    );
+    assert!(matches!(
+        r1,
+        BodyChunkOutcome::RequestNextChunk { next_chunk: 2, .. }
+    ));
+
+    let r2 = fsm.on_rx_body_chunk(
+        1_300,
+        BodyChunk {
+            record_id: idx_a.record_id,
+            chunk_idx: 2,
+            total_chunks: 3,
+            total_body_len: 512,
+        },
+        &chunk_a2,
+    );
+    assert!(matches!(
+        r2,
+        BodyChunkOutcome::Completed {
+            slot_idx: 0,
+            total_len: 512,
+            ..
+        }
+    ));
+
+    let check_slot_b: bool = kani::any();
+    if check_slot_b {
+        // Slot 1's isolated buffer MUST remain intact with byte_b0 across universal `wb < 192`.
+        let Some(slot_b) = fsm.fetch_slot(1) else {
+            panic!("slot 1 must remain active");
+        };
+        let wb: usize = kani::any();
+        kani::assume(wb < 192);
+        assert!(slot_b.raw_buf()[wb] == byte_b0);
+        kani::cover!(
+            slot_b.raw_buf()[wb] == byte_b0,
+            "slot 1 isolated buffer intact universally"
+        );
+    } else {
+        let mut out_a = [0u8; MAX_RECORD_BODY_BYTES];
+        let Some((ev_a, got_idx_a, len_a)) = fsm.take_completed_body(0, &mut out_a) else {
+            panic!("completed slot 0 must yield body");
+        };
+        assert!(
+            ev_a == 20
+                && crate::records::record_id_eq(&got_idx_a.record_id, &idx_a.record_id)
+                && got_idx_a.origin_uid == idx_a.origin_uid
+                && got_idx_a.body_len == idx_a.body_len
+                && len_a == 512
+        );
+        let w: usize = kani::any();
+        kani::assume(w < MAX_RECORD_BODY_BYTES);
+        let expected_a = if w < 192 {
+            byte_a0
+        } else if w < 384 {
+            byte_a1
+        } else {
+            byte_a2
+        };
+        assert!(out_a[w] == expected_a);
+        kani::cover!(
+            w >= 384 && out_a[w] == byte_a2,
+            "512 B third chunk verified universally"
+        );
+    }
+    assert!(MAX_PENDING_BODY_FETCHES == 4);
+}
+
+/// Proof #83: `BodyTransferFsm` anti-thrash `ActiveReassembler` protection (1-chunk spoofed
+/// headers cannot evict active `>= 2`-chunk bursts inside `REASM_PROTECT_WINDOW_MS`, orphan
+/// parity rejected) AND hard battery wall-clock ceilings on `RxPhyLease` renewals (`<= 4_000 ms`)
+/// and `BODY_REQ` RX-hold epochs (`<= 12_000 ms` per `60_000 ms`).
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::solver(kissat)]
+fn proof_reasm_slot_anti_thrash_and_rx_lease_hard_ceiling() {
+    use crate::agent::body_transfer::{
+        BodyTransferFsm, LeaseRenewOutcome, ReasmIngestOutcome, BODY_REQ_HOLD_EPOCH_MS,
+        MAX_ACTIVE_REASSEMBLERS, MAX_BATTERY_BODY_FETCH_HOLD_PER_EPOCH_MS,
+        MAX_BATTERY_RX_LEASE_HOLD_MS, REASM_PROTECT_WINDOW_MS,
+    };
+    use crate::agent::NodeUid;
+    use crate::toa::PhyModulation;
+
+    let mut fsm = BodyTransferFsm::new();
+
+    // 1. Orphan parity chunk (chunk_idx >= total_chunks) MUST NOT allocate any slot.
+    let orphan_res = fsm.select_reasm_slot_for_chunk(1_000, 0x99, 99, 3, 3);
+    assert!(matches!(
+        orphan_res,
+        Err(ReasmIngestOutcome::OrphanParityRejected)
+    ));
+    assert!(fsm.active_reasm_count() == 0);
+    kani::cover!(
+        matches!(orphan_res, Err(ReasmIngestOutcome::OrphanParityRejected)),
+        "orphan parity rejected"
+    );
+
+    // 2. Seed all 4 reassembler slots with active multi-chunk bursts (symbolic received_count in 2..total_chunks).
+    let mut s = 0usize;
+    while s < MAX_ACTIVE_REASSEMBLERS {
+        let bid = (s as u16) + 1;
+        let uid = (s as u32) + 10;
+        let rc: u8 = kani::any();
+        kani::assume((2..=3).contains(&rc));
+        fsm.seed_reasm_slot_for_kani(s, bid, uid, 2_100, 4, rc);
+        s += 1;
+    }
+    assert!(fsm.active_reasm_count() == 4);
+
+    // Within REASM_PROTECT_WINDOW_MS, a 1-chunk spoofed header MUST be rejected without eviction.
+    let spoof_dt: u64 = kani::any();
+    kani::assume(spoof_dt < REASM_PROTECT_WINDOW_MS);
+    let spoof_res = fsm.select_reasm_slot_for_chunk(2_100 + spoof_dt, 0xBAD, 777, 0, 3);
+    assert!(matches!(
+        spoof_res,
+        Err(ReasmIngestOutcome::ProtectedTableFull)
+    ));
+    let w: usize = kani::any();
+    kani::assume(w < MAX_ACTIVE_REASSEMBLERS);
+    let Some(preserved) = fsm.reasm_slot(w) else {
+        panic!("protected slot must survive spoof");
+    };
+    assert!(preserved.bundle_id == (w as u16) + 1 && preserved.sender_uid == (w as u32) + 10);
+    kani::cover!(
+        matches!(spoof_res, Err(ReasmIngestOutcome::ProtectedTableFull)),
+        "protected multi-chunk burst blocked 1-chunk spoof"
+    );
+
+    // 3. Battery RxPhyLease hard ceiling (`<= 4_000 ms`) & OutputSink rejection preservation.
+    let t0: u64 = kani::any();
+    kani::assume(t0 <= 1_000_000);
+    let dur: u64 = kani::any();
+    kani::assume((100..=10_000).contains(&dur));
+    let Some(armed) = fsm.arm_rx_lease(
+        869_525_000,
+        PhyModulation::SHORT_FAST,
+        NodeUid(5),
+        t0,
+        dur,
+        true,
+    ) else {
+        panic!("positive duration must arm lease");
+    };
+    assert!(armed.hard_ceiling_ms == t0 + MAX_BATTERY_RX_LEASE_HOLD_MS);
+    assert!(armed.until_ms <= t0 + MAX_BATTERY_RX_LEASE_HOLD_MS);
+
+    let renew_dt: u64 = kani::any();
+    kani::assume(renew_dt <= 6_000);
+    let sink_ok: bool = kani::any();
+    let renew_res = fsm.renew_rx_lease(
+        t0 + renew_dt,
+        PhyModulation::SHORT_FAST,
+        3_000,
+        true,
+        |_, _, _| sink_ok,
+    );
+    if renew_dt >= MAX_BATTERY_RX_LEASE_HOLD_MS {
+        assert!(matches!(renew_res, LeaseRenewOutcome::CeilingExpired));
+        assert!(fsm.rx_lease().is_none());
+    } else if !sink_ok {
+        assert!(matches!(renew_res, LeaseRenewOutcome::OutputRejected));
+        assert!(fsm.rx_lease() == Some(armed));
+    } else {
+        let LeaseRenewOutcome::Renewed(l) = renew_res else {
+            panic!("accepted renewal before ceiling must succeed");
+        };
+        assert!(l.until_ms <= t0 + MAX_BATTERY_RX_LEASE_HOLD_MS);
+    }
+    kani::cover!(
+        matches!(renew_res, LeaseRenewOutcome::CeilingExpired),
+        "battery lease ceiling enforced"
+    );
+    kani::cover!(
+        matches!(renew_res, LeaseRenewOutcome::OutputRejected),
+        "sink rejection preserved lease"
+    );
+    kani::cover!(
+        matches!(renew_res, LeaseRenewOutcome::Renewed(_)),
+        "accepted renewal clamped to ceiling"
+    );
+
+    // 4. Battery BODY_REQ RX-hold per-epoch ceiling (`<= 12_000 ms` per `60_000 ms` epoch).
+    let req1: u64 = kani::any();
+    let req2: u64 = kani::any();
+    kani::assume((1..=8_000).contains(&req1) && (1..=8_000).contains(&req2));
+    let g1 = fsm.try_reserve_body_req_rx_hold(10_000, req1, false);
+    let g2 = fsm.try_reserve_body_req_rx_hold(20_000, req2, false);
+    let g3 =
+        fsm.try_reserve_body_req_rx_hold(30_000, MAX_BATTERY_BODY_FETCH_HOLD_PER_EPOCH_MS, false);
+    let sum = g1.unwrap_or(0) + g2.unwrap_or(0) + g3.unwrap_or(0);
+    assert!(sum <= MAX_BATTERY_BODY_FETCH_HOLD_PER_EPOCH_MS);
+    assert!(fsm.body_req_hold_used_ms() == sum);
+    // Exhausted epoch denies any further reservation until BODY_REQ_HOLD_EPOCH_MS elapses.
+    assert!(fsm
+        .try_reserve_body_req_rx_hold(40_000, 1_000, false)
+        .is_none());
+    let next_epoch =
+        fsm.try_reserve_body_req_rx_hold(10_000 + BODY_REQ_HOLD_EPOCH_MS, 2_000, false);
+    assert!(next_epoch == Some(2_000));
+    kani::cover!(g3.is_none(), "epoch hold ceiling saturated");
+}
+
+/// Proof #84: `ScopedRecordStore` tier-isolated eviction & `P0Sos` slot reservation:
+/// unverified / `Backfill` floods can never evict `P0Sos` or `TrustedPinned` entries, and
+/// `P0Sos` always retains its reserved slot even under full `Standard`/`Backfill` pressure.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_scoped_record_store_tier_and_p0_reservation() {
+    use crate::records::{
+        RecordError, RecordIndex, RecordRetentionTier, ScopedRecordStore, StorePolicy,
+        TrustedRecordWitness, RECORD_FLAG_AUTHENTICATED, RECORD_FLAG_PRIORITY_P0,
+    };
+
+    let make_idx = |id: u8, flags: u8| -> RecordIndex {
+        let mut rid = [0u8; 16];
+        rid[0] = id;
+        RecordIndex {
+            record_id: rid,
+            origin_uid: u32::from(id),
+            ts_delta_ms: u32::from(id) * 10,
+            kind: 1,
+            scope_id: 1,
+            key: 0,
+            version: 1,
+            recipient_tag: 0,
+            flags,
+            body_len: 4,
+        }
+    };
+
+    let scenario_all_trusted: bool = kani::any();
+    if !scenario_all_trusted {
+        // Scenario A: 1 TrustedPinned + 1 Standard + 1 Backfill (fills all 3 non-P0 slots;
+        // slot 4 is reserved exclusively for P0Sos).
+        let mut store = ScopedRecordStore::<4, 24>::new();
+        let trusted_idx = make_idx(1, RECORD_FLAG_AUTHENTICATED);
+        let std_idx = make_idx(2, 0);
+        let bf_idx1 = make_idx(3, 0);
+        assert!(store
+            .insert(
+                trusted_idx,
+                b"TRST",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::TrustedPinned(TrustedRecordWitness::mint_for_verified_source())
+            )
+            .is_ok());
+        assert!(store
+            .insert(
+                std_idx,
+                b"STND",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard
+            )
+            .is_ok());
+        assert!(store
+            .insert(
+                bf_idx1,
+                b"BKF1",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Backfill
+            )
+            .is_ok());
+        assert!(store.live_count() == 3);
+
+        // Flood of Backfill or Standard records MUST NEVER evict TrustedPinned or steal the P0 slot.
+        let flood_is_backfill: bool = kani::any();
+        let flood_tier = if flood_is_backfill {
+            RecordRetentionTier::Backfill
+        } else {
+            RecordRetentionTier::Standard
+        };
+        let flood_idx = make_idx(5, 0);
+        let _ = store.insert(flood_idx, b"FLOD", StorePolicy::AppendOnly, flood_tier);
+        assert!(store.live_count() == 3);
+        assert!(store.contains(&trusted_idx.record_id));
+        kani::cover!(
+            flood_is_backfill,
+            "backfill flood preserves trusted and P0 reserve"
+        );
+        kani::cover!(
+            !flood_is_backfill,
+            "standard flood preserves trusted and P0 reserve"
+        );
+
+        // P0Sos record MUST be admitted into the reserved 4th slot without evicting TrustedPinned.
+        let p0_idx = make_idx(9, RECORD_FLAG_PRIORITY_P0);
+        assert!(store
+            .insert(
+                p0_idx,
+                b"SOS!",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::P0Sos
+            )
+            .is_ok());
+        assert!(store.live_count() == 4);
+        assert!(store.contains(&p0_idx.record_id));
+        assert!(store.contains(&trusted_idx.record_id));
+    } else {
+        // Scenario B: Fill all 3 non-P0 slots with TrustedPinned:
+        // - Standard / Backfill MUST be rejected (`Err(RecordError::StoreFull)`), never evicting
+        //   TrustedPinned or stealing the reserved P0Sos slot.
+        // - A 4th TrustedPinned rotates LRU (`t1` evicted, `live_count == 3`), still leaving
+        //   slot 4 strictly reserved for P0Sos.
+        // - P0Sos IS admitted into slot 4 (`live_count == 4`), and subsequent Backfill/Standard
+        //   spam is rejected while all protected tiers survive.
+        let mut store2 = ScopedRecordStore::<4, 24>::new();
+        let t1 = make_idx(11, RECORD_FLAG_AUTHENTICATED);
+        let t2 = make_idx(12, RECORD_FLAG_AUTHENTICATED);
+        let t3 = make_idx(13, RECORD_FLAG_AUTHENTICATED);
+        let p0 = make_idx(14, RECORD_FLAG_PRIORITY_P0);
+        assert!(store2
+            .insert(
+                t1,
+                b"AAAA",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::TrustedPinned(TrustedRecordWitness::mint_for_verified_source())
+            )
+            .is_ok());
+        assert!(store2
+            .insert(
+                t2,
+                b"BBBB",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::TrustedPinned(TrustedRecordWitness::mint_for_verified_source())
+            )
+            .is_ok());
+        assert!(store2
+            .insert(
+                t3,
+                b"CCCC",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::TrustedPinned(TrustedRecordWitness::mint_for_verified_source())
+            )
+            .is_ok());
+
+        let std_extra = make_idx(98, 0);
+        let std_res = store2.insert(
+            std_extra,
+            b"XTRA",
+            StorePolicy::AppendOnly,
+            RecordRetentionTier::Standard,
+        );
+        assert!(matches!(std_res, Err(RecordError::StoreFull)));
+        assert!(store2.live_count() == 3);
+        kani::cover!(
+            matches!(std_res, Err(RecordError::StoreFull)),
+            "Standard rejected when 3 TrustedPinned fill non-P0 slots"
+        );
+
+        let t4 = make_idx(97, RECORD_FLAG_AUTHENTICATED);
+        let t4_res = store2.insert(
+            t4,
+            b"DDDD",
+            StorePolicy::AppendOnly,
+            RecordRetentionTier::TrustedPinned(TrustedRecordWitness::mint_for_verified_source()),
+        );
+        assert!(t4_res.is_ok());
+        assert!(store2.live_count() == 3);
+        assert!(!store2.contains(&t1.record_id) && store2.contains(&t4.record_id));
+        kani::cover!(
+            t4_res.is_ok() && store2.live_count() == 3,
+            "4th TrustedPinned rotates LRU without stealing P0 reserve slot"
+        );
+
+        assert!(store2
+            .insert(
+                p0,
+                b"SOS!",
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::P0Sos
+            )
+            .is_ok());
+        assert!(store2.live_count() == 4);
+
+        // Forged RECORD_FLAG_PRIORITY_P0 on a Backfill-tiered insert MUST NOT bypass tier isolation.
+        let spam = make_idx(99, RECORD_FLAG_PRIORITY_P0);
+        let res = store2.insert(
+            spam,
+            b"SPAM",
+            StorePolicy::AppendOnly,
+            RecordRetentionTier::Backfill,
+        );
+        assert!(matches!(res, Err(RecordError::StoreFull)));
+        assert!(store2.contains(&t2.record_id));
+        assert!(store2.contains(&t3.record_id));
+        assert!(store2.contains(&t4.record_id));
+        assert!(store2.contains(&p0.record_id));
+        kani::cover!(
+            matches!(res, Err(RecordError::StoreFull)),
+            "spam rejected when protected tiers full"
+        );
+    }
+}
+
+/// Proof #85: `CtrlTxQueue::push` & `first_prioritized` guarantee that inbound
+/// non-reserved control floods cannot crowd out `BeaconFrame` / `LinkAck` (`reserved_slots = 1`)
+/// and reserved entries drain ahead of normal traffic, with strict non-mutation on rejection.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_ctrl_tx_queue_priority_reservation() {
+    use crate::agent::tx_scheduler::CtrlTxQueue;
+
+    fn is_reserved(v: &u8) -> bool {
+        *v >= 128
+    }
+
+    let mut q = CtrlTxQueue::<u8, 4>::new();
+    let n0: u8 = kani::any();
+    let n1: u8 = kani::any();
+    let n2: u8 = kani::any();
+    let n3: u8 = kani::any();
+    let hi: u8 = kani::any();
+    kani::assume(n0 < 128 && n1 < 128 && n2 < 128 && n3 < 128 && hi >= 128);
+
+    // 3 non-reserved items fill the non-reserved budget (4 - 1 = 3).
+    assert!(q.push(n0, 1, is_reserved));
+    assert!(q.push(n1, 1, is_reserved));
+    assert!(q.push(n2, 1, is_reserved));
+
+    // 4th non-reserved item MUST be rejected without mutating any slot.
+    let snap = (
+        q.slot(0).copied(),
+        q.slot(1).copied(),
+        q.slot(2).copied(),
+        q.slot(3).copied(),
+    );
+    let rej = q.push(n3, 1, is_reserved);
+    assert!(!rej);
+    assert!(
+        (
+            q.slot(0).copied(),
+            q.slot(1).copied(),
+            q.slot(2).copied(),
+            q.slot(3).copied()
+        ) == snap
+    );
+    kani::cover!(!rej, "4th non-reserved item blocked by reservation");
+
+    // Reserved Beacon/LinkAck MUST be admitted into the reserved slot and drain first!
+    assert!(q.push(hi, 1, is_reserved));
+    let Some((pri_idx, pri_val)) = q.first_prioritized(is_reserved) else {
+        panic!("reserved item must be present");
+    };
+    assert!(pri_val == hi && pri_idx == 3);
+    kani::cover!(pri_val == hi, "reserved item admitted and drained first");
+
+    // A 2nd reserved item evicts a non-reserved victim when queue is full.
+    let hi2: u8 = kani::any();
+    kani::assume(hi2 >= 128 && hi2 != hi);
+    assert!(q.push(hi2, 1, is_reserved));
+
+    // When all 4 slots hold reserved items, a 5th reserved item fails closed with non-mutation.
+    let mut q_full = CtrlTxQueue::<u8, 4>::new();
+    assert!(q_full.push(128, 1, is_reserved));
+    assert!(q_full.push(129, 1, is_reserved));
+    assert!(q_full.push(130, 1, is_reserved));
+    assert!(q_full.push(131, 1, is_reserved));
+    let snap_full = (
+        q_full.slot(0).copied(),
+        q_full.slot(1).copied(),
+        q_full.slot(2).copied(),
+        q_full.slot(3).copied(),
+    );
+    let full_rej = q_full.push(132, 1, is_reserved);
+    assert!(!full_rej);
+    assert!(
+        (
+            q_full.slot(0).copied(),
+            q_full.slot(1).copied(),
+            q_full.slot(2).copied(),
+            q_full.slot(3).copied()
+        ) == snap_full
+    );
+    kani::cover!(
+        !full_rej,
+        "all-reserved full queue preserves existing entries"
+    );
+}
+
+/// Proof #86: `RebootNonceGuard::{peek_next_wire_nonce, commit_wire_nonce}` guarantees rejected
+/// TX attempts / adversarial RX never burn or advance `msg_counter`, accepted commits advance
+/// strictly monotonically, and `u32::MAX` fails closed with `NonceExhausted`.
+#[kani::proof]
+fn proof_nonce_guard_no_burn_on_rejected_tx() {
+    use crate::crypto::{CryptoError, RebootNonceGuard};
+
+    let epoch: u32 = kani::any();
+    let initial_ctr: u32 = kani::any();
+    let mut guard = RebootNonceGuard {
+        reboot_epoch: epoch,
+        msg_counter: initial_ctr,
+    };
+
+    let res1 = guard.peek_next_wire_nonce();
+    if initial_ctr == u32::MAX {
+        assert!(matches!(res1, Err(CryptoError::NonceExhausted)));
+        assert!(guard.msg_counter == u32::MAX);
+        kani::cover!(initial_ctr == u32::MAX, "u32::MAX fails closed");
+        return;
+    }
+
+    let Ok((next_ctr1, nonce1)) = res1 else {
+        panic!("non-max counter must peek valid nonce");
+    };
+    assert!(next_ctr1 == initial_ctr + 1);
+    // Peeking MUST NOT mutate msg_counter (rejected TX burns zero nonces).
+    assert!(guard.msg_counter == initial_ctr);
+    assert!(nonce1[0..4] == epoch.to_le_bytes());
+    assert!(nonce1[4..8] == next_ctr1.to_le_bytes());
+
+    let accepted: bool = kani::any();
+    if !accepted {
+        // Retry peeks the exact same counter & nonce with zero burn.
+        let Ok((next_ctr2, nonce2)) = guard.peek_next_wire_nonce() else {
+            panic!("retry peek must succeed");
+        };
+        assert!(next_ctr2 == next_ctr1 && nonce2 == nonce1);
+        assert!(guard.msg_counter == initial_ctr);
+        kani::cover!(!accepted, "rejected TX preserves nonce counter");
+    } else {
+        guard.commit_wire_nonce(next_ctr1);
+        assert!(guard.msg_counter == next_ctr1);
+        // Stale / lower commit MUST NOT regress msg_counter.
+        guard.commit_wire_nonce(initial_ctr);
+        assert!(guard.msg_counter == next_ctr1);
+        kani::cover!(accepted, "accepted TX commits strictly monotonically");
+    }
 }
 
 /// Proves all MA-66 mission-sleep invariants on `resolve_mission_power_state` across all 6 MCU
@@ -9537,9 +10260,10 @@ fn proof_radio_controller_settle_idle_sink_rejection_non_mutation() {
 #[kani::proof]
 #[kani::solver(kissat)]
 fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
+    use crate::agent::leaf_sync::LeafSyncFsm;
     use crate::agent::MAX_SLOTTED_BEACON_GUARD_MS;
     use crate::codec::BeaconFrame;
-    use crate::discovery::{LeafBeaconWakeDecision, RendezvousPhase, RendezvousState};
+    use crate::discovery::{LeafBeaconWakeDecision, RendezvousPhase};
     use crate::rtc_margin::{ClockSource, RC_CALIBRATED_FLOOR_PPM, RC_STOCK_FALLBACK_PPM};
 
     assert!(MAX_SLOTTED_BEACON_GUARD_MS == 2_500);
@@ -9569,28 +10293,29 @@ fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
     let prev_wake_ms: u64 = last_sync_ms;
     let now_ms: u64 = last_sync_ms + delta_s * 1_000;
 
-    let mut rv = RendezvousState::new(false);
-    rv.record_beacon_lock(0xA056, 1);
-    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
-    assert!(rv.drift_accum_ms == 0 && rv.missed_beacons == 0);
-
-    // Step 1: `on_beacon_tick` evaluates drift ONCE via the production owner.
-    let dec = rv.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, ppm);
-    assert!(matches!(dec, LeafBeaconWakeDecision::Listen { .. }));
-    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
-    assert!(rv.drift_accum_ms <= rv.max_guard_ms);
-
-    let clamped_guard = (rv.max_guard_ms as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
-    assert!(clamped_guard <= 2_500);
-
-    // Step 2: `on_rx_beacon` runs the shipped production owner `evaluate_leaf_rx_beacon_and_relock`
-    // (ULP check without re-charging drift + atomic relock).
     let mut ulp_cache = RtcBeaconCache {
         cell_id: 0xA056,
         last_beacon_seq: 1,
         drift_accum_ms: 0,
         cached_state_fp: 0x1234_5678,
     };
+    let mut fsm = LeafSyncFsm::new_for_role(false, 0xA056, 869_525_000, 1);
+    fsm.lock_hilltop_on_beacon(0xA056, true, 869_525_000, 1, 10, &mut ulp_cache);
+    assert!(fsm.phase() == RendezvousPhase::LocalWorkingSlot);
+    assert!(fsm.drift_accum_ms() == 0 && fsm.missed_beacons() == 0);
+
+    // Step 1: `on_beacon_tick` evaluates drift ONCE via the shipped `LeafSyncFsm` owner.
+    let dec = fsm.evaluate_leaf_beacon_wake(now_ms, last_sync_ms, prev_wake_ms, interval_s, ppm);
+    assert!(matches!(dec, LeafBeaconWakeDecision::Listen { .. }));
+    assert!(fsm.phase() == RendezvousPhase::LocalWorkingSlot);
+    assert!(fsm.drift_accum_ms() <= fsm.max_guard_ms());
+
+    let guard_after_wake = fsm.max_guard_ms();
+    let clamped_guard = (guard_after_wake as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
+    assert!(clamped_guard <= 2_500);
+
+    // Step 2: `on_rx_beacon` runs the shipped production owner
+    // `LeafSyncFsm::evaluate_leaf_rx_beacon_and_relock` (ULP check without re-charging drift + atomic relock).
     let bcn = BeaconFrame {
         ver_flags: 0x10,
         cell_id: 0xA056,
@@ -9602,16 +10327,23 @@ fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
         mac_trunc: 0xA5A5_5A5A,
         ext_mailbox_bloom: None,
     };
-    let ulp = rv.evaluate_leaf_rx_beacon_and_relock(&mut ulp_cache, &bcn, 1, Some(0x5601));
+    let ulp = fsm.evaluate_leaf_rx_beacon_and_relock(
+        &mut ulp_cache,
+        &bcn,
+        1,
+        Some(0x5601),
+        869_525_000,
+        now_ms / 1_000,
+    );
     assert!(ulp == UlpWakeDecision::StayInLowPower);
-    assert!(rv.phase == RendezvousPhase::LocalWorkingSlot);
-    assert!(rv.drift_accum_ms == 0);
-    assert!(rv.missed_beacons == 0);
+    assert!(fsm.phase() == RendezvousPhase::LocalWorkingSlot);
+    assert!(fsm.drift_accum_ms() == 0);
+    assert!(fsm.missed_beacons() == 0);
 
     kani::cover!(kind == 0 && delta_s == interval_s);
     kani::cover!(kind == 1 && ppm == RC_CALIBRATED_FLOOR_PPM && interval_s == 70 && delta_s == 70);
     kani::cover!(kind == 1 && ppm == 5_001 && interval_s == 75 && delta_s == 75);
-    kani::cover!(kind == 2 && rv.max_guard_ms > 2_500 && clamped_guard == 2_500);
+    kani::cover!(kind == 2 && guard_after_wake > 2_500 && clamped_guard == 2_500);
 }
 
 /// Proof #86: `phy_max_frame_bytes` is the exact maximal frame length `<= MAX_INNER_MTU`

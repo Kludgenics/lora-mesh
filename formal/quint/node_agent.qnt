@@ -488,7 +488,7 @@ module node_agent {
       powerState' = Active,
       radioMode' = RmRxListen,
       rebootEpoch' = rebootEpoch,
-      warmValid' = warmValid,
+      warmValid' = if (overflow) false else warmValid,
       rtcValid' = rtcValid,
       driftAccumMs' = if (overflow) 0 else newDrift,
       leafCursor' = leafCursor,
@@ -496,7 +496,7 @@ module node_agent {
       pendingRetryCount' = pendingRetryCount,
       alligatorCooldownUntilMs' = alligatorCooldownUntilMs,
       uplinkOkPermille' = uplinkOkPermille,
-      bestAnchorId' = bestAnchorId,
+      bestAnchorId' = if (overflow) 0 else bestAnchorId,
       lastInput' = InDriftBeaconTick({ atMs: atMs, elapsedS: elapsedS }),
       lastOutputs' = if (overflow) Set(OutSetRadioModeRx, OutRadioTx, OutSetTimer) else Set(OutSetRadioModeRx, OutSetTimer),
       lastTxLen' = if (overflow) LEN_JOIN_REQ else 0,
@@ -619,6 +619,9 @@ module node_agent {
     rebootEpoch >= 1 and
     (not(rtcValid) implies (not(warmValid) and phase != LocalWorkingSlot))
 
+  val inv_agent_no_chimera_lease =
+    (phase == UnkeyedDiscovery) implies not(warmValid)
+
   val inv_all = and(
     inv_agent_237b_mtu_and_legal,
     inv_agent_p2_no_storm,
@@ -626,7 +629,8 @@ module node_agent {
     inv_agent_monotonic_cursor,
     inv_agent_bounded_retries,
     inv_agent_alligator_cooldown_safe,
-    inv_agent_cold_boot_amnesia
+    inv_agent_cold_boot_amnesia,
+    inv_agent_no_chimera_lease
   )
 
   // Deterministic witness exercising all 13 `AgentInput` variants end-to-end:

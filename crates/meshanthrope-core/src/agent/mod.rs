@@ -8,6 +8,7 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+pub mod body_transfer;
 pub mod cursor_handoff;
 pub mod discovery_join;
 #[cfg(any(kani, test))]
@@ -19,6 +20,13 @@ pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
 pub mod uplink_attempt;
+pub use body_transfer::{
+    ActiveReassembler, BodyChunkOutcome, BodyFetchStage, BodyPumpAction, BodyTransferFsm,
+    LeaseRenewOutcome, PendingBodyFetch, ReasmIngestOutcome, RxPhyLease, BODY_FETCH_MAX_RETRIES,
+    BODY_FETCH_RX_LISTEN_MS, BODY_FETCH_TIMEOUT_MS, BODY_REQ_HOLD_EPOCH_MS,
+    BODY_SERVE_RX_LISTEN_MS, MAX_ACTIVE_REASSEMBLERS, MAX_BATTERY_BODY_FETCH_HOLD_PER_EPOCH_MS,
+    MAX_BATTERY_RX_LEASE_HOLD_MS, MAX_PENDING_BODY_FETCHES, REASM_PROTECT_WINDOW_MS,
+};
 pub use cursor_handoff::{
     coalesce_cursor_seq, resolve_cursor_reply_base, BundleBatchIngestOutcome, CoalesceWindow,
     CodedRepairIngestOutcome, CodedRepairPlan, CursorHandoffOwner, CursorTimeoutOutcome,
@@ -78,41 +86,36 @@ pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
 use crate::boards::{BoardTarget, McuSleepCapabilities};
 use crate::codec::{
-    decode_frame, encode_frame, BeaconFrame, DataBundleHeader, DataBundleReassembler, FrameHeader,
-    HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
-    BEACON_STD_LEN, MAX_INNER_MTU, NEGENTROPY_VERSION,
+    decode_frame, encode_frame, BeaconFrame, DataBundleHeader, FrameHeader, HeaderProfile, MsgType,
+    TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN, BEACON_STD_LEN, MAX_INNER_MTU,
+    NEGENTROPY_VERSION,
 };
 use crate::crypto::{
     open_frame_header, seal_frame_header, AeadCipher, CipherSuite, RebootNonceGuard, ReplayWindow,
 };
 use crate::discovery::{
-    drift_guard_ms, required_pow_bits, solve_join_pow, verify_join_pow, JoinAck,
-    JoinAdmissionTable, JoinReq, RendezvousPhase, RendezvousState, ScheduledMicroPull,
-    SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN, JOIN_REQ_WITH_ROLE_LEN,
-    SIGNED_DISCOVERY_ADVERT_LEN,
+    required_pow_bits, solve_join_pow, verify_join_pow, JoinAck, JoinAdmissionTable, JoinReq,
+    RendezvousPhase, ScheduledMicroPull, SignedDiscoveryAdvert, JOIN_ACK_WITH_HEAD_SEQ_LEN,
+    JOIN_REQ_WITH_ROLE_LEN, SIGNED_DISCOVERY_ADVERT_LEN,
 };
 use crate::dtn::{Priority, P2_UTIL_SUPPRESS_PCT};
-use crate::identity::{
-    CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole,
-};
+use crate::identity::{CryptoHash, CryptoVerifier, DeviceId};
 use crate::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier};
 use crate::mission_sleep::{
     power_state_triggers_amnesia, resolve_mission_power_state, IdleSleepPolicy, MissionSleepInputs,
 };
-use crate::persistence::{
-    restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
-    MAX_WORKING_CELL_TTL_S,
-};
-use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockTable};
+use crate::persistence::{ActiveUplinkState, WakeKind, WorkingCellLease};
+use crate::power::{PowerState, SleepLockTable};
+use crate::rateless_iblt::RatelessPeelSession;
 use crate::reconcile::{
     decode_neg_mode1_with_skip, decode_neg_mode2, encode_neg_mode1_with_skip, encode_neg_mode2,
     max_mode1_ranges, max_mode2_ids, MicroAnchorProxyPolicy, MmrError, MmrLog, NegMode, NegRangeFp,
     NegentropyStore, NodeRoleKind, SyncItem, MAX_EPOCH_TS_DELTA_MS,
 };
 use crate::records::{
-    encode_inline_record, BodyChunk, BodyReq, RecordEnvelope, RecordIndex, ScopedRecordStore,
-    StorePolicy, BODY_CHUNK_HDR_LEN, BODY_REQ_LEN, INLINE_BODY_MAX_LEN, MAX_RECORD_BODY_BYTES,
-    RECORD_FLAG_INLINE_BODY,
+    encode_inline_record, BodyChunk, BodyReq, BundleEntry, RecordEnvelope, RecordIndex,
+    ScopedRecordStore, StorePolicy, BODY_CHUNK_HDR_LEN, BODY_REQ_LEN, INLINE_BODY_MAX_LEN,
+    MAX_RECORD_BODY_BYTES, RECORD_FLAG_INLINE_BODY,
 };
 use crate::regulatory::{
     legal_fhss_channels_for_phy, phy_max_frame_bytes, select_tx_channel, SimRegime,
@@ -142,7 +145,6 @@ const _: () = assert!(crate::codec::DATA_BUNDLE_MAX_ITEM_COUNT == 0x3F);
 
 pub const DEFAULT_AGENT_OUT_CAP: usize = 16;
 pub const MAX_NEIGHBORS: usize = 16;
-pub const MAX_ACTIVE_REASSEMBLERS: usize = 4;
 pub const FLAG_BEACON_POST_BCAST: u8 = 0x01;
 /// Advertises in `BeaconFrame.ver_flags` that this `HilltopAnchor` is backed by an
 /// SX1302/SX1303 multi-channel/multi-SF concentrator (8 simultaneous uplink channels + all SFs).
@@ -162,7 +164,6 @@ const BUNDLE_PAD_RECORD_V1: u8 = 0xFE;
 const DEFAULT_RECORD_ARENA_BYTES: usize = 1024;
 const MAX_SCOPE_KEYS: usize = 4;
 const MAX_PEER_PUBKEYS: usize = 4;
-const MAX_PENDING_BODY_FETCHES: usize = 8;
 const MAX_LOCAL_GROUPS: usize = 2;
 /// Maximum one-sided guard band (ms) for slotted hilltop beacon wakes.
 /// Bounds uncalibrated RC fallback (`70,000 ppm`) so leaves never hold multi-second continuous RX
@@ -276,11 +277,6 @@ pub(crate) fn fold_broadcast_cursor_progress(
 
 /// Maximum active-chat continuous `RxListen` hold window (`180_000` ms = 3 min).
 pub const MAX_ACTIVE_CHAT_HOLD_MS: u64 = 180_000;
-/// Single source of truth for `> INLINE_BODY_MAX_LEN` `BODY_REQ` / `BODY_CHUNK` timing.
-pub const BODY_FETCH_TIMEOUT_MS: u64 = 2_200;
-pub const BODY_FETCH_RX_LISTEN_MS: u64 = 2_400;
-pub const BODY_SERVE_RX_LISTEN_MS: u64 = 4_500;
-pub const BODY_FETCH_MAX_RETRIES: u8 = 2;
 /// Single source of truth for multi-chunk `DataBundle` payload assembly / unpack arena capacity.
 pub(crate) const MAX_BUNDLE_PAYLOAD_BYTES: usize = 384;
 
@@ -1256,35 +1252,6 @@ impl CompactItemMeta {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingBodyFetch {
-    occupied: bool,
-    in_flight: bool,
-    retries: u8,
-    peer_uid: u32,
-    event_id: u32,
-    index: RecordIndex,
-    received_mask: u8,
-    total_chunks: u8,
-    total_len: u16,
-    requested_at_ms: u64,
-}
-
-impl PendingBodyFetch {
-    const EMPTY: Self = Self {
-        occupied: false,
-        in_flight: false,
-        retries: 0,
-        peer_uid: 0,
-        event_id: 0,
-        index: RecordIndex::EMPTY,
-        received_mask: 0,
-        total_chunks: 0,
-        total_len: 0,
-        requested_at_ms: 0,
-    };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EventSeenBitmap {
     low_bits: [u64; 64],
     high_ring: [u32; 8],
@@ -1346,43 +1313,11 @@ impl EventSeenBitmap {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NeighborEntry {
-    occupied: bool,
     uid: u32,
     is_hilltop: bool,
     last_snr_db_x4: SnrQuarterDb,
     last_heard_ms: u64,
     peer_neg_fp: [u8; 16],
-}
-
-impl NeighborEntry {
-    const EMPTY: Self = Self {
-        occupied: false,
-        uid: 0,
-        is_hilltop: false,
-        last_snr_db_x4: SnrQuarterDb(i16::MIN),
-        last_heard_ms: 0,
-        peer_neg_fp: [0u8; 16],
-    };
-}
-
-struct ReasmSlot {
-    occupied: bool,
-    bundle_id: u16,
-    sender_uid: u32,
-    last_used_ms: u64,
-    reasm: DataBundleReassembler<384, 8>,
-}
-
-impl ReasmSlot {
-    const fn new() -> Self {
-        Self {
-            occupied: false,
-            bundle_id: 0,
-            sender_uid: 0,
-            last_used_ms: 0,
-            reasm: DataBundleReassembler::new(),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1469,15 +1404,66 @@ pub const fn decode_concentrator_adr_tpc(byte: u8) -> (u8, u16) {
     (tier, (backoff_2db as u16) * 200)
 }
 
+/// Preflight-checked transmit frame bundling [`PhyLeaseToken`], [`TxTrafficClass`],
+/// destination peer, post-TX RX intent, and bounded `1..=MAX_INNER_MTU` wire bytes.
+///
+/// Derives `is_discovery()` from [`PhyLeaseToken::Discovery`] and `is_p2_traffic()` from
+/// [`TxTrafficClass::P2`] so redundant boolean flags cannot diverge (`AGENTS.md` §5.8).
 #[derive(Clone, Copy)]
-struct MtuFrame<'a>(&'a [u8]);
+pub(super) struct ReadyTxFrame<'a> {
+    phy_token: PhyLeaseToken,
+    class: TxTrafficClass,
+    dst_uid: Option<NodeUid>,
+    post_tx_rx: PostTxRxIntent,
+    bytes: &'a [u8],
+}
 
-impl<'a> MtuFrame<'a> {
-    fn new(bytes: &'a [u8]) -> Result<Self, ()> {
+impl<'a> ReadyTxFrame<'a> {
+    fn new(
+        phy_token: PhyLeaseToken,
+        class: TxTrafficClass,
+        dst_uid: Option<u32>,
+        post_tx_rx: PostTxRxIntent,
+        bytes: &'a [u8],
+    ) -> Result<Self, ()> {
         if bytes.is_empty() || bytes.len() > MAX_INNER_MTU {
             return Err(());
         }
-        Ok(Self(bytes))
+        Ok(Self {
+            phy_token,
+            class,
+            dst_uid: dst_uid.map(NodeUid),
+            post_tx_rx,
+            bytes,
+        })
+    }
+
+    const fn phy_token(&self) -> PhyLeaseToken {
+        self.phy_token
+    }
+
+    const fn class(&self) -> TxTrafficClass {
+        self.class
+    }
+
+    const fn dst_uid(&self) -> Option<NodeUid> {
+        self.dst_uid
+    }
+
+    const fn post_tx_rx(&self) -> PostTxRxIntent {
+        self.post_tx_rx
+    }
+
+    const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(super) const fn is_discovery(&self) -> bool {
+        matches!(self.phy_token, PhyLeaseToken::Discovery)
+    }
+
+    pub(super) const fn is_p2_traffic(&self) -> bool {
+        matches!(self.class, TxTrafficClass::P2)
     }
 }
 
@@ -1487,6 +1473,7 @@ enum TxPurpose {
     Beacon {
         broadcast_base_seq: Option<u32>,
     },
+    LinkAck,
     /// Carries the cursor-sync timeout/tracking obligation across both immediate TX
     /// and deferred `ctrl_queue` TX so queued requests never lose `CursorSyncTimeout`.
     CursorSync {
@@ -1496,6 +1483,15 @@ enum TxPurpose {
         attempt: u8,
         is_micro_anchor_pull: bool,
     },
+}
+
+impl TxPurpose {
+    const fn is_reserved_priority(&self) -> bool {
+        matches!(
+            self,
+            Self::Beacon { .. } | Self::LinkAck | Self::Traffic(TxTrafficClass::P0)
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1567,8 +1563,6 @@ impl PostTxRxIntent {
 struct QueuedCtrlTx {
     len: u8,
     phy_token: PhyLeaseToken,
-    is_discovery: bool,
-    is_p2: bool,
     purpose: TxPurpose,
     post_tx_rx: PostTxRxIntent,
     dst_uid: Option<NodeUid>,
@@ -1580,8 +1574,6 @@ impl QueuedCtrlTx {
     const EMPTY: Self = Self {
         len: 0,
         phy_token: PhyLeaseToken::Base,
-        is_discovery: false,
-        is_p2: false,
         purpose: TxPurpose::Traffic(TxTrafficClass::ControlSync),
         post_tx_rx: PostTxRxIntent::PreservePrior,
         dst_uid: None,
@@ -1692,6 +1684,25 @@ const fn demod_snr_x4(phy: PhyModulation) -> i16 {
     }
 }
 
+const fn record_retention_tier(
+    priority: Priority,
+    index: &RecordIndex,
+    trusted: Option<crate::records::TrustedRecordWitness>,
+) -> crate::records::RecordRetentionTier {
+    if matches!(priority, Priority::P2Backfill) {
+        crate::records::RecordRetentionTier::Backfill
+    } else if matches!(priority, Priority::P0Sos) || index.is_priority_p0() {
+        crate::records::RecordRetentionTier::P0Sos
+    } else if index.is_authenticated() && !index.is_latest_wins() {
+        match trusted {
+            Some(witness) => crate::records::RecordRetentionTier::TrustedPinned(witness),
+            None => crate::records::RecordRetentionTier::Standard,
+        }
+    } else {
+        crate::records::RecordRetentionTier::Standard
+    }
+}
+
 const fn priority_to_u8(p: Priority) -> u8 {
     match p {
         Priority::P0Sos => 0,
@@ -1708,43 +1719,27 @@ const fn u8_to_priority(v: u8) -> Priority {
     }
 }
 
-fn default_cold_state(node_uid: u32, hw: BoardTarget) -> ColdState {
+/// Compact persistent node identity retained by [`AnchorBeaconedAgent`] (saves ~2 KB vs
+/// duplicating flash `ColdState` + `WarmState` caches in RAM while keeping MCU footprint bounded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgentColdIdentity {
+    device_id: DeviceId,
+    cert_serial_hash: [u8; 8],
+    monotonic_reboot_epoch: u32,
+}
+
+const fn default_cold_identity(node_uid: u32) -> AgentColdIdentity {
     let mut dev_bytes = [0x42u8; 32];
     let uid_b = node_uid.to_le_bytes();
     dev_bytes[0] = uid_b[0];
     dev_bytes[1] = uid_b[1];
     dev_bytes[2] = uid_b[2];
     dev_bytes[3] = uid_b[3];
-    let dev_id = DeviceId(dev_bytes);
-    let mut acl = DeviceOwnerAcl::new(1);
-    let _ = acl.add_owner(&dev_id, OwnerId([0xA1; 32]), OwnerRole::Admin);
-    acl.acl_epoch = 1;
-    ColdState {
-        device_id: dev_id,
-        device_cert: DeviceCert {
-            device_id: dev_id,
-            issuer_id: [0x99; 32],
-            hw_class: hw,
-            valid_from_s: 0,
-            valid_until_s: 1_000_000,
-            serial_hash: [1; 8],
-            cert_sig: [0; 64],
-        },
-        owner_acl: acl,
-        board_profile: hw,
-        trust_roots: [[0x99; 32], [0; 32], [0; 32], [0; 32]],
-        min_allowed_suite: CipherSuite::X25519ChaCha20Poly1305,
+    AgentColdIdentity {
+        device_id: DeviceId(dev_bytes),
+        cert_serial_hash: [1; 8],
         monotonic_reboot_epoch: 1,
-        config_epoch_floor: 1,
     }
-}
-
-#[derive(Clone, Copy)]
-struct RxPhyLease {
-    freq_hz: u32,
-    phy: PhyModulation,
-    peer: NodeUid,
-    until_ms: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1771,7 +1766,7 @@ impl CadWakeCooldown {
 }
 
 struct VolatileRadioState {
-    ctrl: RadioController<AnchorTxMeta, Option<RxPhyLease>>,
+    ctrl: RadioController<AnchorTxMeta, ()>,
     ctrl_queue: CtrlTxQueue<QueuedCtrlTx, 4>,
     pending_burst: PendingBurst<ActiveBurst>,
     inter_anchor_sync_timer: sync_schedule::SingleFlightTimer,
@@ -1849,23 +1844,10 @@ impl VolatileRadioState {
             _ => None,
         }
     }
-
-    const fn rx_lease(&self) -> Option<RxPhyLease> {
-        match self.ctrl.rx_meta() {
-            Some(lease) => *lease,
-            None => None,
-        }
-    }
-
-    fn set_rx_lease(&mut self, lease: Option<RxPhyLease>) {
-        if let Some(slot) = self.ctrl.rx_meta_mut() {
-            *slot = lease;
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct NodeUid(u32);
+pub struct NodeUid(pub u32);
 
 /// A full-width cell identifier from a beacon or reconciliation frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1890,40 +1872,6 @@ impl Centibel {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SharedScratch {
-    Body([u8; MAX_INNER_MTU]),
-    Rateless(crate::rateless_iblt::RatelessPeelSession),
-}
-
-impl SharedScratch {
-    const EMPTY: Self = Self::Body([0u8; MAX_INNER_MTU]);
-
-    fn body_mut(&mut self) -> &mut [u8; MAX_INNER_MTU] {
-        if !matches!(self, Self::Body(_)) {
-            *self = Self::Body([0u8; MAX_INNER_MTU]);
-        }
-        match self {
-            Self::Body(b) => b,
-            Self::Rateless(_) => unreachable!(),
-        }
-    }
-
-    fn clear_body(&mut self) {
-        *self = Self::Body([0u8; MAX_INNER_MTU]);
-    }
-
-    fn rateless_mut(&mut self) -> &mut crate::rateless_iblt::RatelessPeelSession {
-        if !matches!(self, Self::Rateless(_)) {
-            *self = Self::Rateless(crate::rateless_iblt::RatelessPeelSession::EMPTY);
-        }
-        match self {
-            Self::Rateless(r) => r,
-            Self::Body(_) => unreachable!(),
-        }
-    }
-}
-
 pub struct AnchorBeaconedAgent<
     const W: usize,
     H: CryptoHash + CryptoVerifier + AeadCipher,
@@ -1943,8 +1891,8 @@ pub struct AnchorBeaconedAgent<
     state_plane: LatestStateTable<W>,
     state_rr_bucket: u8,
     record_store: ScopedRecordStore<W, R>,
-    pending_body_fetches: [PendingBodyFetch; MAX_PENDING_BODY_FETCHES],
-    scratch: SharedScratch,
+    body_transfer: BodyTransferFsm,
+    rateless_session: RatelessPeelSession,
     active_chat_until_ms: Option<u64>,
     local_groups: [LocalGroupSchedule; MAX_LOCAL_GROUPS],
     rtc_estimator: RtcMarginEstimator,
@@ -1960,9 +1908,7 @@ pub struct AnchorBeaconedAgent<
     peer_interest_blooms: [u32; MAX_NEIGHBORS],
     backbone_window_until_ms: u64,
     join_admission: JoinAdmissionTable<16>,
-    rendezvous: RendezvousState,
-    cold: ColdState,
-    warm: WarmState,
+    cold: AgentColdIdentity,
     rtc_valid: bool,
     rtc_armed: bool,
     ulp_cache: RtcBeaconCache,
@@ -1978,9 +1924,8 @@ pub struct AnchorBeaconedAgent<
     discovery_join: DiscoveryJoinFsm,
     micro_upstream_cell_id: Option<u32>,
     micro_policy: Option<MicroAnchorProxyPolicy>,
-    neighbors: [NeighborEntry; MAX_NEIGHBORS],
+    neighbors: [Option<NeighborEntry>; MAX_NEIGHBORS],
     uplinks: UplinkAttemptTable<8>,
-    reassemblers: [ReasmSlot; MAX_ACTIVE_REASSEMBLERS],
     bcast_hist: [u32; 4],
     beacons_emitted: u32,
     next_beacon_seq: u16,
@@ -2015,23 +1960,31 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             },
         );
         self.radio.ctrl_queue.clear();
-        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
-            len,
-            ..QueuedCtrlTx::EMPTY
-        });
+        let _ = self.radio.ctrl_queue.push(
+            QueuedCtrlTx {
+                len,
+                ..QueuedCtrlTx::EMPTY
+            },
+            1,
+            |e| matches!(e.purpose, TxPurpose::Beacon { .. } | TxPurpose::LinkAck),
+        );
     }
 
     #[cfg(kani)]
     pub(crate) fn seed_queued_beacon_for_proof(&mut self, base_seq: u32) {
         self.seed_queued_tx_for_proof(16);
         self.radio.ctrl_queue.clear();
-        let _ = self.radio.ctrl_queue.push(QueuedCtrlTx {
-            len: 16,
-            purpose: TxPurpose::Beacon {
-                broadcast_base_seq: Some(base_seq),
+        let _ = self.radio.ctrl_queue.push(
+            QueuedCtrlTx {
+                len: 16,
+                purpose: TxPurpose::Beacon {
+                    broadcast_base_seq: Some(base_seq),
+                },
+                ..QueuedCtrlTx::EMPTY
             },
-            ..QueuedCtrlTx::EMPTY
-        });
+            1,
+            |e| matches!(e.purpose, TxPurpose::Beacon { .. } | TxPurpose::LinkAck),
+        );
     }
 
     #[cfg(kani)]
@@ -2041,24 +1994,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     pub const fn zeroed_placeholder(crypto: H) -> Self {
         let cfg = AnchorAgentConfig::default_us915(1, 0, NodeRoleKind::BatteryLeaf);
-        let dev = DeviceId([0u8; 32]);
-        let cold = ColdState {
-            device_id: dev,
-            device_cert: DeviceCert {
-                device_id: dev,
-                issuer_id: [0u8; 32],
-                hw_class: BoardTarget::XiaoNrf52840Sx1262,
-                valid_from_s: 0,
-                valid_until_s: 0,
-                serial_hash: [0u8; 8],
-                cert_sig: [0u8; 64],
-            },
-            owner_acl: DeviceOwnerAcl::new(1),
-            board_profile: BoardTarget::XiaoNrf52840Sx1262,
-            trust_roots: [[0u8; 32]; 4],
-            min_allowed_suite: CipherSuite::X25519ChaCha20Poly1305,
+        let cold = AgentColdIdentity {
+            device_id: DeviceId([0u8; 32]),
+            cert_serial_hash: [0u8; 8],
             monotonic_reboot_epoch: 1,
-            config_epoch_floor: 1,
         };
         Self {
             cfg,
@@ -2075,8 +2014,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_plane: LatestStateTable::new(),
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
-            pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            scratch: SharedScratch::EMPTY,
+            body_transfer: BodyTransferFsm::new(),
+            rateless_session: RatelessPeelSession::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
@@ -2095,9 +2034,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             peer_interest_blooms: [0u32; MAX_NEIGHBORS],
             backbone_window_until_ms: 0,
             join_admission: JoinAdmissionTable::new(),
-            rendezvous: RendezvousState::new(false),
             cold,
-            warm: WarmState::empty(),
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2113,9 +2050,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
-            neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
+            neighbors: [None; MAX_NEIGHBORS],
             uplinks: UplinkAttemptTable::new(),
-            reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
             beacons_emitted: 0,
             next_beacon_seq: 1,
@@ -2204,19 +2140,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             SimRegime::Eu868 => 360_000,
             SimRegime::Us915 | SimRegime::Unknown => 60_000,
         };
-        let cold = default_cold_state(cfg.node_uid, cfg.board);
-        let mut warm = WarmState::empty();
-        if is_always_on {
-            warm.cached_working_cell = Some(WorkingCellLease {
-                cell_id,
-                working_freq_hz: cfg.working_freq_hz,
-                epoch: 1,
-                meta: TtlLeaseMeta {
-                    issued_at_s: 0,
-                    ttl_s: MAX_WORKING_CELL_TTL_S,
-                },
-            });
-        }
+        let cold = default_cold_identity(cfg.node_uid);
+        let leaf_sync = LeafSyncFsm::new_for_role(is_always_on, cell_id, cfg.working_freq_hz, 1);
         let caps = McuSleepCapabilities::for_board(cfg.board);
         let initial_sleep_power = resolve_mission_power_state(MissionSleepInputs {
             is_always_on,
@@ -2253,8 +2178,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             state_plane: LatestStateTable::new(),
             state_rr_bucket: 0,
             record_store: ScopedRecordStore::new(),
-            pending_body_fetches: [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES],
-            scratch: SharedScratch::EMPTY,
+            body_transfer: BodyTransferFsm::new(),
+            rateless_session: RatelessPeelSession::EMPTY,
             active_chat_until_ms: None,
             local_groups: [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS],
             rtc_estimator: RtcMarginEstimator::new(RtcPolicy {
@@ -2273,9 +2198,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             peer_interest_blooms: [0u32; MAX_NEIGHBORS],
             backbone_window_until_ms: 0,
             join_admission: JoinAdmissionTable::new(),
-            rendezvous: RendezvousState::new(is_always_on),
             cold,
-            warm,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2287,13 +2210,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             forced_util_pct: None,
             util_pct: 0,
             cursor_handoff: CursorHandoffOwner::new(),
-            leaf_sync: LeafSyncFsm::new(),
+            leaf_sync,
             discovery_join: DiscoveryJoinFsm::new(),
             micro_upstream_cell_id: None,
             micro_policy: None,
-            neighbors: [NeighborEntry::EMPTY; MAX_NEIGHBORS],
+            neighbors: [None; MAX_NEIGHBORS],
             uplinks: UplinkAttemptTable::new(),
-            reassemblers: [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS],
             bcast_hist: [0u32; 4],
             beacons_emitted: 0,
             next_beacon_seq: 1,
@@ -2330,19 +2252,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             SimRegime::Eu868 => 360_000,
             SimRegime::Us915 | SimRegime::Unknown => 60_000,
         };
-        let cold = default_cold_state(cfg.node_uid, cfg.board);
-        let mut warm = WarmState::empty();
-        if is_always_on {
-            warm.cached_working_cell = Some(WorkingCellLease {
-                cell_id,
-                working_freq_hz: cfg.working_freq_hz,
-                epoch: 1,
-                meta: TtlLeaseMeta {
-                    issued_at_s: 0,
-                    ttl_s: MAX_WORKING_CELL_TTL_S,
-                },
-            });
-        }
+        let cold = default_cold_identity(cfg.node_uid);
+        let working_freq_hz = cfg.working_freq_hz;
         let caps = McuSleepCapabilities::for_board(cfg.board);
         let initial_sleep_power = resolve_mission_power_state(MissionSleepInputs {
             is_always_on,
@@ -2383,8 +2294,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.neg = NegentropyStore::new();
         self.item_meta = [CompactItemMeta::EMPTY; W];
         self.record_store.clear();
-        self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.scratch = SharedScratch::EMPTY;
+        self.body_transfer.reset();
+        self.rateless_session.reset();
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
@@ -2397,9 +2308,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.mailbox = [MailboxSlot::EMPTY; 16];
         self.mailbox_bloom = RecipientBloom64::new();
         self.join_admission = JoinAdmissionTable::new();
-        self.rendezvous = RendezvousState::new(is_always_on);
         self.cold = cold;
-        self.warm = warm;
         self.rtc_valid = true;
         self.rtc_armed = true;
         self.ulp_cache = RtcBeaconCache::EMPTY;
@@ -2409,13 +2318,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.forced_util_pct = None;
         self.util_pct = 0;
         self.cursor_handoff.reset();
-        self.leaf_sync.reset();
+        self.leaf_sync = LeafSyncFsm::new_for_role(is_always_on, cell_id, working_freq_hz, 1);
         self.discovery_join.reset();
         self.micro_upstream_cell_id = None;
         self.micro_policy = None;
-        self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
+        self.neighbors = [None; MAX_NEIGHBORS];
         self.uplinks.clear();
-        self.reassemblers = [const { ReasmSlot::new() }; MAX_ACTIVE_REASSEMBLERS];
         self.bcast_hist = [0u32; 4];
         self.beacons_emitted = 0;
         self.next_beacon_seq = 1;
@@ -2541,18 +2449,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     /// Drops radio work before reopening discovery (design note 05, Quint `stepColdBoot`).
     pub fn cold_boot(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         self.now_ms = now_ms;
-        let rec = restore_after_wake(
-            &mut self.cold,
-            &mut self.warm,
+        self.rtc_valid = false;
+        let always_on = self.is_always_on();
+        let _ = self.leaf_sync.restore_after_wake(
+            &mut self.cold.monotonic_reboot_epoch,
+            &mut self.nonce_guard,
             WakeKind::PowerDownColdBoot,
             false,
             now_ms / 1_000,
+            always_on,
+            &mut self.ulp_cache,
         );
         self.rtc_valid = false;
         self.reg.wake_from_deep_sleep(now_ms, false);
-        self.leaf_sync
-            .reset_with_views(&mut self.rendezvous, &mut self.warm, &mut self.ulp_cache);
-        self.rendezvous.phase = rec.next_phase;
+        self.leaf_sync.reset_with_views(&mut self.ulp_cache);
         self.discovery_join.reset();
         let prev_power = self.power_state();
         self.radio = VolatileRadioState::new_sleep_with_power(prev_power);
@@ -2570,22 +2480,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.peer_interest_blooms = [0u32; MAX_NEIGHBORS];
         self.backbone_window_until_ms = 0;
-        let mut r = 0;
-        while r < MAX_ACTIVE_REASSEMBLERS {
-            self.reassemblers[r].occupied = false;
-            self.reassemblers[r].bundle_id = 0;
-            self.reassemblers[r].sender_uid = 0;
-            self.reassemblers[r].last_used_ms = 0;
-            self.reassemblers[r].reasm.reset();
-            r += 1;
-        }
-        self.neighbors = [NeighborEntry::EMPTY; MAX_NEIGHBORS];
-        self.pending_body_fetches = [PendingBodyFetch::EMPTY; MAX_PENDING_BODY_FETCHES];
-        self.scratch = SharedScratch::EMPTY;
+        self.body_transfer.reset();
+        self.rateless_session.reset();
+        self.neighbors = [None; MAX_NEIGHBORS];
         self.active_chat_until_ms = None;
         self.local_groups = [LocalGroupSchedule::EMPTY; MAX_LOCAL_GROUPS];
         self.rtc_estimator.reset();
-        self.nonce_guard.bump_reboot_epoch();
         self.rx_replay = ReplayWindow::new();
         self.start_discovery_scan(now_ms, out);
     }
@@ -2606,7 +2506,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     // =====================================================================
 
     pub const fn phase(&self) -> RendezvousPhase {
-        self.rendezvous.phase
+        self.leaf_sync.phase()
+    }
+
+    pub const fn active_uplink_state(&self) -> ActiveUplinkState {
+        self.leaf_sync.active_uplink_state()
+    }
+
+    pub const fn working_lease(&self) -> Option<WorkingCellLease> {
+        self.leaf_sync.working_lease()
     }
 
     /// Retry phase for diagnostics and the strict EU868 trace replay.
@@ -2652,12 +2560,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let effective_until = prev.max(until_ms);
         self.active_chat_until_ms = Some(effective_until);
         if !self.radio.tx_active() {
-            self.open_rx_listen(
+            self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 effective_until,
-                false,
+                RxKind::Ordinary,
                 out,
             );
         }
@@ -2878,8 +2786,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Some(key) = self.lookup_scope_key(scope_id) else {
             return false;
         };
-        let saved_nonce = self.nonce_guard;
-        let Ok(wire_nonce) = self.nonce_guard.next_wire_nonce() else {
+        let Ok((next_counter, wire_nonce)) = self.nonce_guard.peek_next_wire_nonce() else {
             return false;
         };
         let hdr = FrameHeader {
@@ -2901,7 +2808,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             &mut frame,
             &self.crypto,
         ) else {
-            self.nonce_guard = saved_nonce;
             return false;
         };
         let dst_opt = if dst_uid == u32::MAX {
@@ -2909,18 +2815,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(dst_uid)
         };
-        let outcome = self.try_transmit_or_queue_ctrl(
-            now_ms,
+        let Ok(ready) = ReadyTxFrame::new(
             PhyLeaseToken::Base,
-            false,
-            false,
             TxTrafficClass::P1,
             dst_opt,
+            PostTxRxIntent::PreservePrior,
             &frame[..len],
-            out,
-        );
-        if matches!(outcome, TxSubmitOutcome::Rejected(_)) {
-            self.nonce_guard = saved_nonce;
+        ) else {
+            return false;
+        };
+        let outcome = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+        if !matches!(outcome, TxSubmitOutcome::Rejected(_)) {
+            self.nonce_guard.commit_wire_nonce(next_counter);
         }
         outcome.is_sent()
     }
@@ -2953,17 +2859,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) else {
             return false;
         };
-        self.try_transmit_or_queue_ctrl(
-            now_ms,
+        let Ok(ready) = ReadyTxFrame::new(
             PhyLeaseToken::Discovery,
-            true,
-            false,
             TxTrafficClass::Discovery,
             None,
+            PostTxRxIntent::PreservePrior,
             &frame[..len],
-            out,
-        )
-        .is_sent()
+        ) else {
+            return false;
+        };
+        self.try_transmit_or_queue_ctrl(now_ms, ready, out)
+            .is_sent()
     }
 
     /// Request a record's body chunks (`BODY_REQ`) from `peer_uid` over `DirectP2p`.
@@ -2998,27 +2904,38 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         else {
             return false;
         };
-        let post_tx_rx = if !self.is_always_on() {
-            PostTxRxIntent::fixed(
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                BODY_FETCH_RX_LISTEN_MS,
+        let (planned_hold_ms, post_tx_rx) = if !self.is_always_on() {
+            let Some(hold_ms) =
+                self.body_transfer
+                    .plan_body_req_rx_hold(now_ms, BODY_FETCH_RX_LISTEN_MS, false)
+            else {
+                return false;
+            };
+            (
+                Some(hold_ms),
+                PostTxRxIntent::fixed(self.cfg.working_freq_hz, self.cfg.base_phy, hold_ms),
             )
         } else {
-            PostTxRxIntent::PreservePrior
+            (None, PostTxRxIntent::PreservePrior)
         };
-        self.try_transmit_no_queue_with_rx(
-            now_ms,
+        let Ok(ready) = ReadyTxFrame::new(
             PhyLeaseToken::Base,
-            false,
-            false,
             TxTrafficClass::ControlSync,
-            post_tx_rx,
             Some(peer_uid),
+            post_tx_rx,
             &frame[..flen],
-            out,
-        )
-        .is_ok()
+        ) else {
+            return false;
+        };
+        let sent = self
+            .try_transmit_no_queue_with_rx(now_ms, ready, out)
+            .is_ok();
+        if sent {
+            if let Some(hold_ms) = planned_hold_ms {
+                self.body_transfer.commit_body_req_rx_hold(hold_ms);
+            }
+        }
+        sent
     }
 
     pub const fn active_tx_id(&self) -> Option<TxId> {
@@ -3069,7 +2986,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub const fn warm_working_valid(&self) -> bool {
-        self.rtc_valid && self.warm.cached_working_cell.is_some()
+        self.rtc_valid && self.leaf_sync.working_lease().is_some()
     }
 
     pub const fn rtc_valid(&self) -> bool {
@@ -3077,7 +2994,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     pub const fn drift_accum_ms(&self) -> u32 {
-        self.rendezvous.drift_accum_ms
+        self.leaf_sync.drift_accum_ms()
     }
 
     pub const fn cell_id(&self) -> u32 {
@@ -3177,8 +3094,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.active_epoch,
             issued_at_s,
             ttl_s,
-            &mut self.rendezvous,
-            &mut self.warm,
             &mut self.ulp_cache,
         );
     }
@@ -3194,11 +3109,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return false;
         }
         let ppm = self.effective_sleep_clock_ppm(now_ms);
-        let guard_ms = drift_guard_ms(ppm, self.cfg.beacon_interval_s.max(1) as u32);
-        self.rendezvous.max_guard_ms = guard_ms.max(crate::discovery::DEFAULT_MAX_GUARD_MS);
-        self.rendezvous.advance_crystal_drift(elapsed_s, ppm);
+        let exceeded =
+            self.leaf_sync
+                .advance_crystal_drift(elapsed_s, ppm, self.cfg.beacon_interval_s.max(1));
         self.reap_and_eval_power(now_ms);
-        if self.rendezvous.phase == RendezvousPhase::SyncLostFallback {
+        if exceeded {
+            self.leaf_sync.force_discovery_reset(&mut self.ulp_cache);
             self.stats.drift_sync_losses = self.stats.drift_sync_losses.saturating_add(1);
             self.start_discovery_scan(now_ms, out);
             true
@@ -3356,21 +3272,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         {
             return true;
         }
-        let mut i = 0;
-        while i < MAX_PENDING_BODY_FETCHES {
-            if self.pending_body_fetches[i].occupied {
-                return true;
-            }
-            i += 1;
-        }
-        let mut r = 0;
-        while r < MAX_ACTIVE_REASSEMBLERS {
-            if self.reassemblers[r].occupied {
-                return true;
-            }
-            r += 1;
-        }
-        false
+        self.body_transfer.has_pending_fetches() || self.body_transfer.active_reasm_count() > 0
     }
 
     #[cfg(test)]
@@ -3384,7 +3286,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cfg.idle_sleep_policy,
             IdleSleepPolicy::RetainWarmSramWhileJoined
         ) && self.rtc_valid
-            && self.warm.has_valid_working_lease();
+            && self.leaf_sync.working_lease().is_some();
         PowerEvalContext {
             is_always_on: self.is_always_on(),
             uses_cad_wor: self.uses_cad_wor(),
@@ -3416,7 +3318,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.regional_dtn_cap(),
                 retain_rtc,
             );
-            apply_deep_sleep_amnesia(&mut self.warm);
+            self.body_transfer.release_rx_lease();
             self.link_tpc.enter_deep_sleep();
         }
     }
@@ -3425,47 +3327,35 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &mut self,
         now_ms: u64,
         restore_reg: bool,
-        update_rendezvous_phase: bool,
+        _update_rendezvous_phase: bool,
     ) {
-        let rec = restore_after_wake(
-            &mut self.cold,
-            &mut self.warm,
+        let always_on = self.is_always_on();
+        let _ = self.leaf_sync.restore_after_wake(
+            &mut self.cold.monotonic_reboot_epoch,
+            &mut self.nonce_guard,
             WakeKind::DeepSleepWake,
             self.rtc_valid,
             now_ms / 1_000,
+            always_on,
+            &mut self.ulp_cache,
         );
         self.reg
             .wake_from_deep_sleep(now_ms, restore_reg && self.rtc_valid);
-        if update_rendezvous_phase {
-            self.rendezvous.phase = rec.next_phase;
-        }
         let _ = self.link_tpc.wake_from_deep_sleep();
     }
 
     fn reap_and_eval_power(&mut self, now_ms: u64) {
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
         let ctx = self.power_eval_context_at(now_ms);
         let _ = self.radio.ctrl.recompute_power_state(now_ms, ctx);
         self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
-    }
-
-    fn open_rx_listen(
-        &mut self,
-        now_ms: u64,
-        freq_hz: u32,
-        phy: PhyModulation,
-        until_ms: u64,
-        is_discovery: bool,
-        out: &mut dyn OutputSink,
-    ) -> bool {
-        let kind = if is_discovery {
-            RxKind::Discovery
-        } else {
-            RxKind::Ordinary
-        };
-        self.open_rx_listen_kind(now_ms, freq_hz, phy, until_ms, kind, out)
     }
 
     fn open_rx_listen_kind(
@@ -3478,29 +3368,30 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) -> bool {
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let was_amnesia_sleep =
             !self.is_always_on() && power_state_triggers_amnesia(self.power_state());
         let ctx = self.power_eval_context_at(now_ms);
-        let Ok(eff_until) = self.radio.ctrl.try_open_rx(
-            now_ms,
-            freq_hz,
-            phy,
-            until_ms,
-            kind,
-            |prior_lease| {
-                prior_lease
-                    .flatten()
-                    .filter(|l| l.phy == phy && l.freq_hz == freq_hz && l.until_ms > now_ms)
-            },
-            ctx,
-            out,
-        ) else {
+        let Ok(eff_until) =
+            self.radio
+                .ctrl
+                .try_open_rx(now_ms, freq_hz, phy, until_ms, kind, |_| (), ctx, out)
+        else {
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return false;
         };
         if was_amnesia_sleep {
             self.restore_on_deep_sleep_wake(now_ms, true, kind != RxKind::Discovery);
+        }
+        if let Some(lease) = self.body_transfer.rx_lease() {
+            if lease.freq_hz != freq_hz || lease.phy != phy || kind != RxKind::Ordinary {
+                self.body_transfer.release_rx_lease();
+            }
         }
 
         if should_arm_rx_reap_timer(
@@ -3518,7 +3409,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         true
     }
 
-    fn always_on_idle_rx(&mut self, now_ms: u64) -> Option<AlwaysOnIdleRx<Option<RxPhyLease>>> {
+    fn always_on_idle_rx(&mut self, now_ms: u64) -> Option<AlwaysOnIdleRx<()>> {
         if !self.is_always_on() {
             if let Some(until_ms) = self.active_chat_until_ms {
                 if now_ms < until_ms {
@@ -3526,7 +3417,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         freq_hz: self.cfg.working_freq_hz,
                         phy: self.cfg.base_phy,
                         until_ms,
-                        meta: None,
+                        meta: (),
                     });
                 }
                 self.active_chat_until_ms = None;
@@ -3544,7 +3435,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             freq_hz: self.cfg.working_freq_hz,
             phy: self.cfg.base_phy,
             until_ms: until,
-            meta: None,
+            meta: (),
         })
     }
 
@@ -3553,7 +3444,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let ctx = self.power_eval_context_at(now_ms);
         if let Some(idle) = self.always_on_idle_rx(now_ms) {
             if !self
@@ -3569,13 +3465,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn maybe_enter_sleep(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
         let ctx = self.power_eval_context_at(now_ms);
         let idle = self.always_on_idle_rx(now_ms);
         if !self.radio.ctrl.settle_idle(now_ms, ctx, idle, out) {
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return;
+        }
+        if self.radio.ctrl.rx_kind() != Some(RxKind::Ordinary) {
+            self.body_transfer.release_rx_lease();
         }
         self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
     }
@@ -3603,7 +3507,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let until_ms = now_ms.saturating_add(window_ms);
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let ctx = self.power_eval_context_at(now_ms);
         if let Ok(eff_until) = self
             .radio
@@ -3646,7 +3555,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn finish_rx_listen(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
         let ctx = self.power_eval_context_at(now_ms);
         let idle = self.always_on_idle_rx(now_ms);
@@ -3661,12 +3575,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             return;
         }
+        if self.radio.ctrl.rx_kind() != Some(RxKind::Ordinary) {
+            self.body_transfer.release_rx_lease();
+        }
         self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
     }
 
     fn start_discovery_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        self.rendezvous.force_discovery_reset();
-        let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
+        let (attempts_after, is_odd_attempt) =
+            self.leaf_sync.begin_discovery_scan(&mut self.ulp_cache);
         let seed_salt = (self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31);
         let plan = DiscoveryJoinFsm::plan_leaf_scan(
             self.cfg.region,
@@ -3680,14 +3597,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             seed_salt,
         );
         let until = now_ms.saturating_add(plan.dwell_ms as u64);
-        let is_listening = self.open_rx_listen(
-            now_ms,
-            plan.scan_freq_hz,
-            plan.scan_phy,
-            until,
-            plan.is_discovery_ch,
-            out,
-        );
+        let kind = if plan.is_discovery_ch {
+            RxKind::Discovery
+        } else {
+            RxKind::Ordinary
+        };
+        let is_listening =
+            self.open_rx_listen_kind(now_ms, plan.scan_freq_hz, plan.scan_phy, until, kind, out);
 
         // Solicit nearby HilltopAnchors (and escalate to MicroAnchors only after initial
         // hilltop-only scans via `CAP_JOIN_NEEDS_MICRO_ANCHOR`, verified in `eu868_discovery.qnt`).
@@ -3724,7 +3640,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if !self.seen_bitmap.insert(event_id) {
             return;
         }
-        let copy_len = body.len().min(MAX_INNER_MTU);
+        let copy_len = body.len().min(MAX_RECORD_BODY_BYTES);
         if let Ok(envelope) = RecordEnvelope::new(index, &body[..copy_len]) {
             let _ = out.push(NodeOutput::RecordDeliver { event_id, envelope });
         }
@@ -3757,69 +3673,91 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if uid == 0 || uid == self.cfg.node_uid {
             return;
         }
+        let prot_anchor_uid = self
+            .leaf_sync
+            .best_anchor_cell_id()
+            .and_then(|cid| self.find_anchor_idx(CellId(cid)))
+            .and_then(|idx| self.cursor_handoff.slot(idx))
+            .map(|a| a.peer_uid);
+        let prot_micro_uid = self
+            .leaf_sync
+            .best_micro_cell_id()
+            .and_then(|cid| self.find_anchor_idx(CellId(cid)))
+            .and_then(|idx| self.cursor_handoff.slot(idx))
+            .map(|a| a.peer_uid);
+        let prot_upstream_uid = self
+            .micro_upstream_cell_id
+            .and_then(|cid| self.find_anchor_idx(CellId(cid)))
+            .and_then(|idx| self.cursor_handoff.slot(idx))
+            .map(|a| a.peer_uid);
+        let is_leaf = self.config().role == NodeRoleKind::BatteryLeaf;
+        let mut free: Option<usize> = None;
+        let mut oldest_unprotected: Option<(usize, u64)> = None;
+        let mut oldest_any: Option<(usize, u64)> = None;
         let mut i = 0;
         while i < MAX_NEIGHBORS {
-            if self.neighbors[i].occupied && self.neighbors[i].uid == uid {
-                if now_ms.saturating_sub(self.neighbors[i].last_heard_ms) < 60_000 {
-                    self.neighbors[i].last_snr_db_x4 = self.neighbors[i]
-                        .last_snr_db_x4
-                        .mean(SnrQuarterDb(snr_db_x4));
-                } else {
-                    self.neighbors[i].last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
+            match &mut self.neighbors[i] {
+                Some(nb) => {
+                    if nb.uid == uid {
+                        if now_ms.saturating_sub(nb.last_heard_ms) < 60_000 {
+                            nb.last_snr_db_x4 = nb.last_snr_db_x4.mean(SnrQuarterDb(snr_db_x4));
+                        } else {
+                            nb.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
+                        }
+                        nb.is_hilltop |= is_hilltop;
+                        nb.last_heard_ms = now_ms;
+                        return;
+                    }
+                    let is_protected = Some(nb.uid) == prot_anchor_uid
+                        || Some(nb.uid) == prot_micro_uid
+                        || Some(nb.uid) == prot_upstream_uid
+                        || (is_leaf && !is_hilltop && nb.is_hilltop);
+                    if !is_protected
+                        && oldest_unprotected.is_none_or(|(_, ts)| nb.last_heard_ms < ts)
+                    {
+                        oldest_unprotected = Some((i, nb.last_heard_ms));
+                    }
+                    if oldest_any.is_none_or(|(_, ts)| nb.last_heard_ms < ts) {
+                        oldest_any = Some((i, nb.last_heard_ms));
+                    }
                 }
-                self.neighbors[i].is_hilltop |= is_hilltop;
-                self.neighbors[i].last_heard_ms = now_ms;
-                return;
+                None => {
+                    if free.is_none() {
+                        free = Some(i);
+                    }
+                }
             }
             i += 1;
         }
-        let mut j = 0;
-        while j < MAX_NEIGHBORS {
-            if !self.neighbors[j].occupied {
-                self.neighbors[j] = NeighborEntry {
-                    occupied: true,
-                    uid,
-                    is_hilltop,
-                    last_snr_db_x4: SnrQuarterDb(snr_db_x4),
-                    last_heard_ms: now_ms,
-                    peer_neg_fp: [0u8; 16],
-                };
-                return;
-            }
-            j += 1;
-        }
-        // Evict oldest neighbor
-        let mut oldest = 0usize;
-        let mut k = 1;
-        while k < MAX_NEIGHBORS {
-            if self.neighbors[k].last_heard_ms < self.neighbors[oldest].last_heard_ms {
-                oldest = k;
-            }
-            k += 1;
-        }
-        self.neighbors[oldest] = NeighborEntry {
-            occupied: true,
+        let slot_idx = free
+            .or(oldest_unprotected.map(|(idx, _)| idx))
+            .or(oldest_any.map(|(idx, _)| idx))
+            .unwrap_or(0);
+        self.peer_interest_blooms[slot_idx] = 0;
+        self.neighbors[slot_idx] = Some(NeighborEntry {
             uid,
             is_hilltop,
             last_snr_db_x4: SnrQuarterDb(snr_db_x4),
             last_heard_ms: now_ms,
             peer_neg_fp: [0u8; 16],
-        };
+        });
     }
 
     fn lookup_neighbor_snr_x4(&self, uid: u32, now_ms: u64) -> Option<i16> {
         let mut i = 0;
         while i < MAX_NEIGHBORS {
-            if self.neighbors[i].occupied && self.neighbors[i].uid == uid {
-                if now_ms.saturating_sub(self.neighbors[i].last_heard_ms) <= 120_000 {
-                    let s = self.neighbors[i].last_snr_db_x4.0;
-                    return Some(if self.cfg.role == NodeRoleKind::MobileFerry {
-                        s.saturating_sub(10) // -2.5 dB mobility margin
-                    } else {
-                        s
-                    });
+            if let Some(nb) = &self.neighbors[i] {
+                if nb.uid == uid {
+                    if now_ms.saturating_sub(nb.last_heard_ms) <= 120_000 {
+                        let s = nb.last_snr_db_x4.0;
+                        return Some(if self.cfg.role == NodeRoleKind::MobileFerry {
+                            s.saturating_sub(10) // -2.5 dB mobility margin
+                        } else {
+                            s
+                        });
+                    }
+                    return None;
                 }
-                return None;
             }
             i += 1;
         }
@@ -3880,8 +3818,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.cfg.working_freq_hz,
                     self.active_epoch,
                     now_ms / 1_000,
-                    &mut self.rendezvous,
-                    &mut self.warm,
                     &mut self.ulp_cache,
                 );
             }
@@ -3980,7 +3916,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             NodeInput::TxDone { now_ms, tx_id } => {
                 self.retry_leaf_scan(now_ms, out);
                 let now_s = now_ms / 1_000;
-                self.warm.reap_expired(self.rtc_valid, now_s);
+                let _ = self.leaf_sync.reap_expired_lease(
+                    self.rtc_valid,
+                    now_s,
+                    self.is_always_on(),
+                    &mut self.ulp_cache,
+                );
                 let ctx = self.power_eval_context_at(now_ms);
                 let Some(completed) = self.radio.ctrl.complete_tx(now_ms, tx_id, ctx) else {
                     return;
@@ -3991,15 +3932,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     .then_listen
                     .filter(|lease| lease.until_ms > now_ms)
                 {
-                    if self.open_rx_listen(
-                        now_ms,
+                    let dur = lease.until_ms.saturating_sub(now_ms);
+                    if let Some(armed) = self.body_transfer.arm_rx_lease(
                         lease.freq_hz,
                         lease.phy,
-                        lease.until_ms,
-                        false,
-                        out,
+                        lease.peer,
+                        now_ms,
+                        dur,
+                        !self.is_always_on(),
                     ) {
-                        self.radio.set_rx_lease(Some(lease));
+                        if !self.open_rx_listen_kind(
+                            now_ms,
+                            armed.freq_hz,
+                            armed.phy,
+                            armed.until_ms,
+                            RxKind::Ordinary,
+                            out,
+                        ) {
+                            self.body_transfer.release_rx_lease();
+                        }
                     }
                 } else {
                     self.maybe_enter_sleep(now_ms, out);

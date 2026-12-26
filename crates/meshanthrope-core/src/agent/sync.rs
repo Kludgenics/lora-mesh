@@ -282,11 +282,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             flags_suite |= FLAG_SYNC_SENDER_MICRO_ANCHOR;
         }
 
-        let req = SyncCursorReq {
-            cell_id: peer_cell_id,
-            last_seq: known_seq,
-            mmr_tip_trunc,
-        };
         let handoff_since_ts_ms = if known_seq == 0 && !self.is_infra_role() {
             let overlap_ms = ((self.cfg.beacon_interval_s.clamp(30, 600) as u32)
                 .saturating_mul(2_000))
@@ -298,67 +293,34 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if handoff_since_ts_ms > 0 {
             self.cursor_handoff.arm_handoff_watermark(anchor_idx);
         }
-        let mut req_buf = [0u8; MAX_INNER_MTU];
-        let req_len = if handoff_since_ts_ms > 0 {
+        let mut builder =
+            crate::codec::SyncCursorReqBuilder::new(peer_cell_id, known_seq, mmr_tip_trunc);
+        if handoff_since_ts_ms > 0 {
             let scope = if self.cfg.enable_scoped_sync {
                 self.cfg.local_scope_mask
             } else {
                 crate::iblt::ScopeMask64::ALL
             };
-            let Ok(l) = req.encode_full_with_watermark(
-                scope,
-                sack_bitmap,
-                handoff_since_ts_ms,
-                self.cfg.node_uid,
-                peer_uid,
-                self.active_epoch,
-                flags_suite,
-                &mut req_buf,
-            ) else {
-                return;
-            };
-            l
+            builder = builder.with_watermark(scope, sack_bitmap, handoff_since_ts_ms);
         } else if self.cfg.enable_sack_rlnc && sack_bitmap != 0 {
             let scope = if self.cfg.enable_scoped_sync {
                 self.cfg.local_scope_mask
             } else {
                 crate::iblt::ScopeMask64::ALL
             };
-            let Ok(l) = req.encode_full_with_scope_and_sack(
-                scope,
-                sack_bitmap,
-                self.cfg.node_uid,
-                peer_uid,
-                self.active_epoch,
-                flags_suite,
-                &mut req_buf,
-            ) else {
-                return;
-            };
-            l
+            builder = builder.with_scope_and_sack(scope, sack_bitmap);
         } else if self.cfg.enable_scoped_sync {
-            let Ok(l) = req.encode_full_with_scope_mask(
-                self.cfg.local_scope_mask,
-                self.cfg.node_uid,
-                peer_uid,
-                self.active_epoch,
-                flags_suite,
-                &mut req_buf,
-            ) else {
-                return;
-            };
-            l
-        } else {
-            let Ok(l) = req.encode_full(
-                self.cfg.node_uid,
-                peer_uid,
-                self.active_epoch,
-                flags_suite,
-                &mut req_buf,
-            ) else {
-                return;
-            };
-            l
+            builder = builder.with_scope(self.cfg.local_scope_mask);
+        }
+        let mut req_buf = [0u8; MAX_INNER_MTU];
+        let Ok(req_len) = builder.encode_frame(
+            self.cfg.node_uid,
+            peer_uid,
+            self.active_epoch,
+            flags_suite,
+            &mut req_buf,
+        ) else {
+            return;
         };
 
         let split_ma_ch = self.cfg.channel_plan.is_eu_ma_split_ch()
@@ -503,10 +465,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         header_word: u32,
         eids: &[u32],
     ) -> ([u8; MAX_BUNDLE_PAYLOAD_BYTES], usize, usize) {
-        let mut payload = [0u8; MAX_BUNDLE_PAYLOAD_BYTES];
-        let mut plen = 7usize;
-        payload[0..4].copy_from_slice(&header_word.to_le_bytes());
-        payload[6] = BUNDLE_PAD_RECORD_V1;
+        let mut writer = crate::codec::FramePayloadWriter::<MAX_BUNDLE_PAYLOAD_BYTES>::new();
+        let _ = writer.push_u32_le(header_word);
+        let _ = writer.push_u16_le(0);
+        let _ = writer.push_u8(BUNDLE_PAD_RECORD_V1);
         let mut actual_count: u16 = 0;
         let mut prev_scope_id: Option<u32> = None;
         let mut prev_ts_delta_ms: Option<u32> = None;
@@ -521,41 +483,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 i += 1;
                 continue;
             };
-            let inline_body = body.len() <= INLINE_BODY_MAX_LEN;
-            let extra = if inline_body { body.len() } else { 0 };
-            let mut tmp_idx = [0u8; crate::records::RECORD_INDEX_MAX_LEN];
-            let compact_res = if self.cfg.enable_compact_bundle {
-                idx.encode_compact(prev_scope_id, prev_ts_delta_ms, &self.crypto, &mut tmp_idx)
-            } else {
-                Ok(None)
-            };
-            let (entry_tag, written) = match compact_res {
-                Ok(Some(n)) => (if inline_body { 3u8 } else { 4u8 }, n),
-                _ => match idx.encode(&mut tmp_idx) {
-                    Ok(n) => (if inline_body { 1u8 } else { 2u8 }, n),
-                    Err(_) => {
-                        i += 1;
-                        continue;
-                    }
-                },
-            };
-            if plen + 5 + written + extra > MAX_BUNDLE_PAYLOAD_BYTES {
-                break;
+            let entry = BundleEntry::from_record(meta.event_id, *idx, body);
+            match entry.encode_into(
+                &mut writer,
+                self.cfg.enable_compact_bundle,
+                prev_scope_id,
+                prev_ts_delta_ms,
+                &self.crypto,
+            ) {
+                Ok(()) => {
+                    prev_scope_id = Some(idx.scope_id);
+                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
+                    actual_count = actual_count.saturating_add(1);
+                    i += 1;
+                }
+                Err(crate::records::RecordError::BufferTooSmall) => break,
+                Err(_) => {
+                    i += 1;
+                }
             }
-            payload[plen..plen + 4].copy_from_slice(&meta.event_id.to_le_bytes());
-            payload[plen + 4] = entry_tag;
-            payload[plen + 5..plen + 5 + written].copy_from_slice(&tmp_idx[..written]);
-            plen += 5 + written;
-            if inline_body && !body.is_empty() {
-                payload[plen..plen + body.len()].copy_from_slice(body);
-                plen += body.len();
-            }
-            prev_scope_id = Some(idx.scope_id);
-            prev_ts_delta_ms = Some(idx.ts_delta_ms);
-            actual_count = actual_count.saturating_add(1);
-            i += 1;
         }
-        payload[4..6].copy_from_slice(&actual_count.to_le_bytes());
+        let _ = writer.write_at_u16_le(4, actual_count);
+        let (payload, plen) = writer.into_array();
         (payload, plen, actual_count as usize)
     }
 
@@ -997,17 +946,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             Some(burst.dst_uid)
         };
-        if let Ok(TxReceipt { toa_ms, .. }) = self.try_transmit_immediate_frame(
-            tx_idle,
-            now_ms,
+        let Ok(ready) = ReadyTxFrame::new(
             burst.phy_token,
-            false,
-            false,
             TxTrafficClass::P1,
             dst_opt,
+            PostTxRxIntent::PreservePrior,
             &frame[..flen],
-            out,
-        ) {
+        ) else {
+            self.radio.pending_burst.clear();
+            return false;
+        };
+        if let Ok(TxReceipt { toa_ms, .. }) =
+            self.try_transmit_immediate_frame(tx_idle, now_ms, ready, out)
+        {
             let mut keep_running = true;
             let mut chunk_still_in_flight = false;
             let burst_id = burst.id;
@@ -1208,7 +1159,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let until_ms = now_ms.saturating_add(win_ms);
         let bphy = self.backbone_phy();
         self.backbone_window_until_ms = until_ms;
-        self.open_rx_listen(now_ms, self.cfg.working_freq_hz, bphy, until_ms, false, out);
+        self.open_rx_listen_kind(
+            now_ms,
+            self.cfg.working_freq_hz,
+            bphy,
+            until_ms,
+            RxKind::Ordinary,
+            out,
+        );
         let _ = out.push(NodeOutput::SetTimer {
             at_ms: until_ms,
             timer_id: TimerId::BackboneEnd { until_ms },
@@ -1384,20 +1342,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         } else {
                             Some(dst_uid)
                         };
-                        if self
-                            .try_transmit_no_queue(
-                                now_ms,
-                                phy_token,
-                                false,
-                                false,
-                                TxTrafficClass::P1,
-                                dst_opt,
-                                &frame[..flen],
-                                out,
-                            )
-                            .is_ok()
-                        {
-                            return;
+                        if let Ok(ready) = ReadyTxFrame::new(
+                            phy_token,
+                            TxTrafficClass::P1,
+                            dst_opt,
+                            PostTxRxIntent::PreservePrior,
+                            &frame[..flen],
+                        ) {
+                            if self.try_transmit_no_queue(now_ms, ready, out).is_ok() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1676,29 +1630,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
         // Find next audible hilltop neighbor whose peer_neg_fp != full_fp
-        let mut target_idx: Option<usize> = None;
+        let mut target: Option<(u32, [u8; 16])> = None;
         let start = self.inter_anchor_rr % MAX_NEIGHBORS;
         let mut off = 0usize;
         while off < MAX_NEIGHBORS {
             let idx = (start + off) % MAX_NEIGHBORS;
-            let nb = &self.neighbors[idx];
-            if nb.occupied
-                && nb.is_hilltop
-                && now_ms.saturating_sub(nb.last_heard_ms) <= 240_000
-                && nb.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
-                && nb.peer_neg_fp != full_fp
-            {
-                target_idx = Some(idx);
-                self.inter_anchor_rr = (idx + 1) % MAX_NEIGHBORS;
-                break;
+            if let Some(nb) = &self.neighbors[idx] {
+                if nb.is_hilltop
+                    && now_ms.saturating_sub(nb.last_heard_ms) <= 240_000
+                    && nb.last_snr_db_x4.0 >= demod_snr_x4(self.cfg.base_phy)
+                    && nb.peer_neg_fp != full_fp
+                {
+                    target = Some((nb.uid, nb.peer_neg_fp));
+                    self.inter_anchor_rr = (idx + 1) % MAX_NEIGHBORS;
+                    break;
+                }
             }
             off += 1;
         }
-        let Some(t_idx) = target_idx else {
+        let Some((target_uid, peer_fp)) = target else {
             return;
         };
-        let target_uid = self.neighbors[t_idx].uid;
-        let peer_fp = self.neighbors[t_idx].peer_neg_fp;
         let min_ts_ms = self.neg.eviction_watermark_ts_ms();
         match self.cfg.reconcile_mode {
             InterAnchorReconcileMode::RatelessIblt => {
@@ -1811,20 +1763,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 tok,
-                false,
-                false,
                 TxTrafficClass::ControlSync,
                 if dst_uid == u32::MAX {
                     None
                 } else {
                     Some(dst_uid)
                 },
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -1904,16 +1855,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
             let tok = self.active_inter_anchor_phy_token(now_ms);
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 tok,
-                false,
-                false,
                 TxTrafficClass::ControlSync,
                 Some(dst_uid),
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -1953,16 +1903,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..blen], &mut frame) {
             let tok = self.active_inter_anchor_phy_token(now_ms);
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 tok,
-                false,
-                false,
                 TxTrafficClass::ControlSync,
                 Some(dst_uid),
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -1992,16 +1941,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
             let tok = self.active_inter_anchor_phy_token(now_ms);
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 tok,
-                false,
-                false,
                 TxTrafficClass::ControlSync,
                 Some(dst_uid),
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -2182,18 +2130,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 PostTxRxIntent::PreservePrior
             };
+            let Ok(ready) =
+                ReadyTxFrame::new(phy_token, class, Some(dst_uid), post_tx_rx, &frame[..len])
+            else {
+                return false;
+            };
             return matches!(
-                self.try_transmit_or_queue_ctrl_with_rx(
-                    now_ms,
-                    phy_token,
-                    false,
-                    false,
-                    class,
-                    post_tx_rx,
-                    Some(dst_uid),
-                    &frame[..len],
-                    out,
-                ),
+                self.try_transmit_or_queue_ctrl(now_ms, ready, out),
                 TxSubmitOutcome::Sent(_) | TxSubmitOutcome::QueuedCtrl
             );
         }
@@ -2492,18 +2435,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return false;
         };
         let phy_token = self.coalesce_flush_phy_token(is_ma);
+        let Ok(ready) = ReadyTxFrame::new(
+            phy_token,
+            TxTrafficClass::P1,
+            None,
+            PostTxRxIntent::PreservePrior,
+            &frame[..flen],
+        ) else {
+            return false;
+        };
         if self
-            .try_transmit_immediate_frame(
-                tx_idle,
-                now_ms,
-                phy_token,
-                false,
-                false,
-                TxTrafficClass::P1,
-                None,
-                &frame[..flen],
-                out,
-            )
+            .try_transmit_immediate_frame(tx_idle, now_ms, ready, out)
             .is_ok()
         {
             self.stats.sack_repairs_sent = self.stats.sack_repairs_sent.saturating_add(1);

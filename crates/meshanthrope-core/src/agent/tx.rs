@@ -6,30 +6,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 {
     /// Transmit immediately using a compile-time [`TxIdlePermit`] proving `!tx_active()`.
     /// Never touches `ctrl_queue`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_immediate_frame(
         &mut self,
         _idle_permit: TxIdlePermit,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
-        class: TxTrafficClass,
-        dst_uid: Option<u32>,
-        frame_bytes: &[u8],
+        frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> Result<TxReceipt, TxRejectReason> {
         debug_assert!(!self.radio.tx_active());
-        self.try_transmit_no_queue(
-            now_ms,
-            phy_token,
-            is_discovery,
-            is_p2_traffic,
-            class,
-            dst_uid,
-            frame_bytes,
-            out,
-        )
+        self.try_transmit_no_queue(now_ms, frame, out)
     }
 
     /// Attempt to transmit immediately without falling back to `ctrl_queue`.
@@ -37,59 +22,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     /// Use for callers that own their own retry timer or coalescing queue
     /// (`handle_record_tx`, `serve_sync_cursor_req` single-chunk replies)
     /// so a busy radio (`TxRejectReason::RadioBusy`) never duplicates frames into `ctrl_queue`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_no_queue(
         &mut self,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
-        class: TxTrafficClass,
-        dst_uid: Option<u32>,
-        frame_bytes: &[u8],
+        frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> Result<TxReceipt, TxRejectReason> {
-        self.try_transmit_no_queue_with_rx(
-            now_ms,
-            phy_token,
-            is_discovery,
-            is_p2_traffic,
-            class,
-            PostTxRxIntent::PreservePrior,
-            dst_uid,
-            frame_bytes,
-            out,
-        )
+        self.try_transmit_no_queue_with_rx(now_ms, frame, out)
     }
 
     /// Attempt to transmit immediately without falling back to `ctrl_queue`, atomically
-    /// committing `post_tx_rx` inside `RadioController::commit_tx_started` upon acceptance.
-    #[allow(clippy::too_many_arguments)]
+    /// committing `frame.post_tx_rx()` inside `RadioController::commit_tx_started` upon acceptance.
     pub(super) fn try_transmit_no_queue_with_rx(
         &mut self,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
-        class: TxTrafficClass,
-        post_tx_rx: PostTxRxIntent,
-        dst_uid: Option<u32>,
-        frame_bytes: &[u8],
+        frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> Result<TxReceipt, TxRejectReason> {
-        let frame = MtuFrame::new(frame_bytes).map_err(|()| TxRejectReason::InvalidFrame)?;
-        match self.transmit_mtu_frame(
-            now_ms,
-            phy_token,
-            is_discovery,
-            is_p2_traffic,
-            TxPurpose::Traffic(class),
-            post_tx_rx,
-            dst_uid.map(NodeUid),
-            frame,
-            false,
-            out,
-        ) {
+        match self.transmit_mtu_frame(now_ms, TxPurpose::Traffic(frame.class()), frame, false, out)
+        {
             TxSubmitOutcome::Sent(receipt) => Ok(receipt),
             TxSubmitOutcome::QueuedCtrl => Err(TxRejectReason::RadioBusy),
             TxSubmitOutcome::Rejected(reason) => Err(reason),
@@ -100,61 +51,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ///
     /// Returns [`TxSubmitOutcome`] so callers explicitly distinguish `Sent`, `QueuedCtrl`,
     /// and `Rejected` and never schedule duplicate retries for a `QueuedCtrl` frame.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_or_queue_ctrl(
         &mut self,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
-        class: TxTrafficClass,
-        dst_uid: Option<u32>,
-        frame_bytes: &[u8],
+        frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
-        self.try_transmit_or_queue_ctrl_with_rx(
-            now_ms,
-            phy_token,
-            is_discovery,
-            is_p2_traffic,
-            class,
-            PostTxRxIntent::PreservePrior,
-            dst_uid,
-            frame_bytes,
-            out,
-        )
+        self.try_transmit_or_queue_ctrl_with(now_ms, TxPurpose::Traffic(frame.class()), frame, out)
     }
 
-    /// Transmit immediately or enqueue into `ctrl_queue`, carrying `post_tx_rx` so the RX
-    /// window commits atomically when the frame actually hits the air (immediate or deferred).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_transmit_or_queue_ctrl_with_rx(
+    /// Transmit immediately or enqueue into `ctrl_queue` with an explicit [`TxPurpose`],
+    /// preserving priority reservation and post-TX continuation.
+    pub(super) fn try_transmit_or_queue_ctrl_with(
         &mut self,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
-        class: TxTrafficClass,
-        post_tx_rx: PostTxRxIntent,
-        dst_uid: Option<u32>,
-        frame_bytes: &[u8],
+        purpose: TxPurpose,
+        frame: ReadyTxFrame<'_>,
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
-        let Ok(frame) = MtuFrame::new(frame_bytes) else {
-            return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
-        };
-        self.transmit_mtu_frame(
-            now_ms,
-            phy_token,
-            is_discovery,
-            is_p2_traffic,
-            TxPurpose::Traffic(class),
-            post_tx_rx,
-            dst_uid.map(NodeUid),
-            frame,
-            true,
-            out,
-        )
+        self.transmit_mtu_frame(now_ms, purpose, frame, true, out)
     }
 
     /// Transmit a `SyncCursorReq` immediately or queue it into `ctrl_queue`, carrying the
@@ -174,14 +89,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         frame_bytes: &[u8],
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
-        let Ok(frame) = MtuFrame::new(frame_bytes) else {
+        let Ok(frame) = ReadyTxFrame::new(
+            phy_token,
+            TxTrafficClass::ControlSync,
+            Some(peer_uid),
+            PostTxRxIntent::PreservePrior,
+            frame_bytes,
+        ) else {
             return TxSubmitOutcome::Rejected(TxRejectReason::InvalidFrame);
         };
         self.transmit_mtu_frame(
             now_ms,
-            phy_token,
-            false,
-            false,
             TxPurpose::CursorSync {
                 peer_cell_id,
                 known_seq,
@@ -189,8 +107,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 is_micro_anchor_pull,
             },
-            PostTxRxIntent::PreservePrior,
-            Some(NodeUid(peer_uid)),
             frame,
             true,
             out,
@@ -204,15 +120,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         broadcast_base_seq: Option<u32>,
         out: &mut dyn OutputSink,
     ) {
-        if let Ok(frame) = MtuFrame::new(bytes) {
+        if let Ok(frame) = ReadyTxFrame::new(
+            PhyLeaseToken::Base,
+            TxTrafficClass::Beacon,
+            None,
+            PostTxRxIntent::PreservePrior,
+            bytes,
+        ) {
             let _ = self.transmit_mtu_frame(
                 now_ms,
-                PhyLeaseToken::Base,
-                false,
-                false,
                 TxPurpose::Beacon { broadcast_base_seq },
-                PostTxRxIntent::PreservePrior,
-                None,
                 frame,
                 true,
                 out,
@@ -222,48 +139,39 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
     fn make_open_or_extend_plan(
         &self,
-        now_ms: u64,
         freq_hz: u32,
         phy: PhyModulation,
         until_ms: u64,
-    ) -> PostTxRxPlan<Option<RxPhyLease>> {
-        let meta = self
-            .radio
-            .ctrl
-            .rx_window()
-            .and_then(|w| w.meta)
-            .filter(|l| l.phy == phy && l.freq_hz == freq_hz && l.until_ms > now_ms);
+    ) -> PostTxRxPlan<()> {
         PostTxRxPlan::OpenOrExtend {
             freq_hz,
             phy,
             until_ms,
             kind: RxKind::Ordinary,
-            meta,
+            meta: (),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn transmit_mtu_frame(
         &mut self,
         now_ms: u64,
-        phy_token: PhyLeaseToken,
-        is_discovery: bool,
-        is_p2_traffic: bool,
         purpose: TxPurpose,
-        post_tx_rx: PostTxRxIntent,
-        dst_uid: Option<NodeUid>,
-        frame: MtuFrame<'_>,
+        frame: ReadyTxFrame<'_>,
         queue_if_busy: bool,
         out: &mut dyn OutputSink,
     ) -> TxSubmitOutcome {
-        let phy = match (phy_token, is_discovery) {
-            (PhyLeaseToken::Base, false) => Some(self.cfg.base_phy),
-            (PhyLeaseToken::Pull { peer, .. }, false) if dst_uid == Some(peer) => {
-                Some(self.cfg.base_phy)
-            }
-            (PhyLeaseToken::Discovery, true) => Some(self.discovery_phy()),
-            (PhyLeaseToken::Peer(lease), false) => lease.authorized_phy(dst_uid, now_ms),
-            (PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }, false)
+        let phy_token = frame.phy_token();
+        let is_discovery = frame.is_discovery();
+        let is_p2_traffic = frame.is_p2_traffic();
+        let post_tx_rx = frame.post_tx_rx();
+        let dst_uid = frame.dst_uid();
+        let frame_bytes = frame.bytes();
+        let phy = match phy_token {
+            PhyLeaseToken::Base => Some(self.cfg.base_phy),
+            PhyLeaseToken::Pull { peer, .. } if dst_uid == Some(peer) => Some(self.cfg.base_phy),
+            PhyLeaseToken::Discovery => Some(self.discovery_phy()),
+            PhyLeaseToken::Peer(lease) => lease.authorized_phy(dst_uid, now_ms),
+            PhyLeaseToken::MicroAnchorSplitChannel { freq_hz }
                 if self.cfg.role == NodeRoleKind::MicroAnchor
                     && self.cfg.channel_plan.is_eu_ma_split_ch()
                     && self.cfg.region == SimRegime::Eu868
@@ -273,7 +181,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 Some(self.cfg.base_phy)
             }
-            (PhyLeaseToken::ScheduledSyncHop { freq_hz }, false)
+            PhyLeaseToken::ScheduledSyncHop { freq_hz }
                 if self.cfg.role == NodeRoleKind::HilltopAnchor
                     && self.cfg.channel_plan.is_eu_h17_dual_cell()
                     && self.cfg.region == SimRegime::Eu868
@@ -283,7 +191,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 Some(self.cfg.base_phy)
             }
-            (PhyLeaseToken::ScheduledBackbone { phy }, false)
+            PhyLeaseToken::ScheduledBackbone { phy }
                 if self.cfg.enable_fast_backbone
                     && self.cfg.role == NodeRoleKind::HilltopAnchor
                     && self.is_backbone_window_active(now_ms)
@@ -291,17 +199,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             {
                 Some(phy)
             }
-            (PhyLeaseToken::ConcentratorUplink { phy, .. }, false) => Some(phy),
-            (PhyLeaseToken::ConcentratorRx1 { phy, .. }, false) if self.cfg.is_concentrator => {
-                Some(phy)
-            }
+            PhyLeaseToken::ConcentratorUplink { phy, .. } => Some(phy),
+            PhyLeaseToken::ConcentratorRx1 { phy, .. } if self.cfg.is_concentrator => Some(phy),
             _ => None,
         };
         let Some(phy) = phy else {
             self.stats.phy_lease_rejected = self.stats.phy_lease_rejected.saturating_add(1);
             return TxSubmitOutcome::Rejected(TxRejectReason::PhyLeaseRejected);
         };
-        let frame_bytes = frame.0;
         let len = frame_bytes.len();
         let phy_cap = self.tx_mtu(phy);
         // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate below.
@@ -333,8 +238,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return if self.enqueue_ctrl_tx(QueuedCtrlTx {
                 len: len as u8,
                 phy_token,
-                is_discovery,
-                is_p2: is_p2_traffic,
                 purpose,
                 post_tx_rx,
                 dst_uid,
@@ -568,11 +471,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TxPurpose::Traffic(class) => {
                 let plan = match post_tx_rx.target_until_ms(now_ms, toa_ms) {
                     Some((freq_hz, rx_phy, until_ms)) => {
-                        self.make_open_or_extend_plan(now_ms, freq_hz, rx_phy, until_ms)
+                        self.make_open_or_extend_plan(freq_hz, rx_phy, until_ms)
                     }
                     None => PostTxRxPlan::PreservePrior,
                 };
                 (class, None, plan)
+            }
+            TxPurpose::LinkAck => {
+                let plan = match post_tx_rx.target_until_ms(now_ms, toa_ms) {
+                    Some((freq_hz, rx_phy, until_ms)) => {
+                        self.make_open_or_extend_plan(freq_hz, rx_phy, until_ms)
+                    }
+                    None => PostTxRxPlan::PreservePrior,
+                };
+                (TxTrafficClass::ControlSync, None, plan)
             }
             TxPurpose::Beacon { broadcast_base_seq } => {
                 self.beacons_emitted = self.beacons_emitted.saturating_add(1);
@@ -644,7 +556,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     };
                     match eff_until {
                         Some(until_ms) => self.make_open_or_extend_plan(
-                            now_ms,
                             self.cfg.working_freq_hz,
                             self.cfg.base_phy,
                             until_ms,
@@ -662,25 +573,47 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 peer,
                 reply_phy,
                 reply_freq_hz,
-            } => Some(RxPhyLease {
-                freq_hz: reply_freq_hz,
-                phy: reply_phy,
-                peer,
-                until_ms: now_ms
-                    .saturating_add(toa_ms)
-                    .saturating_add(lease_window_ms(reply_phy)),
-            }),
-            PhyLeaseToken::ScheduledSyncHop { freq_hz } => Some(RxPhyLease {
-                freq_hz,
-                phy: self.cfg.base_phy,
-                peer: NodeUid(u32::MAX),
-                until_ms: now_ms.saturating_add(toa_ms).saturating_add(1_600),
-            }),
+            } => {
+                let start = now_ms.saturating_add(toa_ms);
+                let dur = lease_window_ms(reply_phy);
+                Some(RxPhyLease {
+                    freq_hz: reply_freq_hz,
+                    phy: reply_phy,
+                    peer,
+                    started_at_ms: start,
+                    until_ms: start.saturating_add(dur),
+                    hard_ceiling_ms: if !self.is_always_on() {
+                        start.saturating_add(MAX_BATTERY_RX_LEASE_HOLD_MS)
+                    } else {
+                        u64::MAX
+                    },
+                })
+            }
+            PhyLeaseToken::ScheduledSyncHop { freq_hz } => {
+                let start = now_ms.saturating_add(toa_ms);
+                Some(RxPhyLease {
+                    freq_hz,
+                    phy: self.cfg.base_phy,
+                    peer: NodeUid(u32::MAX),
+                    started_at_ms: start,
+                    until_ms: start.saturating_add(1_600),
+                    hard_ceiling_ms: if !self.is_always_on() {
+                        start.saturating_add(MAX_BATTERY_RX_LEASE_HOLD_MS)
+                    } else {
+                        u64::MAX
+                    },
+                })
+            }
             _ => None,
         };
         self.next_tx_id = tx_id.next();
         let now_s = now_ms / 1_000;
-        self.warm.reap_expired(self.rtc_valid, now_s);
+        let _ = self.leaf_sync.reap_expired_lease(
+            self.rtc_valid,
+            now_s,
+            self.is_always_on(),
+            &mut self.ulp_cache,
+        );
         let ctx = self.power_eval_context_at(now_ms);
         match self.radio.ctrl.commit_tx_started(
             now_ms,
@@ -734,7 +667,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn enqueue_ctrl_tx(&mut self, entry: QueuedCtrlTx) -> bool {
-        if self.radio.ctrl_queue.push(entry) {
+        // Reserve 1 slot exclusively for high-priority `Beacon` / `LinkAck` entries so
+        // inbound request floods cannot crowd them out (`AGENTS.md` §5.9).
+        if self.radio.ctrl_queue.push(entry, 1, |e: &QueuedCtrlTx| {
+            e.purpose.is_reserved_priority()
+        }) {
             return true;
         }
         self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
@@ -745,22 +682,29 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.radio.tx_active() {
             return;
         }
-        // 1. Control queue first
-        if let Some((idx, item)) = self.radio.ctrl_queue.first_occupied() {
+        // 1. Control queue first (with reserved priority slot for Beacon / LinkAck)
+        if let Some((idx, item)) = self
+            .radio
+            .ctrl_queue
+            .first_prioritized(|e| e.purpose.is_reserved_priority())
+        {
             let len = item.len as usize;
-            let frame = MtuFrame(&item.bytes[..len]);
-            let result = self.transmit_mtu_frame(
-                now_ms,
+            let class = match item.purpose {
+                TxPurpose::Traffic(c) => c,
+                TxPurpose::Beacon { .. } => TxTrafficClass::Beacon,
+                TxPurpose::LinkAck | TxPurpose::CursorSync { .. } => TxTrafficClass::ControlSync,
+            };
+            let Ok(frame) = ReadyTxFrame::new(
                 item.phy_token,
-                item.is_discovery,
-                item.is_p2,
-                item.purpose,
+                class,
+                item.dst_uid.map(|uid| uid.0),
                 item.post_tx_rx,
-                item.dst_uid,
-                frame,
-                false,
-                out,
-            );
+                &item.bytes[..len],
+            ) else {
+                self.radio.ctrl_queue.remove(idx);
+                return;
+            };
+            let result = self.transmit_mtu_frame(now_ms, item.purpose, frame, false, out);
             if !matches!(
                 result,
                 TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected)
@@ -819,7 +763,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut req = JoinReq {
             repeater_id: target_uid,
             src_pubkey: self.cold.device_id.0,
-            cert_digest: self.cold.device_cert.serial_hash,
+            cert_digest: self.cold.cert_serial_hash,
             epoch_challenge: [1, 2, 3],
             pow_nonce: 0,
             cap_bitmap,
@@ -851,25 +795,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-            let (phy_token, is_discovery) = if on_discovery_ch {
-                (PhyLeaseToken::Discovery, true)
+            let phy_token = if on_discovery_ch {
+                PhyLeaseToken::Discovery
             } else {
-                (PhyLeaseToken::Base, false)
+                PhyLeaseToken::Base
             };
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 phy_token,
-                is_discovery,
-                false,
                 TxTrafficClass::Discovery,
                 if target_uid != 0 {
                     Some(target_uid)
                 } else {
                     None
                 },
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -893,7 +836,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             working_phy: phy_to_code(self.cfg.base_phy) as u16,
             tdma_phase_ms: ms_until_bcn.min(u32::MAX as u64) as u32,
             active_epoch: self.active_epoch,
-            lease_ttl_s: MAX_WORKING_CELL_TTL_S,
+            lease_ttl_s: crate::persistence::MAX_WORKING_CELL_TTL_S,
         };
         let mut ack_body = [0u8; JOIN_ACK_WITH_HEAD_SEQ_LEN];
         ack.encode_with_head_seq(self.mmr.head_seq, &mut ack_body);
@@ -914,20 +857,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &ack_hdr, &ack_body, &mut frame) {
-            let (phy_token, is_discovery) = match channel {
-                JoinAckChannel::DiscoveryChannel => (PhyLeaseToken::Discovery, true),
-                JoinAckChannel::WorkingChannel => (PhyLeaseToken::Base, false),
+            let phy_token = match channel {
+                JoinAckChannel::DiscoveryChannel => PhyLeaseToken::Discovery,
+                JoinAckChannel::WorkingChannel => PhyLeaseToken::Base,
             };
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 phy_token,
-                is_discovery,
-                false,
                 TxTrafficClass::Discovery,
                 Some(dst_uid),
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+            }
         }
     }
 
@@ -1047,7 +989,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 StorePolicy::AppendOnly
             };
-            let _ = self.record_store.insert(index, body, policy);
+            let tier = record_retention_tier(
+                priority,
+                &index,
+                Some(crate::records::TrustedRecordWitness::mint_for_verified_source()),
+            );
+            let _ = self.record_store.insert(index, body, policy, tier);
         }
 
         // TDMA PostBeaconSnoop deferral for leaves listening to anchor post-beacon broadcasts.
@@ -1128,20 +1075,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         };
 
-        let saved_nonce = self.nonce_guard;
         let mut frame = [0u8; MAX_INNER_MTU];
-        let Some((tx_len, dst_uid_wire, sent_index_only)) = self.encode_record_uplink_frame(
-            now_ms,
-            event_id,
-            priority,
-            dst,
-            is_direct_p2p,
-            rx1_phy,
-            &index,
-            body,
-            &mut frame,
-        ) else {
-            self.nonce_guard = saved_nonce;
+        let Some((tx_len, dst_uid_wire, sent_index_only, pending_wire_nonce)) = self
+            .encode_record_uplink_frame(
+                now_ms,
+                event_id,
+                priority,
+                dst,
+                is_direct_p2p,
+                rx1_phy,
+                &index,
+                body,
+                &mut frame,
+            )
+        else {
             dtn_res.rollback(&mut self.reg);
             self.stats.app_payload_exceeds_mtu =
                 self.stats.app_payload_exceeds_mtu.saturating_add(1);
@@ -1186,30 +1133,33 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             PostTxRxIntent::PreservePrior
         };
-        let tx_result = self.try_transmit_no_queue_with_rx(
-            now_ms,
+        let tx_result = match ReadyTxFrame::new(
             uplink_tok,
-            false,
-            priority == Priority::P2Backfill,
             Self::priority_to_tx_class(priority),
-            post_tx_rx,
             (dst_uid_wire != u32::MAX).then_some(dst_uid_wire),
+            post_tx_rx,
             &frame[..tx_len],
-            out,
-        );
+        ) {
+            Ok(ready) => self.try_transmit_no_queue_with_rx(now_ms, ready, out),
+            Err(()) => Err(TxRejectReason::InvalidFrame),
+        };
         match tx_result {
             Err(TxRejectReason::OutputRejected) if existing_gen.is_none() => {
                 // OutputSink rejected initial RadioTx: rollback cleanly without committing state (`AGENTS.md` §5.5).
-                self.nonce_guard = saved_nonce;
                 dtn_res.rollback(&mut self.reg);
             }
             Err(reason) => {
-                self.nonce_guard = saved_nonce;
                 dtn_res.rollback(&mut self.reg);
                 let retryable = !self.cfg.sim.is_spammer
                     && (reason != TxRejectReason::RegulatoryBlocked || existing_gen.is_some());
                 if retryable && (needs_tracking || existing_gen.is_some()) {
-                    if attempt < self.cfg.uplink_retry_limit {
+                    // Grant 1 extra bounded attempt when local half-duplex `RadioBusy` prevents
+                    // transmission so a busy local TX never silently drops a user uplink.
+                    let effective_limit = self
+                        .cfg
+                        .uplink_retry_limit
+                        .saturating_add(u8::from(reason == TxRejectReason::RadioBusy));
+                    if attempt < effective_limit {
                         let next_attempt = if existing_gen.is_none() {
                             // Busy radio before first TX stays at attempt 0 (`DeferredInitial`) if desired,
                             // or advances `attempt + 1` to bound busy-radio retries strictly by `uplink_retry_limit`.
@@ -1238,6 +1188,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             Ok(TxReceipt {
                 toa_ms: actual_toa, ..
             }) => {
+                if let Some(next_counter) = pending_wire_nonce {
+                    self.nonce_guard.commit_wire_nonce(next_counter);
+                }
                 dtn_res.commit();
                 self.emit_record_deliver(event_id, index, body, out);
                 if !self.is_always_on() && self.cfg.active_chat_hold_ms > 0 {
@@ -1401,7 +1354,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         index: &RecordIndex,
         body: &[u8],
         frame: &mut [u8; MAX_INNER_MTU],
-    ) -> Option<(usize, u32, bool)> {
+    ) -> Option<(usize, u32, bool, Option<u32>)> {
         let phy_mtu = self.tx_mtu(uplink_phy);
         if is_direct_p2p {
             let d_uid = dst.unwrap_or(u32::MAX);
@@ -1445,7 +1398,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let total_body = hdr_off + rec_len;
             if use_scoped_aead {
                 let key = self.lookup_scope_key(index.scope_id)?;
-                let nonce = self.nonce_guard.next_wire_nonce().ok()?;
+                let (next_counter, nonce) = self.nonce_guard.peek_next_wire_nonce().ok()?;
                 let hdr = FrameHeader {
                     msg_type: MsgType::DirectP2p as u8,
                     proto_ver: PROTO_VER_SCOPED_AEAD,
@@ -1465,7 +1418,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &self.crypto,
                 )
                 .ok()?;
-                Some((flen, d_uid, sent_index_only))
+                Some((flen, d_uid, sent_index_only, Some(next_counter)))
             } else {
                 let hdr = FrameHeader {
                     msg_type: MsgType::DirectP2p as u8,
@@ -1483,7 +1436,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     frame,
                 )
                 .ok()?;
-                Some((flen, d_uid, sent_index_only))
+                Some((flen, d_uid, sent_index_only, None))
             }
         } else {
             let target_uid = if self.is_infra_role() {
@@ -1542,7 +1495,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 frame,
             )
             .ok()?;
-            Some((flen, target_uid, sent_index_only))
+            Some((flen, target_uid, sent_index_only, None))
         }
     }
 
@@ -1581,16 +1534,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let mut frame = [0u8; MAX_INNER_MTU];
         if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body[..body_len], &mut frame)
         {
-            let _ = self.try_transmit_or_queue_ctrl(
-                now_ms,
+            if let Ok(ready) = ReadyTxFrame::new(
                 rx1_token,
-                false,
-                false,
                 TxTrafficClass::ControlSync,
                 Some(dst_uid),
+                PostTxRxIntent::PreservePrior,
                 &frame[..len],
-                out,
-            );
+            ) {
+                let _ =
+                    self.try_transmit_or_queue_ctrl_with(now_ms, TxPurpose::LinkAck, ready, out);
+            }
         }
     }
 }

@@ -497,75 +497,6 @@ impl RendezvousState {
         self.missed_beacons = 0;
         self.working_cell_id = 0;
     }
-
-    /// Authoritative production transition for a sleepy `BatteryLeaf` waking on `TimerId::BeaconTick`.
-    ///
-    /// Computes incremental crystal drift (`delta_s` since `max(last_bcn_wake_ms, last_sync_ms)` so
-    /// drift never grows quadratically), records a missed beacon when `now_ms - last_sync_ms >= interval_ms`,
-    /// requests progressive RX widening + proactive `LeafCursorSync` on transient misses, and fails
-    /// over to `UnkeyedDiscovery` on drift overflow or `MAX_MISSED_BEACONS_BEFORE_FALLBACK` misses.
-    pub fn evaluate_leaf_beacon_wake(
-        &mut self,
-        now_ms: u64,
-        last_sync_ms: u64,
-        last_bcn_wake_ms: u64,
-        beacon_interval_s: u64,
-        xtal_ppm: u32,
-    ) -> LeafBeaconWakeDecision {
-        let interval_s = beacon_interval_s.clamp(30, 600);
-        let interval_ms = interval_s.saturating_mul(1_000);
-        let prev_wake_ms = if last_bcn_wake_ms > last_sync_ms {
-            last_bcn_wake_ms
-        } else {
-            last_sync_ms
-        };
-        let delta_s = (now_ms.saturating_sub(prev_wake_ms) / 1_000) as u32;
-        if self.phase == RendezvousPhase::LocalWorkingSlot && delta_s > 0 {
-            let guard_ms = drift_guard_ms(xtal_ppm, interval_s as u32);
-            self.max_guard_ms = guard_ms.max(DEFAULT_MAX_GUARD_MS);
-            self.advance_crystal_drift(delta_s, xtal_ppm);
-            if self.phase == RendezvousPhase::SyncLostFallback {
-                return LeafBeaconWakeDecision::FailoverToDiscovery;
-            }
-        }
-        let missed_since_sync = self.phase == RendezvousPhase::LocalWorkingSlot
-            && last_sync_ms > 0
-            && now_ms.saturating_sub(last_sync_ms) >= interval_ms;
-        if missed_since_sync {
-            self.record_missed_beacon();
-            if self.phase == RendezvousPhase::SyncLostFallback {
-                return LeafBeaconWakeDecision::FailoverToDiscovery;
-            }
-        }
-        let capped_misses = (self.missed_beacons as u64).min(4);
-        LeafBeaconWakeDecision::Listen {
-            extra_window_ms: capped_misses.saturating_mul(150),
-            proactive_cursor_sync: missed_since_sync,
-        }
-    }
-
-    /// Authoritative production transition for a `BatteryLeaf` / `MobileFerry` receiving a
-    /// `HilltopAnchor` beacon (`on_rx_beacon`): evaluates ULP beacon offload against the
-    /// single-evaluated drift state (never re-charging crystal drift) and atomically relocks
-    /// `LocalWorkingSlot` (`drift_accum_ms = 0`, `missed_beacons = 0`).
-    pub fn evaluate_leaf_rx_beacon_and_relock(
-        &mut self,
-        ulp_cache: &mut crate::ulp::RtcBeaconCache,
-        beacon: &crate::codec::BeaconFrame,
-        active_epoch: u16,
-        node_uid: Option<u64>,
-    ) -> crate::ulp::UlpWakeDecision {
-        let decision = crate::ulp::evaluate_ulp_beacon_check(
-            ulp_cache,
-            beacon,
-            active_epoch,
-            node_uid,
-            self.drift_accum_ms,
-            self.max_guard_ms,
-        );
-        self.record_beacon_lock(beacon.cell_id, beacon.epoch.max(1));
-        decision
-    }
 }
 
 /// Active periodic `MicroAnchorPull` schedule bound to a specific `cell_id` so a stale
@@ -740,7 +671,7 @@ pub const fn leaf_has_active_sync_path(
         || scheduled_micro_pull_ms > now_ms
 }
 
-/// Authoritative decision returned by [`RendezvousState::evaluate_leaf_beacon_wake`].
+/// Authoritative decision returned by `LeafSyncFsm::evaluate_leaf_beacon_wake`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeafBeaconWakeDecision {
     /// Stay in `LocalWorkingSlot`, widen the beacon RX listen window by `extra_window_ms`,

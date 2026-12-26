@@ -221,15 +221,38 @@ impl RebootNonceGuard {
     }
 
     pub fn next_wire_nonce(&mut self) -> Result<[u8; 8], CryptoError> {
-        let next = self
-            .msg_counter
-            .checked_add(1)
-            .ok_or(CryptoError::NonceExhausted)?;
+        let (next, nonce) = self.peek_next_wire_nonce()?;
         self.msg_counter = next;
-        let mut nonce = [0u8; 8];
-        nonce[0..4].copy_from_slice(&self.reboot_epoch.to_le_bytes());
-        nonce[4..8].copy_from_slice(&self.msg_counter.to_le_bytes());
         Ok(nonce)
+    }
+
+    /// Preview the next wire nonce `(next_counter, nonce_bytes)` **without** mutating `msg_counter`.
+    /// Pair with [`Self::commit_wire_nonce`] after `OutputSink` acceptance so rejected TX attempts
+    /// can never burn a nonce (`AGENTS.md` §5.9).
+    pub const fn peek_next_wire_nonce(&self) -> Result<(u32, [u8; 8]), CryptoError> {
+        let Some(next) = self.msg_counter.checked_add(1) else {
+            return Err(CryptoError::NonceExhausted);
+        };
+        let mut nonce = [0u8; 8];
+        let e = self.reboot_epoch.to_le_bytes();
+        let c = next.to_le_bytes();
+        nonce[0] = e[0];
+        nonce[1] = e[1];
+        nonce[2] = e[2];
+        nonce[3] = e[3];
+        nonce[4] = c[0];
+        nonce[5] = c[1];
+        nonce[6] = c[2];
+        nonce[7] = c[3];
+        Ok((next, nonce))
+    }
+
+    /// Commit a previously peeked wire nonce after `OutputSink` acceptance.
+    #[inline]
+    pub fn commit_wire_nonce(&mut self, next_counter: u32) {
+        if next_counter > self.msg_counter {
+            self.msg_counter = next_counter;
+        }
     }
 }
 

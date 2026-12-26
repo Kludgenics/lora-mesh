@@ -1,5 +1,7 @@
 use super::*;
+use crate::codec::SyncCursorReq;
 use crate::identity::DeterministicTestHash;
+use crate::persistence::MAX_WORKING_CELL_TTL_S;
 use crate::power::SleepLockKind;
 use crate::regulatory::subband_or_ch_for_freq;
 use crate::regulatory::TxLegalError;
@@ -710,8 +712,18 @@ fn eu868_discovery_join_and_adaptive_phy_lease() {
     out_ma.clear();
     let idx1 = test_rec_idx(3001, 0xA000, 500, 0);
     let idx2 = test_rec_idx(3002, 0xA000, 600, 0);
-    let _ = ma.record_store.insert(idx1, &[], StorePolicy::AppendOnly);
-    let _ = ma.record_store.insert(idx2, &[], StorePolicy::AppendOnly);
+    let _ = ma.record_store.insert(
+        idx1,
+        &[],
+        StorePolicy::AppendOnly,
+        crate::records::RecordRetentionTier::Standard,
+    );
+    let _ = ma.record_store.insert(
+        idx2,
+        &[],
+        StorePolicy::AppendOnly,
+        crate::records::RecordRetentionTier::Standard,
+    );
     ma.record_item_in_mmr_with_record(
         3001,
         0xA000,
@@ -1147,7 +1159,9 @@ fn reset_discards_pending_radio_work_before_opening_fresh_discovery() {
                     freq_hz: cfg.working_freq_hz,
                     phy: PhyModulation::FSK_50K,
                     peer: NodeUid(20),
+                    started_at_ms: 500,
                     until_ms: 3_090,
+                    hard_ceiling_ms: 4_500,
                 }),
             },
             PostTxRxPlan::PreservePrior,
@@ -1245,7 +1259,9 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
                 freq_hz,
                 phy,
                 peer: NodeUid(20),
+                started_at_ms: 1_000,
                 until_ms: 1_400,
+                hard_ceiling_ms: 5_000,
             }),
         },
         PostTxRxPlan::PreservePrior,
@@ -1291,12 +1307,12 @@ fn incomplete_bundle_extends_only_the_matching_rx_lease() {
     };
     let len = encode_frame(HeaderProfile::Baseline, &wrong_peer, &body, &mut bytes).unwrap();
     leaf.step_radio_rx(1_380, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
-    assert_eq!(leaf.radio.rx_lease().unwrap().until_ms, 1_400);
+    assert_eq!(leaf.body_transfer.rx_lease().unwrap().until_ms, 1_400);
     let len = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut bytes).unwrap();
     out.clear();
     leaf.step_radio_rx(1_390, freq_hz, phy, -60, 50, &bytes[..len], &mut out);
     let renewed = leaf
-        .radio
+        .body_transfer
         .rx_lease()
         .expect("lease survives a partial bundle");
     assert!(renewed.until_ms > 1_400);
@@ -1370,11 +1386,11 @@ fn queued_adaptive_request_arms_rx_on_its_own_tx_completion() {
             ..
         }
     )));
-    assert!(leaf.radio.rx_lease().is_none());
+    assert!(leaf.body_transfer.rx_lease().is_none());
 
     complete_tx(&mut leaf, 1_100, &mut out);
     let lease = leaf
-        .radio
+        .body_transfer
         .rx_lease()
         .expect("queued request arms RX after air transmission");
     assert_eq!(lease.peer, NodeUid(20));
@@ -1439,16 +1455,15 @@ fn rejected_tx_leaves_queued_work_and_airtime_available_for_retry() {
 
         let transmit = |agent: &mut AnchorBeaconedAgent<16, DeterministicTestHash>,
                         out: &mut dyn OutputSink| {
-            agent.try_transmit_or_queue_ctrl(
-                1_000,
+            let ready = ReadyTxFrame::new(
                 PhyLeaseToken::Base,
-                false,
-                false,
                 TxTrafficClass::P1,
                 None,
+                PostTxRxIntent::PreservePrior,
                 &[0; 16],
-                out,
             )
+            .unwrap();
+            agent.try_transmit_or_queue_ctrl(1_000, ready, out)
         };
         assert!(transmit(&mut agent, &mut out).is_sent());
         assert_eq!(transmit(&mut agent, &mut out), TxSubmitOutcome::QueuedCtrl);
@@ -1538,14 +1553,14 @@ fn rejected_radio_mode_leaves_rx_state_and_locks_intact() {
     let mut out = AgentOutputBuf::<8>::new();
     let freq = leaf.cfg.working_freq_hz;
     let phy = leaf.cfg.base_phy;
-    assert!(!leaf.open_rx_listen(1_000, freq, phy, 1_400, false, &mut full));
+    assert!(!leaf.open_rx_listen_kind(1_000, freq, phy, 1_400, RxKind::Ordinary, &mut full));
     assert_eq!(leaf.radio_mode(), RadioMode::Sleep);
     assert!(!leaf.sleep_locks().has_lock(SleepLockKind::RadioRxWindow));
 
-    assert!(leaf.open_rx_listen(1_000, freq, phy, 1_400, false, &mut out));
+    assert!(leaf.open_rx_listen_kind(1_000, freq, phy, 1_400, RxKind::Ordinary, &mut out));
     let accepted_mode = leaf.radio_mode();
     let accepted_locks = leaf.sleep_locks();
-    assert!(!leaf.open_rx_listen(1_100, freq, phy, 1_500, false, &mut full));
+    assert!(!leaf.open_rx_listen_kind(1_100, freq, phy, 1_500, RxKind::Ordinary, &mut full));
     assert_eq!(leaf.radio_mode(), accepted_mode);
     assert_eq!(leaf.sleep_locks(), accepted_locks);
 
@@ -3359,18 +3374,8 @@ fn missing_part_ui_feedback_hooks_emit_history_gap_body_missing_and_uplink_statu
         flags: crate::records::RECORD_FLAG_HAS_KEY,
         body_len: 200,
     };
-    leaf.pending_body_fetches[0] = PendingBodyFetch {
-        occupied: true,
-        in_flight: true,
-        retries: 2,
-        peer_uid: 0xA000,
-        event_id: 88,
-        index: missing_idx,
-        received_mask: 0,
-        total_chunks: 2,
-        total_len: 200,
-        requested_at_ms: 20_000,
-    };
+    leaf.body_transfer
+        .set_in_flight_for_test(0, 0xA000, 88, missing_idx, 2, 20_000, 2, 200);
     out.clear();
     leaf.step(
         NodeInput::Timer {
@@ -3419,7 +3424,7 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
         &mut out,
     );
     assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
-    assert_eq!(leaf.rendezvous.missed_beacons, 0);
+    assert_eq!(leaf.leaf_sync.missed_beacons(), 0);
 
     // Miss #1 at t = 31_500 ms (> 30 s since last_sync_ms):
     // Must increment missed_beacons, schedule proactive LeafCursorSync, and reschedule BeaconTick.
@@ -3432,7 +3437,7 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
         &mut out,
     );
     assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
-    assert_eq!(leaf.rendezvous.missed_beacons, 1);
+    assert_eq!(leaf.leaf_sync.missed_beacons(), 1);
     assert!(
         out.iter().any(|o| matches!(
             o,
@@ -3459,7 +3464,7 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
 
     // Miss #2 at t = 61_500 ms -> still in LocalWorkingSlot, proactive recovery again,
     // and drift_accum_ms grows linearly (not quadratically!).
-    let drift_after_1 = leaf.rendezvous.drift_accum_ms;
+    let drift_after_1 = leaf.leaf_sync.drift_accum_ms();
     out.clear();
     leaf.step(
         NodeInput::Timer {
@@ -3468,9 +3473,9 @@ fn sleepy_leaf_missed_beacon_triggers_proactive_cursor_sync_and_bounded_failover
         },
         &mut out,
     );
-    assert_eq!(leaf.rendezvous.missed_beacons, 2);
+    assert_eq!(leaf.leaf_sync.missed_beacons(), 2);
     assert!(
-        leaf.rendezvous.drift_accum_ms <= drift_after_1.saturating_mul(2).saturating_add(4),
+        leaf.leaf_sync.drift_accum_ms() <= drift_after_1.saturating_mul(2).saturating_add(4),
         "drift must grow linearly across consecutive wakes, not quadratically"
     );
 
@@ -3550,8 +3555,8 @@ fn beacon_rx_right_after_beacon_tick_relocks_without_drift_double_count() {
     send_bcn(&mut leaf, 2, 31_040, &mut out);
     assert_eq!(leaf.phase(), RendezvousPhase::LocalWorkingSlot);
     assert_eq!(leaf.stats.drift_sync_losses, 0);
-    assert_eq!(leaf.rendezvous.drift_accum_ms, 0);
-    assert_eq!(leaf.rendezvous.missed_beacons, 0);
+    assert_eq!(leaf.leaf_sync.drift_accum_ms(), 0);
+    assert_eq!(leaf.leaf_sync.missed_beacons(), 0);
 }
 
 #[test]
@@ -3967,8 +3972,9 @@ fn leaf_recovers_dropped_first_chunk_via_rlnc_and_xor_fec_parity_chunks() {
             },
             &mut out_l,
         );
-        assert!(
-            !leaf.reassemblers.iter().any(|r| r.occupied),
+        assert_eq!(
+            leaf.body_transfer.active_reasm_count(),
+            0,
             "orphan parity chunk must not allocate a reassembler slot"
         );
 
@@ -4226,7 +4232,12 @@ fn scoped_sync_filters_anchor_cursor_reply_and_advances_past_out_of_scope_seqs()
     idx1.record_id = RecordIndex::compute_record_id(50, 1, 101, 0, 0, &DeterministicTestHash);
     anchor
         .record_store
-        .insert(idx1, b"sq1!", StorePolicy::AppendOnly)
+        .insert(
+            idx1,
+            b"sq1!",
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .unwrap();
     anchor.record_item_in_mmr_with_record(
         101,
@@ -4252,7 +4263,12 @@ fn scoped_sync_filters_anchor_cursor_reply_and_advances_past_out_of_scope_seqs()
     idx2.record_id = RecordIndex::compute_record_id(51, 1, 102, 0, 0, &DeterministicTestHash);
     anchor
         .record_store
-        .insert(idx2, b"sq2!", StorePolicy::AppendOnly)
+        .insert(
+            idx2,
+            b"sq2!",
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .unwrap();
     anchor.record_item_in_mmr_with_record(
         102,
@@ -4361,7 +4377,12 @@ fn rateless_iblt_inter_anchor_reconciles_over_rf_and_respects_scope_mask() {
         idx.record_id = RecordIndex::compute_record_id(99, 1, scope, 0, 0, &DeterministicTestHash);
         anchor_a
             .record_store
-            .insert(idx, b"test", StorePolicy::AppendOnly)
+            .insert(
+                idx,
+                b"test",
+                StorePolicy::AppendOnly,
+                crate::records::RecordRetentionTier::Standard,
+            )
             .unwrap();
         anchor_a.record_item_in_mmr_with_record(
             eid,
@@ -4564,7 +4585,12 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
         idx.record_id = RecordIndex::compute_record_id(99, 1, 1, eid, 0, &DeterministicTestHash);
         anchor
             .record_store
-            .insert(idx, body, StorePolicy::AppendOnly)
+            .insert(
+                idx,
+                body,
+                StorePolicy::AppendOnly,
+                crate::records::RecordRetentionTier::Standard,
+            )
             .unwrap();
         anchor.record_item_in_mmr_with_record(
             eid,
@@ -4592,7 +4618,12 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     idx1.record_id = RecordIndex::compute_record_id(99, 1, 1, 1001, 0, &DeterministicTestHash);
     leaf1
         .record_store
-        .insert(idx1, items[0].1, StorePolicy::AppendOnly)
+        .insert(
+            idx1,
+            items[0].1,
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .unwrap();
     leaf1.cache_leaf_item_meta(CompactItemMeta {
         event_id: 1001,
@@ -4623,7 +4654,12 @@ fn sack_driven_gf256_coded_repair_heals_two_complementary_leaves_in_one_broadcas
     idx2.record_id = RecordIndex::compute_record_id(99, 1, 1, 1002, 0, &DeterministicTestHash);
     leaf2
         .record_store
-        .insert(idx2, items[1].1, StorePolicy::AppendOnly)
+        .insert(
+            idx2,
+            items[1].1,
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .unwrap();
     leaf2.cache_leaf_item_meta(CompactItemMeta {
         event_id: 1002,
@@ -4791,7 +4827,9 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
                 freq_hz: ma.cfg.working_freq_hz,
                 phy: PhyModulation::SHORT_FAST,
                 peer: NodeUid(1),
+                started_at_ms: 1_000,
                 until_ms: 1_540,
+                hard_ceiling_ms: u64::MAX,
             }),
         },
         PostTxRxPlan::PreservePrior,
@@ -4860,7 +4898,9 @@ fn always_on_micro_anchor_reaps_off_phy_lease_and_split_freq_matches_leaf() {
                 freq_hz: split_freq,
                 phy: PhyModulation::EU_DEF_FAST,
                 peer: NodeUid(20),
+                started_at_ms: 2_000,
                 until_ms: 2_800,
+                hard_ceiling_ms: 6_000,
             }),
         },
         PostTxRxPlan::PreservePrior,
@@ -5640,7 +5680,7 @@ fn tracked_anchor_active_uplink_protection_blocks_churn_role_flip_and_uid_hijack
         },
         &mut out,
     );
-    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
     assert_eq!(leaf.best_anchor_id(), Some(1));
     assert_eq!(leaf.cfg.working_freq_hz, 869_525_000);
     assert_eq!(leaf.best_micro_anchor_id(), Some(90));
@@ -5882,7 +5922,7 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
         &mut out,
     );
     assert_eq!(leaf.best_anchor_id(), Some(1));
-    assert_eq!(leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
 
     // 2. Secondary !is_ma JoinAck (cell_id = 2) MUST NOT hijack rendezvous/warm/cfg.working_freq_hz
     let mut sec_cfg = leaf.cfg;
@@ -5938,10 +5978,10 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
         },
         &mut out,
     );
-    assert_eq!(dual_leaf.rendezvous.working_cell_id, 1);
+    assert_eq!(dual_leaf.leaf_sync.primary_cell_id(), Some(1));
     assert_eq!(dual_leaf.best_anchor_id(), Some(1));
     assert_eq!(dual_leaf.ulp_cache.cell_id, 1);
-    assert_eq!(dual_leaf.warm.cached_working_cell.unwrap().cell_id, 1);
+    assert_eq!(dual_leaf.leaf_sync.working_lease().unwrap().cell_id, 1);
     assert_eq!(dual_leaf.cfg.working_freq_hz, orig_freq);
 
     // 3. hdr.src_node == 0 JoinAck MUST NOT mutate known best_anchor metadata
@@ -6048,8 +6088,9 @@ fn on_rx_join_ack_protects_primary_lock_blocks_src_zero_and_resolves_authenticat
 #[test]
 fn discovery_scan_survives_a_long_outage_without_losing_escalation() {
     let mut fsm = LeafSyncFsm::new();
+    let mut ulp = RtcBeaconCache::EMPTY;
     for n in 1..=520u16 {
-        let (phase, odd_before) = fsm.begin_discovery_scan();
+        let (phase, odd_before) = fsm.begin_discovery_scan(&mut ulp);
         let plan = DiscoveryJoinFsm::plan_leaf_scan(
             SimRegime::Eu868,
             869_525_000,
@@ -6069,7 +6110,7 @@ fn discovery_scan_survives_a_long_outage_without_losing_escalation() {
         );
     }
     fsm.reset_disc_attempts();
-    assert_eq!(fsm.begin_discovery_scan(), (1, false));
+    assert_eq!(fsm.begin_discovery_scan(&mut ulp), (1, false));
 }
 
 #[test]
@@ -6448,16 +6489,8 @@ fn cursor_handoff_stale_reply_and_timeout_from_prior_anchor_never_corrupts_activ
     leaf.cold_boot(1_000, &mut out);
 
     // Lock prior HilltopAnchor 1, advance cursor to 4, arm request TxId(700) target=6.
-    leaf.leaf_sync.lock_hilltop_on_beacon(
-        1,
-        true,
-        869_525_000,
-        1,
-        2,
-        &mut leaf.rendezvous,
-        &mut leaf.warm,
-        &mut leaf.ulp_cache,
-    );
+    leaf.leaf_sync
+        .lock_hilltop_on_beacon(1, true, 869_525_000, 1, 2, &mut leaf.ulp_cache);
     let prot1 = leaf.active_uplink_protection();
     let idx_a = leaf
         .cursor_handoff
@@ -6470,15 +6503,8 @@ fn cursor_handoff_stale_reply_and_timeout_from_prior_anchor_never_corrupts_activ
         .on_cursor_sync_tx_committed(1, tx_a, 4, 6);
 
     // Fail over active hilltop to Anchor 2, advance cursor to 2, arm request TxId(800) target=5.
-    leaf.leaf_sync.failover_hilltop_anchor(
-        Some(2),
-        869_525_000,
-        1,
-        3,
-        &mut leaf.rendezvous,
-        &mut leaf.warm,
-        &mut leaf.ulp_cache,
-    );
+    leaf.leaf_sync
+        .failover_hilltop_anchor(Some(2), 869_525_000, 1, 3, &mut leaf.ulp_cache);
     let prot2 = leaf.active_uplink_protection();
     let idx_b = leaf
         .cursor_handoff
@@ -6516,11 +6542,7 @@ fn cursor_handoff_stale_reply_and_timeout_from_prior_anchor_never_corrupts_activ
     assert_eq!(slot_b.pending_cursor_tx, Some(tx_b));
     assert_eq!(slot_b.uplink_ewma_permille, ewma_b_before);
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 }
 
 #[test]
@@ -6528,11 +6550,7 @@ fn leaf_active_cell_ssot_consistent_across_join_ack_beacon_failover_and_cold_boo
     let mut leaf = make_agent(10, 99, NodeRoleKind::BatteryLeaf, SimRegime::Eu868);
     let mut out = AgentOutputBuf::<16>::new();
     leaf.cold_boot(1_000, &mut out);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
     assert_eq!(leaf.leaf_sync.primary_cell_id(), None);
 
     // 1. JoinAck from MicroAnchor (cell 21, node 21): all 4 views converge to cell 21.
@@ -6576,14 +6594,9 @@ fn leaf_active_cell_ssot_consistent_across_join_ack_beacon_failover_and_cold_boo
     );
     assert_eq!(leaf.leaf_sync.best_micro_cell_id(), Some(21));
     assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(21));
-    assert_eq!(leaf.rendezvous.working_cell_id, 21);
-    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(21));
+    assert_eq!(leaf.leaf_sync.working_lease().map(|w| w.cell_id), Some(21));
     assert_eq!(leaf.ulp_cache.cell_id, 21);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // 2. Primary Hilltop Beacon (cell 1): promotes cell 1 across all 4 views.
     let mut b1_frame = [0u8; BEACON_EXT_LEN];
@@ -6613,14 +6626,9 @@ fn leaf_active_cell_ssot_consistent_across_join_ack_beacon_failover_and_cold_boo
     );
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(1));
     assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
-    assert_eq!(leaf.rendezvous.working_cell_id, 1);
-    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(1));
+    assert_eq!(leaf.leaf_sync.working_lease().map(|w| w.cell_id), Some(1));
     assert_eq!(leaf.ulp_cache.cell_id, 1);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // 3. Secondary lower-SNR Hilltop Beacon (cell 2): must NOT split working_cell_id from 1!
     let mut b2_frame = [0u8; BEACON_EXT_LEN];
@@ -6649,37 +6657,23 @@ fn leaf_active_cell_ssot_consistent_across_join_ack_beacon_failover_and_cold_boo
         &mut out,
     );
     assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(1));
-    assert_eq!(leaf.rendezvous.working_cell_id, 1);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert_eq!(leaf.leaf_sync.working_lease().map(|w| w.cell_id), Some(1));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // 4. Alligator failover from cell 1 promotes cell 2 coherently across all 4 views.
     leaf.failover_from_alligator(1, true, 5_000);
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
-    assert_eq!(leaf.rendezvous.working_cell_id, 2);
-    assert_eq!(leaf.warm.cached_working_cell.map(|w| w.cell_id), Some(2));
+    assert_eq!(leaf.leaf_sync.working_lease().map(|w| w.cell_id), Some(2));
     assert_eq!(leaf.ulp_cache.cell_id, 2);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // 5. cold_boot resets every active-cell view atomically.
     out.clear();
     leaf.cold_boot(10_000, &mut out);
     assert_eq!(leaf.leaf_sync.primary_cell_id(), None);
-    assert_eq!(leaf.rendezvous.working_cell_id, 0);
-    assert!(leaf.warm.cached_working_cell.is_none());
+    assert!(leaf.leaf_sync.working_lease().is_none());
     assert_eq!(leaf.ulp_cache.cell_id, 0);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 }
 
 #[test]
@@ -6692,16 +6686,8 @@ fn databundle_and_coded_repair_role_mismatch_never_corrupts_protected_slots() {
     leaf.cold_boot(1_000, &mut out);
 
     // Protect HilltopAnchor cell 1 (is_micro_anchor = false) and MicroAnchor cell 21 (is_micro_anchor = true).
-    leaf.leaf_sync.lock_hilltop_on_beacon(
-        1,
-        true,
-        869_525_000,
-        1,
-        1,
-        &mut leaf.rendezvous,
-        &mut leaf.warm,
-        &mut leaf.ulp_cache,
-    );
+    leaf.leaf_sync
+        .lock_hilltop_on_beacon(1, true, 869_525_000, 1, 1, &mut leaf.ulp_cache);
     let prot_h = leaf.active_uplink_protection();
     let idx_h = leaf
         .cursor_handoff
@@ -6872,23 +6858,15 @@ fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chime
     leaf.cold_boot(1_000, &mut out);
 
     // Initially lock onto Hilltop 1.
-    leaf.leaf_sync.lock_hilltop_on_beacon(
-        1,
-        true,
-        869_525_000,
-        1,
-        1,
-        &mut leaf.rendezvous,
-        &mut leaf.warm,
-        &mut leaf.ulp_cache,
-    );
+    leaf.leaf_sync
+        .lock_hilltop_on_beacon(1, true, 869_525_000, 1, 1, &mut leaf.ulp_cache);
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(1));
 
-    // Simulate FailoverToDiscovery (phase drops out of LocalWorkingSlot, working_cell_id=0,
-    // while stale best_anchor_cell_id = Some(1) remained in LeafSyncFsm).
-    leaf.rendezvous.force_discovery_reset();
+    // Simulate FailoverToDiscovery (phase drops out of LocalWorkingSlot, active_uplink_state
+    // becomes UnkeyedDiscovery, clearing stale lease atomically).
+    leaf.leaf_sync.force_discovery_reset(&mut leaf.ulp_cache);
     assert_eq!(
-        leaf.rendezvous.phase,
+        leaf.leaf_sync.phase(),
         crate::discovery::RendezvousPhase::UnkeyedDiscovery
     );
 
@@ -6934,21 +6912,16 @@ fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chime
     );
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(2));
     assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(2));
-    assert_eq!(leaf.rendezvous.working_cell_id, 2);
-    let warm_ht2 = leaf.warm.cached_working_cell.expect("warm lease set");
+    let warm_ht2 = leaf.leaf_sync.working_lease().expect("warm lease set");
     assert_eq!(warm_ht2.cell_id, 2);
     assert_eq!(warm_ht2.working_freq_hz, 868_300_000);
     assert_eq!(warm_ht2.epoch, 7);
     assert_eq!(leaf.ulp_cache.cell_id, 2);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // Drop back into UnkeyedDiscovery from Hilltop 2 and recover via MicroAnchor 21 JoinAck:
     // stale best_anchor_cell_id must clear to None and all 4 views must bind cleanly to 21.
-    leaf.rendezvous.force_discovery_reset();
+    leaf.leaf_sync.force_discovery_reset(&mut leaf.ulp_cache);
     let ack_ma = JoinAck {
         repeater_id: 21,
         working_freq_hz: EU868_MA_SPLIT_FREQ_A_HZ,
@@ -6990,17 +6963,12 @@ fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chime
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), None);
     assert_eq!(leaf.leaf_sync.best_micro_cell_id(), Some(21));
     assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(21));
-    assert_eq!(leaf.rendezvous.working_cell_id, 21);
-    let warm_ma = leaf.warm.cached_working_cell.expect("warm ma lease set");
+    let warm_ma = leaf.leaf_sync.working_lease().expect("warm ma lease set");
     assert_eq!(warm_ma.cell_id, 21);
     assert_eq!(warm_ma.working_freq_hz, EU868_MA_SPLIT_FREQ_A_HZ);
     assert_eq!(warm_ma.epoch, 9);
     assert_eq!(leaf.ulp_cache.cell_id, 21);
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 
     // Rejected secondary MicroAnchor 22 inside sticky freshness window MUST NOT clobber 21's lease!
     let picked = leaf.leaf_sync.lock_micro_on_advert_or_join_ack(
@@ -7010,19 +6978,16 @@ fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chime
         868_100_000,
         99,
         true,
-        &mut leaf.rendezvous,
-        &mut leaf.warm,
         &mut leaf.ulp_cache,
     );
     assert_eq!(picked, 21);
-    let warm_after_rej = leaf.warm.cached_working_cell.unwrap();
+    let warm_after_rej = leaf.leaf_sync.working_lease().unwrap();
     assert_eq!(warm_after_rej.cell_id, 21);
     assert_eq!(warm_after_rej.working_freq_hz, EU868_MA_SPLIT_FREQ_A_HZ);
     assert_eq!(warm_after_rej.epoch, 9);
 
     // LocalWorkingSlot advert overhear when best_anchor_cell_id is None preserves drift & cfg freq.
-    leaf.rendezvous.drift_accum_ms = 777;
-    leaf.rendezvous.missed_beacons = 2;
+    leaf.leaf_sync.set_drift_for_test(777, 2);
     let adv = SignedDiscoveryAdvert {
         repeater_id: 3,
         working_freq_hz: 868_500_000,
@@ -7066,18 +7031,14 @@ fn failover_to_discovery_hilltop_and_micro_join_ack_keep_4way_ssot_free_of_chime
         &mut out,
     );
     assert_eq!(leaf.leaf_sync.best_anchor_cell_id(), Some(3));
-    assert_eq!(leaf.rendezvous.working_cell_id, 3);
-    assert_eq!(leaf.rendezvous.drift_accum_ms, 777);
-    assert_eq!(leaf.rendezvous.missed_beacons, 2);
+    assert_eq!(leaf.leaf_sync.primary_cell_id(), Some(3));
+    assert_eq!(leaf.leaf_sync.drift_accum_ms(), 777);
+    assert_eq!(leaf.leaf_sync.missed_beacons(), 2);
     assert_eq!(
-        leaf.warm.cached_working_cell.unwrap().working_freq_hz,
+        leaf.leaf_sync.working_lease().unwrap().working_freq_hz,
         leaf.cfg.working_freq_hz
     );
-    assert!(leaf.leaf_sync.active_cell_views_consistent(
-        &leaf.rendezvous,
-        &leaf.warm,
-        &leaf.ulp_cache
-    ));
+    assert!(leaf.leaf_sync.active_cell_views_consistent(&leaf.ulp_cache));
 }
 
 #[test]
@@ -7099,7 +7060,12 @@ fn eu868_micro_anchor_coded_repair_uses_split_ch_p1_and_updates_last_ma_reply_ms
     let idx1 = test_rec_idx(101, 1, 2_000, 120);
     assert!(ma
         .record_store
-        .insert(idx1, &[0x11u8; 120], StorePolicy::AppendOnly)
+        .insert(
+            idx1,
+            &[0x11u8; 120],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(
         ma.record_item_in_mmr_with_record(
@@ -7115,7 +7081,12 @@ fn eu868_micro_anchor_coded_repair_uses_split_ch_p1_and_updates_last_ma_reply_ms
     let idx2 = test_rec_idx(102, 1, 2_100, 120);
     assert!(ma
         .record_store
-        .insert(idx2, &[0x22u8; 120], StorePolicy::AppendOnly)
+        .insert(
+            idx2,
+            &[0x22u8; 120],
+            StorePolicy::AppendOnly,
+            crate::records::RecordRetentionTier::Standard,
+        )
         .is_ok());
     assert!(
         ma.record_item_in_mmr_with_record(
@@ -7184,12 +7155,12 @@ fn esp32_eu868_record_tx_wake_from_deep_sleep_preserves_presleep_and_wakeup_duty
     // Wake into Active RX, seed EU868 h1.7 (869.525 MHz, subband 7, 10% = 360_000_000 us/hr)
     // so only ~90 ms remains, then settle Active -> DeepSleep!
     let t_sleep = 10_000u64;
-    assert!(leaf.open_rx_listen(
+    assert!(leaf.open_rx_listen_kind(
         t_sleep - 200,
         cfg.working_freq_hz,
         cfg.base_phy,
         t_sleep - 10,
-        false,
+        RxKind::Ordinary,
         &mut out
     ));
     assert_eq!(leaf.power_state(), PowerState::Active);
@@ -7389,12 +7360,12 @@ fn esp32_deep_sleep_dtn_refill_rejected_tx_rollback_and_rtc_invalid_clear() {
 
     // Enter Active, drain DTN bucket completely, seed EU868 debt, and settle into DeepSleep.
     let t_sleep = 10_000u64;
-    assert!(leaf.open_rx_listen(
+    assert!(leaf.open_rx_listen_kind(
         t_sleep - 200,
         cfg.working_freq_hz,
         cfg.base_phy,
         t_sleep - 10,
-        false,
+        RxKind::Ordinary,
         &mut out,
     ));
     // Drain DTN bucket to 0 tokens before entering DeepSleep.
@@ -7464,12 +7435,12 @@ fn esp32_deep_sleep_dtn_refill_rejected_tx_rollback_and_rtc_invalid_clear() {
     // (c) Re-enter Active -> DeepSleep with saturated EU868 debt, then call `set_rtc_valid(false)`:
     //     retained EU868 debt MUST be cleared so subsequent RecordTx is not falsely blocked.
     let t_sleep2 = t_reject + 1_000;
-    assert!(leaf.open_rx_listen(
+    assert!(leaf.open_rx_listen_kind(
         t_sleep2 - 200,
         cfg.working_freq_hz,
         cfg.base_phy,
         t_sleep2 - 10,
-        false,
+        RxKind::Ordinary,
         &mut out,
     ));
     leaf.reg

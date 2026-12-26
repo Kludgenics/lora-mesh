@@ -187,9 +187,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 if let Some(bm) = beacon.ext_mailbox_bloom {
                     let mut n = 0;
                     while n < MAX_NEIGHBORS {
-                        if self.neighbors[n].occupied && self.neighbors[n].uid == beacon.cell_id {
-                            self.peer_interest_blooms[n] = (bm as u32) | ((bm >> 32) as u32);
-                            break;
+                        if let Some(nb) = &self.neighbors[n] {
+                            if nb.uid == beacon.cell_id {
+                                self.peer_interest_blooms[n] = (bm as u32) | ((bm >> 32) as u32);
+                                break;
+                            }
                         }
                         n += 1;
                     }
@@ -289,12 +291,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         // Crystal/temp drift is evaluated once inside `on_beacon_tick` via
         // `evaluate_leaf_beacon_wake`; a physically received HilltopAnchor beacon
-        // always runs ULP check + relock through `evaluate_leaf_rx_beacon_and_relock`.
-        let ulp_decision = self.rendezvous.evaluate_leaf_rx_beacon_and_relock(
+        // always runs ULP check + atomic relock through `LeafSyncFsm::evaluate_leaf_rx_beacon_and_relock`.
+        let ulp_decision = self.leaf_sync.evaluate_leaf_rx_beacon_and_relock(
             &mut self.ulp_cache,
             beacon,
             self.active_epoch,
             Some(self.cfg.node_uid as u64),
+            self.cfg.working_freq_hz,
+            now_ms / 1_000,
         );
         if matches!(ulp_decision, UlpWakeDecision::StayInLowPower) {
             self.stats.ulp_silent_skips = self.stats.ulp_silent_skips.saturating_add(1);
@@ -307,8 +311,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.cfg.working_freq_hz,
                     beacon.epoch.max(1),
                     now_ms / 1_000,
-                    &mut self.rendezvous,
-                    &mut self.warm,
                     &mut self.ulp_cache,
                 );
             }
@@ -355,8 +357,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.cfg.working_freq_hz,
             beacon.epoch.max(1),
             now_ms / 1_000,
-            &mut self.rendezvous,
-            &mut self.warm,
             &mut self.ulp_cache,
         );
         self.schedule_next_slotted_beacon_wake(now_ms, out);
@@ -495,7 +495,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let guard = (self.rendezvous.max_guard_ms as u64).clamp(40, MAX_SLOTTED_BEACON_GUARD_MS);
+        let guard = (self.leaf_sync.max_guard_ms() as u64).clamp(40, MAX_SLOTTED_BEACON_GUARD_MS);
         let min_t = now_ms.saturating_add(guard).saturating_add(60);
         let min_gap_ms = (interval_ms / 3).max(16_000);
         let spaced_floor = self
@@ -595,7 +595,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if self.is_infra_role() {
             return;
         }
-        if self.rendezvous.phase != RendezvousPhase::LocalWorkingSlot {
+        if self.leaf_sync.phase() != RendezvousPhase::LocalWorkingSlot {
             self.last_sync_ms = now_ms;
             self.rtc_valid = true;
             self.leaf_sync.reset_disc_attempts();
@@ -606,8 +606,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     adv.epoch.max(1),
                     now_ms / 1_000,
                     true,
-                    &mut self.rendezvous,
-                    &mut self.warm,
                     &mut self.ulp_cache,
                 );
                 self.schedule_next_slotted_beacon_wake(now_ms, out);
@@ -625,8 +623,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     adv.working_freq_hz,
                     adv.epoch.max(1),
                     true,
-                    &mut self.rendezvous,
-                    &mut self.warm,
                     &mut self.ulp_cache,
                 );
                 self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
@@ -636,12 +632,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             // Switch RxListen to working channel for initial sync
             let sync_delay = 90 + ((self.cfg.node_idx as u64 * 41) % 300);
-            self.open_rx_listen(
+            self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 now_ms.saturating_add(sync_delay).saturating_add(1_500),
-                false,
+                RxKind::Ordinary,
                 out,
             );
             if seen_head > known {
@@ -663,8 +659,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 adv.epoch.max(1),
                 now_ms / 1_000,
                 false,
-                &mut self.rendezvous,
-                &mut self.warm,
                 &mut self.ulp_cache,
             );
             self.leaf_sync.reset_disc_attempts();
@@ -867,7 +861,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         now_ms,
                     )
             });
-        let preserve_primary_lock = self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
+        let preserve_primary_lock = self.leaf_sync.phase() == RendezvousPhase::LocalWorkingSlot
             && if is_ma {
                 self.leaf_sync.best_anchor_cell_id().is_some() || suppress_secondary_micro
             } else {
@@ -898,8 +892,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     working_freq_hz,
                     active_epoch,
                     !preserve_primary_lock,
-                    &mut self.rendezvous,
-                    &mut self.warm,
                     &mut self.ulp_cache,
                 );
                 self.ensure_periodic_micro_anchor_pull(now_ms, CellId(mcid), out);
@@ -917,8 +909,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 active_epoch,
                 now_ms / 1_000,
                 true,
-                &mut self.rendezvous,
-                &mut self.warm,
                 &mut self.ulp_cache,
             );
             self.schedule_next_slotted_beacon_wake(now_ms, out);
@@ -931,12 +921,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
                 anchor.pending_cursor_target_seq = head_seq;
             }
-            self.open_rx_listen(
+            self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 now_ms.saturating_add(1_800),
-                false,
+                RxKind::Ordinary,
                 out,
             );
             let _ = out.push(NodeOutput::SetTimer {
@@ -1148,14 +1138,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     }
 
     fn refresh_rx_lease(&mut self, now_ms: u64, phy: PhyModulation, out: &mut dyn OutputSink) {
-        let Some(mut lease) = self.radio.rx_lease() else {
+        let is_battery = !self.is_always_on();
+        let Ok((freq_hz, next_until)) =
+            self.body_transfer
+                .plan_rx_lease_renewal(now_ms, lease_window_ms(phy), is_battery)
+        else {
             return;
         };
-        lease.until_ms = lease
-            .until_ms
-            .max(now_ms.saturating_add(lease_window_ms(phy)));
-        if self.open_rx_listen(now_ms, lease.freq_hz, phy, lease.until_ms, false, out) {
-            self.radio.set_rx_lease(Some(lease));
+        if self.open_rx_listen_kind(now_ms, freq_hz, phy, next_until, RxKind::Ordinary, out) {
+            let _ = self.body_transfer.commit_rx_lease_renewal(next_until);
         }
     }
 
@@ -1208,12 +1199,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let leased_response = (is_target || (is_broadcast && is_micro_pull))
             && !is_uplink
             && !is_inter_anchor
-            && self.radio.rx_lease().is_some_and(|lease| {
-                lease.peer == NodeUid(hdr.src_node)
-                    && lease.phy == phy
-                    && lease.freq_hz == freq_hz
-                    && lease.until_ms > now_ms
-            });
+            && self
+                .body_transfer
+                .is_leased_response(hdr.src_node, phy, freq_hz, now_ms);
         if self.cfg.enable_cell_tdma
             && phy == self.cfg.base_phy
             && !is_inter_anchor
@@ -1288,56 +1276,28 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             else {
                 return;
             };
-            let bundle_id = ch.bundle_id;
-            let slot_idx = {
-                let mut found = None;
-                let mut free = None;
-                let mut oldest = 0usize;
-                let mut i = 0;
-                while i < MAX_ACTIVE_REASSEMBLERS {
-                    if self.reassemblers[i].occupied
-                        && self.reassemblers[i].bundle_id == bundle_id
-                        && self.reassemblers[i].sender_uid == hdr.src_node
-                    {
-                        found = Some(i);
-                        break;
-                    }
-                    if !self.reassemblers[i].occupied && free.is_none() {
-                        free = Some(i);
-                    }
-                    if self.reassemblers[i].last_used_ms < self.reassemblers[oldest].last_used_ms {
-                        oldest = i;
-                    }
-                    i += 1;
-                }
-                if found.is_none() && ch.chunk_idx >= ch.total_chunks {
+            match self.body_transfer.ingest_bundle_chunk(
+                now_ms,
+                hdr.src_node,
+                ch.bundle_id,
+                ch.chunk_idx,
+                ch.total_chunks,
+                body,
+            ) {
+                ReasmIngestOutcome::OrphanParityRejected | ReasmIngestOutcome::NeedMoreChunks => {
                     if leased_response {
                         self.refresh_rx_lease(now_ms, phy, out);
                     }
                     return;
                 }
-                let idx = found.or(free).unwrap_or(oldest);
-                if found.is_none() {
-                    self.reassemblers[idx].occupied = true;
-                    self.reassemblers[idx].bundle_id = bundle_id;
-                    self.reassemblers[idx].sender_uid = hdr.src_node;
-                    self.reassemblers[idx].reasm.reset();
+                ReasmIngestOutcome::ProtectedTableFull | ReasmIngestOutcome::Error => return,
+                ReasmIngestOutcome::Completed { slot_idx, .. } => {
+                    let Some(bytes) = self.body_transfer.reasm_bytes(slot_idx) else {
+                        return;
+                    };
+                    bytes
                 }
-                self.reassemblers[idx].last_used_ms = now_ms;
-                idx
-            };
-
-            match self.reassemblers[slot_idx].reasm.ingest_body(body) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if leased_response {
-                        self.refresh_rx_lease(now_ms, phy, out);
-                    }
-                    return;
-                }
-                Err(_) => return,
             }
-            self.reassemblers[slot_idx].reasm.reassembled_bytes()
         };
 
         // Unpack items strictly from wire bytes
@@ -1355,82 +1315,56 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if pad != BUNDLE_PAD_RECORD_V1 as usize {
             return;
         }
-        let mut prev_scope_id: Option<u32> = None;
-        let mut prev_ts_delta_ms: Option<u32> = None;
-        while unpacked_cnt < cnt && unpacked_cnt < 24 && pos + 5 <= raw.len() {
-            let eid = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-            let entry_kind = raw[pos + 4];
-            pos += 5;
-            match entry_kind {
-                1..=4 => {
-                    let is_compact = entry_kind >= 3;
-                    let Ok((idx, used)) = (if is_compact {
-                        RecordIndex::decode_compact(
-                            &raw[pos..],
-                            prev_scope_id,
-                            prev_ts_delta_ms,
-                            &self.crypto,
-                        )
-                    } else {
-                        RecordIndex::decode(&raw[pos..])
-                    }) else {
-                        break;
-                    };
-                    pos += used;
-                    prev_scope_id = Some(idx.scope_id);
-                    prev_ts_delta_ms = Some(idx.ts_delta_ms);
-                    let inline = entry_kind == 1 || entry_kind == 3;
-                    let body_start = pos;
-                    let body_end = if inline {
-                        let blen = idx.body_len as usize;
-                        if pos + blen > raw.len() {
-                            break;
-                        }
-                        pos += blen;
-                        pos
-                    } else {
-                        pos
-                    };
-                    let mut pf = if (idx.flags & crate::records::RECORD_FLAG_PRIORITY_P0) != 0 {
-                        priority_to_u8(Priority::P0Sos)
-                    } else {
-                        priority_to_u8(Priority::P1Standard)
-                    };
-                    if idx.is_latest_wins() {
-                        pf |= ITEM_FLAG_IS_PLI;
-                    }
-                    unpacked[unpacked_cnt] = CompactItemMeta {
-                        event_id: eid,
-                        origin_uid: idx.origin_uid,
-                        ts_delta_ms: idx.ts_delta_ms,
-                        priority_flags: pf,
-                        occupied: true,
-                        record_id: Some(idx.record_id),
-                    };
-                    unpacked_records[unpacked_cnt] = Some((idx, inline, body_start, body_end));
-                    unpacked_cnt += 1;
-                }
-                _ => return,
-            }
-        }
-
-        // Copy any inline record bodies into a single flat 384 B stack arena (smaller than the
-        // old 8x48 B array while supporting inline bodies up to INLINE_BODY_MAX_LEN = 160 B!).
         let mut inline_arena = [0u8; MAX_BUNDLE_PAYLOAD_BYTES];
         let mut inline_used = 0usize;
         let mut inline_spans = [(0u16, 0u16); 24];
-        let mut ib = 0usize;
-        while ib < unpacked_cnt {
-            if let Some((_, true, bstart, bend)) = unpacked_records[ib] {
-                let blen = bend.saturating_sub(bstart);
-                if blen <= INLINE_BODY_MAX_LEN && inline_used + blen <= inline_arena.len() {
-                    inline_arena[inline_used..inline_used + blen]
-                        .copy_from_slice(&raw[bstart..bend]);
-                    inline_spans[ib] = (inline_used as u16, blen as u16);
-                    inline_used += blen;
+        let mut prev_scope_id: Option<u32> = None;
+        let mut prev_ts_delta_ms: Option<u32> = None;
+        while unpacked_cnt < cnt && unpacked_cnt < 24 && pos + 5 <= raw.len() {
+            let (entry, used) = match BundleEntry::decode(
+                &raw[pos..],
+                prev_scope_id,
+                prev_ts_delta_ms,
+                &self.crypto,
+            ) {
+                Ok(pair) => pair,
+                Err(crate::records::RecordError::InvalidChunk) => return,
+                Err(_) => break,
+            };
+            pos += used;
+            let idx = entry.index;
+            prev_scope_id = Some(idx.scope_id);
+            prev_ts_delta_ms = Some(idx.ts_delta_ms);
+            let inline = match entry.payload {
+                crate::records::BundleEntryPayload::Inline(body_slice) => {
+                    let blen = body_slice.len();
+                    if blen <= INLINE_BODY_MAX_LEN && inline_used + blen <= inline_arena.len() {
+                        inline_arena[inline_used..inline_used + blen].copy_from_slice(body_slice);
+                        inline_spans[unpacked_cnt] = (inline_used as u16, blen as u16);
+                        inline_used += blen;
+                    }
+                    true
                 }
+                crate::records::BundleEntryPayload::IndexOnly => false,
+            };
+            let mut pf = if idx.is_priority_p0() {
+                priority_to_u8(Priority::P0Sos)
+            } else {
+                priority_to_u8(Priority::P1Standard)
+            };
+            if idx.is_latest_wins() {
+                pf |= ITEM_FLAG_IS_PLI;
             }
-            ib += 1;
+            unpacked[unpacked_cnt] = CompactItemMeta {
+                event_id: entry.event_id,
+                origin_uid: idx.origin_uid,
+                ts_delta_ms: idx.ts_delta_ms,
+                priority_flags: pf,
+                occupied: true,
+                record_id: Some(idx.record_id),
+            };
+            unpacked_records[unpacked_cnt] = Some((idx, inline, 0, 0));
+            unpacked_cnt += 1;
         }
 
         // Mailbox anti-DoS enforcement on HilltopAnchor for leaf uplinks
@@ -1569,7 +1503,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // immediately release the alternate-PHY RX lease so the leaf never lingers on FSK/SF10
         // missing `base_phy` broadcasts.
         if leased_response && at_head {
-            self.radio.set_rx_lease(None);
+            self.body_transfer.release_rx_lease();
             if self.radio.ctrl.rx_kind() == Some(RxKind::PostBeaconSnoop) {
                 self.open_rx_listen_kind(
                     now_ms,
@@ -1604,13 +1538,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     } else {
                         StorePolicy::AppendOnly
                     };
-                    let _ = self.record_store.insert(idx, body_slice, policy);
+                    let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
+                        || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
+                    {
+                        Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
+                    } else {
+                        None
+                    };
+                    let tier = record_retention_tier(
+                        u8_to_priority(unpacked[u].priority_flags),
+                        &idx,
+                        trusted,
+                    );
+                    let _ = self.record_store.insert(idx, body_slice, policy, tier);
                     self.resync_local_group_phase(idx.scope_id, now_ms);
                     self.emit_record_deliver(unpacked[u].event_id, idx, body_slice, out);
                 } else if let Some((stored_idx, stored_body)) =
                     self.record_store.get(&idx.record_id).map(|(si, sb)| {
-                        let mut buf = [0u8; MAX_INNER_MTU];
-                        let n = sb.len().min(MAX_INNER_MTU);
+                        let mut buf = [0u8; MAX_RECORD_BODY_BYTES];
+                        let n = sb.len().min(MAX_RECORD_BODY_BYTES);
                         buf[..n].copy_from_slice(&sb[..n]);
                         (*si, (buf, n))
                     })
@@ -1626,7 +1572,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     // Index-only entry with body > INLINE_BODY_MAX_LEN: queue for stop-and-wait fetch.
                     // BatteryLeaf skips fetching unicast-tagged bodies addressed to other nodes to
                     // prevent broadcast-triggered BODY_REQ storms.
-                    self.enqueue_pending_body_fetch(hdr.src_node, unpacked[u].event_id, idx);
+                    let prio = u8_to_priority(unpacked[u].priority_flags);
+                    self.enqueue_pending_body_fetch(hdr.src_node, unpacked[u].event_id, idx, prio);
                 }
             }
             u += 1;
@@ -1636,7 +1583,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         // fallback pump in case the final frame of the burst is lost to RF collision.
         if at_head || !is_leaf {
             self.pump_next_body_fetch(now_ms, out);
-        } else if self.pending_body_fetches.iter().any(|p| p.occupied) {
+        } else if self.body_transfer.has_pending_fetches() {
             let _ = out.push(NodeOutput::SetTimer {
                 at_ms: now_ms.saturating_add(400),
                 timer_id: TimerId::BodyFetchTimeout {
@@ -1762,7 +1709,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 StorePolicy::AppendOnly
             };
-            let _ = self.record_store.insert(idx, body_slice, policy);
+            let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
+                || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
+            {
+                Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
+            } else {
+                None
+            };
+            let tier = record_retention_tier(u8_to_priority(meta.priority_flags), &idx, trusted);
+            let _ = self.record_store.insert(idx, body_slice, policy, tier);
             self.resync_local_group_phase(idx.scope_id, now_ms);
             self.emit_record_deliver(meta.event_id, idx, body_slice, out);
             self.stats.sack_repairs_decoded = self.stats.sack_repairs_decoded.saturating_add(1);
@@ -1866,9 +1821,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                     let mut i = 0;
                     while i < MAX_NEIGHBORS {
-                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
-                            self.neighbors[i].peer_neg_fp = full_fp;
-                            break;
+                        if let Some(nb) = &mut self.neighbors[i] {
+                            if nb.uid == hdr.src_node {
+                                nb.peer_neg_fp = full_fp;
+                                break;
+                            }
                         }
                         i += 1;
                     }
@@ -1937,7 +1894,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             let local_oldest = self.neg.eviction_watermark_ts_ms();
             if local_oldest > rhdr.min_ts_ms {
-                self.scratch.rateless_mut().reset();
+                self.rateless_session.reset();
                 self.send_rateless_iblt_batch(
                     now_ms,
                     hdr.src_node,
@@ -1949,10 +1906,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 );
                 return;
             }
-            let Ok(total_syms) =
-                self.scratch
-                    .rateless_mut()
-                    .ingest_batch(hdr.src_node, &rhdr, &dec_syms)
+            let Ok(total_syms) = self
+                .rateless_session
+                .ingest_batch(hdr.src_node, &rhdr, &dec_syms)
             else {
                 return;
             };
@@ -1968,16 +1924,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let mut diff = [crate::rateless_iblt::RatelessSymbol::ZERO;
                 crate::rateless_iblt::RATELESS_MAX_SYMS];
             {
-                let rx_sess = self.scratch.rateless_mut();
                 let mut si = 0;
                 while si < n {
-                    diff[si] = local_syms[si].sub(rx_sess.remote_symbol(si));
+                    diff[si] = local_syms[si].sub(self.rateless_session.remote_symbol(si));
                     si += 1;
                 }
             }
             let peeled = crate::rateless_iblt::peel_rateless_diff(&diff[..n]);
             if peeled.complete {
-                self.scratch.rateless_mut().reset();
+                self.rateless_session.reset();
                 if peeled.only_a_len > 0 {
                     if !self.has_mid_chunk_burst(now_ms) {
                         let mut eids = [0u32; 24];
@@ -2019,9 +1974,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                     let mut i = 0;
                     while i < MAX_NEIGHBORS {
-                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
-                            self.neighbors[i].peer_neg_fp = full_fp;
-                            break;
+                        if let Some(nb) = &mut self.neighbors[i] {
+                            if nb.uid == hdr.src_node {
+                                nb.peer_neg_fp = full_fp;
+                                break;
+                            }
                         }
                         i += 1;
                     }
@@ -2038,7 +1995,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 );
             } else {
                 // Saturated all symbols: reset session and fall back cleanly to Negentropy Mode 1.
-                self.scratch.rateless_mut().reset();
+                self.rateless_session.reset();
                 let lo_ts = self.neg.oldest_ts_delta_ms();
                 let hi_ts = ((now_ms as u32).saturating_add(10))
                     .max(lo_ts.saturating_add(1))
@@ -2104,9 +2061,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                     let mut i = 0;
                     while i < MAX_NEIGHBORS {
-                        if self.neighbors[i].occupied && self.neighbors[i].uid == hdr.src_node {
-                            self.neighbors[i].peer_neg_fp = full_fp;
-                            break;
+                        if let Some(nb) = &mut self.neighbors[i] {
+                            if nb.uid == hdr.src_node {
+                                nb.peer_neg_fp = full_fp;
+                                break;
+                            }
                         }
                         i += 1;
                     }
@@ -2189,9 +2148,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let mut peer_bloom: u32 = 0;
                     let mut ni = 0;
                     while ni < MAX_NEIGHBORS {
-                        if self.neighbors[ni].occupied && self.neighbors[ni].uid == hdr.src_node {
-                            peer_bloom = self.peer_interest_blooms[ni];
-                            break;
+                        if let Some(nb) = &self.neighbors[ni] {
+                            if nb.uid == hdr.src_node {
+                                peer_bloom = self.peer_interest_blooms[ni];
+                                break;
+                            }
                         }
                         ni += 1;
                     }
@@ -2260,9 +2221,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                 let mut k = 0;
                 while k < MAX_NEIGHBORS {
-                    if self.neighbors[k].occupied && self.neighbors[k].uid == hdr.src_node {
-                        self.neighbors[k].peer_neg_fp = full_fp;
-                        break;
+                    if let Some(nb) = &mut self.neighbors[k] {
+                        if nb.uid == hdr.src_node {
+                            nb.peer_neg_fp = full_fp;
+                            break;
+                        }
                     }
                     k += 1;
                 }
@@ -2327,9 +2290,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let full_fp = self.neg.fingerprint_range(0, u32::MAX, &self.crypto);
                 let mut k = 0;
                 while k < MAX_NEIGHBORS {
-                    if self.neighbors[k].occupied && self.neighbors[k].uid == hdr.src_node {
-                        self.neighbors[k].peer_neg_fp = full_fp;
-                        break;
+                    if let Some(nb) = &mut self.neighbors[k] {
+                        if nb.uid == hdr.src_node {
+                            nb.peer_neg_fp = full_fp;
+                            break;
+                        }
                     }
                     k += 1;
                 }
@@ -2371,11 +2336,19 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         let event_id = decoded.event_id;
+        let wire_prio = u8_to_priority(decoded.prio_flags);
         let idx = decoded.index;
         let rec_body = decoded.record_body;
         if !idx.is_tombstone() && rec_body.len() < idx.body_len as usize {
             if !self.record_store.contains(&idx.record_id) {
-                self.enqueue_pending_body_fetch(hdr.src_node, event_id, idx);
+                let prio = if wire_prio == Priority::P2Backfill {
+                    Priority::P2Backfill
+                } else if wire_prio == Priority::P0Sos || idx.is_priority_p0() {
+                    Priority::P0Sos
+                } else {
+                    Priority::P1Standard
+                };
+                self.enqueue_pending_body_fetch(hdr.src_node, event_id, idx, prio);
                 self.pump_next_body_fetch(now_ms, out);
             }
             return;
@@ -2385,7 +2358,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         } else {
             StorePolicy::AppendOnly
         };
-        let _ = self.record_store.insert(idx, rec_body, policy);
+        let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
+            || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
+        {
+            Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
+        } else {
+            None
+        };
+        let tier = record_retention_tier(wire_prio, &idx, trusted);
+        let _ = self.record_store.insert(idx, rec_body, policy, tier);
         self.emit_record_deliver(event_id, idx, rec_body, out);
         let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
             encode_single_radio_tpc_snr_byte(snr_db_x4)
@@ -2461,17 +2442,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     } else {
                         PostTxRxIntent::PreservePrior
                     };
-                let _ = self.try_transmit_or_queue_ctrl_with_rx(
-                    now_ms,
+                if let Ok(ready) = ReadyTxFrame::new(
                     PhyLeaseToken::Base,
-                    false,
-                    false,
                     TxTrafficClass::ControlSync,
-                    post_tx_rx,
                     Some(hdr.src_node),
+                    post_tx_rx,
                     &frame[..flen],
-                    out,
-                );
+                ) {
+                    let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+                }
             }
         }
     }
@@ -2530,7 +2509,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     .active_chat_until_ms
                     .is_none_or(|until| now_ms >= until)
                 && !self.uplinks.has_awaiting_rx_ack()
-                && !self.pending_body_fetches.iter().any(|p| p.occupied)
+                && !self.body_transfer.has_pending_fetches()
                 && !self.cursor_handoff.has_any_pending_cursor_tx()
             {
                 self.finish_rx_listen(now_ms, out);
@@ -2644,17 +2623,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             // bystander anchors/micro-anchors simultaneously BODY_REQ-storm the sleeping leaf.
             let should_fetch =
                 is_target || is_addressed_to_me || (always_on && hdr.dst_node == u32::MAX);
-            let p2_cap = MAX_PENDING_BODY_FETCHES / 2;
-            let p2_allowed = u8_to_priority(up.prio_flags) != Priority::P2Backfill
-                || is_addressed_to_me
-                || self
-                    .pending_body_fetches
-                    .iter()
-                    .filter(|p| p.occupied)
-                    .count()
-                    < p2_cap;
-            if should_fetch && p2_allowed && !self.record_store.contains(&idx.record_id) {
-                self.enqueue_pending_body_fetch(hdr.src_node, up.event_id, idx);
+            if should_fetch && !self.record_store.contains(&idx.record_id) {
+                let prio = u8_to_priority(up.prio_flags);
+                self.enqueue_pending_body_fetch(hdr.src_node, up.event_id, idx, prio);
                 self.pump_next_body_fetch(now_ms, out);
             }
         } else {
@@ -2663,7 +2634,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else {
                 StorePolicy::AppendOnly
             };
-            let _ = self.record_store.insert(idx, rec_body, policy);
+            let trusted = if hdr.proto_ver == PROTO_VER_SCOPED_AEAD
+                || self.join_admission.lookup_tier(hdr.src_node) == RepTier::Allowlisted
+            {
+                Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
+            } else {
+                None
+            };
+            let tier = record_retention_tier(u8_to_priority(up.prio_flags), &idx, trusted);
+            let _ = self.record_store.insert(idx, rec_body, policy, tier);
             stored_record_id = Some(idx.record_id);
             if idx.has_recipient() && idx.recipient_tag != 0 {
                 self.mailbox_bloom.insert(idx.recipient_tag as u64);
@@ -2810,149 +2789,67 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
     }
 
-    fn body_fetch_priority(&self, idx: &RecordIndex) -> u8 {
-        if (idx.flags & crate::records::RECORD_FLAG_PRIORITY_P0) != 0 {
-            3
-        } else if idx.has_recipient() && idx.recipient_tag == self.cfg.node_uid {
-            2
-        } else if (idx.flags & crate::records::RECORD_FLAG_AUTHENTICATED) != 0 {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn enqueue_pending_body_fetch(&mut self, peer_uid: u32, event_id: u32, index: RecordIndex) {
-        let new_is_anchor = self.find_anchor_idx_by_uid(peer_uid).is_some();
-        let mut i = 0;
-        while i < MAX_PENDING_BODY_FETCHES {
-            if self.pending_body_fetches[i].occupied
-                && self.pending_body_fetches[i].index.record_id == index.record_id
-            {
-                let cur_is_anchor = self
-                    .find_anchor_idx_by_uid(self.pending_body_fetches[i].peer_uid)
-                    .is_some();
-                // Prefer an always-on tracked anchor over a possibly-sleeping leaf advertiser
-                // (or refresh the advertiser while not in flight) so a stale leaf `peer_uid`
-                // cannot strand a pending body fetch.
-                if (new_is_anchor && !cur_is_anchor)
-                    || (!self.pending_body_fetches[i].in_flight
-                        && (!cur_is_anchor || new_is_anchor))
-                {
-                    self.pending_body_fetches[i].peer_uid = peer_uid;
-                }
-                return;
-            }
-            i += 1;
-        }
-        let mut target_slot: Option<usize> = None;
-        let mut j = 0;
-        while j < MAX_PENDING_BODY_FETCHES {
-            if !self.pending_body_fetches[j].occupied {
-                target_slot = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        // Priority isolation (`AGENTS.md` §5.9.1): if full, let a higher-priority incoming record
-        // (e.g., P0 SOS, unicast addressed to this node, or authenticated record) evict the
-        // lowest-priority non-in-flight entry instead of being silently dropped by spam floods.
-        if target_slot.is_none() {
-            let new_prio = self.body_fetch_priority(&index);
-            let mut best_victim: Option<(usize, u8)> = None;
-            let mut k = 0;
-            while k < MAX_PENDING_BODY_FETCHES {
-                let slot = &self.pending_body_fetches[k];
-                if slot.occupied && !slot.in_flight {
-                    let vprio = self.body_fetch_priority(&slot.index);
-                    if vprio < new_prio && best_victim.is_none_or(|(_, bp)| vprio < bp) {
-                        best_victim = Some((k, vprio));
-                    }
-                }
-                k += 1;
-            }
-            target_slot = best_victim.map(|(k, _)| k);
-        }
-        if let Some(slot_idx) = target_slot {
-            self.pending_body_fetches[slot_idx] = PendingBodyFetch {
-                occupied: true,
-                in_flight: false,
-                retries: 0,
-                peer_uid,
-                event_id,
-                index,
-                received_mask: 0,
-                total_chunks: 0,
-                total_len: index.body_len,
-                requested_at_ms: 0,
-            };
-        }
+    fn enqueue_pending_body_fetch(
+        &mut self,
+        peer_uid: u32,
+        event_id: u32,
+        index: RecordIndex,
+        priority: Priority,
+    ) {
+        let ch = &self.cursor_handoff;
+        let _ = self.body_transfer.enqueue_fetch(
+            peer_uid,
+            event_id,
+            index,
+            self.cfg.node_uid,
+            priority,
+            |uid| ch.find_idx_by_uid(uid).is_some(),
+        );
     }
 
     pub(super) fn pump_next_body_fetch(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        // Expire any stalled in-flight fetch; if a healthy one is still in flight, wait for its chunk
-        // so we never collide our next BODY_REQ with the anchor's half-duplex BODY_CHUNK reply!
-        let mut i = 0;
-        while i < MAX_PENDING_BODY_FETCHES {
-            if self.pending_body_fetches[i].occupied && self.pending_body_fetches[i].in_flight {
-                if now_ms.saturating_sub(self.pending_body_fetches[i].requested_at_ms)
-                    < BODY_FETCH_TIMEOUT_MS
-                {
+        loop {
+            let store = &self.record_store;
+            match self
+                .body_transfer
+                .next_fetch_to_request(now_ms, self.cfg.node_uid, |rid| store.contains(rid))
+            {
+                BodyPumpAction::Idle | BodyPumpAction::WaitInFlight => return,
+                BodyPumpAction::ExpiredMissing { index } => {
+                    let _ = out.push(NodeOutput::RecordBodyMissing { index });
+                }
+                BodyPumpAction::ReadyToRequest {
+                    slot_idx,
+                    peer_uid,
+                    record_id,
+                } => {
+                    if self.request_record_body(now_ms, peer_uid, record_id, 0, out) {
+                        self.body_transfer.mark_fetch_in_flight(slot_idx, now_ms);
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
+                            timer_id: TimerId::BodyFetchTimeout {
+                                slot_idx: slot_idx as u8,
+                            },
+                        });
+                    } else if !self.is_always_on()
+                        && self.body_transfer.is_body_req_hold_exhausted(now_ms)
+                    {
+                        // Battery BODY_REQ hold budget exhausted for this epoch: do not spin
+                        // an 80 ms timer pinning the radio awake (`AGENTS.md` §5.9).
+                        if self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary) {
+                            self.finish_rx_listen(now_ms, out);
+                        }
+                    } else {
+                        // Radio busy / output rejected: do not burn a retry slot; retry promptly once clear.
+                        let _ = out.push(NodeOutput::SetTimer {
+                            at_ms: now_ms.saturating_add(80),
+                            timer_id: TimerId::BodyFetchTimeout {
+                                slot_idx: MAX_PENDING_BODY_FETCHES as u8,
+                            },
+                        });
+                    }
                     return;
                 }
-                if self.pending_body_fetches[i].retries < BODY_FETCH_MAX_RETRIES {
-                    self.pending_body_fetches[i].retries += 1;
-                    self.pending_body_fetches[i].in_flight = false;
-                    self.pending_body_fetches[i].received_mask = 0;
-                } else {
-                    let missing_idx = self.pending_body_fetches[i].index;
-                    self.pending_body_fetches[i] = PendingBodyFetch::EMPTY;
-                    let _ = out.push(NodeOutput::RecordBodyMissing { index: missing_idx });
-                }
-            }
-            i += 1;
-        }
-
-        // Clean out already-stored records and pick the highest-priority pending fetch so
-        // P0/addressed/authenticated fetches jump ahead of unauthenticated P2 floods.
-        let mut best_slot: Option<(usize, u8)> = None;
-        let mut j = 0;
-        while j < MAX_PENDING_BODY_FETCHES {
-            if self.pending_body_fetches[j].occupied && !self.pending_body_fetches[j].in_flight {
-                if self
-                    .record_store
-                    .contains(&self.pending_body_fetches[j].index.record_id)
-                {
-                    self.pending_body_fetches[j] = PendingBodyFetch::EMPTY;
-                    j += 1;
-                    continue;
-                }
-                let prio = self.body_fetch_priority(&self.pending_body_fetches[j].index);
-                if best_slot.is_none_or(|(_, bp)| prio > bp) {
-                    best_slot = Some((j, prio));
-                }
-            }
-            j += 1;
-        }
-        if let Some((j, _)) = best_slot {
-            let peer_uid = self.pending_body_fetches[j].peer_uid;
-            let record_id = self.pending_body_fetches[j].index.record_id;
-            if self.request_record_body(now_ms, peer_uid, record_id, 0, out) {
-                self.pending_body_fetches[j].in_flight = true;
-                self.pending_body_fetches[j].requested_at_ms = now_ms;
-                self.scratch.clear_body();
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
-                    timer_id: TimerId::BodyFetchTimeout { slot_idx: j as u8 },
-                });
-            } else {
-                // Radio busy / output rejected: do not burn a retry slot; retry promptly once clear.
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(80),
-                    timer_id: TimerId::BodyFetchTimeout {
-                        slot_idx: MAX_PENDING_BODY_FETCHES as u8,
-                    },
-                });
             }
         }
     }
@@ -2963,27 +2860,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         slot_idx: usize,
         out: &mut dyn OutputSink,
     ) {
-        if slot_idx < MAX_PENDING_BODY_FETCHES
-            && self.pending_body_fetches[slot_idx].occupied
-            && self.pending_body_fetches[slot_idx].in_flight
-            && now_ms.saturating_sub(self.pending_body_fetches[slot_idx].requested_at_ms)
-                >= BODY_FETCH_TIMEOUT_MS
+        if let Some(missing_idx) =
+            self.body_transfer
+                .on_fetch_timeout(now_ms, slot_idx, BODY_FETCH_MAX_RETRIES)
         {
-            if self.pending_body_fetches[slot_idx].retries < BODY_FETCH_MAX_RETRIES {
-                // Retry up to twice on half-duplex burst / RF collision before reporting missing.
-                self.pending_body_fetches[slot_idx].retries += 1;
-                self.pending_body_fetches[slot_idx].in_flight = false;
-                self.pending_body_fetches[slot_idx].received_mask = 0;
-            } else {
-                let missing_idx = self.pending_body_fetches[slot_idx].index;
-                self.pending_body_fetches[slot_idx] = PendingBodyFetch::EMPTY;
-                let _ = out.push(NodeOutput::RecordBodyMissing { index: missing_idx });
-            }
+            let _ = out.push(NodeOutput::RecordBodyMissing { index: missing_idx });
         }
         self.pump_next_body_fetch(now_ms, out);
-        let any_pending = self.pending_body_fetches.iter().any(|p| p.occupied);
         if !self.is_always_on()
-            && !any_pending
+            && !self.body_transfer.has_pending_fetches()
             && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
         {
             self.finish_rx_listen(now_ms, out);
@@ -2999,111 +2884,89 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         chunk_data: &[u8],
         out: &mut dyn OutputSink,
     ) {
-        if chunk.chunk_idx >= 8 || chunk.total_chunks == 0 || chunk.total_chunks > 8 {
-            return;
-        }
-        let mut found: Option<usize> = None;
-        let mut i = 0;
-        while i < MAX_PENDING_BODY_FETCHES {
-            if self.pending_body_fetches[i].occupied
-                && self.pending_body_fetches[i].in_flight
-                && self.pending_body_fetches[i].index.record_id == chunk.record_id
-            {
-                found = Some(i);
-                break;
+        match self
+            .body_transfer
+            .on_rx_body_chunk(now_ms, chunk, chunk_data)
+        {
+            BodyChunkOutcome::Ignored | BodyChunkOutcome::AcceptedPartial => {}
+            BodyChunkOutcome::RequestNextChunk {
+                slot_idx,
+                record_id,
+                next_chunk,
+            } => {
+                let _ = self.request_record_body(now_ms, sender_uid, record_id, next_chunk, out);
+                let _ = out.push(NodeOutput::SetTimer {
+                    at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
+                    timer_id: TimerId::BodyFetchTimeout {
+                        slot_idx: slot_idx as u8,
+                    },
+                });
             }
-            i += 1;
-        }
-        let Some(slot_idx) = found else {
-            return;
-        };
-
-        let offset = (chunk.chunk_idx as usize).saturating_mul(192);
-        let copy_len = chunk_data.len().min(MAX_INNER_MTU.saturating_sub(offset));
-        if copy_len > 0 && offset + copy_len <= MAX_INNER_MTU {
-            self.scratch.body_mut()[offset..offset + copy_len]
-                .copy_from_slice(&chunk_data[..copy_len]);
-        }
-        self.pending_body_fetches[slot_idx].received_mask |= 1u8 << chunk.chunk_idx;
-        self.pending_body_fetches[slot_idx].total_chunks = chunk.total_chunks;
-        self.pending_body_fetches[slot_idx].total_len =
-            (chunk.total_body_len as usize).min(MAX_INNER_MTU) as u16;
-
-        let full_mask: u8 = if chunk.total_chunks == 8 {
-            u8::MAX
-        } else {
-            (1u8 << chunk.total_chunks) - 1
-        };
-        if (self.pending_body_fetches[slot_idx].received_mask & full_mask) == full_mask {
-            let done = self.pending_body_fetches[slot_idx];
-            self.pending_body_fetches[slot_idx] = PendingBodyFetch::EMPTY;
-            let total_len = (done.total_len as usize).min(MAX_INNER_MTU);
-            let body_copy = *self.scratch.body_mut();
-            let policy = if done.index.is_latest_wins() {
-                StorePolicy::LatestWins
-            } else {
-                StorePolicy::AppendOnly
-            };
-            let _ = self
-                .record_store
-                .insert(done.index, &body_copy[..total_len], policy);
-            if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
-                let prio = if (done.index.flags & crate::records::RECORD_FLAG_PRIORITY_P0) != 0 {
+            BodyChunkOutcome::Completed { slot_idx, .. } => {
+                let mut body_copy = [0u8; MAX_RECORD_BODY_BYTES];
+                let Some((event_id, index, total_len)) = self
+                    .body_transfer
+                    .take_completed_body(slot_idx, &mut body_copy)
+                else {
+                    return;
+                };
+                let policy = if index.is_latest_wins() {
+                    StorePolicy::LatestWins
+                } else {
+                    StorePolicy::AppendOnly
+                };
+                let prio = if index.is_priority_p0() {
                     Priority::P0Sos
                 } else {
                     Priority::P1Standard
                 };
-                let last_seq = self.record_item_in_mmr_with_record(
-                    done.event_id,
-                    done.index.origin_uid,
-                    done.index.ts_delta_ms,
-                    prio,
-                    false,
-                    Some(done.index.record_id),
-                );
-                if self.is_infra_role() && self.cfg.enable_uplink_ack {
-                    let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
-                        encode_single_radio_tpc_snr_byte(snr_db_x4)
-                    } else {
-                        0
-                    };
-                    self.send_link_ack(
-                        now_ms,
-                        sender_uid,
-                        done.event_id,
-                        last_seq,
+                let trusted = if self.join_admission.lookup_tier(sender_uid) == RepTier::Allowlisted
+                {
+                    Some(crate::records::TrustedRecordWitness::mint_for_verified_source())
+                } else {
+                    None
+                };
+                let tier = record_retention_tier(prio, &index, trusted);
+                let _ = self
+                    .record_store
+                    .insert(index, &body_copy[..total_len], policy, tier);
+                if self.is_infra_role() || self.cfg.role == NodeRoleKind::MobileFerry {
+                    let last_seq = self.record_item_in_mmr_with_record(
+                        event_id,
+                        index.origin_uid,
+                        index.ts_delta_ms,
+                        prio,
                         false,
-                        PhyLeaseToken::Base,
-                        adr_tpc,
-                        out,
+                        Some(index.record_id),
                     );
+                    if self.is_infra_role() && self.cfg.enable_uplink_ack {
+                        let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
+                            encode_single_radio_tpc_snr_byte(snr_db_x4)
+                        } else {
+                            0
+                        };
+                        self.send_link_ack(
+                            now_ms,
+                            sender_uid,
+                            event_id,
+                            last_seq,
+                            false,
+                            PhyLeaseToken::Base,
+                            adr_tpc,
+                            out,
+                        );
+                    }
+                }
+                self.emit_record_deliver(event_id, index, &body_copy[..total_len], out);
+                // Advance stop-and-wait pipeline to the next queued body fetch (if any).
+                self.pump_next_body_fetch(now_ms, out);
+                if !self.is_always_on()
+                    && !self.body_transfer.has_pending_fetches()
+                    && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
+                {
+                    self.finish_rx_listen(now_ms, out);
                 }
             }
-            self.emit_record_deliver(done.event_id, done.index, &body_copy[..total_len], out);
-            // Advance stop-and-wait pipeline to the next queued body fetch (if any).
-            self.pump_next_body_fetch(now_ms, out);
-            let any_pending = self.pending_body_fetches.iter().any(|p| p.occupied);
-            if !self.is_always_on()
-                && !any_pending
-                && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
-            {
-                self.finish_rx_listen(now_ms, out);
-            }
-        } else if chunk.chunk_idx + 1 < chunk.total_chunks {
-            self.pending_body_fetches[slot_idx].requested_at_ms = now_ms;
-            let _ = self.request_record_body(
-                now_ms,
-                sender_uid,
-                chunk.record_id,
-                chunk.chunk_idx + 1,
-                out,
-            );
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: now_ms.saturating_add(BODY_FETCH_TIMEOUT_MS),
-                timer_id: TimerId::BodyFetchTimeout {
-                    slot_idx: slot_idx as u8,
-                },
-            });
         }
     }
 }

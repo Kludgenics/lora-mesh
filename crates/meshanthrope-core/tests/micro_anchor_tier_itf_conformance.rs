@@ -115,7 +115,12 @@ fn insert_set_into_store<const S: usize, const B: usize>(
 ) {
     for &r in recs {
         let (idx, body) = make_record(r);
-        let _ = store.insert(idx, &body, StorePolicy::AppendOnly);
+        let _ = store.insert(
+            idx,
+            &body,
+            StorePolicy::AppendOnly,
+            meshanthrope_core::records::RecordRetentionTier::Standard,
+        );
     }
 }
 

@@ -11,6 +11,7 @@
 //! `mesh-sim` Parquet telemetry (`tx_frames.parquet` `wire_intent` and
 //! `rx_outcomes.parquet` `rx_wire_intent` / `rx_decode_outcome`).
 
+pub use crate::codec::CursorReqForm;
 use crate::codec::{
     decode_frame, unpack_ver_type, AppUplinkHeader, BeaconFrame, ChunkHeader, DataBundleHeader,
     FrameHeader, HeaderProfile, MsgType, SyncCursorReq, APP_UPLINK_HDR_LEN, BEACON_EXT_LEN,
@@ -50,19 +51,6 @@ pub const NEG_IBLT_20_EXACT_LEN: usize = 5 + IBLT_WIRE_LEN;
 
 pub const PROTO_VER_BASELINE: u8 = 1;
 pub const PROTO_VER_SCOPED_AEAD: u8 = 2;
-
-/// Explicit wire form of a validated `SyncCursorReq` body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorReqForm {
-    /// 10-byte base cursor (`cell_id`, `last_seq`, `mmr_tip_trunc`).
-    Len10,
-    /// 18-byte scoped cursor (`+ ScopeMask64`).
-    Scope18,
-    /// 26-byte scoped + SACK bitmap cursor (`+ ScopeMask64 + u64 sack_bits`).
-    ScopeSack26,
-    /// 30-byte scoped + SACK + cross-anchor handoff watermark (`+ u32 since_ts_ms`).
-    ScopeSackWatermark30,
-}
 
 /// Orthogonal semantic purpose of a decoded `DataBundle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +153,7 @@ pub struct DecodedLinkAck {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedDirectData<'a> {
     pub event_id: u32,
+    pub prio_flags: u8,
     pub index: RecordIndex,
     pub record_body: &'a [u8],
 }
@@ -658,10 +647,13 @@ fn decode_direct_p2p<'a>(body: &'a [u8]) -> WireDecodeOutcome<'a> {
             return WireDecodeOutcome::Malformed;
         }
         let event_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        let ts_prio = u32::from_le_bytes([body[5], body[6], body[7], body[8]]);
+        let (_ts_delta_ms, prio_flags) = crate::codec::unpack_ts_prio(ts_prio);
         return match decode_inline_record(&body[DIRECT_P2P_DATA_HDR_LEN..]) {
             Ok((index, record_body)) => {
                 WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(DecodedDirectData {
                     event_id,
+                    prio_flags,
                     index,
                     record_body,
                 }))

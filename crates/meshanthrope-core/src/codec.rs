@@ -1073,6 +1073,172 @@ impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> DataBundleReassembler<MAX_BU
     pub fn reassembled_bytes(&self) -> &[u8] {
         &self.buf[..self.total_len.min(MAX_BUF)]
     }
+
+    pub const fn received_count(&self) -> u8 {
+        self.received_count
+    }
+
+    #[cfg(kani)]
+    pub(crate) const fn with_received_count_for_kani(
+        bundle_id: u16,
+        total_chunks: u8,
+        received_count: u8,
+    ) -> Self {
+        let mut r = Self::new();
+        r.bundle_id = bundle_id;
+        r.total_chunks = total_chunks;
+        r.received_count = received_count;
+        r.active = received_count > 0;
+        r
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Capacity exhaustion error returned by [`FramePayloadWriter::reserve`] without mutating the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferTooSmall;
+
+impl From<BufferTooSmall> for CodecError {
+    fn from(_: BufferTooSmall) -> Self {
+        Self::BufferTooSmall
+    }
+}
+
+/// Preflight-checked, transactional fixed-capacity wire payload writer (`#![no_std]`, zero heap).
+///
+/// ```
+/// use meshanthrope_core::codec::{BufferTooSmall, FramePayloadWriter};
+///
+/// let mut w = FramePayloadWriter::<8>::new();
+/// assert!(w.push_u32_le(0xDEAD_BEEF).is_ok());
+/// assert_eq!(w.len(), 4);
+/// // Capacity preflight fails atomically without advancing the cursor:
+/// assert_eq!(w.reserve(5), Err(BufferTooSmall));
+/// assert_eq!(w.len(), 4);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePayloadWriter<const CAP: usize> {
+    buf: [u8; CAP],
+    len: usize,
+}
+
+impl<const CAP: usize> FramePayloadWriter<CAP> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; CAP],
+            len: 0,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn remaining(&self) -> usize {
+        CAP.saturating_sub(self.len)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    pub const fn into_array(self) -> ([u8; CAP], usize) {
+        (self.buf, self.len)
+    }
+
+    /// Preflight and reserve `len` bytes, advancing the cursor only when `self.len + len <= CAP`.
+    pub fn reserve(&mut self, len: usize) -> Result<&mut [u8], BufferTooSmall> {
+        let Some(end) = self.len.checked_add(len) else {
+            return Err(BufferTooSmall);
+        };
+        if end > CAP {
+            return Err(BufferTooSmall);
+        }
+        let start = self.len;
+        self.len = end;
+        Ok(&mut self.buf[start..end])
+    }
+
+    pub fn push_u8(&mut self, v: u8) -> Result<(), BufferTooSmall> {
+        let slot = self.reserve(1)?;
+        slot[0] = v;
+        Ok(())
+    }
+
+    pub fn push_u16_le(&mut self, v: u16) -> Result<(), BufferTooSmall> {
+        let slot = self.reserve(2)?;
+        slot.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn push_u32_le(&mut self, v: u32) -> Result<(), BufferTooSmall> {
+        let slot = self.reserve(4)?;
+        slot.copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn push_slice(&mut self, data: &[u8]) -> Result<(), BufferTooSmall> {
+        let slot = self.reserve(data.len())?;
+        slot.copy_from_slice(data);
+        Ok(())
+    }
+
+    pub fn write_at_u16_le(&mut self, off: usize, v: u16) -> Result<(), BufferTooSmall> {
+        let Some(end) = off.checked_add(2) else {
+            return Err(BufferTooSmall);
+        };
+        if end > self.len {
+            return Err(BufferTooSmall);
+        }
+        self.buf[off..end].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn write_at_u32_le(&mut self, off: usize, v: u32) -> Result<(), BufferTooSmall> {
+        let Some(end) = off.checked_add(4) else {
+            return Err(BufferTooSmall);
+        };
+        if end > self.len {
+            return Err(BufferTooSmall);
+        }
+        self.buf[off..end].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+
+    /// Run `f` against `self`, rolling back `self.len` and zeroing any dirty tail bytes
+    /// atomically if `f` returns `Err`.
+    pub fn try_with_rollback<R, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let saved = self.len;
+        match f(self) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let dirty_end = self.len.min(CAP);
+                let mut i = saved;
+                while i < dirty_end {
+                    self.buf[i] = 0;
+                    i += 1;
+                }
+                self.len = saved;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<const CAP: usize> Default for FramePayloadWriter<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<const MAX_BUF: usize, const MAX_CHUNKS: usize> Default
@@ -1435,8 +1601,154 @@ impl SyncCursorReq {
         flags_suite: u8,
         out: &mut [u8; MAX_INNER_MTU],
     ) -> Result<usize, CodecError> {
-        let mut body = [0u8; Self::BODY_WITH_SCOPE_SACK_WATERMARK_LEN];
-        self.encode_body_with_watermark(scope_mask, sack_bitmap, since_ts_ms, &mut body);
+        SyncCursorReqBuilder::new(self.cell_id, self.last_seq, self.mmr_tip_trunc)
+            .with_watermark(scope_mask, sack_bitmap, since_ts_ms)
+            .encode_frame(src_node, dst_node, epoch, flags_suite, out)
+    }
+}
+
+/// Explicit wire form of a validated `SyncCursorReq` body (`10 / 18 / 26 / 30 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorReqForm {
+    /// 10-byte base cursor (`cell_id`, `last_seq`, `mmr_tip_trunc`).
+    Len10,
+    /// 18-byte scoped cursor (`+ ScopeMask64`).
+    Scope18,
+    /// 26-byte scoped + SACK bitmap cursor (`+ ScopeMask64 + u64 sack_bits`).
+    ScopeSack26,
+    /// 30-byte scoped + SACK + cross-anchor handoff watermark (`+ u32 since_ts_ms`).
+    ScopeSackWatermark30,
+}
+
+/// Typed `SyncCursorReq` builder mapping 1-to-1 to [`CursorReqForm`] (`10 / 18 / 26 / 30 B`)
+/// so callers cannot produce truncated or mismatched-length cursor requests.
+///
+/// ```
+/// use meshanthrope_core::codec::{CursorReqForm, SyncCursorReq, SyncCursorReqBuilder, MAX_INNER_MTU};
+/// use meshanthrope_core::iblt::ScopeMask64;
+///
+/// let b10 = SyncCursorReqBuilder::new(7, 42, 0x1234);
+/// assert_eq!(b10.form(), CursorReqForm::Len10);
+/// assert_eq!(b10.body_len(), SyncCursorReq::BODY_LEN);
+///
+/// let b30 = b10.with_watermark(ScopeMask64::ALL, 0xAA, 9_000);
+/// assert_eq!(b30.form(), CursorReqForm::ScopeSackWatermark30);
+/// assert_eq!(b30.body_len(), SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN);
+///
+/// let mut frame = [0u8; MAX_INNER_MTU];
+/// assert!(b30.encode_frame(1, 2, 1, 0x01, &mut frame).is_ok());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncCursorReqBuilder {
+    req: SyncCursorReq,
+    form: CursorReqForm,
+    scope_mask: crate::iblt::ScopeMask64,
+    sack_bitmap: u64,
+    since_ts_ms: u32,
+}
+
+impl SyncCursorReqBuilder {
+    pub const fn new(cell_id: u32, last_seq: u32, mmr_tip_trunc: u16) -> Self {
+        Self {
+            req: SyncCursorReq {
+                cell_id,
+                last_seq,
+                mmr_tip_trunc,
+            },
+            form: CursorReqForm::Len10,
+            scope_mask: crate::iblt::ScopeMask64::ALL,
+            sack_bitmap: 0,
+            since_ts_ms: 0,
+        }
+    }
+
+    pub const fn with_scope(mut self, scope_mask: crate::iblt::ScopeMask64) -> Self {
+        self.scope_mask = scope_mask;
+        if matches!(self.form, CursorReqForm::Len10) {
+            self.form = CursorReqForm::Scope18;
+        }
+        self
+    }
+
+    pub const fn with_scope_and_sack(
+        mut self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+    ) -> Self {
+        self.scope_mask = scope_mask;
+        self.sack_bitmap = sack_bitmap;
+        if matches!(self.form, CursorReqForm::Len10 | CursorReqForm::Scope18) {
+            self.form = CursorReqForm::ScopeSack26;
+        }
+        self
+    }
+
+    pub const fn with_watermark(
+        mut self,
+        scope_mask: crate::iblt::ScopeMask64,
+        sack_bitmap: u64,
+        since_ts_ms: u32,
+    ) -> Self {
+        self.scope_mask = scope_mask;
+        self.sack_bitmap = sack_bitmap;
+        self.since_ts_ms = since_ts_ms;
+        self.form = CursorReqForm::ScopeSackWatermark30;
+        self
+    }
+
+    pub const fn form(&self) -> CursorReqForm {
+        self.form
+    }
+
+    pub const fn body_len(&self) -> usize {
+        match self.form {
+            CursorReqForm::Len10 => SyncCursorReq::BODY_LEN,
+            CursorReqForm::Scope18 => SyncCursorReq::BODY_WITH_SCOPE_LEN,
+            CursorReqForm::ScopeSack26 => SyncCursorReq::BODY_WITH_SCOPE_AND_SACK_LEN,
+            CursorReqForm::ScopeSackWatermark30 => {
+                SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN
+            }
+        }
+    }
+
+    pub fn encode_body_into<const CAP: usize>(
+        &self,
+        writer: &mut FramePayloadWriter<CAP>,
+    ) -> Result<CursorReqForm, BufferTooSmall> {
+        writer.try_with_rollback(|w| {
+            w.push_u32_le(self.req.cell_id)?;
+            w.push_u32_le(self.req.last_seq)?;
+            w.push_u16_le(self.req.mmr_tip_trunc)?;
+            match self.form {
+                CursorReqForm::Len10 => {}
+                CursorReqForm::Scope18 => {
+                    w.push_u64_le_or_bytes(self.scope_mask.raw())?;
+                }
+                CursorReqForm::ScopeSack26 => {
+                    w.push_u64_le_or_bytes(self.scope_mask.raw())?;
+                    w.push_u64_le_or_bytes(self.sack_bitmap)?;
+                }
+                CursorReqForm::ScopeSackWatermark30 => {
+                    w.push_u64_le_or_bytes(self.scope_mask.raw())?;
+                    w.push_u64_le_or_bytes(self.sack_bitmap)?;
+                    w.push_u32_le(self.since_ts_ms)?;
+                }
+            }
+            Ok(self.form)
+        })
+    }
+
+    pub fn encode_frame(
+        &self,
+        src_node: u32,
+        dst_node: u32,
+        epoch: u16,
+        flags_suite: u8,
+        out: &mut [u8; MAX_INNER_MTU],
+    ) -> Result<usize, CodecError> {
+        let mut writer =
+            FramePayloadWriter::<{ SyncCursorReq::BODY_WITH_SCOPE_SACK_WATERMARK_LEN }>::new();
+        let _ = self.encode_body_into(&mut writer)?;
         let hdr = FrameHeader {
             msg_type: MsgType::SyncCursorReq as u8,
             proto_ver: 1,
@@ -1446,7 +1758,14 @@ impl SyncCursorReq {
             flags_suite,
             scope_id: None,
         };
-        encode_frame(HeaderProfile::Baseline, &hdr, &body, out)
+        encode_frame(HeaderProfile::Baseline, &hdr, writer.as_slice(), out)
+    }
+}
+
+impl<const CAP: usize> FramePayloadWriter<CAP> {
+    #[inline]
+    pub fn push_u64_le_or_bytes(&mut self, v: u64) -> Result<(), BufferTooSmall> {
+        self.push_slice(&v.to_le_bytes())
     }
 }
 

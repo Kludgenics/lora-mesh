@@ -69,7 +69,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TimerId::DiscoveryScan => {
                 if self.leaf_sync.on_discovery_scan_fired(now_ms)
                     && !self.is_always_on()
-                    && self.rendezvous.phase != RendezvousPhase::LocalWorkingSlot
+                    && self.leaf_sync.phase() != RendezvousPhase::LocalWorkingSlot
                 {
                     self.start_discovery_scan(now_ms, out);
                 }
@@ -422,12 +422,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         .saturating_add(sched.slot_duration_ms as u64)
                         .saturating_add(guard.saturating_mul(2));
                     if !self.is_always_on() {
-                        self.open_rx_listen(
+                        self.open_rx_listen_kind(
                             now_ms,
                             self.cfg.working_freq_hz,
                             self.cfg.base_phy,
                             win_until,
-                            false,
+                            RxKind::Ordinary,
                             out,
                         );
                     }
@@ -464,18 +464,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             TimerId::BackboneEnd { until_ms } => self.on_backbone_window_end(now_ms, until_ms, out),
             TimerId::SyncSlotWake { .. } => {
                 if !self.is_always_on()
-                    && self.rendezvous.phase == RendezvousPhase::LocalWorkingSlot
+                    && self.leaf_sync.phase() == RendezvousPhase::LocalWorkingSlot
                 {
                     let rx_win = self
                         .cfg
                         .sync_schedule_tuning()
                         .clamped_leaf_slot_rx_window_ms();
-                    self.open_rx_listen(
+                    self.open_rx_listen_kind(
                         now_ms,
                         self.cfg.working_freq_hz,
                         self.cfg.base_phy,
                         now_ms.saturating_add(rx_win),
-                        false,
+                        RxKind::Ordinary,
                         out,
                     );
                 }
@@ -530,7 +530,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 return;
             };
             let ppm = self.effective_sleep_clock_ppm(now_ms);
-            let decision = self.rendezvous.evaluate_leaf_beacon_wake(
+            let decision = self.leaf_sync.evaluate_leaf_beacon_wake(
                 now_ms,
                 self.last_sync_ms,
                 prev_bcn_wake_ms,
@@ -549,18 +549,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     proactive_cursor_sync,
                 } => (extra_window_ms, proactive_cursor_sync),
             };
-            let guard = (self.rendezvous.max_guard_ms as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
+            let guard = (self.leaf_sync.max_guard_ms() as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
             let bcn_toa = phy_toa_ms_ceil(self.cfg.base_phy, BEACON_EXT_LEN) as u64;
             let win = bcn_toa
                 .saturating_add(guard * 2)
                 .saturating_add(120)
                 .saturating_add(miss_expand_ms);
-            self.open_rx_listen(
+            self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.working_freq_hz,
                 self.cfg.base_phy,
                 now_ms.saturating_add(win),
-                false,
+                RxKind::Ordinary,
                 out,
             );
             if proactive_sync {
@@ -703,12 +703,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if let Some(dwell) = plan.eu_disc_listen_dwell_ms {
             let disc_phy = self.discovery_phy();
             let until_ms = now_ms.saturating_add(dwell);
-            if self.open_rx_listen(
+            if self.open_rx_listen_kind(
                 now_ms,
                 self.cfg.discovery_freq_hz,
                 disc_phy,
                 until_ms,
-                true,
+                RxKind::Discovery,
                 out,
             ) {
                 let end_at = self.radio.discovery_until_ms().unwrap_or(until_ms);
@@ -752,16 +752,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             };
             let mut frame = [0u8; MAX_INNER_MTU];
             if let Ok(len) = encode_frame(HeaderProfile::Baseline, &hdr, &body, &mut frame) {
-                let _ = self.try_transmit_or_queue_ctrl(
-                    now_ms,
+                if let Ok(ready) = ReadyTxFrame::new(
                     PhyLeaseToken::Discovery,
-                    true,
-                    false,
                     TxTrafficClass::Discovery,
                     None,
+                    PostTxRxIntent::PreservePrior,
                     &frame[..len],
-                    out,
-                );
+                ) {
+                    let _ = self.try_transmit_or_queue_ctrl(now_ms, ready, out);
+                }
             }
         }
     }

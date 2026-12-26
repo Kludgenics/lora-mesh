@@ -9,7 +9,7 @@
 //!                           `proof_scoped_record_store_latest_wins_monotonic`,
 //!                           `proof_scoped_record_store_arena_compaction_and_eviction`)
 
-use crate::codec::{CodecError, MAX_INNER_MTU};
+use crate::codec::{BufferTooSmall, CodecError, FramePayloadWriter, MAX_INNER_MTU};
 use crate::identity::CryptoHash;
 
 /// Minimum wire length of a `RecordIndex` (no optional `key`/`version` or `recipient_tag`).
@@ -88,6 +88,18 @@ impl From<CodecError> for RecordError {
     }
 }
 
+impl From<BufferTooSmall> for RecordError {
+    fn from(_: BufferTooSmall) -> Self {
+        Self::BufferTooSmall
+    }
+}
+
+/// Loop-free 128-bit equality for 16-byte `record_id` digests (avoids `memcmp` loops on MCUs and CBMC).
+#[inline]
+pub const fn record_id_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    u128::from_le_bytes(*a) == u128::from_le_bytes(*b)
+}
+
 /// Compact, schema-blind record index reconciled across anchors, ferries, and leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordIndex {
@@ -116,6 +128,16 @@ impl RecordIndex {
         flags: 0,
         body_len: 0,
     };
+
+    /// Start building a validated [`RecordIndex`] enforcing flag/key/recipient/inline-length consistency.
+    pub const fn builder(
+        origin_uid: u32,
+        ts_delta_ms: u32,
+        kind: u8,
+        scope_id: u32,
+    ) -> RecordIndexBuilder {
+        RecordIndexBuilder::new(origin_uid, ts_delta_ms, kind, scope_id)
+    }
 
     /// Derive deterministic 16-byte `record_id = Trunc128(SHA256(origin_uid || kind || scope_id || key || version))`.
     pub fn compute_record_id(
@@ -160,6 +182,18 @@ impl RecordIndex {
 
     pub const fn is_latest_wins(&self) -> bool {
         (self.flags & RECORD_FLAG_LATEST_WINS) != 0
+    }
+
+    pub const fn is_priority_p0(&self) -> bool {
+        (self.flags & RECORD_FLAG_PRIORITY_P0) != 0
+    }
+
+    pub const fn is_authenticated(&self) -> bool {
+        (self.flags & RECORD_FLAG_AUTHENTICATED) != 0
+    }
+
+    pub const fn is_addressed_to(&self, uid: u32) -> bool {
+        self.has_recipient() && self.recipient_tag == uid
     }
 
     pub const fn wire_len(&self) -> usize {
@@ -502,26 +536,26 @@ impl RecordIndex {
     }
 }
 
-/// Bounded `#![no_std]` record delivery envelope carrying `RecordIndex` + up to `MAX_INNER_MTU` body bytes.
+/// Bounded `#![no_std]` record delivery envelope carrying `RecordIndex` + up to `MAX_RECORD_BODY_BYTES` (`512 B`) body bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordEnvelope {
     pub index: RecordIndex,
-    pub body: [u8; MAX_INNER_MTU],
+    pub body: [u8; MAX_RECORD_BODY_BYTES],
     pub body_len: u16,
 }
 
 impl RecordEnvelope {
     pub const EMPTY: Self = Self {
         index: RecordIndex::EMPTY,
-        body: [0u8; MAX_INNER_MTU],
+        body: [0u8; MAX_RECORD_BODY_BYTES],
         body_len: 0,
     };
 
     pub fn new(mut index: RecordIndex, body: &[u8]) -> Result<Self, RecordError> {
-        if body.len() > MAX_INNER_MTU {
+        if body.len() > MAX_RECORD_BODY_BYTES {
             return Err(RecordError::BodyTooLarge);
         }
-        let mut buf = [0u8; MAX_INNER_MTU];
+        let mut buf = [0u8; MAX_RECORD_BODY_BYTES];
         buf[..body.len()].copy_from_slice(body);
         index.body_len = body.len() as u16;
         Ok(Self {
@@ -532,8 +566,361 @@ impl RecordEnvelope {
     }
 
     pub fn body_slice(&self) -> &[u8] {
-        let len = (self.body_len as usize).min(MAX_INNER_MTU);
+        let len = (self.body_len as usize).min(MAX_RECORD_BODY_BYTES);
         &self.body[..len]
+    }
+}
+
+/// Preflight-checked builder for [`RecordIndex`] enforcing consistent `RECORD_FLAG_HAS_KEY`,
+/// `RECORD_FLAG_HAS_RECIPIENT`, `RECORD_FLAG_INLINE_BODY`, `RECORD_FLAG_TOMBSTONE`, and `body_len`.
+///
+/// ```
+/// use meshanthrope_core::identity::CryptoHash;
+/// use meshanthrope_core::records::{RecordError, RecordIndex};
+///
+/// struct DocHash;
+/// impl CryptoHash for DocHash {
+///     fn sha256(&self, _: &[u8]) -> [u8; 32] { [0x5A; 32] }
+/// }
+///
+/// let idx = RecordIndex::builder(10, 500, 4, 1)
+///     .key_version(7, 2)
+///     .recipient(99)
+///     .latest_wins(true)
+///     .body_len(32)
+///     .inline_body(true)
+///     .build(&DocHash)
+///     .expect("consistent RecordIndex builds");
+/// assert!(idx.has_key());
+/// assert!(idx.has_recipient());
+/// assert!(idx.is_inline_body());
+///
+/// let bad = RecordIndex::builder(10, 500, 4, 1)
+///     .body_len(200)
+///     .inline_body(true)
+///     .build(&DocHash);
+/// assert_eq!(bad, Err(RecordError::InvalidChunk));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordIndexBuilder {
+    origin_uid: u32,
+    ts_delta_ms: u32,
+    kind: u8,
+    scope_id: u32,
+    key_version: Option<(u32, u16)>,
+    recipient_tag: Option<u32>,
+    encrypted: bool,
+    authenticated: bool,
+    tombstone: bool,
+    inline_body: bool,
+    latest_wins: bool,
+    priority_p0: bool,
+    body_len: u16,
+}
+
+impl RecordIndexBuilder {
+    pub const fn new(origin_uid: u32, ts_delta_ms: u32, kind: u8, scope_id: u32) -> Self {
+        Self {
+            origin_uid,
+            ts_delta_ms,
+            kind,
+            scope_id,
+            key_version: None,
+            recipient_tag: None,
+            encrypted: false,
+            authenticated: false,
+            tombstone: false,
+            inline_body: false,
+            latest_wins: false,
+            priority_p0: false,
+            body_len: 0,
+        }
+    }
+
+    pub const fn key_version(mut self, key: u32, version: u16) -> Self {
+        self.key_version = Some((key, version));
+        self
+    }
+
+    pub const fn recipient(mut self, recipient_tag: u32) -> Self {
+        self.recipient_tag = Some(recipient_tag);
+        self
+    }
+
+    pub const fn encrypted(mut self, v: bool) -> Self {
+        self.encrypted = v;
+        self
+    }
+
+    pub const fn authenticated(mut self, v: bool) -> Self {
+        self.authenticated = v;
+        self
+    }
+
+    pub const fn tombstone(mut self, v: bool) -> Self {
+        self.tombstone = v;
+        self
+    }
+
+    pub const fn inline_body(mut self, v: bool) -> Self {
+        self.inline_body = v;
+        self
+    }
+
+    pub const fn latest_wins(mut self, v: bool) -> Self {
+        self.latest_wins = v;
+        self
+    }
+
+    pub const fn priority_p0(mut self, v: bool) -> Self {
+        self.priority_p0 = v;
+        self
+    }
+
+    pub const fn body_len(mut self, body_len: u16) -> Self {
+        self.body_len = body_len;
+        self
+    }
+
+    pub fn build_with_id(self, record_id: [u8; 16]) -> Result<RecordIndex, RecordError> {
+        let len = self.body_len as usize;
+        if len > MAX_RECORD_BODY_BYTES {
+            return Err(RecordError::BodyTooLarge);
+        }
+        if self.inline_body && len > INLINE_BODY_MAX_LEN {
+            return Err(RecordError::InvalidChunk);
+        }
+        if self.tombstone && self.inline_body && len == 0 {
+            return Err(RecordError::InvalidChunk);
+        }
+        if !self.tombstone && !self.inline_body && len == 0 {
+            return Err(RecordError::InvalidChunk);
+        }
+        let mut flags = 0u8;
+        let (key, version) = match self.key_version {
+            Some((k, v)) => {
+                flags |= RECORD_FLAG_HAS_KEY;
+                (k, v)
+            }
+            None => (0, 0),
+        };
+        let recipient_tag = match self.recipient_tag {
+            Some(r) => {
+                flags |= RECORD_FLAG_HAS_RECIPIENT;
+                r
+            }
+            None => 0,
+        };
+        if self.encrypted {
+            flags |= RECORD_FLAG_ENCRYPTED;
+        }
+        if self.authenticated {
+            flags |= RECORD_FLAG_AUTHENTICATED;
+        }
+        if self.tombstone {
+            flags |= RECORD_FLAG_TOMBSTONE;
+        }
+        if self.inline_body {
+            flags |= RECORD_FLAG_INLINE_BODY;
+        }
+        if self.latest_wins {
+            flags |= RECORD_FLAG_LATEST_WINS;
+        }
+        if self.priority_p0 {
+            flags |= RECORD_FLAG_PRIORITY_P0;
+        }
+        Ok(RecordIndex {
+            record_id,
+            origin_uid: self.origin_uid,
+            ts_delta_ms: self.ts_delta_ms,
+            kind: self.kind,
+            scope_id: self.scope_id,
+            key,
+            version,
+            recipient_tag,
+            flags,
+            body_len: self.body_len,
+        })
+    }
+
+    pub fn build(self, hasher: &impl CryptoHash) -> Result<RecordIndex, RecordError> {
+        let (key, version) = self.key_version.unwrap_or((0, 0));
+        let rid = RecordIndex::compute_record_id(
+            self.origin_uid,
+            self.kind,
+            self.scope_id,
+            key,
+            version,
+            hasher,
+        );
+        self.build_with_id(rid)
+    }
+}
+
+/// Wire entry tag inside a `DataBundle` payload (`1..=4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BundleEntryTag {
+    CanonicalInline = 1,
+    CanonicalIndexOnly = 2,
+    CompactInline = 3,
+    CompactIndexOnly = 4,
+}
+
+impl BundleEntryTag {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::CanonicalInline),
+            2 => Some(Self::CanonicalIndexOnly),
+            3 => Some(Self::CompactInline),
+            4 => Some(Self::CompactIndexOnly),
+            _ => None,
+        }
+    }
+
+    pub const fn is_compact(self) -> bool {
+        matches!(self, Self::CompactInline | Self::CompactIndexOnly)
+    }
+
+    pub const fn is_inline(self) -> bool {
+        matches!(self, Self::CanonicalInline | Self::CompactInline)
+    }
+}
+
+/// Typed payload carried inside a [`BundleEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleEntryPayload<'a> {
+    Inline(&'a [u8]),
+    IndexOnly,
+}
+
+/// Typed `DataBundle` item entry replacing raw `entry_tag` `1..=4` byte slicing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleEntry<'a> {
+    pub event_id: u32,
+    pub index: RecordIndex,
+    pub payload: BundleEntryPayload<'a>,
+}
+
+impl<'a> BundleEntry<'a> {
+    /// Construct a [`BundleEntry`] from a stored `(index, body)` pair, carrying bodies
+    /// `<= INLINE_BODY_MAX_LEN` inline and larger bodies as `IndexOnly`.
+    pub const fn from_record(event_id: u32, index: RecordIndex, body: &'a [u8]) -> Self {
+        let payload =
+            if body.len() <= INLINE_BODY_MAX_LEN && (index.body_len as usize) == body.len() {
+                BundleEntryPayload::Inline(body)
+            } else {
+                BundleEntryPayload::IndexOnly
+            };
+        Self {
+            event_id,
+            index,
+            payload,
+        }
+    }
+
+    /// Encode this entry into `writer` atomically (`event_id || tag || RecordIndex || inline_body`),
+    /// rolling back `writer` completely on `BufferTooSmall` or invalid `RecordIndex`.
+    pub fn encode_into<const CAP: usize>(
+        &self,
+        writer: &mut FramePayloadWriter<CAP>,
+        use_compact: bool,
+        prev_scope_id: Option<u32>,
+        prev_ts_delta_ms: Option<u32>,
+        hasher: &impl CryptoHash,
+    ) -> Result<(), RecordError> {
+        let inline_body: Option<&[u8]> = match self.payload {
+            BundleEntryPayload::Inline(b) => {
+                if b.len() > INLINE_BODY_MAX_LEN {
+                    return Err(RecordError::BodyTooLarge);
+                }
+                if b.len() != self.index.body_len as usize {
+                    return Err(RecordError::InvalidChunk);
+                }
+                Some(b)
+            }
+            BundleEntryPayload::IndexOnly => None,
+        };
+        let mut tmp_idx = [0u8; RECORD_INDEX_MAX_LEN];
+        let compact_res = if use_compact {
+            self.index
+                .encode_compact(prev_scope_id, prev_ts_delta_ms, hasher, &mut tmp_idx)
+        } else {
+            Ok(None)
+        };
+        let (tag, idx_len) = match compact_res {
+            Ok(Some(n)) => (
+                if inline_body.is_some() {
+                    BundleEntryTag::CompactInline
+                } else {
+                    BundleEntryTag::CompactIndexOnly
+                },
+                n,
+            ),
+            _ => {
+                let n = self.index.encode(&mut tmp_idx)?;
+                (
+                    if inline_body.is_some() {
+                        BundleEntryTag::CanonicalInline
+                    } else {
+                        BundleEntryTag::CanonicalIndexOnly
+                    },
+                    n,
+                )
+            }
+        };
+        writer.try_with_rollback(|w| {
+            w.push_u32_le(self.event_id)?;
+            w.push_u8(tag as u8)?;
+            w.push_slice(&tmp_idx[..idx_len])?;
+            if let Some(body) = inline_body {
+                w.push_slice(body)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Strictly decode one `DataBundle` entry from `buf`, returning `(BundleEntry, bytes_consumed)`.
+    pub fn decode(
+        buf: &'a [u8],
+        prev_scope_id: Option<u32>,
+        prev_ts_delta_ms: Option<u32>,
+        hasher: &impl CryptoHash,
+    ) -> Result<(Self, usize), RecordError> {
+        if buf.len() < 5 {
+            return Err(RecordError::TruncatedInput);
+        }
+        let event_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let tag = BundleEntryTag::from_u8(buf[4]).ok_or(RecordError::InvalidChunk)?;
+        let mut off = 5usize;
+        let (index, used) = if tag.is_compact() {
+            RecordIndex::decode_compact(&buf[off..], prev_scope_id, prev_ts_delta_ms, hasher)?
+        } else {
+            RecordIndex::decode(&buf[off..])?
+        };
+        off += used;
+        let payload = if tag.is_inline() {
+            let blen = index.body_len as usize;
+            if blen > INLINE_BODY_MAX_LEN {
+                return Err(RecordError::BodyTooLarge);
+            }
+            if off + blen > buf.len() {
+                return Err(RecordError::TruncatedInput);
+            }
+            let body = &buf[off..off + blen];
+            off += blen;
+            BundleEntryPayload::Inline(body)
+        } else {
+            BundleEntryPayload::IndexOnly
+        };
+        Ok((
+            Self {
+                event_id,
+                index,
+                payload,
+            },
+            off,
+        ))
     }
 }
 
@@ -841,10 +1228,69 @@ impl RecordStoreStats {
     }
 }
 
+/// Unforgeable witness minted only at verified ingress/origin boundaries (local origin TX,
+/// AEAD-opened `HeaderProfile::ScopedAead` frame, or `JoinAdmissionTable` `RepTier::Allowlisted`
+/// peer) to authorize [`RecordRetentionTier::TrustedPinned`] storage (`AGENTS.md` §5.1).
+///
+/// ```compile_fail
+/// use meshanthrope_core::records::{RecordRetentionTier, TrustedRecordWitness};
+/// // External callers cannot forge `TrustedRecordWitness` to elevate retention tier:
+/// let forged = TrustedRecordWitness { _private: () };
+/// let _tier = RecordRetentionTier::TrustedPinned(forged);
+/// ```
+///
+/// ```
+/// use meshanthrope_core::records::RecordRetentionTier;
+/// // Unverified callers use `Standard` or `Backfill` (never `TrustedPinned` without a witness):
+/// let tier = RecordRetentionTier::Standard;
+/// assert!(tier.can_evict(RecordRetentionTier::Backfill));
+/// ```
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrustedRecordWitness {
+    _private: (),
+}
+
+impl TrustedRecordWitness {
+    /// Mint a witness strictly at a verified origin/AEAD/allowlisted boundary inside `meshanthrope-core`.
+    pub(crate) const fn mint_for_verified_source() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Eviction-protection tier inside [`ScopedRecordStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordRetentionTier {
+    /// Unverified / `P2Backfill` bulk records (lowest retention; capped at `MAX_RECORDS / 2` when `MAX_RECORDS >= 4`).
+    Backfill,
+    /// Normal `P1Standard` records.
+    Standard,
+    /// Cryptographically authenticated / pinned identity or key records (`RECORD_FLAG_AUTHENTICATED`),
+    /// constructible only with a verified [`TrustedRecordWitness`].
+    TrustedPinned(TrustedRecordWitness),
+    /// Life-safety `P0Sos` records (`RECORD_FLAG_PRIORITY_P0`; never evicted by lower tiers, 1 slot reserved when `MAX_RECORDS >= 4`).
+    P0Sos,
+}
+
+impl RecordRetentionTier {
+    pub const fn can_evict(self, victim_tier: Self) -> bool {
+        match self {
+            Self::Backfill => matches!(victim_tier, Self::Backfill),
+            Self::Standard => matches!(victim_tier, Self::Backfill | Self::Standard),
+            Self::TrustedPinned(_) => matches!(
+                victim_tier,
+                Self::Backfill | Self::Standard | Self::TrustedPinned(_)
+            ),
+            Self::P0Sos => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecordSlot {
     occupied: bool,
     policy: StorePolicy,
+    tier: RecordRetentionTier,
     index: RecordIndex,
     arena_offset: u16,
     arena_len: u16,
@@ -855,6 +1301,7 @@ impl RecordSlot {
     const EMPTY: Self = Self {
         occupied: false,
         policy: StorePolicy::AppendOnly,
+        tier: RecordRetentionTier::Standard,
         index: RecordIndex::EMPTY,
         arena_offset: 0,
         arena_len: 0,
@@ -964,7 +1411,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         }
         let mut i = 0;
         while i < self.occupied_high_water {
-            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+            if self.slots[i].occupied && record_id_eq(&self.slots[i].index.record_id, record_id) {
                 return true;
             }
             i += 1;
@@ -979,7 +1426,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         let mut i = 0;
         while i < self.occupied_high_water {
             let slot = &self.slots[i];
-            if slot.occupied && slot.index.record_id == *record_id {
+            if slot.occupied && record_id_eq(&slot.index.record_id, record_id) {
                 let start = slot.arena_offset as usize;
                 let end = start.saturating_add(slot.arena_len as usize);
                 if end <= ARENA_BYTES {
@@ -999,7 +1446,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         }
         let mut i = 0;
         while i < self.occupied_high_water {
-            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+            if self.slots[i].occupied && record_id_eq(&self.slots[i].index.record_id, record_id) {
                 self.slots[i].seq = self.next_seq;
                 self.next_seq = self.next_seq.wrapping_add(1).max(1);
                 return true;
@@ -1017,7 +1464,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         let mut found: Option<usize> = None;
         let mut i = 0;
         while i < self.occupied_high_water {
-            if self.slots[i].occupied && self.slots[i].index.record_id == *record_id {
+            if self.slots[i].occupied && record_id_eq(&self.slots[i].index.record_id, record_id) {
                 found = Some(i);
                 break;
             }
@@ -1106,13 +1553,16 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         written
     }
 
-    /// Insert a record and its opaque body slice, enforcing monotonic versions for `LatestWins`
-    /// and bounded eviction + copy-forward arena compaction when full.
+    /// Insert a record and its opaque body slice with an explicit [`RecordRetentionTier`]
+    /// (`Backfill | Standard | TrustedPinned | P0Sos`), enforcing monotonic versions for
+    /// `LatestWins`, P0 slot reservation, tier-isolated eviction (unverified/`Backfill` floods
+    /// can never evict `P0Sos` or `TrustedPinned` entries), and preflight-atomic arena compaction.
     pub fn insert(
         &mut self,
         mut index: RecordIndex,
         body: &[u8],
         policy: StorePolicy,
+        requested_tier: RecordRetentionTier,
     ) -> Result<(), RecordError> {
         if MAX_RECORDS == 0 {
             return Err(RecordError::StoreFull);
@@ -1132,20 +1582,25 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         } else {
             policy
         };
+        let tier = requested_tier;
 
         // Single pass over `0..occupied_high_water` combining duplicate check (Bloom-gated),
-        // LatestWins version check, first free slot, and oldest-slot tracking.
+        // LatestWins version check, first free slot, tier counts, and lowest-tier/oldest victim.
         let check_dup = self.bloom_maybe_contains(&index.record_id);
         let check_lw = effective_policy == StorePolicy::LatestWins;
         let mut superseded_slot: Option<usize> = None;
         let mut first_free: Option<usize> = None;
-        let mut oldest_slot: Option<usize> = None;
+        let mut evict_victim: Option<usize> = None;
+        let mut backfill_count = 0usize;
+        let mut non_p0_count = 0usize;
+        let mut live_bytes = 0usize;
+        let mut evictable_bytes = 0usize;
         let hw = self.occupied_high_water;
         let mut i = 0usize;
         while i < hw {
             let s = &self.slots[i];
             if s.occupied {
-                if check_dup && s.index.record_id == index.record_id {
+                if check_dup && record_id_eq(&s.index.record_id, &index.record_id) {
                     return Err(RecordError::DuplicateRecord);
                 }
                 if check_lw
@@ -1162,17 +1617,75 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
                     }
                     superseded_slot = Some(i);
                 }
-                let older = match oldest_slot {
-                    None => true,
-                    Some(v) => s.seq < self.slots[v].seq,
-                };
-                if older {
-                    oldest_slot = Some(i);
+                live_bytes = live_bytes.saturating_add(s.arena_len as usize);
+                if s.tier == RecordRetentionTier::Backfill {
+                    backfill_count += 1;
+                }
+                if s.tier != RecordRetentionTier::P0Sos {
+                    non_p0_count += 1;
+                }
+                if tier.can_evict(s.tier) {
+                    evictable_bytes = evictable_bytes.saturating_add(s.arena_len as usize);
+                    let better = match evict_victim {
+                        None => true,
+                        Some(v) => (s.tier, s.seq) < (self.slots[v].tier, self.slots[v].seq),
+                    };
+                    if better {
+                        evict_victim = Some(i);
+                    }
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
             }
             i += 1;
+        }
+
+        let need = effective_body.len();
+        let sup_bytes = match superseded_slot {
+            Some(old_idx) => self.slots[old_idx].arena_len as usize,
+            None => 0,
+        };
+        let protected_bytes = live_bytes.saturating_sub(evictable_bytes).saturating_sub(
+            if let Some(old_idx) = superseded_slot {
+                if tier.can_evict(self.slots[old_idx].tier) {
+                    0
+                } else {
+                    sup_bytes
+                }
+            } else {
+                0
+            },
+        );
+        // Preflight arena capacity BEFORE mutating any slot so failed inserts leave store intact.
+        if protected_bytes.saturating_add(need) > ARENA_BYTES {
+            return Err(RecordError::StoreFull);
+        }
+
+        let backfill_cap = if MAX_RECORDS >= 4 {
+            MAX_RECORDS / 2
+        } else {
+            MAX_RECORDS
+        };
+        let non_p0_cap = if MAX_RECORDS >= 4 {
+            MAX_RECORDS - 1
+        } else {
+            MAX_RECORDS
+        };
+        let must_evict_backfill = superseded_slot.is_none()
+            && tier == RecordRetentionTier::Backfill
+            && backfill_count >= backfill_cap;
+        let must_evict_non_p0 = superseded_slot.is_none()
+            && tier != RecordRetentionTier::P0Sos
+            && non_p0_count >= non_p0_cap;
+        if (must_evict_backfill || must_evict_non_p0) && evict_victim.is_none() {
+            return Err(RecordError::StoreFull);
+        }
+        if superseded_slot.is_none()
+            && first_free.is_none()
+            && hw >= MAX_RECORDS
+            && evict_victim.is_none()
+        {
+            return Err(RecordError::StoreFull);
         }
 
         let mut removed_any = false;
@@ -1185,30 +1698,35 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
             }
         }
 
-        // 3. Ensure a free slot (grow high-water if below MAX_RECORDS, else evict oldest by seq)
-        let target_slot = if let Some(idx) = first_free {
+        // Ensure a free slot respecting Backfill cap, P0Sos reserve slot, & tier protection.
+        let target_slot = if must_evict_backfill || must_evict_non_p0 {
+            let victim = evict_victim.ok_or(RecordError::StoreFull)?;
+            self.slots[victim] = RecordSlot::EMPTY;
+            self.stats.evictions_capacity = self.stats.evictions_capacity.saturating_add(1);
+            removed_any = true;
+            victim
+        } else if let Some(idx) = first_free {
             idx
         } else if hw < MAX_RECORDS {
             hw
         } else {
-            let victim = oldest_slot.ok_or(RecordError::StoreFull)?;
+            let victim = evict_victim.ok_or(RecordError::StoreFull)?;
             self.slots[victim] = RecordSlot::EMPTY;
             self.stats.evictions_capacity = self.stats.evictions_capacity.saturating_add(1);
             removed_any = true;
             victim
         };
 
-        // 4. Ensure contiguous arena space: evict oldest until total live bytes + need <= ARENA_BYTES,
-        //    then compact once (O(1) compactions per insert instead of O(MAX_RECORDS)).
-        let need = effective_body.len();
+        // Ensure contiguous arena space: evict lowest-tier oldest eligible slots until
+        // total live bytes + need <= ARENA_BYTES, then compact once.
         if self.arena_head.saturating_add(need) > ARENA_BYTES {
-            let mut live_bytes = self.live_arena_bytes();
+            let mut cur_live = self.live_arena_bytes();
             let mut evict_guard = 0;
-            while live_bytes.saturating_add(need) > ARENA_BYTES && evict_guard < MAX_RECORDS {
-                let Some(victim) = self.find_oldest_occupied_slot() else {
+            while cur_live.saturating_add(need) > ARENA_BYTES && evict_guard < MAX_RECORDS {
+                let Some(victim) = self.find_oldest_evictable_slot(tier) else {
                     break;
                 };
-                live_bytes = live_bytes.saturating_sub(self.slots[victim].arena_len as usize);
+                cur_live = cur_live.saturating_sub(self.slots[victim].arena_len as usize);
                 self.slots[victim] = RecordSlot::EMPTY;
                 self.stats.evictions_arena = self.stats.evictions_arena.saturating_add(1);
                 removed_any = true;
@@ -1219,11 +1737,10 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
                 if removed_any {
                     self.rebuild_bloom_and_high_water();
                 }
-                return Err(RecordError::BodyTooLarge);
+                return Err(RecordError::StoreFull);
             }
         }
 
-        // Re-check target slot in case eviction freed another slot (target_slot is guaranteed empty)
         let write_off = self.arena_head;
         if need > 0 {
             let mut c = 0usize;
@@ -1238,6 +1755,7 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         self.slots[target_slot] = RecordSlot {
             occupied: true,
             policy: effective_policy,
+            tier,
             index,
             arena_offset: write_off as u16,
             arena_len: need as u16,
@@ -1270,14 +1788,15 @@ impl<const MAX_RECORDS: usize, const ARENA_BYTES: usize>
         total
     }
 
-    fn find_oldest_occupied_slot(&self) -> Option<usize> {
+    fn find_oldest_evictable_slot(&self, incoming_tier: RecordRetentionTier) -> Option<usize> {
         let mut victim: Option<usize> = None;
         let mut i = 0;
         while i < self.occupied_high_water {
-            if self.slots[i].occupied {
+            let s = &self.slots[i];
+            if s.occupied && incoming_tier.can_evict(s.tier) {
                 let older = match victim {
                     None => true,
-                    Some(v) => self.slots[i].seq < self.slots[v].seq,
+                    Some(v) => (s.tier, s.seq) < (self.slots[v].tier, self.slots[v].seq),
                 };
                 if older {
                     victim = Some(i);
@@ -1460,19 +1979,34 @@ mod tests {
         let mut store = ScopedRecordStore::<4, 64>::new();
         let idx1 = make_index(10, 4, 1, 10, 1, None, RECORD_FLAG_LATEST_WINS, 20);
         store
-            .insert(idx1, &[0xAA; 20], StorePolicy::LatestWins)
+            .insert(
+                idx1,
+                &[0xAA; 20],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         assert!(store.invariants_hold());
 
         // Stale version rejected
         let stale = make_index(10, 4, 1, 10, 1, None, RECORD_FLAG_LATEST_WINS, 20);
         assert_eq!(
-            store.insert(stale, &[0xBB; 20], StorePolicy::LatestWins),
+            store.insert(
+                stale,
+                &[0xBB; 20],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard
+            ),
             Err(RecordError::DuplicateRecord)
         );
         let older = make_index(10, 4, 1, 10, 0, None, RECORD_FLAG_LATEST_WINS, 20);
         assert_eq!(
-            store.insert(older, &[0xBB; 20], StorePolicy::LatestWins),
+            store.insert(
+                older,
+                &[0xBB; 20],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard
+            ),
             Err(RecordError::StaleVersion)
         );
         assert_eq!(store.stats().stale_version_rejects, 1);
@@ -1480,7 +2014,12 @@ mod tests {
         // Newer version supersedes
         let idx2 = make_index(10, 4, 1, 10, 2, None, RECORD_FLAG_LATEST_WINS, 24);
         store
-            .insert(idx2, &[0xCC; 24], StorePolicy::LatestWins)
+            .insert(
+                idx2,
+                &[0xCC; 24],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         assert_eq!(store.stats().supersedes, 1);
         assert_eq!(store.live_count(), 1);
@@ -1492,10 +2031,20 @@ mod tests {
         let a1 = make_index(20, 2, 2, 1, 1, None, 0, 30);
         let a2 = make_index(21, 2, 2, 2, 1, None, 0, 30);
         store
-            .insert(a1, &[0x11; 30], StorePolicy::AppendOnly)
+            .insert(
+                a1,
+                &[0x11; 30],
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         store
-            .insert(a2, &[0x22; 30], StorePolicy::AppendOnly)
+            .insert(
+                a2,
+                &[0x22; 30],
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         assert!(store.invariants_hold());
         assert!(store.stats().evictions_arena >= 1);
@@ -1512,7 +2061,12 @@ mod tests {
             0,
         );
         store
-            .insert(idx3, &[0xFF; 10], StorePolicy::LatestWins)
+            .insert(
+                idx3,
+                &[0xFF; 10],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         let (tomb_idx, tomb_body) = store.get_latest(10, 4, 1, 10).unwrap();
         assert!(tomb_idx.is_tombstone());
@@ -1534,7 +2088,12 @@ mod tests {
             0,
         );
         store
-            .insert(idx_empty, &[0xAA; 12], StorePolicy::LatestWins)
+            .insert(
+                idx_empty,
+                &[0xAA; 12],
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         let (got_empty_idx, got_empty_body) = store.get_latest(10, 4, 1, 11).unwrap();
         assert!(got_empty_idx.is_tombstone());
@@ -1553,7 +2112,12 @@ mod tests {
             sealed_tomb.len() as u16,
         );
         store
-            .insert(idx_sealed, &sealed_tomb, StorePolicy::LatestWins)
+            .insert(
+                idx_sealed,
+                &sealed_tomb,
+                StorePolicy::LatestWins,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         let (got_sealed_idx, got_sealed_body) = store.get_latest(10, 4, 1, 11).unwrap();
         assert!(got_sealed_idx.is_tombstone());
@@ -1660,10 +2224,20 @@ mod tests {
         // True LRU eviction: insert A, insert B, touch A via get_lru, insert C into cap=2 -> B evicted, A stays!
         let mut store: ScopedRecordStore<2, 128> = ScopedRecordStore::new();
         store
-            .insert(idx1, &[1u8; 20], StorePolicy::AppendOnly)
+            .insert(
+                idx1,
+                &[1u8; 20],
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         store
-            .insert(idx2, &[2u8; 20], StorePolicy::AppendOnly)
+            .insert(
+                idx2,
+                &[2u8; 20],
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         assert!(store.get_lru(&rid1).is_some());
         let rid3 = RecordIndex::compute_record_id(44, 4, 0x0000_0002, 44, 1, &h);
@@ -1680,7 +2254,12 @@ mod tests {
             body_len: 20,
         };
         store
-            .insert(idx3, &[3u8; 20], StorePolicy::AppendOnly)
+            .insert(
+                idx3,
+                &[3u8; 20],
+                StorePolicy::AppendOnly,
+                RecordRetentionTier::Standard,
+            )
             .unwrap();
         assert!(store.contains(&rid1), "hot LRU entry A must stay cached");
         assert!(!store.contains(&rid2), "cold LRU entry B must be evicted");

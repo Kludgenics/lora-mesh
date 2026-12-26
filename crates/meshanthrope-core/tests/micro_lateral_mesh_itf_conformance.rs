@@ -139,7 +139,12 @@ fn insert_nums<const S: usize, const B: usize>(
 ) {
     for &n in nums {
         let (idx, body) = record_for_num(n);
-        let _ = store.insert(idx, &body, StorePolicy::AppendOnly);
+        let _ = store.insert(
+            idx,
+            &body,
+            StorePolicy::AppendOnly,
+            meshanthrope_core::records::RecordRetentionTier::Standard,
+        );
     }
 }
 
@@ -193,7 +198,12 @@ fn reconcile_pair_via_iblt20<const S: usize, const B: usize>(
         let mut copy = [0u8; 8];
         copy.copy_from_slice(body_ref);
         let idx_val = *idx;
-        let _ = store_b.insert(idx_val, &copy, StorePolicy::AppendOnly);
+        let _ = store_b.insert(
+            idx_val,
+            &copy,
+            StorePolicy::AppendOnly,
+            meshanthrope_core::records::RecordRetentionTier::Standard,
+        );
     }
     for &rec_num in &peeled.only_b[..peeled.only_b_len] {
         let (expected_idx, _) = record_for_num(rec_num);
@@ -203,7 +213,12 @@ fn reconcile_pair_via_iblt20<const S: usize, const B: usize>(
         let mut copy = [0u8; 8];
         copy.copy_from_slice(body_ref);
         let idx_val = *idx;
-        let _ = store_a.insert(idx_val, &copy, StorePolicy::AppendOnly);
+        let _ = store_a.insert(
+            idx_val,
+            &copy,
+            StorePolicy::AppendOnly,
+            meshanthrope_core::records::RecordRetentionTier::Standard,
+        );
     }
 
     // Fixed-point proof: re-peeling after union yields 0 differences (0 delta frames)!

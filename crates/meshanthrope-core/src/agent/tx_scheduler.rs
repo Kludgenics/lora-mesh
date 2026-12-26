@@ -192,15 +192,55 @@ impl<T: Copy, const N: usize> CtrlTxQueue<T, N> {
         }
     }
 
-    /// Enqueue `item` into the first free slot. Returns `false` if full (leaving all slots intact).
-    pub fn push(&mut self, item: T) -> bool {
+    /// Enqueue `item` while reserving `reserved_slots` exclusively for high-priority entries
+    /// (`is_reserved(&item) == true`, e.g., `BeaconFrame` or `LinkAck`) so inbound request floods
+    /// can never crowd them out (`AGENTS.md` §5.9).
+    ///
+    /// - Non-reserved items can occupy at most `N.saturating_sub(reserved_slots)` slots.
+    /// - Reserved items can claim any free slot (including the reserved slots) and, if all `N`
+    ///   slots are occupied by at least one non-reserved item, evict the first non-reserved item.
+    /// - If rejected, leaves all slots untouched.
+    pub fn push(&mut self, item: T, reserved_slots: usize, is_reserved: fn(&T) -> bool) -> bool {
+        let item_is_reserved = is_reserved(&item);
+        let mut non_reserved_count = 0usize;
+        let mut first_free: Option<usize> = None;
+        let mut first_non_reserved: Option<usize> = None;
         let mut i = 0;
         while i < N {
-            if self.slots[i].is_none() {
-                self.slots[i] = Some(item);
-                return true;
+            match &self.slots[i] {
+                None => {
+                    if first_free.is_none() {
+                        first_free = Some(i);
+                    }
+                }
+                Some(existing) => {
+                    if !is_reserved(existing) {
+                        non_reserved_count += 1;
+                        if first_non_reserved.is_none() {
+                            first_non_reserved = Some(i);
+                        }
+                    }
+                }
             }
             i += 1;
+        }
+        if !item_is_reserved {
+            if non_reserved_count >= N.saturating_sub(reserved_slots) {
+                return false;
+            }
+            if let Some(idx) = first_free {
+                self.slots[idx] = Some(item);
+                return true;
+            }
+            return false;
+        }
+        if let Some(idx) = first_free {
+            self.slots[idx] = Some(item);
+            return true;
+        }
+        if let Some(victim) = first_non_reserved {
+            self.slots[victim] = Some(item);
+            return true;
         }
         false
     }
@@ -217,6 +257,20 @@ impl<T: Copy, const N: usize> CtrlTxQueue<T, N> {
         None
     }
 
+    /// Peek at the highest-priority occupied slot (`is_reserved` items drain ahead of normal items).
+    pub fn first_prioritized(&self, is_reserved: fn(&T) -> bool) -> Option<(usize, T)> {
+        let mut i = 0;
+        while i < N {
+            if let Some(item) = self.slots[i] {
+                if is_reserved(&item) {
+                    return Some((i, item));
+                }
+            }
+            i += 1;
+        }
+        self.first_occupied()
+    }
+
     /// Remove the item at `idx` after it has been accepted by the radio.
     pub fn remove(&mut self, idx: usize) {
         if idx < N {
@@ -228,7 +282,7 @@ impl<T: Copy, const N: usize> CtrlTxQueue<T, N> {
         self.first_occupied().is_none()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, kani))]
     pub fn slot(&self, idx: usize) -> Option<&T> {
         self.slots.get(idx).and_then(|s| s.as_ref())
     }

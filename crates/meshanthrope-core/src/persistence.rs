@@ -89,6 +89,71 @@ pub struct WorkingCellLease {
     pub meta: TtlLeaseMeta,
 }
 
+/// Atomic single-source-of-truth active uplink state (`UnkeyedDiscovery | Locked(WorkingCellLease)`).
+///
+/// Collapses `RendezvousPhase`, primary cell ID, working frequency, active epoch, and the
+/// RTC-retained `WorkingCellLease` into one sum type so Chimera leases (`best_anchor != working_cell_id`)
+/// are unrepresentable at compile time and `hypnos` (`meshanthrope-device`) has one atomic
+/// `Option<WorkingCellLease>` retention boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveUplinkState {
+    UnkeyedDiscovery,
+    Locked(WorkingCellLease),
+}
+
+impl ActiveUplinkState {
+    pub const fn working_lease(self) -> Option<WorkingCellLease> {
+        match self {
+            Self::UnkeyedDiscovery => None,
+            Self::Locked(lease) => Some(lease),
+        }
+    }
+
+    pub const fn phase(self) -> RendezvousPhase {
+        match self {
+            Self::UnkeyedDiscovery => RendezvousPhase::UnkeyedDiscovery,
+            Self::Locked(_) => RendezvousPhase::LocalWorkingSlot,
+        }
+    }
+
+    pub const fn is_locked(self) -> bool {
+        matches!(self, Self::Locked(_))
+    }
+
+    /// Expire the active lease when `!rtc_valid` or TTL elapsed (`>= ttl_s`).
+    pub fn reap_expired(&mut self, rtc_valid: bool, now_s: u64) -> bool {
+        if let Self::Locked(lease) = *self {
+            if !lease
+                .meta
+                .is_valid(rtc_valid, now_s, MAX_WORKING_CELL_TTL_S)
+            {
+                *self = Self::UnkeyedDiscovery;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Restore atomic [`ActiveUplinkState`] and bump `monotonic_reboot_epoch` after MCU wakeup.
+pub fn restore_uplink_after_wake(
+    monotonic_reboot_epoch: &mut u32,
+    uplink: &mut ActiveUplinkState,
+    wake_kind: WakeKind,
+    rtc_valid: bool,
+    now_s: u64,
+) -> (ActiveUplinkState, RebootNonceGuard) {
+    match wake_kind {
+        WakeKind::WarmSleepWake => {}
+        WakeKind::DeepSleepWake | WakeKind::PowerDownColdBoot => {
+            *monotonic_reboot_epoch = monotonic_reboot_epoch.saturating_add(1);
+        }
+    }
+    let effective_rtc = rtc_valid && !matches!(wake_kind, WakeKind::PowerDownColdBoot);
+    let _ = uplink.reap_expired(effective_rtc, now_s);
+    (*uplink, RebootNonceGuard::new(*monotonic_reboot_epoch))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScopeKeyLease {
     pub scope_id: u32,
