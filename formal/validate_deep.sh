@@ -27,7 +27,7 @@ quint=formal/quint/node_modules/.bin/quint
 for spec in formal/quint/*.qnt; do
     run "$quint" typecheck "$spec"
 done
-for main in ind_regulatory_storm ind_reconcile_ferry_micro ind_power_sleep_config ind_identity_acl; do
+for main in ind_regulatory_storm ind_reconcile_ferry_micro ind_config_rollout ind_sleep_locks ind_deep_sleep_amnesia ind_warm_ttl ind_identity_acl; do
     run timeout "${budget}s" "$quint" verify "--main=$main" --inductive-invariant=ind_all --invariant=inv_all \
         --apalache-config=formal/quint/apalache-ci.json formal/quint/lora_inductive_proofs.qnt
 done

@@ -143,11 +143,14 @@ jobs:
           set -euo pipefail
           mkdir -p _apalache-out/server
           timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_regulatory_storm --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8823 formal/quint/lora_inductive_proofs.qnt
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_power_sleep_config --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8824 formal/quint/lora_inductive_proofs.qnt
-          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8825 formal/quint/lora_inductive_proofs.qnt
-          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8826 formal/quint/lora_reconcile.qnt
-          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=10 --invariant=inv_all --server-endpoint=localhost:8827 formal/quint/meshtastic_forwarding.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_reconcile_ferry_micro --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_config_rollout --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_sleep_locks --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_deep_sleep_amnesia --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_warm_ttl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --main=ind_identity_acl --inductive-invariant=ind_all --invariant=inv_all --apalache-config=formal/quint/apalache-ci.json --server-endpoint=localhost:8822 formal/quint/lora_inductive_proofs.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=2 --invariant=inv_all --server-endpoint=localhost:8822 formal/quint/lora_reconcile.qnt
+          timeout 30s formal/quint/node_modules/.bin/quint verify --apalache-config=formal/quint/apalache-ci.json --max-steps=10 --invariant=inv_all --server-endpoint=localhost:8822 formal/quint/meshtastic_forwarding.qnt
           formal/quint/node_modules/.bin/quint test formal/quint/wire_sync_fix_proofs.qnt
 
   quint-sim:

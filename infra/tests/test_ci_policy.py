@@ -99,7 +99,15 @@ class CiPolicyTests(unittest.TestCase):
         self.assertIn("SEMGREP_SETTINGS_FILE: ${{ runner.temp }}/semgrep-settings.yml", jobs["security"])
         self.assertIn("--apalache-config=formal/quint/apalache-ci.json", jobs["formal"])
         self.assertIn("--inductive-invariant=ind_all", jobs["formal"])
-        for mod in ("ind_regulatory_storm", "ind_reconcile_ferry_micro", "ind_power_sleep_config", "ind_identity_acl"):
+        for mod in (
+            "ind_regulatory_storm",
+            "ind_reconcile_ferry_micro",
+            "ind_config_rollout",
+            "ind_sleep_locks",
+            "ind_deep_sleep_amnesia",
+            "ind_warm_ttl",
+            "ind_identity_acl",
+        ):
             self.assertIn(mod, jobs["formal"])
         config = json.loads((ROOT / "formal/quint/apalache-ci.json").read_text(encoding="utf-8"))
         self.assertEqual(config["checker"]["tuning"]["search.invariant.mode"], "after")

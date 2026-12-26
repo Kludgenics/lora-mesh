@@ -1,5 +1,5 @@
 // Unbounded (infinite-step) inductive proofs for all 10 safety invariants of `lora_reconcile.qnt`.
-// Split into 4 orthogonal flat-state modules so Apalache proves each domain in seconds via
+// Split into 7 orthogonal flat-state modules so Apalache proves each domain in seconds via
 // 1-step induction (`--inductive-invariant=ind_all --invariant=inv_all`).
 
 module ind_regulatory_storm {
@@ -304,18 +304,119 @@ module ind_reconcile_ferry_micro {
   )
 }
 
-module ind_power_sleep_config {
+module ind_config_rollout {
   type NodeId = str
   type RendezvousPhase = UnkeyedDiscovery | LocalWorkingSlot | SyncLostFallback
-  type PowerState = PowerDown | DeepSleep | WarmSleep | Active
 
   pure val REPEATERS: Set[NodeId] = Set("R1", "R2")
   pure val NON_REPEATERS: Set[NodeId] = Set("L1", "L2", "L3", "L4", "F1", "M1")
   pure val LEAVES: Set[NodeId] = Set("L1", "L2", "L3", "L4")
   pure val ALL_NODES: Set[NodeId] = REPEATERS.union(NON_REPEATERS)
   pure val ALL_PHASES: Set[RendezvousPhase] = Set(UnkeyedDiscovery, LocalWorkingSlot, SyncLostFallback)
+
+  var phase: NodeId -> RendezvousPhase
+  var activePlanEpoch: NodeId -> int
+  var pendingPlanEpoch: NodeId -> int
+
+  action init = all {
+    phase' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") LocalWorkingSlot else UnkeyedDiscovery),
+    activePlanEpoch' = ALL_NODES.mapBy(_ => 1),
+    pendingPlanEpoch' = ALL_NODES.mapBy(_ => -1),
+  }
+
+  action step = any {
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet nextPhase = oneOf(Set(UnkeyedDiscovery, SyncLostFallback))
+      all {
+        phase' = phase.set(n, nextPhase),
+        activePlanEpoch' = activePlanEpoch,
+        pendingPlanEpoch' = pendingPlanEpoch,
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      val repEpoch = activePlanEpoch.get("R1")
+      all {
+        phase.get(n) == SyncLostFallback or phase.get(n) == UnkeyedDiscovery,
+        phase' = phase.set(n, LocalWorkingSlot),
+        activePlanEpoch' = activePlanEpoch.set(n, repEpoch),
+        pendingPlanEpoch' = pendingPlanEpoch,
+      }
+    },
+    {
+      val curEpoch = activePlanEpoch.get("R1")
+      all {
+        pendingPlanEpoch.get("R1") == -1,
+        pendingPlanEpoch.get("R2") == -1,
+        curEpoch < 3,
+        activePlanEpoch.get("R2") == curEpoch,
+        LEAVES.forall(l => phase.get(l) == LocalWorkingSlot implies activePlanEpoch.get(l) == curEpoch),
+        pendingPlanEpoch' = pendingPlanEpoch.set("R1", curEpoch + 1).set("R2", curEpoch + 1),
+        phase' = phase,
+        activePlanEpoch' = activePlanEpoch,
+      }
+    },
+    {
+      val nextEpoch = pendingPlanEpoch.get("R1")
+      all {
+        nextEpoch > activePlanEpoch.get("R1"),
+        pendingPlanEpoch.get("R2") == nextEpoch,
+        activePlanEpoch' = activePlanEpoch.set("R1", nextEpoch).set("R2", nextEpoch),
+        pendingPlanEpoch' = pendingPlanEpoch.set("R1", -1).set("R2", -1),
+        phase' = phase,
+      }
+    },
+    {
+      val curEpoch = activePlanEpoch.get("R1")
+      all {
+        pendingPlanEpoch.get("R1") > curEpoch,
+        pendingPlanEpoch.get("R2") > curEpoch,
+        pendingPlanEpoch' = pendingPlanEpoch.set("R1", -1).set("R2", -1),
+        activePlanEpoch' = ALL_NODES.mapBy(n =>
+          if (not(REPEATERS.contains(n)) and activePlanEpoch.get(n) > curEpoch) curEpoch
+          else activePlanEpoch.get(n)
+        ),
+        phase' = phase,
+      }
+    }
+  }
+
+  val inv_two_phase_config_no_stranding =
+    REPEATERS.forall(r =>
+      LEAVES.forall(l =>
+        (phase.get(l) == LocalWorkingSlot) implies (
+          activePlanEpoch.get(l) == activePlanEpoch.get(r) or
+          activePlanEpoch.get(l) == pendingPlanEpoch.get(r) or
+          activePlanEpoch.get(r) - activePlanEpoch.get(l) <= 1
+        )
+      )
+    )
+
+  val inv_all = inv_two_phase_config_no_stranding
+
+  val ind_all = and(
+    phase.in(ALL_NODES.setOfMaps(ALL_PHASES)),
+    activePlanEpoch.in(ALL_NODES.setOfMaps(Set(1, 2, 3))),
+    pendingPlanEpoch.in(ALL_NODES.setOfMaps(Set(-1, 2, 3))),
+    activePlanEpoch.get("R1") == activePlanEpoch.get("R2"),
+    pendingPlanEpoch.get("R1") == pendingPlanEpoch.get("R2"),
+    (pendingPlanEpoch.get("R1") == -1 or pendingPlanEpoch.get("R1") == activePlanEpoch.get("R1") + 1),
+    (pendingPlanEpoch.get("R1") != -1 implies
+      LEAVES.forall(l => phase.get(l) == LocalWorkingSlot implies activePlanEpoch.get(l) == activePlanEpoch.get("R1"))),
+    ALL_NODES.forall(n => activePlanEpoch.get(n) <= activePlanEpoch.get("R1")),
+    inv_all
+  )
+}
+
+module ind_sleep_locks {
+  type NodeId = str
+  type PowerState = PowerDown | DeepSleep | WarmSleep | Active
+
+  pure val REPEATERS: Set[NodeId] = Set("R1", "R2")
+  pure val NON_REPEATERS: Set[NodeId] = Set("L1", "L2", "L3", "L4", "F1", "M1")
+  pure val ALL_NODES: Set[NodeId] = REPEATERS.union(NON_REPEATERS)
   pure val ALL_POWERS: Set[PowerState] = Set(PowerDown, DeepSleep, WarmSleep, Active)
-  pure val MAX_WARM_TTL_S: int = 3600
 
   pure def powerRank(p: PowerState): int =
     match p {
@@ -336,141 +437,19 @@ module ind_power_sleep_config {
     else if (wTtl > 0 or warmOk) WarmSleep
     else DeepSleep
 
-  var phase: NodeId -> RendezvousPhase
-  var activePlanEpoch: NodeId -> int
-  var pendingPlanEpoch: NodeId -> int
-  var driftAccumMs: NodeId -> int
   var powerState: NodeId -> PowerState
   var activeLockTtl: NodeId -> int
   var warmLockTtl: NodeId -> int
   var warmCacheValid: NodeId -> bool
-  var warmLeaseTtlS: NodeId -> int
-  var rtcValid: NodeId -> bool
-  var volatileNeighborCacheValid: NodeId -> bool
 
   action init = all {
-    phase' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") LocalWorkingSlot else UnkeyedDiscovery),
-    activePlanEpoch' = ALL_NODES.mapBy(_ => 1),
-    pendingPlanEpoch' = ALL_NODES.mapBy(_ => -1),
-    driftAccumMs' = ALL_NODES.mapBy(_ => 0),
     powerState' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2") Active else if (n == "M1") WarmSleep else DeepSleep),
     activeLockTtl' = ALL_NODES.mapBy(_ => 0),
     warmLockTtl' = ALL_NODES.mapBy(_ => 0),
     warmCacheValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
-    warmLeaseTtlS' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") MAX_WARM_TTL_S else 0),
-    rtcValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
-    volatileNeighborCacheValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
   }
 
   action step = any {
-    {
-      nondet n = oneOf(NON_REPEATERS)
-      nondet elapsedS = oneOf(Set(60, 600))
-      val addedDriftMs = (2 * 50 * elapsedS) / 1000 + 2
-      val newDrift = driftAccumMs.get(n) + addedDriftMs
-      val oldTtl = warmLeaseTtlS.get(n)
-      val nextTtl = if (warmCacheValid.get(n) and oldTtl > elapsedS) oldTtl - elapsedS else 0
-      val nextWarm = rtcValid.get(n) and warmCacheValid.get(n) and nextTtl > 0
-      val curPhase = phase.get(n)
-      val nextPhase =
-        if (not(nextWarm) or (curPhase == LocalWorkingSlot and newDrift > 62)) {
-          if (curPhase == LocalWorkingSlot) SyncLostFallback else curPhase
-        } else curPhase
-      val nextPwr = settleLowPower(false, activeLockTtl.get(n), warmLockTtl.get(n), nextWarm)
-      val nextVol = if (nextPwr == DeepSleep or nextPwr == PowerDown) false else volatileNeighborCacheValid.get(n)
-      all {
-        phase' = phase.set(n, nextPhase),
-        driftAccumMs' = driftAccumMs.set(n, newDrift),
-        warmCacheValid' = warmCacheValid.set(n, nextWarm),
-        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
-        powerState' = powerState.set(n, nextPwr),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        activeLockTtl' = activeLockTtl,
-        warmLockTtl' = warmLockTtl,
-        rtcValid' = rtcValid,
-      }
-    },
-    {
-      nondet n = oneOf(NON_REPEATERS)
-      val repEpoch = activePlanEpoch.get("R1")
-      val nextPwr = settleLowPower(false, activeLockTtl.get(n), warmLockTtl.get(n), true)
-      all {
-        phase.get(n) == SyncLostFallback or phase.get(n) == UnkeyedDiscovery,
-        phase' = phase.set(n, LocalWorkingSlot),
-        driftAccumMs' = driftAccumMs.set(n, 0),
-        activePlanEpoch' = activePlanEpoch.set(n, repEpoch),
-        rtcValid' = rtcValid.set(n, true),
-        warmCacheValid' = warmCacheValid.set(n, true),
-        warmLeaseTtlS' = warmLeaseTtlS.set(n, MAX_WARM_TTL_S),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, true),
-        powerState' = powerState.set(n, nextPwr),
-        pendingPlanEpoch' = pendingPlanEpoch,
-        activeLockTtl' = activeLockTtl,
-        warmLockTtl' = warmLockTtl,
-      }
-    },
-    {
-      val curEpoch = activePlanEpoch.get("R1")
-      all {
-        pendingPlanEpoch.get("R1") == -1,
-        pendingPlanEpoch.get("R2") == -1,
-        curEpoch < 3,
-        activePlanEpoch.get("R2") == curEpoch,
-        LEAVES.forall(l => phase.get(l) == LocalWorkingSlot implies activePlanEpoch.get(l) == curEpoch),
-        pendingPlanEpoch' = pendingPlanEpoch.set("R1", curEpoch + 1).set("R2", curEpoch + 1),
-        phase' = phase,
-        activePlanEpoch' = activePlanEpoch,
-        driftAccumMs' = driftAccumMs,
-        powerState' = powerState,
-        activeLockTtl' = activeLockTtl,
-        warmLockTtl' = warmLockTtl,
-        warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
-        volatileNeighborCacheValid' = volatileNeighborCacheValid,
-      }
-    },
-    {
-      val nextEpoch = pendingPlanEpoch.get("R1")
-      all {
-        nextEpoch > activePlanEpoch.get("R1"),
-        pendingPlanEpoch.get("R2") == nextEpoch,
-        activePlanEpoch' = activePlanEpoch.set("R1", nextEpoch).set("R2", nextEpoch),
-        pendingPlanEpoch' = pendingPlanEpoch.set("R1", -1).set("R2", -1),
-        phase' = phase,
-        driftAccumMs' = driftAccumMs,
-        powerState' = powerState,
-        activeLockTtl' = activeLockTtl,
-        warmLockTtl' = warmLockTtl,
-        warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
-        volatileNeighborCacheValid' = volatileNeighborCacheValid,
-      }
-    },
-    {
-      val curEpoch = activePlanEpoch.get("R1")
-      all {
-        pendingPlanEpoch.get("R1") > curEpoch,
-        pendingPlanEpoch.get("R2") > curEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch.set("R1", -1).set("R2", -1),
-        activePlanEpoch' = ALL_NODES.mapBy(n =>
-          if (not(REPEATERS.contains(n)) and activePlanEpoch.get(n) > curEpoch) curEpoch
-          else activePlanEpoch.get(n)
-        ),
-        phase' = phase,
-        driftAccumMs' = driftAccumMs,
-        powerState' = powerState,
-        activeLockTtl' = activeLockTtl,
-        warmLockTtl' = warmLockTtl,
-        warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
-        volatileNeighborCacheValid' = volatileNeighborCacheValid,
-      }
-    },
     {
       nondet n = oneOf(NON_REPEATERS)
       nondet isAct = oneOf(Set(true, false))
@@ -481,14 +460,7 @@ module ind_power_sleep_config {
         activeLockTtl' = activeLockTtl.set(n, nextA),
         warmLockTtl' = warmLockTtl.set(n, nextW),
         powerState' = powerState.set(n, lockFloor(nextA, nextW)),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, true),
-        phase' = phase,
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        driftAccumMs' = driftAccumMs,
         warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
       }
     },
     {
@@ -497,20 +469,12 @@ module ind_power_sleep_config {
       val nextA = if (relAct) 0 else activeLockTtl.get(n)
       val nextW = if (not(relAct)) 0 else warmLockTtl.get(n)
       val nextPwr = settleLowPower(false, nextA, nextW, warmCacheValid.get(n))
-      val nextVol = if (nextPwr == DeepSleep or nextPwr == PowerDown) false else volatileNeighborCacheValid.get(n)
       all {
         (relAct and activeLockTtl.get(n) > 0) or (not(relAct) and warmLockTtl.get(n) > 0),
         activeLockTtl' = activeLockTtl.set(n, nextA),
         warmLockTtl' = warmLockTtl.set(n, nextW),
         powerState' = powerState.set(n, nextPwr),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
-        phase' = phase,
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        driftAccumMs' = driftAccumMs,
         warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
       }
     },
     {
@@ -533,22 +497,7 @@ module ind_power_sleep_config {
             settleLowPower(false, na, nw, warmCacheValid.get(n))
           }
         ),
-        volatileNeighborCacheValid' = ALL_NODES.mapBy(n =>
-          if (REPEATERS.contains(n)) volatileNeighborCacheValid.get(n)
-          else {
-            val na = if (activeLockTtl.get(n) > deltaMs) activeLockTtl.get(n) - deltaMs else 0
-            val nw = if (warmLockTtl.get(n) > deltaMs) warmLockTtl.get(n) - deltaMs else 0
-            val np = settleLowPower(false, na, nw, warmCacheValid.get(n))
-            if (np == DeepSleep or np == PowerDown) false else volatileNeighborCacheValid.get(n)
-          }
-        ),
-        phase' = phase,
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        driftAccumMs' = driftAccumMs,
         warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
       }
     },
     {
@@ -557,76 +506,34 @@ module ind_power_sleep_config {
         activeLockTtl.get(n) == 0 and warmLockTtl.get(n) == 0,
         powerState.get(n) != DeepSleep,
         powerState' = powerState.set(n, DeepSleep),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, false),
-        phase' = phase,
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        driftAccumMs' = driftAccumMs,
         activeLockTtl' = activeLockTtl,
         warmLockTtl' = warmLockTtl,
         warmCacheValid' = warmCacheValid,
-        warmLeaseTtlS' = warmLeaseTtlS,
-        rtcValid' = rtcValid,
       }
     },
     {
       nondet n = oneOf(NON_REPEATERS)
-      nondet rtcOk = oneOf(Set(true, false))
-      nondet elapsedS = oneOf(Set(60, 3700))
-      val nextTtl = if (rtcOk and warmCacheValid.get(n) and warmLeaseTtlS.get(n) > elapsedS) warmLeaseTtlS.get(n) - elapsedS else 0
-      val nextWarm = rtcOk and warmCacheValid.get(n) and nextTtl > 0
-      val nextDrift = driftAccumMs.get(n) + (2 * 50 * elapsedS) / 1000 + 2
-      val nextPhase = if (not(rtcOk) or not(nextWarm) or nextDrift > 62) UnkeyedDiscovery else phase.get(n)
+      nondet nextWarm = oneOf(Set(true, false))
       all {
         powerState.get(n) == DeepSleep,
-        rtcValid' = rtcValid.set(n, rtcOk),
         warmCacheValid' = warmCacheValid.set(n, nextWarm),
-        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
-        driftAccumMs' = driftAccumMs.set(n, nextDrift),
-        phase' = phase.set(n, nextPhase),
         activeLockTtl' = activeLockTtl.set(n, 1000),
         powerState' = powerState.set(n, Active),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, false),
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
         warmLockTtl' = warmLockTtl,
       }
     },
     {
       nondet n = oneOf(NON_REPEATERS)
-      nondet elapsedS = oneOf(Set(600, 3600))
-      val nextTtl = if (warmLeaseTtlS.get(n) > elapsedS) warmLeaseTtlS.get(n) - elapsedS else 0
-      val nextWarm = rtcValid.get(n) and nextTtl > 0
-      val nextPhase = if (not(nextWarm) and phase.get(n) == LocalWorkingSlot) UnkeyedDiscovery else phase.get(n)
+      nondet nextWarm = oneOf(Set(true, false))
       val nextPwr = settleLowPower(false, activeLockTtl.get(n), warmLockTtl.get(n), nextWarm)
-      val nextVol = if (nextPwr == DeepSleep or nextPwr == PowerDown) false else volatileNeighborCacheValid.get(n)
       all {
-        warmCacheValid.get(n),
         warmCacheValid' = warmCacheValid.set(n, nextWarm),
-        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
-        phase' = phase.set(n, nextPhase),
         powerState' = powerState.set(n, nextPwr),
-        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
-        activePlanEpoch' = activePlanEpoch,
-        pendingPlanEpoch' = pendingPlanEpoch,
-        driftAccumMs' = driftAccumMs,
         activeLockTtl' = activeLockTtl,
         warmLockTtl' = warmLockTtl,
-        rtcValid' = rtcValid,
       }
     }
   }
-
-  val inv_two_phase_config_no_stranding =
-    REPEATERS.forall(r =>
-      LEAVES.forall(l =>
-        (phase.get(l) == LocalWorkingSlot) implies (
-          activePlanEpoch.get(l) == activePlanEpoch.get(r) or
-          activePlanEpoch.get(l) == pendingPlanEpoch.get(r) or
-          activePlanEpoch.get(r) - activePlanEpoch.get(l) <= 1
-        )
-      )
-    )
 
   val inv_sleep_lock_min_needed_now =
     ALL_NODES.forall(n =>
@@ -636,6 +543,167 @@ module ind_power_sleep_config {
       (hasLocks implies powerState.get(n) == lMin) and
       ((not(REPEATERS.contains(n)) and not(hasLocks)) implies powerState.get(n) != Active)
     )
+
+  val inv_all = inv_sleep_lock_min_needed_now
+
+  val ind_all = and(
+    powerState.in(ALL_NODES.setOfMaps(ALL_POWERS)),
+    activeLockTtl.in(ALL_NODES.setOfMaps(Int)),
+    warmLockTtl.in(ALL_NODES.setOfMaps(Int)),
+    warmCacheValid.in(ALL_NODES.setOfMaps(Bool)),
+    REPEATERS.forall(r =>
+      powerState.get(r) == Active and
+      warmCacheValid.get(r) and
+      activeLockTtl.get(r) == 0 and
+      warmLockTtl.get(r) == 0
+    ),
+    ALL_NODES.forall(n =>
+      activeLockTtl.get(n) >= 0 and
+      warmLockTtl.get(n) >= 0
+    ),
+    inv_all
+  )
+}
+
+module ind_deep_sleep_amnesia {
+  type NodeId = str
+  type RendezvousPhase = UnkeyedDiscovery | LocalWorkingSlot | SyncLostFallback
+  type PowerState = PowerDown | DeepSleep | WarmSleep | Active
+
+  pure val REPEATERS: Set[NodeId] = Set("R1", "R2")
+  pure val NON_REPEATERS: Set[NodeId] = Set("L1", "L2", "L3", "L4", "F1", "M1")
+  pure val ALL_NODES: Set[NodeId] = REPEATERS.union(NON_REPEATERS)
+  pure val ALL_PHASES: Set[RendezvousPhase] = Set(UnkeyedDiscovery, LocalWorkingSlot, SyncLostFallback)
+  pure val ALL_POWERS: Set[PowerState] = Set(PowerDown, DeepSleep, WarmSleep, Active)
+  pure val MAX_WARM_TTL_S: int = 3600
+
+  pure def settleWithLockFloor(lockFlr: PowerState, warmOk: bool): PowerState =
+    if (lockFlr == Active) Active
+    else if (lockFlr == WarmSleep or warmOk) WarmSleep
+    else DeepSleep
+
+  var phase: NodeId -> RendezvousPhase
+  var powerState: NodeId -> PowerState
+  var warmCacheValid: NodeId -> bool
+  var warmLeaseTtlS: NodeId -> int
+  var rtcValid: NodeId -> bool
+  var volatileNeighborCacheValid: NodeId -> bool
+
+  action init = all {
+    phase' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") LocalWorkingSlot else UnkeyedDiscovery),
+    powerState' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2") Active else if (n == "M1") WarmSleep else DeepSleep),
+    warmCacheValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
+    warmLeaseTtlS' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") MAX_WARM_TTL_S else 0),
+    rtcValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
+    volatileNeighborCacheValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
+  }
+
+  action step = any {
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet elapsedS = oneOf(Set(60, 600))
+      nondet driftExceeded = oneOf(Set(true, false))
+      nondet lockFlr = oneOf(Set(PowerDown, WarmSleep, Active))
+      val oldTtl = warmLeaseTtlS.get(n)
+      val nextTtl = if (warmCacheValid.get(n) and oldTtl > elapsedS) oldTtl - elapsedS else 0
+      val nextWarm = rtcValid.get(n) and warmCacheValid.get(n) and nextTtl > 0
+      val curPhase = phase.get(n)
+      val nextPhase =
+        if (not(nextWarm) or (curPhase == LocalWorkingSlot and driftExceeded)) {
+          if (curPhase == LocalWorkingSlot) SyncLostFallback else curPhase
+        } else curPhase
+      val nextPwr = settleWithLockFloor(lockFlr, nextWarm)
+      val nextVol = if (nextPwr == DeepSleep or nextPwr == PowerDown) false else volatileNeighborCacheValid.get(n)
+      all {
+        phase' = phase.set(n, nextPhase),
+        warmCacheValid' = warmCacheValid.set(n, nextWarm),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
+        powerState' = powerState.set(n, nextPwr),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
+        rtcValid' = rtcValid,
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet lockFlr = oneOf(Set(PowerDown, WarmSleep, Active))
+      val nextPwr = settleWithLockFloor(lockFlr, true)
+      all {
+        phase.get(n) == SyncLostFallback or phase.get(n) == UnkeyedDiscovery,
+        phase' = phase.set(n, LocalWorkingSlot),
+        rtcValid' = rtcValid.set(n, true),
+        warmCacheValid' = warmCacheValid.set(n, true),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, MAX_WARM_TTL_S),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, true),
+        powerState' = powerState.set(n, nextPwr),
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet lockFlr = oneOf(Set(PowerDown, WarmSleep, Active))
+      val nextPwr = settleWithLockFloor(lockFlr, warmCacheValid.get(n))
+      val nextVol =
+        if (lockFlr == Active or lockFlr == WarmSleep) true
+        else if (nextPwr == DeepSleep or nextPwr == PowerDown) false
+        else volatileNeighborCacheValid.get(n)
+      all {
+        powerState' = powerState.set(n, nextPwr),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
+        phase' = phase,
+        warmCacheValid' = warmCacheValid,
+        warmLeaseTtlS' = warmLeaseTtlS,
+        rtcValid' = rtcValid,
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      all {
+        powerState.get(n) != DeepSleep,
+        powerState' = powerState.set(n, DeepSleep),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, false),
+        phase' = phase,
+        warmCacheValid' = warmCacheValid,
+        warmLeaseTtlS' = warmLeaseTtlS,
+        rtcValid' = rtcValid,
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet rtcOk = oneOf(Set(true, false))
+      nondet elapsedS = oneOf(Set(60, 3700))
+      nondet driftExceeded = oneOf(Set(true, false))
+      val nextTtl = if (rtcOk and warmCacheValid.get(n) and warmLeaseTtlS.get(n) > elapsedS) warmLeaseTtlS.get(n) - elapsedS else 0
+      val nextWarm = rtcOk and warmCacheValid.get(n) and nextTtl > 0
+      val nextPhase = if (not(rtcOk) or not(nextWarm) or driftExceeded) UnkeyedDiscovery else phase.get(n)
+      all {
+        powerState.get(n) == DeepSleep,
+        rtcValid' = rtcValid.set(n, rtcOk),
+        warmCacheValid' = warmCacheValid.set(n, nextWarm),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
+        phase' = phase.set(n, nextPhase),
+        powerState' = powerState.set(n, Active),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, false),
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet elapsedS = oneOf(Set(600, 3600))
+      nondet lockFlr = oneOf(Set(PowerDown, WarmSleep, Active))
+      val nextTtl = if (warmLeaseTtlS.get(n) > elapsedS) warmLeaseTtlS.get(n) - elapsedS else 0
+      val nextWarm = rtcValid.get(n) and nextTtl > 0
+      val nextPhase = if (not(nextWarm) and phase.get(n) == LocalWorkingSlot) UnkeyedDiscovery else phase.get(n)
+      val nextPwr = settleWithLockFloor(lockFlr, nextWarm)
+      val nextVol = if (nextPwr == DeepSleep or nextPwr == PowerDown) false else volatileNeighborCacheValid.get(n)
+      all {
+        warmCacheValid.get(n),
+        warmCacheValid' = warmCacheValid.set(n, nextWarm),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
+        phase' = phase.set(n, nextPhase),
+        powerState' = powerState.set(n, nextPwr),
+        volatileNeighborCacheValid' = volatileNeighborCacheValid.set(n, nextVol),
+        rtcValid' = rtcValid,
+      }
+    }
+  }
 
   val inv_deep_sleep_amnesia_safe =
     ALL_NODES.forall(n =>
@@ -647,6 +715,77 @@ module ind_power_sleep_config {
       ))
     )
 
+  val inv_all = inv_deep_sleep_amnesia_safe
+
+  val ind_all = and(
+    phase.in(ALL_NODES.setOfMaps(ALL_PHASES)),
+    powerState.in(ALL_NODES.setOfMaps(ALL_POWERS)),
+    warmCacheValid.in(ALL_NODES.setOfMaps(Bool)),
+    warmLeaseTtlS.in(ALL_NODES.setOfMaps(Int)),
+    rtcValid.in(ALL_NODES.setOfMaps(Bool)),
+    volatileNeighborCacheValid.in(ALL_NODES.setOfMaps(Bool)),
+    REPEATERS.forall(r =>
+      powerState.get(r) == Active and
+      rtcValid.get(r) and
+      warmCacheValid.get(r)
+    ),
+    inv_all
+  )
+}
+
+module ind_warm_ttl {
+  type NodeId = str
+
+  pure val REPEATERS: Set[NodeId] = Set("R1", "R2")
+  pure val NON_REPEATERS: Set[NodeId] = Set("L1", "L2", "L3", "L4", "F1", "M1")
+  pure val ALL_NODES: Set[NodeId] = REPEATERS.union(NON_REPEATERS)
+  pure val MAX_WARM_TTL_S: int = 3600
+
+  var warmCacheValid: NodeId -> bool
+  var warmLeaseTtlS: NodeId -> int
+  var rtcValid: NodeId -> bool
+
+  action init = all {
+    warmCacheValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
+    warmLeaseTtlS' = ALL_NODES.mapBy(n => if (n == "R1" or n == "R2" or n == "M1") MAX_WARM_TTL_S else 0),
+    rtcValid' = ALL_NODES.mapBy(n => n == "R1" or n == "R2" or n == "M1"),
+  }
+
+  action step = any {
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet elapsedS = oneOf(Set(60, 600, 3600))
+      val oldTtl = warmLeaseTtlS.get(n)
+      val nextTtl = if (warmCacheValid.get(n) and oldTtl > elapsedS) oldTtl - elapsedS else 0
+      val nextWarm = rtcValid.get(n) and warmCacheValid.get(n) and nextTtl > 0
+      all {
+        warmCacheValid' = warmCacheValid.set(n, nextWarm),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
+        rtcValid' = rtcValid,
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      all {
+        rtcValid' = rtcValid.set(n, true),
+        warmCacheValid' = warmCacheValid.set(n, true),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, MAX_WARM_TTL_S),
+      }
+    },
+    {
+      nondet n = oneOf(NON_REPEATERS)
+      nondet rtcOk = oneOf(Set(true, false))
+      nondet elapsedS = oneOf(Set(60, 3700))
+      val nextTtl = if (rtcOk and warmCacheValid.get(n) and warmLeaseTtlS.get(n) > elapsedS) warmLeaseTtlS.get(n) - elapsedS else 0
+      val nextWarm = rtcOk and warmCacheValid.get(n) and nextTtl > 0
+      all {
+        rtcValid' = rtcValid.set(n, rtcOk),
+        warmCacheValid' = warmCacheValid.set(n, nextWarm),
+        warmLeaseTtlS' = warmLeaseTtlS.set(n, if (nextWarm) nextTtl else 0),
+      }
+    }
+  }
+
   val inv_warm_ttl_bounded =
     ALL_NODES.forall(n =>
       warmLeaseTtlS.get(n) >= 0 and
@@ -655,43 +794,13 @@ module ind_power_sleep_config {
       (not(warmCacheValid.get(n)) implies warmLeaseTtlS.get(n) == 0)
     )
 
-  val inv_all = and(
-    inv_two_phase_config_no_stranding,
-    inv_sleep_lock_min_needed_now,
-    inv_deep_sleep_amnesia_safe,
-    inv_warm_ttl_bounded
-  )
+  val inv_all = inv_warm_ttl_bounded
 
   val ind_all = and(
-    phase.in(ALL_NODES.setOfMaps(ALL_PHASES)),
-    activePlanEpoch.in(ALL_NODES.setOfMaps(Set(1, 2, 3))),
-    pendingPlanEpoch.in(ALL_NODES.setOfMaps(Set(-1, 2, 3))),
-    driftAccumMs.in(ALL_NODES.setOfMaps(Int)),
-    powerState.in(ALL_NODES.setOfMaps(ALL_POWERS)),
-    activeLockTtl.in(ALL_NODES.setOfMaps(Int)),
-    warmLockTtl.in(ALL_NODES.setOfMaps(Int)),
     warmCacheValid.in(ALL_NODES.setOfMaps(Bool)),
     warmLeaseTtlS.in(ALL_NODES.setOfMaps(Int)),
     rtcValid.in(ALL_NODES.setOfMaps(Bool)),
-    volatileNeighborCacheValid.in(ALL_NODES.setOfMaps(Bool)),
-    activePlanEpoch.get("R1") == activePlanEpoch.get("R2"),
-    pendingPlanEpoch.get("R1") == pendingPlanEpoch.get("R2"),
-    (pendingPlanEpoch.get("R1") == -1 or pendingPlanEpoch.get("R1") == activePlanEpoch.get("R1") + 1),
-    (pendingPlanEpoch.get("R1") != -1 implies
-      LEAVES.forall(l => phase.get(l) == LocalWorkingSlot implies activePlanEpoch.get(l) == activePlanEpoch.get("R1"))),
-    REPEATERS.forall(r =>
-      powerState.get(r) == Active and
-      rtcValid.get(r) and
-      warmCacheValid.get(r) and
-      activeLockTtl.get(r) == 0 and
-      warmLockTtl.get(r) == 0
-    ),
-    ALL_NODES.forall(n =>
-      activeLockTtl.get(n) >= 0 and
-      warmLockTtl.get(n) >= 0 and
-      driftAccumMs.get(n) >= 0 and
-      activePlanEpoch.get(n) <= activePlanEpoch.get("R1")
-    ),
+    REPEATERS.forall(r => rtcValid.get(r) and warmCacheValid.get(r)),
     inv_all
   )
 }
