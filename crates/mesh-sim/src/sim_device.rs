@@ -5,12 +5,13 @@
 //! forced-awake `WakeScheduler` job packing uniformly across all protocols inside `mesh-sim`.
 
 use meshanthrope_core::agent::{NodeOutput, OutputSink, RadioMode, TxId};
-use meshanthrope_core::boards::BoardTarget;
+use meshanthrope_core::boards::{BoardTarget, McuSleepCapabilities};
 use meshanthrope_core::power::PowerState;
 use meshanthrope_core::rtc_margin::{
     Confidence, Coverage, RtcMarginEstimator, RtcPolicy, DEFAULT_OBSERVE_MAX_GAP_MS,
 };
 use meshanthrope_device::battery::BatterySamplerPolicy;
+use meshanthrope_device::cadence::BleCompanionController;
 use meshanthrope_device::clocks::{
     plan_sleep_clocks, BoardClocks, BoardClocksTargetExt, CpuClockBoardExt, CpuClockProfile,
     SleepClockState, XtalProbeOutcome, RC_CAL_HOOK_ID, RTC_CLOCK_RETENTION_WORDS,
@@ -18,7 +19,7 @@ use meshanthrope_device::clocks::{
 use meshanthrope_device::radio_bridge::{DriverCommand, RadioBridge};
 use meshanthrope_device::retention::{RtcMarginRetention, RTC_MARGIN_RETENTION_WORDS};
 use meshanthrope_device::sleep_controller::{
-    BoardPowerPlan, PowerRail, RailDemand, SleepController,
+    BlePowerMode, BoardPowerPlan, PowerRail, RailDemand, SleepController,
 };
 use meshanthrope_device::sleep_lock::{ActiveWindowTracker, SleepLock, SleepLockPowerExt};
 use meshanthrope_device::wake_hooks::{HookSpec, WakePhase, WakeQueue, WakeScheduler};
@@ -37,11 +38,40 @@ const RC_CAL_INTERVAL_MS: u32 = 60_000;
 const BAT_OCV_INTERVAL_MS: u32 = 120_000;
 const HOUSEKEEPING_INTERVAL_MS: u32 = 60_000;
 
+/// Deterministic Rodie-calibrated `RC_SLOW` Q19 period offsets around `0x0008_0000` (`524_288`):
+/// `p50 ~ 630 ppm` (`~330` counts) with a `p95 ~ 3,145 ppm` (`1,649` counts) thermal/voltage tail
+/// (Rodie `OD-139` `2,898`-window TIMG0 measurements).
+const RODIE_RC_OFFSETS_Q19: [i32; 10] = [330, -330, 340, -320, 350, -310, 330, -340, 1_649, -330];
+
+/// Hardware-calibrated board quiescent draw in tenths of microamps while BLE is in
+/// `BlePowerMode::LowPower` (connected idle, `MA-66`):
+/// - `nRF52840` (`has_ext_xtal32k = true`, `StayConnected`): `+30 uA` (`+300` tenths-uA) over
+///   `WarmSleep` (`~0.86-0.91 mAh/d`).
+/// - `LilyGoTBeam` (`ESP32-S3` + `32.768 kHz` XTAL, `StayConnected`): `850 uA` (`~20.4 mAh/d`).
+/// - `XiaoEsp32S3WioSx1262` (`!has_ext_xtal32k`, `RC_SLOW` > 500 ppm BLE SCA forces
+///   `LPCLK_SEL_MAIN_XTAL` 40 MHz XTAL ON): `3,700 uA` (`3.7 mA`, `~88.8 mAh/d`).
+/// - `HeltecV3` (`!has_ext_xtal32k`, `LPCLK_SEL_MAIN_XTAL` + board regulator): `3,900 uA` (`3.9 mA`, `~93.6 mAh/d`).
+pub const fn ble_low_power_idle_tenths_ua(board: BoardTarget) -> u32 {
+    let p = board.profile();
+    match board {
+        BoardTarget::XiaoNrf52840Sx1262
+        | BoardTarget::Rak4631WisBlock
+        | BoardTarget::LilyGoTEcho => p.warm_sleep_tenths_ua.saturating_add(300),
+        BoardTarget::LilyGoTBeam => 8_500,
+        BoardTarget::XiaoEsp32S3WioSx1262 => 37_000,
+        BoardTarget::HeltecV3 => 39_000,
+    }
+}
+
 /// Per-node simulated device owning `meshanthrope-device` power, clock, retention, bridge,
-/// battery-OCV, and wake-packing state.
+/// battery-OCV, BLE companion idle policy, and wake-packing state.
 pub struct SimDevice {
     board: BoardTarget,
+    sleep_caps: McuSleepCapabilities,
     sleep_ctrl: SleepController,
+    ble_ctrl: BleCompanionController,
+    ble_last_eval_ms: u64,
+    ble_low_power_idle_ms: u64,
     sleep_lock: SleepLock,
     clock_state: SleepClockState,
     rtc_margin: RtcMarginEstimator,
@@ -112,7 +142,9 @@ impl SimDevice {
             max_overruns: 3,
         });
 
+        let sleep_caps = McuSleepCapabilities::for_board(board);
         let mut sleep_ctrl = SleepController::new(board);
+        let ble_ctrl = BleCompanionController::for_board(board, radio_rx_autonomous);
         let sleep_lock = SleepLock::new();
         let initial_plan = {
             let _deep = if radio_rx_autonomous {
@@ -125,7 +157,7 @@ impl SimDevice {
                 None,
                 sleep_lock.min_power_state(),
                 radio_rx_autonomous,
-                true,
+                false,
                 true,
             )
         };
@@ -137,7 +169,11 @@ impl SimDevice {
             );
         Self {
             board,
+            sleep_caps,
             sleep_ctrl,
+            ble_ctrl,
+            ble_last_eval_ms: 0,
+            ble_low_power_idle_ms: 0,
             sleep_lock,
             clock_state,
             rtc_margin,
@@ -170,16 +206,115 @@ impl SimDevice {
         self.uses_ext_xtal32k
     }
 
+    pub const fn sleep_capabilities(&self) -> McuSleepCapabilities {
+        self.sleep_caps
+    }
+
+    pub const fn ble_mode(&self) -> BlePowerMode {
+        self.ble_ctrl.mode()
+    }
+
+    pub const fn ble_low_power_idle_ms(&self) -> u64 {
+        self.ble_low_power_idle_ms
+    }
+
     pub const fn mcu_wake_burst_us(&self) -> u64 {
         self.mcu_low_mhz_us.saturating_add(self.mcu_high_mhz_us)
     }
 
-    /// Evaluates the current [`BoardPowerPlan`] using `SleepController::evaluate_with_autonomous_rx`.
+    fn sync_ble_rail(&mut self, now_ms: u64) {
+        if now_ms > self.ble_last_eval_ms {
+            let prev_mode = self.ble_ctrl.mode();
+            let next_mode = self.ble_ctrl.evaluate(now_ms);
+            if prev_mode == BlePowerMode::LowPower {
+                let dt_ms = if next_mode == BlePowerMode::LowPower {
+                    now_ms - self.ble_last_eval_ms
+                } else if let meshanthrope_device::cadence::BleIdlePolicy::DisconnectAfterIdle {
+                    idle_timeout_ms,
+                } = self.ble_ctrl.policy()
+                {
+                    (now_ms - self.ble_last_eval_ms).min(idle_timeout_ms as u64)
+                } else {
+                    now_ms - self.ble_last_eval_ms
+                };
+                self.ble_low_power_idle_ms = self.ble_low_power_idle_ms.saturating_add(dt_ms);
+            }
+            self.ble_last_eval_ms = now_ms;
+        }
+        self.sleep_ctrl.release_rail(PowerRail::Ble);
+        let ble_ttl = PowerRail::Ble.max_ttl_ms();
+        match self.ble_ctrl.mode() {
+            BlePowerMode::Off => {}
+            BlePowerMode::LowPower => {
+                let _ = self.sleep_ctrl.acquire_rail(
+                    PowerRail::Ble,
+                    RailDemand::LowPower,
+                    now_ms,
+                    ble_ttl,
+                );
+            }
+            BlePowerMode::Active => {
+                let _ = self.sleep_ctrl.acquire_rail(
+                    PowerRail::Ble,
+                    RailDemand::Active,
+                    now_ms,
+                    ble_ttl,
+                );
+            }
+        }
+    }
+
+    pub fn on_ble_connect(&mut self, now_ms: u64) -> BoardPowerPlan {
+        self.sync_ble_rail(now_ms);
+        self.ble_ctrl.on_connect(now_ms);
+        self.sync_ble_rail(now_ms);
+        self.evaluate_plan(now_ms, None)
+    }
+
+    pub fn on_ble_gatt_activity(&mut self, now_ms: u64) -> BoardPowerPlan {
+        self.sync_ble_rail(now_ms);
+        self.ble_ctrl.on_gatt_activity(now_ms);
+        self.sync_ble_rail(now_ms);
+        self.evaluate_plan(now_ms, None)
+    }
+
+    pub fn on_ble_gatt_idle(&mut self, now_ms: u64) -> BoardPowerPlan {
+        self.sync_ble_rail(now_ms);
+        self.ble_ctrl.on_gatt_idle(now_ms);
+        self.sync_ble_rail(now_ms);
+        self.evaluate_plan(now_ms, None)
+    }
+
+    pub fn on_ble_disconnect(&mut self, now_ms: u64) -> BoardPowerPlan {
+        self.sync_ble_rail(now_ms);
+        self.ble_ctrl.on_disconnect();
+        self.sync_ble_rail(now_ms);
+        self.evaluate_plan(now_ms, None)
+    }
+
+    /// Daily `mAh/day` attributable to BLE `BlePowerMode::LowPower` connected idle using
+    /// hardware-calibrated RC-vs-XTAL board draw (`ble_low_power_idle_tenths_ua`).
+    pub fn ble_low_power_idle_mah_per_day(&self, sim_duration_ms: u64) -> f64 {
+        if self.ble_low_power_idle_ms == 0 {
+            return 0.0;
+        }
+        let dur_s = (sim_duration_ms.max(1) as f64) / 1000.0;
+        let scale_to_day = 86_400.0 / dur_s;
+        let ble_ma = (ble_low_power_idle_tenths_ua(self.board) as f64) / 10_000.0;
+        let ble_h =
+            ((self.ble_low_power_idle_ms.min(sim_duration_ms) as f64) / 3_600_000.0) * scale_to_day;
+        ble_h * ble_ma
+    }
+
+    /// Evaluates the current [`BoardPowerPlan`] using `SleepController::evaluate_with_autonomous_rx`,
+    /// enforcing hardware `McuSleepCapabilities` and `BleCompanionController` idle policy.
     pub fn evaluate_plan(
         &mut self,
         now_ms: u64,
         radio_floor: Option<PowerState>,
     ) -> BoardPowerPlan {
+        self.sync_ble_rail(now_ms);
+        let timer_armed = self.next_timer_ms.is_some();
         let _deep_guard = if self.radio_rx_autonomous {
             Some(self.sleep_lock.acquire_no_deep_sleep())
         } else {
@@ -190,8 +325,8 @@ impl SimDevice {
             radio_floor,
             self.sleep_lock.min_power_state(),
             self.radio_rx_autonomous,
-            true,
-            self.next_timer_ms.is_some(),
+            false,
+            timer_armed,
         );
         self.last_plan = plan;
         plan
@@ -289,6 +424,8 @@ impl SimDevice {
                     .acquire_rail(PowerRail::Display, RailDemand::Active, now_ms, 10);
         }
         let plan = {
+            self.sync_ble_rail(now_ms);
+            let timer_armed = self.next_timer_ms.is_some();
             let _light = self.sleep_lock.acquire_no_light_sleep();
             let _deep = if self.radio_rx_autonomous {
                 Some(self.sleep_lock.acquire_no_deep_sleep())
@@ -300,8 +437,8 @@ impl SimDevice {
                 Some(PowerState::Active),
                 self.sleep_lock.min_power_state(),
                 self.radio_rx_autonomous,
-                true,
-                self.next_timer_ms.is_some(),
+                false,
+                timer_armed,
             )
         };
         self.last_plan = plan;
@@ -450,11 +587,9 @@ impl SimDevice {
                 self.wake_hook_active_us = self.wake_hook_active_us.saturating_add(elapsed as u64);
                 hook_total_us = hook_total_us.saturating_add(elapsed as u64);
                 if id == RC_CAL_HOOK_ID {
-                    let next_q19 = if self.rc_cal_runs.is_multiple_of(2) {
-                        0x0008_0020
-                    } else {
-                        0x0007_FFE0
-                    };
+                    let offset = RODIE_RC_OFFSETS_Q19
+                        [(self.rc_cal_runs as usize) % RODIE_RC_OFFSETS_Q19.len()];
+                    let next_q19 = 0x0008_0000_i32.saturating_add(offset) as u32;
                     if self.clock_state.record_rc_cal(next_q19) {
                         self.rc_cal_runs = self.rc_cal_runs.saturating_add(1);
                         let _ = self.rtc_margin.observe_at(

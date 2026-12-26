@@ -453,6 +453,16 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             configured_power
         };
 
+        let waking_from_amnesia = !self.is_always_on()
+            && crate::mission_sleep::power_state_triggers_amnesia(self.power_state());
+        let mut restored_reg_provisional = false;
+        if waking_from_amnesia && self.rtc_valid {
+            if let Some(ledger) = self.rtc_reg_ledger {
+                self.reg.restore_rtc_ledger(&ledger, now_ms);
+                restored_reg_provisional = true;
+            }
+        }
+
         let admitted = match self.reg.admit_tx(RegTxRequest {
             now_ms,
             region: self.cfg.region,
@@ -468,6 +478,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }) {
             Ok(tok) => tok,
             Err(_) => {
+                if restored_reg_provisional {
+                    self.reg
+                        .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+                }
                 self.link_tpc.reject_tx_attempt();
                 self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
                 if self.cfg.sim.is_spammer {
@@ -492,27 +506,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             len,
         }) {
             admitted.rollback(&mut self.reg);
+            if restored_reg_provisional {
+                self.reg
+                    .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+            }
             self.link_tpc.reject_tx_attempt();
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected);
         }
         admitted.commit();
 
-        if !self.is_always_on()
-            && matches!(
-                self.power_state(),
-                PowerState::DeepSleep | PowerState::PowerDown
-            )
-        {
-            let rec = restore_after_wake(
-                &mut self.cold,
-                &mut self.warm,
-                WakeKind::DeepSleepWake,
-                self.rtc_valid,
-                now_ms / 1_000,
-            );
-            self.rendezvous.phase = rec.next_phase;
-            let _ = self.link_tpc.wake_from_deep_sleep();
+        if waking_from_amnesia {
+            self.restore_on_deep_sleep_wake(now_ms, !restored_reg_provisional, true);
         }
         if let Some(commit) = tpc_commit {
             match commit {
@@ -648,7 +653,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.next_tx_id = tx_id.next();
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let ctx = self.power_eval_context_at(now_ms);
         match self.radio.ctrl.commit_tx_started(
             now_ms,
             tx_id,

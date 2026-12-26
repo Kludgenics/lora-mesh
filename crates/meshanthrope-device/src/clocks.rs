@@ -5,7 +5,8 @@ use meshanthrope_core::boards::BoardTarget;
 use meshanthrope_core::rtc_margin::ClockSource;
 
 pub use miser::clocks::{
-    clamp_sleep_clock_ppm, plan_sleep_clocks, BoardClocks, CpuClockProfile, LowFreqClockDiscovery,
+    clamp_sleep_clock_ppm, plan_sleep_clocks, BleIdleAction, BleIdlePolicy, BleSleepClockChoice,
+    BoardClocks, CpuClockProfile, LowFreqClockDiscovery, RtcClockRetention, RtcSlowClockChoice,
     SleepClockPlan, SleepClockState, XtalProbeOutcome, MAX_SLEEP_CLOCK_PPM, MIN_SLEEP_CLOCK_PPM,
     RC_CAL_HOOK_ID, RTC_CLOCK_PAYLOAD_WORDS, RTC_CLOCK_RETENTION_WORDS,
 };
@@ -106,6 +107,7 @@ mod tests {
             SleepClockState::load_from_storage(&words),
             Ok(SleepClockState::InternalRc {
                 accuracy_ppm: MAX_SLEEP_CLOCK_PPM,
+                ble_uses_main_xtal: false,
                 last_cal_period_q19: Some(0x0008_0000),
                 cal_runs: 0,
             })
@@ -113,7 +115,7 @@ mod tests {
 
         let mut illegal = [0u32; RTC_CLOCK_RETENTION_WORDS];
         assert!(RtcRetentionSlot::<2>::encode_to_slice(
-            RtcBlockTag::ClockPlan,
+            RtcBlockTag::CLOCK_PLAN,
             1,
             &[(1u32 << 19) | (1u32 << 17) | 30, 123],
             &mut illegal,

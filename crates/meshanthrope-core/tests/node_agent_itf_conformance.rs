@@ -424,6 +424,9 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
     );
 
     let mut cfg = AnchorAgentConfig::default_us915(0x1001, 1, NodeRoleKind::BatteryLeaf);
+    cfg.board = meshanthrope_core::boards::BoardTarget::LilyGoTBeam;
+    cfg.idle_sleep_policy =
+        meshanthrope_core::mission_sleep::IdleSleepPolicy::RetainWarmSramWhileJoined;
     cfg.sim.sim_duration_ms = 0; // continuous MCU operation (no 300 s sim cutoff)
                                  // Match the explicit constants modeled in `formal/quint/node_agent.qnt`.
     cfg.p2_suppress_util_pct = 40;

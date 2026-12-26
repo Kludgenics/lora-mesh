@@ -16,6 +16,7 @@
     { "field": "AnchorAgentConfig::node_idx", "reason": "per-node scenario index" },
     { "field": "AnchorAgentConfig::role", "reason": "per-node scenario topology role" },
     { "field": "AnchorAgentConfig::board", "reason": "per-node hardware board target" },
+    { "field": "AnchorAgentConfig::idle_sleep_policy", "reason": "hardware/conformance idle sleep retention policy (LowestWakeCapable in production/sim)" },
     { "field": "AnchorAgentConfig::power_source", "reason": "per-node mains vs battery hardware power" },
     { "field": "AnchorAgentConfig::join_time_ms", "reason": "per-node scenario join schedule" },
     { "field": "AnchorAgentConfig::region", "reason": "regulatory scenario regime (fixed by CLI --region)" },

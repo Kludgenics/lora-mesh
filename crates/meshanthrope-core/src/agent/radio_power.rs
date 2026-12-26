@@ -19,6 +19,8 @@
 //! unrepresentable at compile time.
 
 use crate::agent::{NodeOutput, OutputSink, RadioMode, TxId};
+use crate::boards::McuSleepCapabilities;
+use crate::mission_sleep::{resolve_mission_power_state, MissionSleepInputs};
 use crate::power::{PowerState, SleepLockError, SleepLockKind, SleepLockTable};
 use crate::toa::PhyModulation;
 
@@ -230,8 +232,12 @@ pub struct CadWakeToken(());
 pub struct PowerEvalContext {
     pub is_always_on: bool,
     pub uses_cad_wor: bool,
+    pub caps: McuSleepCapabilities,
     pub warm_cache_retained: bool,
     pub rtc_armed: bool,
+    pub unpersisted_work_pending: bool,
+    pub eu868_duty_cycle_debt_active: bool,
+    pub rtc_regulatory_ledger_retained: bool,
 }
 
 /// Idle target chosen by `settle_idle` for always-on nodes (e.g. working vs. discovery channel).
@@ -505,9 +511,21 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
     }
 
     pub fn has_active_tx_or_rx_lock(&self) -> bool {
-        self.has_sleep_lock(SleepLockKind::RadioTxActive)
-            || self.has_sleep_lock(SleepLockKind::RadioRxWindow)
-            || self.has_sleep_lock(SleepLockKind::DiscoveryDwell)
+        self.has_active_tx_or_rx_lock_at(self.last_eval_ms)
+    }
+
+    fn has_active_tx_or_rx_lock_at(&self, now_ms: u64) -> bool {
+        let tx_active = matches!(
+            self.state,
+            RadioPowerState::Tx { lock_until_ms, .. } if now_ms < lock_until_ms
+        );
+        let rx_active = self.rx_window().is_some_and(|w| {
+            matches!(
+                w.kind,
+                RxKind::Ordinary | RxKind::PostBeaconSnoop | RxKind::Discovery
+            ) && w.is_lock_active(now_ms)
+        });
+        tx_active || rx_active
     }
 
     /// Acquire a non-radio MCU/peripheral sleep lock (e.g., BLE, display, crypto handshake).
@@ -580,42 +598,34 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         }
     }
 
-    /// Reap expired locks and compute the exact `minimum-needed-now` `PowerState`.
-    /// Returns the newly computed `PowerState`.
+    /// Reap expired locks and compute the exact `minimum-needed-now` `PowerState` via
+    /// [`resolve_mission_power_state`]. Returns the newly computed `PowerState`.
     pub fn recompute_power_state(&mut self, now_ms: u64, ctx: PowerEvalContext) -> PowerState {
         self.last_eval_ms = now_ms;
         let _ = self.aux_locks.reap_expired(now_ms);
-        if ctx.is_always_on {
-            self.power_state = PowerState::Active;
-            return PowerState::Active;
-        }
         let radio_floor = self.radio_power_floor(now_ms);
-        let aux_active = self.aux_locks.active_count() > 0;
-        let aux_floor = if aux_active {
+        let aux_floor = if self.aux_locks.active_count() > 0 {
             Some(self.aux_locks.min_required_power_state())
         } else {
             None
         };
-        let next = match (radio_floor, aux_floor) {
-            (Some(r), Some(a)) => {
-                if r >= a {
-                    r
-                } else {
-                    a
-                }
-            }
-            (Some(r), None) => r,
-            (None, Some(a)) => a,
-            (None, None) => {
-                if ctx.warm_cache_retained {
-                    PowerState::WarmSleep
-                } else if ctx.rtc_armed {
-                    PowerState::DeepSleep
-                } else {
-                    PowerState::PowerDown
-                }
-            }
+        let radio_cad_or_autonomous_rx = match self.state {
+            RadioPowerState::CadArmed { expires_at_ms } => now_ms < expires_at_ms,
+            RadioPowerState::Rx(ref w) => w.kind == RxKind::CadWake && w.is_lock_active(now_ms),
+            _ => false,
         };
+        let next = resolve_mission_power_state(MissionSleepInputs {
+            is_always_on: ctx.is_always_on,
+            caps: ctx.caps,
+            radio_floor,
+            rail_or_aux_floor: aux_floor,
+            radio_cad_or_autonomous_rx,
+            timer_armed: ctx.rtc_armed,
+            unpersisted_work_pending: ctx.unpersisted_work_pending,
+            eu868_duty_cycle_debt_active: ctx.eu868_duty_cycle_debt_active,
+            rtc_regulatory_ledger_retained: ctx.rtc_regulatory_ledger_retained,
+            retain_warm_sram_session: ctx.warm_cache_retained,
+        });
         self.power_state = next;
         next
     }
@@ -798,8 +808,8 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
     }
 
     /// End a matching `RxKind` window early and settle to idle (`CadArmed` or `Sleep`),
-    /// committing only if `OutputSink` accepts `SetRadioMode`.
-    /// Replaces `finish_rx_listen` without bypassing `uses_cad_wor()` or manual lock rollback.
+    /// committing state and `power_state` strictly AFTER `OutputSink` accepts `SetRadioMode`
+    /// (zero mutation on rejection).
     pub fn end_rx_and_settle(
         &mut self,
         now_ms: u64,
@@ -808,7 +818,6 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         always_on_idle: Option<AlwaysOnIdleRx<RxMeta>>,
         out: &mut dyn OutputSink,
     ) -> bool {
-        self.recompute_power_state(now_ms, ctx);
         let RadioPowerState::Rx(win) = self.state else {
             return false;
         };
@@ -817,6 +826,7 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         }
         if ctx.is_always_on {
             if win.kind != RxKind::AlwaysOn && now_ms < win.until_ms {
+                self.recompute_power_state(now_ms, ctx);
                 return true;
             }
             return self.settle_idle(now_ms, ctx, always_on_idle, out);
@@ -889,8 +899,9 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
     ///
     /// - For always-on nodes, transitions to `always_on_idle` RX if wire mode changed.
     /// - For battery nodes, does nothing while in `Tx` or an unexpired `Rx` window;
-    ///   otherwise arms `CadArmed` (if `uses_cad_wor`) or enters `Sleep`, committing only
-    ///   after `OutputSink` accepts `SetRadioMode`.
+    ///   otherwise arms `CadArmed` (if `uses_cad_wor`) or enters `Sleep`, committing state
+    ///   and `power_state` strictly AFTER `OutputSink` accepts `SetRadioMode` (zero mutation
+    ///   on sink rejection).
     ///
     /// Returns `true` if `SetRadioMode` was either unnecessary or accepted; `false` if rejected.
     pub fn settle_idle(
@@ -900,12 +911,12 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
         always_on_idle: Option<AlwaysOnIdleRx<RxMeta>>,
         out: &mut dyn OutputSink,
     ) -> bool {
-        self.recompute_power_state(now_ms, ctx);
         if ctx.is_always_on {
             // Never overwrite an unexpired temporary non-AlwaysOn window (e.g. off-PHY
             // RxPhyLease, backbone window, Discovery dwell, or PostBeaconSnoop).
             if let Some(win) = self.rx_window() {
                 if win.kind != RxKind::AlwaysOn && now_ms < win.until_ms {
+                    self.recompute_power_state(now_ms, ctx);
                     return true;
                 }
             }
@@ -936,12 +947,16 @@ impl<TxMeta: Copy, RxMeta: Copy + Default> RadioController<TxMeta, RxMeta> {
                         self.state = RadioPowerState::Rx(next_win);
                     }
                 }
-                self.recompute_power_state(now_ms, ctx);
             }
+            self.recompute_power_state(now_ms, ctx);
             return true;
         }
 
-        if self.tx_active() || self.has_active_tx_or_rx_lock() || now_ms < self.rx_until_ms() {
+        if self.tx_active()
+            || self.has_active_tx_or_rx_lock_at(now_ms)
+            || now_ms < self.rx_until_ms()
+        {
+            self.recompute_power_state(now_ms, ctx);
             return true;
         }
 
@@ -1027,8 +1042,12 @@ mod tests {
         let ctx_cad = PowerEvalContext {
             is_always_on: false,
             uses_cad_wor: true,
+            caps: McuSleepCapabilities::for_board(crate::boards::BoardTarget::LilyGoTBeam),
             warm_cache_retained: false,
             rtc_armed: true,
+            unpersisted_work_pending: false,
+            eu868_duty_cycle_debt_active: false,
+            rtc_regulatory_ledger_retained: true,
         };
         let mut full = AgentOutputBuf::<0>::new();
         let mut out = AgentOutputBuf::<8>::new();

@@ -5,12 +5,17 @@
 //! pin assignments fail closed and fall back cleanly to [`BoardHardwareDefaults::for_board`].
 
 use meshanthrope_core::boards::{BoardTarget, McuKind, PinFunction, PinHoldLevel, RadioKind};
+pub use meshanthrope_core::boards::{McuSleepCapabilities, WakePinMask, WakePinSource};
 
 use crate::battery::BatteryChemistry;
 use crate::tlv::{crc16_ccitt_false, TlvError, TlvReader, TlvWriter};
 
 use miser::pins::PinError;
 pub use miser::pins::PIN_UNUSED;
+pub use miser::sleep_plan::{
+    InputPull as MiserInputPull, ResolvedDigitalInput, SleepPinPlan as MiserSleepPinPlan,
+    WakePinKind,
+};
 /// `"MHC1"` magic header bytes for Meshanthrope hardware configuration blobs.
 pub const CONFIG_MAGIC: [u8; 4] = *b"MHC1";
 /// Current `"MHC1"` TLV schema version.
@@ -355,7 +360,7 @@ impl BoardHardwareDefaults {
                 gnss_rx: PIN_UNUSED,
             },
             user_io: UserIoConfig {
-                btn0: PIN_UNUSED,
+                btn0: p.default_user_btn0_pin,
                 btn1: PIN_UNUSED,
                 led_pin: PIN_UNUSED,
                 i2c_sda: PIN_UNUSED,
@@ -363,6 +368,70 @@ impl BoardHardwareDefaults {
                 sensor_mask: 0,
             },
         }
+    }
+
+    /// Derives [`McuSleepCapabilities`] directly from this resolved `"MHC1"` peripheral config,
+    /// failing closed on any GPIO above [`McuKind::max_deep_sleep_wake_pin`] (`21` on ESP32-S3,
+    /// `47` on nRF52840).
+    pub const fn sleep_capabilities(&self) -> McuSleepCapabilities {
+        let max_wake = self.board_id.mcu_kind.max_deep_sleep_wake_pin();
+        let mut pins = WakePinMask::EMPTY;
+        if self.lora.dio1 != PIN_UNUSED && self.lora.dio1 <= max_wake {
+            pins = pins.with(WakePinSource::Dio1Radio);
+        }
+        if self.user_io.btn0 != PIN_UNUSED && self.user_io.btn0 <= max_wake {
+            pins = pins.with(WakePinSource::UserButton0);
+        }
+        if self.user_io.btn1 != PIN_UNUSED && self.user_io.btn1 <= max_wake {
+            pins = pins.with(WakePinSource::UserButton1);
+        }
+        if self.user_io.sensor_mask != 0 {
+            pins = pins.with(WakePinSource::SensorIrq);
+        }
+        McuSleepCapabilities {
+            deep_sleep_timer_wake: matches!(self.board_id.mcu_kind, McuKind::Esp32S3),
+            deep_sleep_retains_sram: false,
+            has_external_32k_xtal: self.board_id.board_target.profile().has_ext_xtal32k,
+            configured_wake_pins: pins,
+        }
+    }
+
+    /// Projects this board's configured wake pins onto [`MiserSleepPinPlan`] so `miser`'s
+    /// [`crate::sleep_lock::DeepSleepPermit::try_new`] can mint hardware-gated deep-sleep permits.
+    pub const fn to_miser_sleep_pin_plan(&self) -> MiserSleepPinPlan {
+        let mut plan = MiserSleepPinPlan::empty();
+        if self.lora.dio1 != PIN_UNUSED {
+            plan.wake_inputs[plan.wake_input_count] =
+                Some(ResolvedDigitalInput::powered_subsystem(
+                    0,
+                    self.lora.dio1,
+                    MiserInputPull::Down,
+                    false,
+                    true,
+                ));
+            plan.wake_input_count += 1;
+        }
+        if self.user_io.btn0 != PIN_UNUSED {
+            plan.wake_inputs[plan.wake_input_count] = Some(ResolvedDigitalInput::unconditional(
+                1,
+                self.user_io.btn0,
+                MiserInputPull::Up,
+                true,
+                true,
+            ));
+            plan.wake_input_count += 1;
+        }
+        if self.user_io.btn1 != PIN_UNUSED {
+            plan.wake_inputs[plan.wake_input_count] = Some(ResolvedDigitalInput::unconditional(
+                2,
+                self.user_io.btn1,
+                MiserInputPull::Up,
+                true,
+                true,
+            ));
+            plan.wake_input_count += 1;
+        }
+        plan
     }
 
     /// Validates all non-sentinel GPIO assignments for uniqueness (loop-free, zero scratch arrays).
@@ -973,5 +1042,29 @@ mod tests {
             resolve_board_peripherals(board, &dup[..dl]),
             (defaults, Some(ConfigError::DuplicatePin(12)))
         );
+    }
+
+    #[test]
+    fn board_defaults_sleep_capabilities_match_core_ssot() {
+        for board in BoardTarget::ALL {
+            let defaults = BoardHardwareDefaults::for_board(board);
+            assert!(
+                defaults.validate_pins().is_ok(),
+                "pin collision on {board:?}"
+            );
+            assert_eq!(
+                defaults.sleep_capabilities(),
+                McuSleepCapabilities::for_board(board),
+                "sleep_capabilities mismatch on {board:?}"
+            );
+        }
+
+        // Custom "MHC1" ESP32-S3 button on non-RTC GPIO 35 (> 21) must NOT count as DeepSleep wake.
+        let mut s3_non_rtc = BoardHardwareDefaults::for_board(BoardTarget::XiaoEsp32S3WioSx1262);
+        s3_non_rtc.user_io.btn0 = 35;
+        assert!(!s3_non_rtc
+            .sleep_capabilities()
+            .configured_wake_pins
+            .has_external_wake());
     }
 }

@@ -76,7 +76,7 @@ pub use sync::{compute_packed_batch_end_seq, SINGLE_FRAME_BUNDLE_PAYLOAD_MAX};
 pub(crate) use sync::{decode_varint_u32, encode_varint_u32, zigzag_decode_u32, zigzag_encode_i32};
 pub use timers::{evaluate_cursor_sync_timeout, CursorTimeoutDecision};
 
-use crate::boards::BoardTarget;
+use crate::boards::{BoardTarget, McuSleepCapabilities};
 use crate::codec::{
     decode_frame, encode_frame, BeaconFrame, DataBundleHeader, DataBundleReassembler, FrameHeader,
     HeaderProfile, MsgType, SyncCursorReq, TransportAdapter, BEACON_EXT_LEN, BEACON_MIN_LEN,
@@ -96,9 +96,12 @@ use crate::identity::{
     CryptoHash, CryptoVerifier, DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole,
 };
 use crate::mailbox::{insert_mailbox_generic, MailboxSlot, RecipientBloom64, RepTier};
+use crate::mission_sleep::{
+    power_state_triggers_amnesia, resolve_mission_power_state, IdleSleepPolicy, MissionSleepInputs,
+};
 use crate::persistence::{
-    restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
-    MAX_WORKING_CELL_TTL_S,
+    restore_after_wake, ColdState, RtcRegulatoryLedger, TtlLeaseMeta, WakeKind, WarmState,
+    WorkingCellLease, MAX_WORKING_CELL_TTL_S,
 };
 use crate::power::{apply_deep_sleep_amnesia, PowerState, SleepLockTable};
 use crate::reconcile::{
@@ -790,6 +793,9 @@ pub struct AnchorAgentConfig {
     pub role: NodeRoleKind,
     pub board: BoardTarget,
     pub power_source: PowerSource,
+    /// Policy controlling whether a joined battery node retains warm SRAM across idle periods
+    /// or drops to the lowest wake-capable sleep state (`LowestWakeCapable` default).
+    pub idle_sleep_policy: IdleSleepPolicy,
     pub join_time_ms: u64,
     pub region: SimRegime,
     pub base_phy: PhyModulation,
@@ -967,6 +973,7 @@ impl AnchorAgentConfig {
             role,
             board: Self::default_board_for_role(role),
             power_source: Self::default_power_for_role(role),
+            idle_sleep_policy: IdleSleepPolicy::LowestWakeCapable,
             join_time_ms: 0,
             region: SimRegime::Us915,
             base_phy: PhyModulation::SHORT_FAST,
@@ -1111,6 +1118,7 @@ impl AnchorAgentConfig {
             role,
             board: Self::default_board_for_role(role),
             power_source: Self::default_power_for_role(role),
+            idle_sleep_policy: IdleSleepPolicy::LowestWakeCapable,
             join_time_ms: 0,
             region: SimRegime::Eu868,
             base_phy: PhyModulation::SHORT_FAST,
@@ -1762,15 +1770,15 @@ impl VolatileRadioState {
         working_freq_hz: u32,
         base_phy: PhyModulation,
         until_ms: u64,
+        initial_sleep_power: PowerState,
     ) -> Self {
+        let ctrl = if is_always_on {
+            RadioController::new_initial(0, true, working_freq_hz, base_phy, until_ms)
+        } else {
+            RadioController::new_sleep_with_power(initial_sleep_power)
+        };
         Self {
-            ctrl: RadioController::new_initial(
-                0,
-                is_always_on,
-                working_freq_hz,
-                base_phy,
-                until_ms,
-            ),
+            ctrl,
             ctrl_queue: CtrlTxQueue::new(),
             pending_burst: PendingBurst::idle(),
             inter_anchor_sync_timer: sync_schedule::SingleFlightTimer::new(),
@@ -1913,6 +1921,7 @@ pub struct AnchorBeaconedAgent<
     rendezvous: RendezvousState,
     cold: ColdState,
     warm: WarmState,
+    rtc_reg_ledger: Option<RtcRegulatoryLedger>,
     rtc_valid: bool,
     rtc_armed: bool,
     ulp_cache: RtcBeaconCache,
@@ -2048,6 +2057,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             rendezvous: RendezvousState::new(false),
             cold,
             warm: WarmState::empty(),
+            rtc_reg_ledger: None,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2167,11 +2177,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 },
             });
         }
+        let caps = McuSleepCapabilities::for_board(cfg.board);
+        let initial_sleep_power = resolve_mission_power_state(MissionSleepInputs {
+            is_always_on,
+            caps,
+            radio_floor: None,
+            rail_or_aux_floor: None,
+            radio_cad_or_autonomous_rx: false,
+            timer_armed: true,
+            unpersisted_work_pending: false,
+            eu868_duty_cycle_debt_active: false,
+            rtc_regulatory_ledger_retained: caps.deep_sleep_timer_wake,
+            retain_warm_sram_session: false,
+        });
         let radio = VolatileRadioState::new_initial(
             is_always_on,
             cfg.working_freq_hz,
             cfg.base_phy,
             cfg.sim.sim_duration_ms.max(60_000),
+            initial_sleep_power,
         );
         let init_hop_cursor = cfg.node_idx as usize;
         Self {
@@ -2212,6 +2236,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             rendezvous: RendezvousState::new(is_always_on),
             cold,
             warm,
+            rtc_reg_ledger: None,
             rtc_valid: true,
             rtc_armed: true,
             ulp_cache: RtcBeaconCache::EMPTY,
@@ -2279,11 +2304,25 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 },
             });
         }
+        let caps = McuSleepCapabilities::for_board(cfg.board);
+        let initial_sleep_power = resolve_mission_power_state(MissionSleepInputs {
+            is_always_on,
+            caps,
+            radio_floor: None,
+            rail_or_aux_floor: None,
+            radio_cad_or_autonomous_rx: false,
+            timer_armed: true,
+            unpersisted_work_pending: false,
+            eu868_duty_cycle_debt_active: false,
+            rtc_regulatory_ledger_retained: caps.deep_sleep_timer_wake,
+            retain_warm_sram_session: false,
+        });
         let radio = VolatileRadioState::new_initial(
             is_always_on,
             cfg.working_freq_hz,
             cfg.base_phy,
             cfg.sim.sim_duration_ms.max(60_000),
+            initial_sleep_power,
         );
 
         let init_hop_cursor = cfg.node_idx as usize;
@@ -2322,6 +2361,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.rendezvous = RendezvousState::new(is_always_on);
         self.cold = cold;
         self.warm = warm;
+        self.rtc_reg_ledger = None;
         self.rtc_valid = true;
         self.rtc_armed = true;
         self.ulp_cache = RtcBeaconCache::EMPTY;
@@ -2471,6 +2511,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             now_ms / 1_000,
         );
         self.rtc_valid = false;
+        self.rtc_reg_ledger = None;
         self.leaf_sync
             .reset_with_views(&mut self.rendezvous, &mut self.warm, &mut self.ulp_cache);
         self.rendezvous.phase = rec.next_phase;
@@ -3235,24 +3276,119 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.util_pct = if pct > 100 { 100 } else { pct as u8 };
     }
 
+    fn has_unpersisted_volatile_work(&self) -> bool {
+        if self.uplinks.has_pending_work()
+            || !self.deferred_records.is_empty()
+            || !self.reg.dtn_queue_is_empty()
+            || !self.radio.ctrl_queue.is_empty()
+            || self.radio.pending_burst.is_some()
+            || !self.radio.pending_coalesce.is_empty()
+            || (self.cfg.role == NodeRoleKind::MobileFerry && !self.neg.is_empty())
+        {
+            return true;
+        }
+        let mut i = 0;
+        while i < MAX_PENDING_BODY_FETCHES {
+            if self.pending_body_fetches[i].occupied {
+                return true;
+            }
+            i += 1;
+        }
+        let mut r = 0;
+        while r < MAX_ACTIVE_REASSEMBLERS {
+            if self.reassemblers[r].occupied {
+                return true;
+            }
+            r += 1;
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn power_eval_context(&self) -> PowerEvalContext {
+        self.power_eval_context_at(self.now_ms)
+    }
+
+    pub(super) fn power_eval_context_at(&self, now_ms: u64) -> PowerEvalContext {
+        let caps = McuSleepCapabilities::for_board(self.cfg.board);
+        let retain_warm_sram = matches!(
+            self.cfg.idle_sleep_policy,
+            IdleSleepPolicy::RetainWarmSramWhileJoined
+        ) && self.rtc_valid
+            && self.warm.has_valid_working_lease();
         PowerEvalContext {
             is_always_on: self.is_always_on(),
             uses_cad_wor: self.uses_cad_wor(),
-            warm_cache_retained: self.rtc_valid && self.warm.has_valid_working_lease(),
+            caps,
+            warm_cache_retained: retain_warm_sram,
             rtc_armed: self.rtc_armed,
+            unpersisted_work_pending: self.has_unpersisted_volatile_work(),
+            eu868_duty_cycle_debt_active: self.reg.has_active_eu868_duty_debt_peek(now_ms),
+            rtc_regulatory_ledger_retained: caps.deep_sleep_timer_wake && self.rtc_valid,
         }
+    }
+
+    pub(super) const fn regional_dtn_cap(&self) -> u32 {
+        match self.cfg.region {
+            SimRegime::Eu868 => 360_000,
+            SimRegime::Us915 | SimRegime::Unknown => 60_000,
+        }
+    }
+
+    fn apply_amnesia_if_deep_sleep(&mut self, now_ms: u64, was_amnesia_sleep: bool) {
+        let pwr = self.power_state();
+        if power_state_triggers_amnesia(pwr) && !was_amnesia_sleep {
+            if pwr == PowerState::DeepSleep && self.rtc_valid {
+                self.rtc_reg_ledger = Some(self.reg.save_rtc_ledger(now_ms));
+            } else {
+                self.rtc_reg_ledger = None;
+            }
+            // Model true ESP32 SRAM loss across DeepSleep/PowerDown so wake paths MUST restore
+            // from `rtc_reg_ledger` rather than silently relying on host SRAM retention.
+            self.reg
+                .reset(self.cfg.node_idx as usize, self.regional_dtn_cap());
+            apply_deep_sleep_amnesia(&mut self.warm);
+            self.link_tpc.enter_deep_sleep();
+        }
+    }
+
+    pub(super) fn restore_on_deep_sleep_wake(
+        &mut self,
+        now_ms: u64,
+        restore_reg: bool,
+        update_rendezvous_phase: bool,
+    ) {
+        let rec = restore_after_wake(
+            &mut self.cold,
+            &mut self.warm,
+            WakeKind::DeepSleepWake,
+            self.rtc_valid,
+            now_ms / 1_000,
+        );
+        if restore_reg {
+            if self.rtc_valid {
+                if let Some(ledger) = self.rtc_reg_ledger.take() {
+                    self.reg.restore_rtc_ledger(&ledger, now_ms);
+                }
+            } else {
+                self.rtc_reg_ledger = None;
+            }
+        } else {
+            self.rtc_reg_ledger = None;
+        }
+        if update_rendezvous_phase {
+            self.rendezvous.phase = rec.next_phase;
+        }
+        let _ = self.link_tpc.wake_from_deep_sleep();
     }
 
     fn reap_and_eval_power(&mut self, now_ms: u64) {
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
-        let next_power = self.radio.ctrl.recompute_power_state(now_ms, ctx);
-        if matches!(next_power, PowerState::DeepSleep | PowerState::PowerDown) {
-            apply_deep_sleep_amnesia(&mut self.warm);
-            self.link_tpc.enter_deep_sleep();
-        }
+        let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
+        let ctx = self.power_eval_context_at(now_ms);
+        let _ = self.radio.ctrl.recompute_power_state(now_ms, ctx);
+        self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
     }
 
     fn open_rx_listen(
@@ -3283,7 +3419,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ) -> bool {
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let was_amnesia_sleep =
+            !self.is_always_on() && power_state_triggers_amnesia(self.power_state());
+        let ctx = self.power_eval_context_at(now_ms);
         let Ok(eff_until) = self.radio.ctrl.try_open_rx(
             now_ms,
             freq_hz,
@@ -3301,6 +3439,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return false;
         };
+        if was_amnesia_sleep {
+            self.restore_on_deep_sleep_wake(now_ms, true, kind != RxKind::Discovery);
+        }
 
         if should_arm_rx_reap_timer(
             self.is_always_on(),
@@ -3353,7 +3494,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let ctx = self.power_eval_context_at(now_ms);
         if let Some(idle) = self.always_on_idle_rx(now_ms) {
             if !self
                 .radio
@@ -3369,18 +3510,14 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     fn maybe_enter_sleep(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
+        let ctx = self.power_eval_context_at(now_ms);
         let idle = self.always_on_idle_rx(now_ms);
         if !self.radio.ctrl.settle_idle(now_ms, ctx, idle, out) {
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
+            return;
         }
-        if matches!(
-            self.power_state(),
-            PowerState::DeepSleep | PowerState::PowerDown
-        ) {
-            apply_deep_sleep_amnesia(&mut self.warm);
-            self.link_tpc.enter_deep_sleep();
-        }
+        self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
     }
 
     fn wake_from_cad(
@@ -3407,7 +3544,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let until_ms = now_ms.saturating_add(window_ms);
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let ctx = self.power_eval_context_at(now_ms);
         if let Ok(eff_until) = self
             .radio
             .ctrl
@@ -3450,43 +3587,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     fn finish_rx_listen(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
         let now_s = now_ms / 1_000;
         self.warm.reap_expired(self.rtc_valid, now_s);
-        let ctx = self.power_eval_context();
+        let was_amnesia_sleep = power_state_triggers_amnesia(self.power_state());
+        let ctx = self.power_eval_context_at(now_ms);
         let idle = self.always_on_idle_rx(now_ms);
         if !self
             .radio
             .ctrl
             .end_rx_and_settle(now_ms, RxKind::Ordinary, ctx, idle, out)
-            && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
-            && !self.radio.tx_active()
         {
-            self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
+            if self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary) && !self.radio.tx_active() {
+                self.stats.radio_output_rejected =
+                    self.stats.radio_output_rejected.saturating_add(1);
+            }
+            return;
         }
-        if matches!(
-            self.power_state(),
-            PowerState::DeepSleep | PowerState::PowerDown
-        ) {
-            apply_deep_sleep_amnesia(&mut self.warm);
-            self.link_tpc.enter_deep_sleep();
-        }
+        self.apply_amnesia_if_deep_sleep(now_ms, was_amnesia_sleep);
     }
 
     fn start_discovery_scan(&mut self, now_ms: u64, out: &mut dyn OutputSink) {
-        if !self.is_always_on()
-            && matches!(
-                self.power_state(),
-                PowerState::DeepSleep | PowerState::PowerDown
-            )
-        {
-            let rec = restore_after_wake(
-                &mut self.cold,
-                &mut self.warm,
-                WakeKind::DeepSleepWake,
-                self.rtc_valid,
-                now_ms / 1_000,
-            );
-            self.rendezvous.phase = rec.next_phase;
-            let _ = self.link_tpc.wake_from_deep_sleep();
-        }
         self.rendezvous.force_discovery_reset();
         let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();
         let seed_salt = (self.cfg.node_idx as u64).wrapping_mul(317) ^ now_ms.wrapping_mul(31);
@@ -3803,7 +3921,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.retry_leaf_scan(now_ms, out);
                 let now_s = now_ms / 1_000;
                 self.warm.reap_expired(self.rtc_valid, now_s);
-                let ctx = self.power_eval_context();
+                let ctx = self.power_eval_context_at(now_ms);
                 let Some(completed) = self.radio.ctrl.complete_tx(now_ms, tx_id, ctx) else {
                     return;
                 };

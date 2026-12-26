@@ -131,6 +131,21 @@ impl<const N: usize> UplinkAttemptTable<N> {
         }
     }
 
+    /// True if any slot holds a live attempt or unemitted timer/terminal-status obligation
+    /// (`DeferredInitial`, `PostTxRetry`, `PendingUplinkTimer`, or `Terminal { status_emitted: false }`).
+    pub const fn has_pending_work(&self) -> bool {
+        let mut i = 0;
+        while i < N {
+            if let Some(slot) = self.slots[i] {
+                if !slot.is_reusable() {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
     #[inline]
     fn alloc_gen(&mut self) -> u32 {
         let g = if self.next_gen == 0 { 1 } else { self.next_gen };
@@ -698,6 +713,17 @@ pub struct DeferredRecordTable<const N: usize> {
 impl<const N: usize> DeferredRecordTable<N> {
     pub const fn new() -> Self {
         Self { slots: [None; N] }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        let mut i = 0;
+        while i < N {
+            if self.slots[i].is_some() {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     pub fn clear(&mut self) {

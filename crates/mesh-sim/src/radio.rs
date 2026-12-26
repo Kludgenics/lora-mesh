@@ -12,10 +12,11 @@
 //!         `kani_proofs.rs` (`proof_check_tx_legal_eu868_all_subbands_and_us915_dwell`,
 //!                           `proof_sleep_lock_minimum_needed_now_and_bounded_release`)
 
-use meshanthrope_core::boards::BoardTarget;
+use meshanthrope_core::boards::{BoardTarget, McuSleepCapabilities};
 use meshanthrope_core::crypto::CipherSuite;
 use meshanthrope_core::discovery::{drift_guard_ms, RendezvousPhase, RendezvousState};
 use meshanthrope_core::identity::{DeviceCert, DeviceId, DeviceOwnerAcl, OwnerId, OwnerRole};
+use meshanthrope_core::mission_sleep::{resolve_mission_power_state, MissionSleepInputs};
 use meshanthrope_core::persistence::{
     restore_after_wake, ColdState, TtlLeaseMeta, WakeKind, WarmState, WorkingCellLease,
     MAX_WORKING_CELL_TTL_S,
@@ -450,6 +451,12 @@ pub struct NodeRadioState {
     pub warm: WarmState,
     pub rtc_valid: bool,
     pub rtc_armed: bool,
+    /// Optional hardware sleep-wake capability gate (`MA-66`). Left `None` by default so
+    /// legacy `lora_reconcile.itf.json` conformance replays remain untouched; enabled by
+    /// `SimEther` via [`Self::enable_mcu_sleep_caps`].
+    mcu_sleep_caps: Option<McuSleepCapabilities>,
+    /// Count of transitions into `PowerState::DeepSleep` (for `nRF52840 == 0` assertions).
+    pub deep_sleep_entries: u32,
     pub ulp_cache: RtcBeaconCacheWrapper,
     pub power_last_ms: u64,
     lock_expiries: [Option<(SleepLockKind, u64)>; 8],
@@ -554,6 +561,8 @@ impl NodeRadioState {
             warm,
             rtc_valid: true,
             rtc_armed: true,
+            mcu_sleep_caps: None,
+            deep_sleep_entries: 0,
             ulp_cache: RtcBeaconCacheWrapper {
                 inner: meshanthrope_core::ulp::RtcBeaconCache::EMPTY,
             },
@@ -578,6 +587,49 @@ impl NodeRadioState {
             legal_tx_allowed: 0,
             legal_tx_blocked: 0,
         }
+    }
+
+    /// Enable hardware `McuSleepCapabilities` enforcement (`MA-66`) so `nRF52840` nodes with an
+    /// armed timer stay in `WarmSleep` (`0` `DeepSleep` entries, zero SRAM/TPC amnesia) and
+    /// headless nodes without an external wake pin never brick in `DeepSleep`/`PowerDown`.
+    pub fn enable_mcu_sleep_caps(&mut self, caps: McuSleepCapabilities) {
+        self.mcu_sleep_caps = Some(caps);
+        self.power_state = self.clamp_power_state_for_caps(self.power_state);
+    }
+
+    pub const fn mcu_sleep_caps(&self) -> Option<McuSleepCapabilities> {
+        self.mcu_sleep_caps
+    }
+
+    fn clamp_power_state_for_caps(&self, raw: PowerState) -> PowerState {
+        let Some(caps) = self.mcu_sleep_caps else {
+            return raw;
+        };
+        let demand = match raw {
+            PowerState::Active => Some(PowerState::Active),
+            PowerState::WarmSleep => Some(PowerState::WarmSleep),
+            PowerState::DeepSleep | PowerState::PowerDown => None,
+        };
+        resolve_mission_power_state(MissionSleepInputs {
+            is_always_on: false,
+            caps,
+            radio_floor: demand,
+            rail_or_aux_floor: None,
+            radio_cad_or_autonomous_rx: false,
+            timer_armed: self.rtc_armed,
+            unpersisted_work_pending: false,
+            eu868_duty_cycle_debt_active: false,
+            rtc_regulatory_ledger_retained: caps.deep_sleep_timer_wake && self.rtc_valid,
+            retain_warm_sram_session: false,
+        })
+    }
+
+    fn set_power_state(&mut self, raw: PowerState) {
+        let next = self.clamp_power_state_for_caps(raw);
+        if next == PowerState::DeepSleep && self.power_state != PowerState::DeepSleep {
+            self.deep_sleep_entries = self.deep_sleep_entries.saturating_add(1);
+        }
+        self.power_state = next;
     }
 
     fn add_interval_union(
@@ -735,12 +787,13 @@ impl NodeRadioState {
                 let check_s = (next_t / 1_000).max(now_s);
                 self.warm.reap_expired(self.rtc_valid, check_s);
                 let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-                self.power_state = self.sleep_locks.evaluate_power_state(
+                let next_state = self.sleep_locks.evaluate_power_state(
                     next_t,
                     is_repeater,
                     warm_ok,
                     self.rtc_armed,
                 );
+                self.set_power_state(next_state);
                 if matches!(
                     self.power_state,
                     PowerState::DeepSleep | PowerState::PowerDown
@@ -776,9 +829,10 @@ impl NodeRadioState {
         let now_s = now_ms / 1000;
         self.warm.reap_expired(self.rtc_valid, now_s);
         let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-        self.power_state =
+        let next_state =
             self.sleep_locks
                 .evaluate_power_state(now_ms, is_repeater, warm_ok, self.rtc_armed);
+        self.set_power_state(next_state);
         if matches!(
             self.power_state,
             PowerState::DeepSleep | PowerState::PowerDown
@@ -828,9 +882,10 @@ impl NodeRadioState {
             }
         }
         let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-        self.power_state =
+        let next_state =
             self.sleep_locks
                 .evaluate_power_state(now_ms, is_repeater, warm_ok, self.rtc_armed);
+        self.set_power_state(next_state);
     }
 
     /// Release a sleep lock and transition down to the lowest safe power state (`DeepSleep` triggers amnesia).
@@ -845,9 +900,10 @@ impl NodeRadioState {
             }
         }
         let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-        self.power_state =
+        let next_state =
             self.sleep_locks
                 .evaluate_power_state(now_ms, is_repeater, warm_ok, self.rtc_armed);
+        self.set_power_state(next_state);
         if matches!(
             self.power_state,
             PowerState::DeepSleep | PowerState::PowerDown
@@ -867,9 +923,10 @@ impl NodeRadioState {
             }
         }
         let warm_ok = self.rtc_valid && self.warm.has_valid_working_lease();
-        self.power_state =
+        let next_state =
             self.sleep_locks
                 .evaluate_power_state(now_ms, is_repeater, warm_ok, self.rtc_armed);
+        self.set_power_state(next_state);
         if matches!(
             self.power_state,
             PowerState::DeepSleep | PowerState::PowerDown
@@ -889,7 +946,11 @@ impl NodeRadioState {
         if is_repeater || self.sleep_locks.active_count() > 0 {
             return false;
         }
-        self.power_state = PowerState::DeepSleep;
+        if self.clamp_power_state_for_caps(PowerState::DeepSleep) != PowerState::DeepSleep {
+            self.set_power_state(PowerState::WarmSleep);
+            return false;
+        }
+        self.set_power_state(PowerState::DeepSleep);
         apply_deep_sleep_amnesia(&mut self.warm);
         true
     }
@@ -916,9 +977,10 @@ impl NodeRadioState {
         let rec = restore_after_wake(cold, &mut self.warm, wake_kind, self.rtc_valid, now_s);
         self.rendezvous.phase = rec.next_phase;
         let warm_ok = rec.warm_working_valid;
-        self.power_state =
+        let next_state =
             self.sleep_locks
                 .evaluate_power_state(now_ms, is_repeater, warm_ok, self.rtc_armed);
+        self.set_power_state(next_state);
     }
 
     pub fn advance_buckets(&mut self, now_ms: u64) {

@@ -284,15 +284,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             self.power_state(),
             PowerState::DeepSleep | PowerState::PowerDown
         ) {
-            let rec = restore_after_wake(
-                &mut self.cold,
-                &mut self.warm,
-                WakeKind::DeepSleepWake,
-                self.rtc_valid,
-                now_ms / 1_000,
-            );
-            self.rendezvous.phase = rec.next_phase;
-            let _ = self.link_tpc.wake_from_deep_sleep();
+            self.restore_on_deep_sleep_wake(now_ms, true, true);
         }
 
         // Crystal/temp drift is evaluated once inside `on_beacon_tick` via

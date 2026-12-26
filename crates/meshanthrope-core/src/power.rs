@@ -8,6 +8,7 @@
 //!         `inv_sleep_lock_min_needed_now`, `inv_deep_sleep_amnesia_safe`),
 //!         `kani_proofs.rs` (`proof_sleep_lock_minimum_needed_now_and_bounded_release`)
 
+pub use crate::boards::{McuSleepCapabilities, WakePinMask, WakePinSource};
 use crate::persistence::WarmState;
 
 pub const MAX_DEFAULT_SLEEP_LOCKS: usize = 8;

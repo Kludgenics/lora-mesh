@@ -592,12 +592,17 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
     assert!(projected.evaluate_power_state(now_ms, false, false, true) == plan.mcu_state);
 
     let settled = ctrl.evaluate(now_ms + 6_000, None, false, false, true);
-    assert!(settled.mcu_state == PowerState::DeepSleep);
+    let can_timer_deep = ctrl.sleep_capabilities().deep_sleep_timer_wake;
+    if can_timer_deep {
+        assert!(settled.mcu_state == PowerState::DeepSleep && settled.apply_amnesia);
+    } else {
+        assert!(settled.mcu_state == PowerState::WarmSleep && !settled.apply_amnesia);
+    }
     assert!(settled.wifi == WifiPowerMode::Off);
     assert!(settled.ble == BlePowerMode::Off);
     assert!(settled.thread == ThreadPowerMode::Off);
     assert!(settled.flash == FlashPowerMode::DeepPowerDown);
-    assert!(settled.apply_gpio_holds && settled.apply_amnesia);
+    assert!(settled.apply_gpio_holds);
 
     // acquire_rail must not downgrade demand or shorten TTL, and reset() clears all leases.
     assert!(ctrl
@@ -612,7 +617,12 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
     );
     ctrl.reset();
     let after_reset = ctrl.evaluate(now_ms + 8_000, None, false, false, true);
-    assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.ble == BlePowerMode::Off);
+    if can_timer_deep {
+        assert!(after_reset.mcu_state == PowerState::DeepSleep && after_reset.apply_amnesia);
+    } else {
+        assert!(after_reset.mcu_state == PowerState::WarmSleep && !after_reset.apply_amnesia);
+    }
+    assert!(after_reset.ble == BlePowerMode::Off);
     kani::cover!(
         ctrl.supports_rail(PowerRail::Wifi) && wifi_active,
         "wifi active"
@@ -622,6 +632,14 @@ fn proof_sleep_controller_rails_thread_sed_flash_dpd_and_caps() {
         "thread sed"
     );
     kani::cover!(flash_write, "flash active blocks dpd");
+    kani::cover!(
+        can_timer_deep && settled.mcu_state == PowerState::DeepSleep,
+        "esp32 enters timer deep sleep"
+    );
+    kani::cover!(
+        !can_timer_deep && settled.mcu_state == PowerState::WarmSleep,
+        "nrf52840 stays in warm sleep with timer"
+    );
 }
 
 /// Proof #8: NOR `WordProgram` monotonicity, production `compute_boot_streak_words`,
@@ -1131,12 +1149,15 @@ fn proof_sleep_lock_nested_light_and_deep_guards() {
 /// symbolic `radio_floor`, `sleep_lock_floor`, `warm_cache_retained`, `rtc_armed`, `Display`,
 /// `Crypto`, `ExtFlash`, and `apply_radio_holds` / `SleepPinPlan::from_resolved_for_mode` safety.
 #[kani::proof]
+#[kani::unwind(10)]
+#[kani::solver(kissat)]
 fn proof_sleep_controller_autonomous_rx_allows_warm_sleep_and_forbids_deep_sleep() {
     use crate::clocks::CpuClockProfile;
     use meshanthrope_core::boards::PinFunction;
 
     let board_sel: u8 = kani::any();
-    let board = match board_sel % 6 {
+    kani::assume(board_sel < 6);
+    let board = match board_sel {
         0 => BoardTarget::XiaoNrf52840Sx1262,
         1 => BoardTarget::XiaoEsp32S3WioSx1262,
         2 => BoardTarget::HeltecV3,
@@ -1232,7 +1253,15 @@ fn proof_sleep_controller_autonomous_rx_allows_warm_sleep_and_forbids_deep_sleep
         && !warm_cache_retained
         && !rtc_armed
     {
-        assert!(plan.mcu_state == PowerState::PowerDown && plan.apply_amnesia);
+        if ctrl
+            .sleep_capabilities()
+            .configured_wake_pins
+            .has_external_wake()
+        {
+            assert!(plan.mcu_state == PowerState::PowerDown && plan.apply_amnesia);
+        } else {
+            assert!(plan.mcu_state == PowerState::WarmSleep && !plan.apply_amnesia);
+        }
     }
     kani::cover!(
         autonomous_rx && plan.mcu_state == PowerState::WarmSleep,
@@ -1244,7 +1273,16 @@ fn proof_sleep_controller_autonomous_rx_allows_warm_sleep_and_forbids_deep_sleep
     );
     kani::cover!(
         plan.mcu_state == PowerState::PowerDown,
-        "power-down reached when RTC unarmed"
+        "power-down reached when RTC unarmed and external wake pin present"
+    );
+    kani::cover!(
+        !rtc_armed
+            && !ctrl
+                .sleep_capabilities()
+                .configured_wake_pins
+                .has_external_wake()
+            && plan.mcu_state == PowerState::WarmSleep,
+        "headless board without external wake pin refuses PowerDown"
     );
 }
 
@@ -1267,17 +1305,17 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
     let new_payload: [u32; N] = [kani::any(), kani::any()];
     let mut ram = [0u32; N + 2];
     assert!(RtcRetentionSlot::<N>::encode_to_slice(
-        RtcBlockTag::ClockPlan,
+        RtcBlockTag::CLOCK_PLAN,
         1,
         &old_payload,
         &mut ram,
     ));
-    assert!(RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1) == Ok(old_payload));
+    assert!(RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::CLOCK_PLAN, 1) == Ok(old_payload));
 
     let cut: usize = (kani::any::<usize>() % (N + 2)) + 1;
     let mut step = 0usize;
     RtcRetentionSlot::<N>::write_committed(
-        RtcBlockTag::ClockPlan,
+        RtcBlockTag::CLOCK_PLAN,
         1,
         &new_payload,
         |idx, val| {
@@ -1290,7 +1328,7 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
     );
     assert!(step == N + 3);
     assert!(
-        RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1)
+        RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::CLOCK_PLAN, 1)
             == Err(RetentionError::EmptyOrTorn)
     );
 
@@ -1317,6 +1355,7 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
                 accuracy_ppm: raw_ppm,
             }
         },
+        hf_xtal_ble_lp_fallback: false,
     };
     let plan = plan_sleep_clocks(clocks, probe);
     assert!(plan.uses_ext_xtal32k == (has_xtal && probe == XtalProbeOutcome::Oscillating));
@@ -1343,28 +1382,30 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
         (
             SleepClockState::InternalRc {
                 accuracy_ppm: a,
+                ble_uses_main_xtal: a_main,
                 last_cal_period_q19: pa,
                 ..
             },
             Ok(SleepClockState::InternalRc {
                 accuracy_ppm: b,
+                ble_uses_main_xtal: b_main,
                 last_cal_period_q19: pb,
                 ..
             }),
         ) => {
-            assert!(a == b && pa == pb);
+            assert!(b == clamp_sleep_clock_ppm(a) && b_main == a_main && pa == pb);
         }
         _ => panic!("persisted clock state must roundtrip"),
     }
 
     // 3. Tag/version mismatch & strict InvalidPayload clock-flag validation.
     assert!(
-        RtcRetentionSlot::<2>::validate(&words, RtcBlockTag::MarginHistogram, 1)
+        RtcRetentionSlot::<2>::validate(&words, RtcBlockTag::MARGIN_HISTOGRAM, 1)
             == Err(RetentionError::TagOrVersionMismatch)
     );
     let mut bad_words = [0u32; RTC_CLOCK_RETENTION_WORDS];
     assert!(RtcRetentionSlot::<2>::encode_to_slice(
-        RtcBlockTag::ClockPlan,
+        RtcBlockTag::CLOCK_PLAN,
         1,
         &[(1u32 << 19) | (1u32 << 17) | 30, 99],
         &mut bad_words,
@@ -1376,17 +1417,202 @@ fn proof_clock_plan_rc_cal_gating_and_rtc_retention_torn_write_rejection() {
     kani::assume(bit_idx < 128);
     let mut flipped = words;
     flipped[bit_idx / 32] ^= 1u32 << (bit_idx % 32);
-    assert!(RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::ClockPlan, 1).is_err());
+    assert!(RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::CLOCK_PLAN, 1).is_err());
     assert!(
-        RtcRetentionSlot::<2>::validate(&words[..3], RtcBlockTag::ClockPlan, 1)
+        RtcRetentionSlot::<2>::validate(&words[..3], RtcBlockTag::CLOCK_PLAN, 1)
             == Err(RetentionError::EmptyOrTorn)
     );
 
     kani::cover!(cut == 1, "torn right after header invalidate");
     kani::cover!(cut == N + 2, "torn right before final commit");
     kani::cover!(
-        RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::ClockPlan, 1)
+        RtcRetentionSlot::<2>::validate(&flipped, RtcBlockTag::CLOCK_PLAN, 1)
             == Err(RetentionError::ChecksumMismatch),
         "single-bit flip caught by checksum"
     );
+}
+
+/// Proof #16: `BoardHardwareDefaults::sleep_capabilities()` parity with `McuSleepCapabilities::for_board`,
+/// `BleIdlePolicy::default_for_board` + `BleCompanionController` (`StayConnected` vs `DisconnectAfterIdle`
+/// with GATT activity reset), `BlePowerMode::LowPower` keeping `CpuClockProfile::LowMhz`, and missing-`DIO1`
+/// autonomous RX forcing `PowerState::Active`.
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::solver(kissat)]
+fn proof_ble_companion_controller_idle_policy_and_sleep_capabilities() {
+    use crate::cadence::{BleCompanionController, BleIdlePolicy, DEFAULT_RC_BLE_IDLE_TIMEOUT_MS};
+    use crate::clocks::CpuClockProfile;
+    use crate::config::{McuSleepCapabilities, WakePinMask, WakePinSource};
+
+    let board_sel: u8 = kani::any();
+    kani::assume(board_sel < 6);
+    let board = match board_sel {
+        0 => BoardTarget::XiaoNrf52840Sx1262,
+        1 => BoardTarget::XiaoEsp32S3WioSx1262,
+        2 => BoardTarget::HeltecV3,
+        3 => BoardTarget::Rak4631WisBlock,
+        4 => BoardTarget::LilyGoTBeam,
+        _ => BoardTarget::LilyGoTEcho,
+    };
+    let is_mains: bool = kani::any();
+
+    let defaults = BoardHardwareDefaults::for_board(board);
+    assert!(defaults.sleep_capabilities() == McuSleepCapabilities::for_board(board));
+
+    let mut ble = BleCompanionController::for_board(board, is_mains);
+    ble.on_connect(1_000);
+    assert!(ble.mode() == BlePowerMode::LowPower && ble.forbids_deep_sleep());
+
+    // Halfway through idle timeout, GATT activity resets the idle timer.
+    let mid_t = 1_000 + (DEFAULT_RC_BLE_IDLE_TIMEOUT_MS as u64 / 2);
+    assert!(ble.evaluate(mid_t) == BlePowerMode::LowPower);
+    ble.on_gatt_activity(mid_t);
+    assert!(ble.mode() == BlePowerMode::Active);
+    ble.on_gatt_idle(mid_t + 100);
+    assert!(ble.mode() == BlePowerMode::LowPower);
+
+    // Before full timeout after GATT idle, still connected on ALL boards.
+    let before_exp = mid_t + 100 + DEFAULT_RC_BLE_IDLE_TIMEOUT_MS as u64 - 1;
+    assert!(ble.evaluate(before_exp) == BlePowerMode::LowPower);
+
+    // At/after timeout: RC-only battery ESP32 disconnects to Off; XTAL/mains stays connected.
+    let at_exp = mid_t + 100 + DEFAULT_RC_BLE_IDLE_TIMEOUT_MS as u64;
+    let final_mode = ble.evaluate(at_exp);
+    if !is_mains && !board.profile().has_ext_xtal32k {
+        assert!(matches!(
+            ble.policy(),
+            BleIdlePolicy::DisconnectAfterIdle { .. }
+        ));
+        assert!(final_mode == BlePowerMode::Off && !ble.forbids_deep_sleep());
+    } else {
+        assert!(ble.policy() == BleIdlePolicy::StayConnected);
+        assert!(final_mode == BlePowerMode::LowPower && ble.forbids_deep_sleep());
+    }
+
+    // Connected BLE LowPower in SleepController holds >= WarmSleep AND CpuClockProfile::LowMhz.
+    let mut sc = SleepController::new(board);
+    assert!(sc
+        .acquire_rail(PowerRail::Ble, RailDemand::LowPower, 1_000, 5_000)
+        .is_ok());
+    let plan = sc.evaluate(1_000, None, false, false, true);
+    assert!(plan.ble == BlePowerMode::LowPower);
+    assert!(plan.mcu_state >= PowerState::WarmSleep && !plan.apply_amnesia);
+    assert!(plan.cpu_clock == CpuClockProfile::LowMhz);
+
+    // Missing DIO1 wake pin in "MHC1" with autonomous RX must stay PowerState::Active.
+    let no_dio1_caps = McuSleepCapabilities {
+        deep_sleep_timer_wake: true,
+        deep_sleep_retains_sram: false,
+        has_external_32k_xtal: false,
+        configured_wake_pins: WakePinMask::EMPTY.with(WakePinSource::UserButton0),
+    };
+    let mut sc_no_dio1 = SleepController::with_sleep_capabilities(
+        BoardTarget::XiaoEsp32S3WioSx1262,
+        sc.capabilities(),
+        no_dio1_caps,
+    );
+    let plan_no_dio1 = sc_no_dio1.evaluate_with_autonomous_rx(1_000, None, None, true, false, true);
+    assert!(plan_no_dio1.mcu_state == PowerState::Active && !plan_no_dio1.apply_amnesia);
+
+    kani::cover!(
+        final_mode == BlePowerMode::Off,
+        "rc-only battery esp32 disconnects after idle"
+    );
+    kani::cover!(
+        final_mode == BlePowerMode::LowPower && !is_mains,
+        "xtal battery board stays connected"
+    );
+    kani::cover!(
+        final_mode == BlePowerMode::LowPower && is_mains,
+        "mains board stays connected"
+    );
+}
+
+/// Proof #17: `RtcAllocator` non-overlapping `RtcSlotHandle<T>` carving (`RtcNonceGuardSlot` +
+/// `RtcWorkingCellSlot`) and `DeepSleepPermit::try_new` hardware wake-source gating (`HYP-06`).
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::solver(kissat)]
+fn proof_rtc_allocator_storable_handles_and_deep_sleep_permit() {
+    use crate::retention::{
+        RtcAllocator, RtcNonceGuardSlot, RtcWorkingCellSlot, RTC_RETENTION_MAGIC,
+    };
+    use crate::sleep_lock::{
+        DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, SleepLock,
+    };
+    use meshanthrope_core::crypto::RebootNonceGuard;
+    use meshanthrope_core::persistence::{TtlLeaseMeta, WorkingCellLease};
+
+    let mut bank = [0u32; 16];
+    let mut alloc = RtcAllocator::<RTC_RETENTION_MAGIC>::for_bank(&bank);
+    let h_nonce = alloc.carve::<RtcNonceGuardSlot>().unwrap();
+    let h_cell = alloc.carve::<RtcWorkingCellSlot>().unwrap();
+    assert!(h_nonce.base_word() as usize + h_nonce.word_len() <= h_cell.base_word() as usize);
+
+    let epoch: u32 = kani::any();
+    kani::assume(epoch >= 1);
+    let msg_counter: u32 = kani::any();
+    let nonce = RtcNonceGuardSlot(RebootNonceGuard {
+        reboot_epoch: epoch,
+        msg_counter,
+    });
+    let ttl_s: u32 = kani::any();
+    kani::assume(ttl_s >= 1);
+    let cell = RtcWorkingCellSlot(WorkingCellLease {
+        cell_id: kani::any(),
+        working_freq_hz: kani::any(),
+        epoch: kani::any(),
+        meta: TtlLeaseMeta {
+            issued_at_s: kani::any(),
+            ttl_s,
+        },
+    });
+    assert!(h_nonce.stash(&mut bank, &nonce).is_ok());
+    assert!(h_cell.stash(&mut bank, &cell).is_ok());
+    assert!(h_nonce.restore(&bank) == Ok(nonce));
+    assert!(h_cell.restore(&bank) == Ok(cell));
+
+    // DeepSleepPermit::try_new enforces nRF52840 !timer_wake and headless !external_wake.
+    let board_sel: u8 = kani::any();
+    kani::assume(board_sel < 6);
+    let board = match board_sel {
+        0 => BoardTarget::XiaoNrf52840Sx1262,
+        1 => BoardTarget::XiaoEsp32S3WioSx1262,
+        2 => BoardTarget::HeltecV3,
+        3 => BoardTarget::Rak4631WisBlock,
+        4 => BoardTarget::LilyGoTBeam,
+        _ => BoardTarget::LilyGoTEcho,
+    };
+    let timer_armed: bool = kani::any();
+    let defaults = BoardHardwareDefaults::for_board(board);
+    let caps = defaults.sleep_capabilities();
+    let pin_plan = defaults.to_miser_sleep_pin_plan();
+    let lock = SleepLock::new();
+    let ctx = DeepSleepWakeContext::wakeable(
+        board.profile().mcu.max_deep_sleep_wake_pin(),
+        caps.deep_sleep_timer_wake,
+        timer_armed,
+        false,
+    );
+    let permit = DeepSleepPermit::try_new(&lock, &pin_plan, ctx);
+    if timer_armed && !caps.deep_sleep_timer_wake {
+        assert!(matches!(
+            permit,
+            Err(DeepSleepDenyReason::TimerWakeUnsupported)
+        ));
+    } else if !timer_armed && !caps.configured_wake_pins.has_external_wake() {
+        assert!(matches!(permit, Err(DeepSleepDenyReason::NoWakeSource)));
+    } else {
+        assert!(permit.is_ok());
+    }
+
+    kani::cover!(
+        matches!(permit, Err(DeepSleepDenyReason::TimerWakeUnsupported)),
+        "nrf52840 refuses timer-armed deep sleep permit"
+    );
+    kani::cover!(
+        matches!(permit, Err(DeepSleepDenyReason::NoWakeSource)),
+        "headless board refuses unwakeable deep sleep permit"
+    );
+    kani::cover!(permit.is_ok(), "wakeable deep sleep permit minted");
 }

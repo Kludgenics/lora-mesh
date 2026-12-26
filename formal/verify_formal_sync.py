@@ -294,7 +294,7 @@ REQUIRED_REG_COMMANDS = (
     "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 120
+MIN_KANI_HARNESSES = 122
 
 
 def read_all_core_rs() -> str:
@@ -395,6 +395,12 @@ def check_kani_floor() -> list[str]:
         return [f"Kani harness count {len(harnesses)} < floor {MIN_KANI_HARNESSES}"]
     if "fn proof_link_tpc_owner_bounds_bypass_restore_and_reset(" not in src:
         return ["Missing required MA-65 Kani harness `proof_link_tpc_owner_bounds_bypass_restore_and_reset` in kani_proofs.rs"]
+    for harness in (
+        "proof_mission_sleep_wake_capabilities_and_duty_debt_bounds",
+        "proof_radio_controller_settle_idle_sink_rejection_non_mutation",
+    ):
+        if f"fn {harness}(" not in src:
+            return [f"Missing required MA-66 Kani harness `{harness}` in kani_proofs.rs"]
     return []
 
 
@@ -403,7 +409,7 @@ def check_forwarding_kani_floor() -> list[str]:
     for path, floor in (
         (MESHTASTIC_KANI, 5),
         (FORWARD_API_KANI, 2),
-        (DEVICE_KANI, 15),
+        (DEVICE_KANI, 17),
         (SIM_SCORING_KANI, 25),
         (APPS_KANI, 5),
         (APPS_STATE_DIGEST_KANI, 2),
@@ -417,6 +423,13 @@ def check_forwarding_kani_floor() -> list[str]:
         count = len(re.findall(r"#\[kani::proof\]", source))
         if count < floor:
             errors.append(f"{path} Kani harness count {count} < floor {floor}")
+        if path == DEVICE_KANI:
+            for harness in (
+                "proof_ble_companion_controller_idle_policy_and_sleep_capabilities",
+                "proof_rtc_allocator_storable_handles_and_deep_sleep_permit",
+            ):
+                if f"fn {harness}(" not in source:
+                    errors.append(f"Missing required MA-66/HYP-06 device Kani harness `{harness}` in {path}")
     return errors
 
 
@@ -1142,6 +1155,7 @@ def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
         "micro_anchor_tier",
         "micro_lateral_mesh",
         "link_tpc_adr",
+        "mission_sleep",
     )
     for name in specs:
         qnt_path = ROOT / "formal" / "quint" / f"{name}.qnt"

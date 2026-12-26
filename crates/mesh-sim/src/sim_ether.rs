@@ -1432,7 +1432,12 @@ impl<'a> SimEther<'a> {
             .enumerate()
             .map(|(i, nd)| {
                 let ppm = 20 + ((nd.id as u32 * 7) % 31);
-                NodeRadioState::with_profile(nd.board.to_core(), is_infra_node[i], ppm)
+                let board = nd.board.to_core();
+                let mut radio = NodeRadioState::with_profile(board, is_infra_node[i], ppm);
+                radio.enable_mcu_sleep_caps(
+                    meshanthrope_core::boards::McuSleepCapabilities::for_board(board),
+                );
+                radio
             })
             .collect();
         let sim_devices: Vec<crate::sim_device::SimDevice> = scenario

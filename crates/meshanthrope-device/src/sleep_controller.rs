@@ -5,7 +5,10 @@
 //! GNSS, Crypto, and SRAM retention — driven either by [`BoardTarget`] defaults or resolved
 //! `"MHC1"` TLV [`ResolvedBoardPeripherals`].
 
-use meshanthrope_core::boards::BoardTarget;
+use meshanthrope_core::boards::{BoardTarget, McuSleepCapabilities};
+use meshanthrope_core::mission_sleep::{
+    power_state_triggers_amnesia, resolve_mission_power_state, MissionSleepInputs,
+};
 use meshanthrope_core::power::{PowerState, SleepLockKind, SleepLockTable};
 
 use crate::clocks::CpuClockProfile;
@@ -205,6 +208,7 @@ pub struct BoardPowerPlan {
 pub struct SleepController {
     board: BoardTarget,
     caps: RailCapabilities,
+    sleep_caps: McuSleepCapabilities,
     leases: [RailLease; PowerRail::COUNT],
 }
 
@@ -213,6 +217,7 @@ impl SleepController {
         Self {
             board,
             caps: RailCapabilities::for_board(board),
+            sleep_caps: McuSleepCapabilities::for_board(board),
             leases: [RailLease::EMPTY; PowerRail::COUNT],
         }
     }
@@ -221,14 +226,29 @@ impl SleepController {
         Self {
             board,
             caps,
+            sleep_caps: McuSleepCapabilities::for_board(board),
+            leases: [RailLease::EMPTY; PowerRail::COUNT],
+        }
+    }
+
+    pub const fn with_sleep_capabilities(
+        board: BoardTarget,
+        caps: RailCapabilities,
+        sleep_caps: McuSleepCapabilities,
+    ) -> Self {
+        Self {
+            board,
+            caps,
+            sleep_caps,
             leases: [RailLease::EMPTY; PowerRail::COUNT],
         }
     }
 
     pub const fn from_resolved(resolved: &ResolvedBoardPeripherals) -> Self {
-        Self::with_capabilities(
+        Self::with_sleep_capabilities(
             resolved.board_id.board_target,
             RailCapabilities::from_resolved(resolved),
+            resolved.sleep_capabilities(),
         )
     }
 
@@ -238,6 +258,10 @@ impl SleepController {
 
     pub const fn capabilities(&self) -> RailCapabilities {
         self.caps
+    }
+
+    pub const fn sleep_capabilities(&self) -> McuSleepCapabilities {
+        self.sleep_caps
     }
 
     pub const fn supports_rail(&self, rail: PowerRail) -> bool {
@@ -325,7 +349,8 @@ impl SleepController {
         }
     }
 
-    /// Evaluates the deterministic [`BoardPowerPlan`] for the current instant.
+    /// Evaluates the deterministic [`BoardPowerPlan`] for the current instant via
+    /// [`resolve_mission_power_state`].
     pub fn evaluate(
         &mut self,
         now_ms: u64,
@@ -333,6 +358,66 @@ impl SleepController {
         is_always_on: bool,
         warm_cache_retained: bool,
         rtc_armed: bool,
+    ) -> BoardPowerPlan {
+        self.evaluate_mission(
+            now_ms,
+            radio_floor,
+            None,
+            is_always_on,
+            false,
+            warm_cache_retained,
+            rtc_armed,
+            false,
+            false,
+            self.sleep_caps.deep_sleep_timer_wake,
+        )
+    }
+
+    /// Evaluates [`BoardPowerPlan`] when an always-on radio (`SX1262` `RxContinuous`) can run
+    /// autonomously while the MCU sits in `PowerState::WarmSleep` (Light Sleep + `DIO1` wake).
+    ///
+    /// Unlike [`Self::evaluate`], `radio_rx_autonomous = true` raises the floor to
+    /// `PowerState::WarmSleep` (when `DIO1` wake is configured) or `PowerState::Active`
+    /// (when `DIO1` is missing in `"MHC1"`), and keeps `apply_radio_holds = false` so
+    /// `RfSwitchRxEn` and `TcxoEnable` are never parked low while the `SX1262` listens.
+    pub fn evaluate_with_autonomous_rx(
+        &mut self,
+        now_ms: u64,
+        radio_floor: Option<PowerState>,
+        sleep_lock_floor: Option<PowerState>,
+        radio_rx_autonomous: bool,
+        warm_cache_retained: bool,
+        rtc_armed: bool,
+    ) -> BoardPowerPlan {
+        self.evaluate_mission(
+            now_ms,
+            radio_floor,
+            sleep_lock_floor,
+            false,
+            radio_rx_autonomous,
+            warm_cache_retained,
+            rtc_armed,
+            false,
+            false,
+            self.sleep_caps.deep_sleep_timer_wake,
+        )
+    }
+
+    /// Full mission-sleep evaluator delegating directly to
+    /// [`meshanthrope_core::mission_sleep::resolve_mission_power_state`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_mission(
+        &mut self,
+        now_ms: u64,
+        radio_floor: Option<PowerState>,
+        sleep_lock_floor: Option<PowerState>,
+        is_always_on: bool,
+        radio_rx_autonomous: bool,
+        warm_cache_retained: bool,
+        rtc_armed: bool,
+        unpersisted_work_pending: bool,
+        eu868_duty_cycle_debt_active: bool,
+        rtc_regulatory_ledger_retained: bool,
     ) -> BoardPowerPlan {
         let _ = self.reap_expired(now_ms);
 
@@ -355,7 +440,7 @@ impl SleepController {
         let gnss_powered = self.active_demand(PowerRail::Gnss, now_ms).is_some();
         let ext_flash_active = self.active_demand(PowerRail::ExtFlash, now_ms).is_some();
 
-        let mut rail_floor: Option<PowerState> = None;
+        let mut rail_floor: Option<PowerState> = sleep_lock_floor;
         let mut i = 0;
         while i < PowerRail::ALL.len() {
             let r = PowerRail::ALL[i];
@@ -369,30 +454,18 @@ impl SleepController {
             i += 1;
         }
 
-        let mcu_state = if is_always_on {
-            PowerState::Active
-        } else {
-            match (radio_floor, rail_floor) {
-                (Some(r), Some(p)) => {
-                    if r >= p {
-                        r
-                    } else {
-                        p
-                    }
-                }
-                (Some(r), None) => r,
-                (None, Some(p)) => p,
-                (None, None) => {
-                    if warm_cache_retained {
-                        PowerState::WarmSleep
-                    } else if rtc_armed {
-                        PowerState::DeepSleep
-                    } else {
-                        PowerState::PowerDown
-                    }
-                }
-            }
-        };
+        let mcu_state = resolve_mission_power_state(MissionSleepInputs {
+            is_always_on,
+            caps: self.sleep_caps,
+            radio_floor,
+            rail_or_aux_floor: rail_floor,
+            radio_cad_or_autonomous_rx: radio_rx_autonomous,
+            timer_armed: rtc_armed,
+            unpersisted_work_pending,
+            eu868_duty_cycle_debt_active,
+            rtc_regulatory_ledger_retained,
+            retain_warm_sram_session: warm_cache_retained,
+        });
 
         let flash = if ext_flash_active {
             FlashPowerMode::Active
@@ -402,6 +475,7 @@ impl SleepController {
             FlashPowerMode::Standby
         };
 
+        // BlePowerMode::LowPower keeps CpuClockProfile::LowMhz so 80 MHz TIMG0 RC cal is never starved.
         let cpu_clock =
             if self.active_demand(PowerRail::Crypto, now_ms).is_some() || display_powered {
                 CpuClockProfile::HighMhz
@@ -412,7 +486,7 @@ impl SleepController {
         BoardPowerPlan {
             mcu_state,
             cpu_clock,
-            radio_rx_autonomous: false,
+            radio_rx_autonomous,
             wifi,
             ble,
             thread,
@@ -420,58 +494,9 @@ impl SleepController {
             display_powered,
             gnss_powered,
             apply_gpio_holds: mcu_state.is_low_power(),
-            apply_radio_holds: mcu_state.is_low_power(),
-            apply_amnesia: matches!(mcu_state, PowerState::DeepSleep | PowerState::PowerDown),
+            apply_radio_holds: mcu_state.is_low_power() && !radio_rx_autonomous,
+            apply_amnesia: power_state_triggers_amnesia(mcu_state),
         }
-    }
-
-    /// Evaluates [`BoardPowerPlan`] when an always-on radio (`SX1262` `RxContinuous`) can run
-    /// autonomously while the MCU sits in `PowerState::WarmSleep` (Light Sleep + `DIO1` wake).
-    ///
-    /// Unlike [`Self::evaluate`], `radio_rx_autonomous = true` raises the floor to
-    /// `PowerState::WarmSleep` (never `DeepSleep`/`PowerDown`) rather than pinning the MCU to
-    /// `PowerState::Active`, and keeps `apply_radio_holds = false` so `RfSwitchRxEn` and
-    /// `TcxoEnable` are never parked low while the `SX1262` listens.
-    pub fn evaluate_with_autonomous_rx(
-        &mut self,
-        now_ms: u64,
-        radio_floor: Option<PowerState>,
-        sleep_lock_floor: Option<PowerState>,
-        radio_rx_autonomous: bool,
-        warm_cache_retained: bool,
-        rtc_armed: bool,
-    ) -> BoardPowerPlan {
-        let mut plan = self.evaluate(
-            now_ms,
-            radio_floor,
-            false,
-            warm_cache_retained || radio_rx_autonomous,
-            rtc_armed,
-        );
-        let floor = match (plan.mcu_state, sleep_lock_floor) {
-            (cur, Some(sl)) if sl > cur => sl,
-            (cur, _) => cur,
-        };
-        plan.mcu_state = if radio_rx_autonomous && floor < PowerState::WarmSleep {
-            PowerState::WarmSleep
-        } else {
-            floor
-        };
-        plan.radio_rx_autonomous = radio_rx_autonomous;
-        plan.apply_gpio_holds = plan.mcu_state.is_low_power();
-        plan.apply_radio_holds = plan.mcu_state.is_low_power() && !radio_rx_autonomous;
-        plan.apply_amnesia = matches!(
-            plan.mcu_state,
-            PowerState::DeepSleep | PowerState::PowerDown
-        );
-        if self.active_demand(PowerRail::ExtFlash, now_ms).is_some() {
-            plan.flash = FlashPowerMode::Active;
-        } else if plan.mcu_state.is_low_power() && self.caps.flash_dpd {
-            plan.flash = FlashPowerMode::DeepPowerDown;
-        } else {
-            plan.flash = FlashPowerMode::Standby;
-        }
-        plan
     }
 
     /// Projects all active rail leases onto the formal 7-variant `SleepLockTable<8>`,
@@ -521,6 +546,13 @@ impl SleepController {
             i += 1;
         }
 
+        if !self.sleep_caps.deep_sleep_timer_wake {
+            active[2] = true;
+            if max_rem[2] == 0 {
+                max_rem[2] = SleepLockKind::SramSessionRetention.max_ttl_ms();
+            }
+        }
+
         let mut s = 0;
         while s < 3 {
             if active[s] {
@@ -563,14 +595,27 @@ mod tests {
         assert_eq!(p_thread.flash, FlashPowerMode::DeepPowerDown);
         assert!(!p_thread.apply_amnesia);
 
+        // nRF52840 cannot timer-wake from System OFF (DeepSleep), so with rtc_armed=true
+        // it settles to WarmSleep (~5.7 uA, 100% SRAM retained, zero amnesia).
         let p0 = nrf.evaluate(4_100, None, false, false, true);
-        assert_eq!(p0.mcu_state, PowerState::DeepSleep);
+        assert_eq!(p0.mcu_state, PowerState::WarmSleep);
         assert_eq!(p0.thread, ThreadPowerMode::Off);
         assert_eq!(p0.wifi, WifiPowerMode::Off);
         assert_eq!(p0.ble, BlePowerMode::Off);
         assert_eq!(p0.flash, FlashPowerMode::DeepPowerDown);
         assert!(p0.apply_gpio_holds);
-        assert!(p0.apply_amnesia);
+        assert!(!p0.apply_amnesia);
+
+        // Headless XiaoNrf52840 with rtc_armed=false also stays in WarmSleep (no external wake pin).
+        let p0_unarmed = nrf.evaluate(4_100, None, false, false, false);
+        assert_eq!(p0_unarmed.mcu_state, PowerState::WarmSleep);
+        assert!(!p0_unarmed.apply_amnesia);
+
+        // Button-equipped LilyGoTEcho with rtc_armed=false may enter PowerDown.
+        let mut techo = SleepController::new(BoardTarget::LilyGoTEcho);
+        let p_techo_pd = techo.evaluate(4_100, None, false, false, false);
+        assert_eq!(p_techo_pd.mcu_state, PowerState::PowerDown);
+        assert!(p_techo_pd.apply_amnesia);
 
         let mut s3 = SleepController::new(BoardTarget::HeltecV3);
         assert_eq!(
@@ -635,10 +680,11 @@ mod tests {
         let p_ble_still = nrf.evaluate(2_000, None, false, false, true);
         assert_eq!(p_ble_still.ble, BlePowerMode::Active);
 
-        // reset() clears all volatile leases immediately.
+        // reset() clears all volatile leases immediately; nRF52840 with rtc_armed stays WarmSleep.
         nrf.reset();
         let p_reset = nrf.evaluate(2_000, None, false, false, true);
-        assert_eq!(p_reset.mcu_state, PowerState::DeepSleep);
+        assert_eq!(p_reset.mcu_state, PowerState::WarmSleep);
+        assert!(!p_reset.apply_amnesia);
         assert_eq!(p_reset.ble, BlePowerMode::Off);
         assert_eq!(p_reset.thread, ThreadPowerMode::Off);
     }

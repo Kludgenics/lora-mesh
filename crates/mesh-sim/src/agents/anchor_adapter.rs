@@ -108,6 +108,7 @@ impl AnchorBeaconedSimAgent {
             node_idx: nd.id as u16,
             role,
             board: nd.board.to_core(),
+            idle_sleep_policy: meshanthrope_core::mission_sleep::IdleSleepPolicy::LowestWakeCapable,
             power_source: AnchorAgentConfig::default_power_for_role(role),
             join_time_ms: nd.join_time_ms,
             region: cfg.region.to_sim_regime(),

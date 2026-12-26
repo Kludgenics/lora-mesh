@@ -19,6 +19,7 @@ pub mod dtn;
 pub mod iblt;
 pub mod identity;
 pub mod mailbox;
+pub mod mission_sleep;
 pub mod persistence;
 pub mod power;
 pub mod rateless_iblt;

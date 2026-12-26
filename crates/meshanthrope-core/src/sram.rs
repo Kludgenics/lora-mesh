@@ -17,7 +17,7 @@ use crate::discovery::{ConfigEpochFsm, JoinAdmissionTable, RendezvousState};
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue};
 use crate::identity::{CryptoHash, CryptoVerifier};
 use crate::mailbox::MailboxSlot;
-use crate::persistence::{ColdState, WarmState};
+use crate::persistence::{ColdState, RtcRetainedState, WarmState};
 use crate::power::SleepLockTable;
 use crate::reconcile::{MmrLog, NegentropyStore};
 use crate::records::ScopedRecordStore;
@@ -78,6 +78,10 @@ pub const NRF52840_CORE_RECON_CAP_BYTES: usize = 24_576; // 24 KB (MmrLog<512> +
 pub const NRF52840_LEAF_FULL_CAP_BYTES: usize = 28_672; // 28 KB (W=512, M=32, ext1+ext2+ext3)
 pub const NRF52840_ANCHOR_CAP_BYTES: usize = 36_864; // 36 KB (W=512, M=64, P=64)
 pub const ESP32S3_ANCHOR_CAP_BYTES: usize = 73_728; // 72 KB (W=1024, M=128, P=64)
+/// Total ESP32-S3 RTC Fast/Slow RAM capacity (`8 KiB`).
+pub const ESP32_RTC_TOTAL_RAM_BYTES: usize = 8_192;
+/// Hard compile-time budget for [`RtcRetainedState`] (`4 KiB`, leaving `>= 4 KiB` for ROM/ULP/bootloader).
+pub const ESP32_RTC_BUDGET_BYTES: usize = 4_096;
 
 #[cfg(feature = "ext2")]
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +132,7 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<ScopedRecordStore<32, 2_048>>() <= 4_608);
 const _: () = assert!(size_of::<ScopedRecordStore<128, 16_384>>() <= 26_624);
+const _: () = assert!(size_of::<RtcRetainedState>() <= ESP32_RTC_BUDGET_BYTES);
 
 #[cfg(test)]
 mod tests {
@@ -149,5 +154,6 @@ mod tests {
         );
         assert!(size_of::<ScopedRecordStore<32, 2_048>>() <= 4_608);
         assert!(size_of::<ScopedRecordStore<128, 16_384>>() <= 26_624);
+        assert!(size_of::<RtcRetainedState>() <= ESP32_RTC_BUDGET_BYTES);
     }
 }

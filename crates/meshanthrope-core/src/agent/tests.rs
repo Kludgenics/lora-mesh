@@ -7158,3 +7158,172 @@ fn eu868_micro_anchor_coded_repair_uses_split_ch_p1_and_updates_last_ma_reply_ms
     assert_eq!(ma.stats.sack_repairs_sent, 1);
     assert_eq!(ma.radio.last_ma_reply_ms, 5_000);
 }
+
+#[test]
+fn esp32_eu868_record_tx_wake_from_deep_sleep_preserves_presleep_and_wakeup_duty_debt() {
+    // 0. nRF52840 battery leaf initializes in WarmSleep (never illegal DeepSleep at t = 0).
+    let nrf_cfg = AnchorAgentConfig::default_eu868(0xE101, 1, NodeRoleKind::BatteryLeaf);
+    let nrf_leaf = AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(
+        nrf_cfg,
+        DeterministicTestHash,
+    );
+    assert_eq!(nrf_leaf.power_state(), PowerState::WarmSleep);
+
+    // 1. ESP32-S3 battery leaf (LilyGoTBeam) in EU868 settles into DeepSleep, saving RtcRegulatoryLedger
+    //    and simulating SRAM reset on `self.reg`.
+    let mut cfg = AnchorAgentConfig::default_eu868(0xE102, 2, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::LilyGoTBeam;
+    cfg.enable_uplink_ack = false;
+    cfg.active_chat_hold_ms = 0;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Wake into Active RX, seed EU868 h1.7 (869.525 MHz, subband 7, 10% = 360_000_000 us/hr)
+    // so only ~90 ms remains, then settle Active -> DeepSleep!
+    let t_sleep = 10_000u64;
+    assert!(leaf.open_rx_listen(
+        t_sleep - 200,
+        cfg.working_freq_hz,
+        cfg.base_phy,
+        t_sleep - 10,
+        false,
+        &mut out
+    ));
+    assert_eq!(leaf.power_state(), PowerState::Active);
+    let h17_cap_us = leaf.reg.eu_buckets()[7].max_airtime_us;
+    leaf.reg
+        .set_eu_used_for_test(7, t_sleep, h17_cap_us - 90_000);
+    leaf.maybe_enter_sleep(t_sleep, &mut out);
+    assert_eq!(leaf.power_state(), PowerState::DeepSleep);
+    assert!(leaf.rtc_reg_ledger.is_some());
+    assert!(leaf.link_tpc.in_deep_sleep());
+    // SRAM reset in DeepSleep wiped `self.reg` until wake restores from `rtc_reg_ledger`.
+    assert_eq!(leaf.reg.eu_buckets()[7].used_airtime_us, 0);
+
+    // 2. Wake directly from DeepSleep via RecordTx #1 -> MUST restore pre-sleep debt BEFORE admit_tx,
+    //    transmit TX #1, and retain BOTH pre-sleep debt AND TX #1's airtime charge!
+    let t_wake = t_sleep + 100;
+    out.clear();
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: t_wake,
+            event_id: 701,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: test_rec_idx(701, 0xE102, t_wake as u32, 6),
+            body: b"wake01",
+        },
+        &mut out,
+    );
+    let tx1_id = out
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::RadioTx { tx_id, .. } => Some(tx_id),
+            _ => None,
+        })
+        .expect("1st wakeup RecordTx must fit in remaining 45 ms EU868 budget");
+    assert!(!leaf.link_tpc.in_deep_sleep());
+    assert!(leaf.rtc_reg_ledger.is_none());
+    let used_after_tx1 = leaf.reg.eu_buckets()[7].used_airtime_us;
+    assert!(
+        used_after_tx1 > h17_cap_us - 90_000,
+        "wakeup TX #1 must preserve pre-sleep debt AND add wakeup packet ToA (got {used_after_tx1})"
+    );
+    complete_tx(&mut leaf, t_wake + 50, &mut out);
+    let _ = tx1_id;
+
+    // 3. Immediate RecordTx #2 MUST be blocked by EU868 1-hour duty-cycle ceiling!
+    let blocked_before = leaf.stats.legal_tx_blocked;
+    out.clear();
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: t_wake + 60,
+            event_id: 702,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: test_rec_idx(702, 0xE102, (t_wake + 60) as u32, 6),
+            body: b"wake02",
+        },
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })),
+        "2nd immediate EU868 TX must be blocked by preserved pre-sleep + wakeup duty debt"
+    );
+    assert!(leaf.stats.legal_tx_blocked > blocked_before);
+}
+
+#[test]
+fn esp32_beacon_tick_wake_from_deep_sleep_restores_link_tpc_and_rtc_ledger() {
+    let mut cfg = AnchorAgentConfig::default_eu868(0xE202, 3, NodeRoleKind::BatteryLeaf);
+    cfg.board = BoardTarget::LilyGoTBeam;
+    cfg.enable_tpc = true;
+    cfg.enable_uplink_ack = false;
+    cfg.active_chat_hold_ms = 0;
+    cfg.beacon_interval_s = 60;
+    let mut leaf =
+        AnchorBeaconedAgent::<16, DeterministicTestHash>::new_unchecked(cfg, DeterministicTestHash);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Join cell 0xA001 via beacon at t = 1_000 ms, then charge EU868 duty debt and settle to DeepSleep.
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        cell_id: 0xA001,
+        beacon_seq: 1,
+        epoch: 1,
+        util_pct: 5,
+        active_cnt: 1,
+        cell_state_fp: 0x1111,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    };
+    let mut bcn_body = [0u8; BEACON_EXT_LEN];
+    let bcn_len = bcn.encode(&mut bcn_body);
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: cfg.working_freq_hz,
+            phy: cfg.base_phy,
+            rssi_dbm: -80,
+            snr_db_x4: 32,
+            bytes: &bcn_body[..bcn_len],
+        },
+        &mut out,
+    );
+    leaf.reg.set_eu_used_for_test(7, 2_000, 10_000_000);
+    leaf.maybe_enter_sleep(5_000, &mut out);
+    assert_eq!(leaf.power_state(), PowerState::DeepSleep);
+    assert!(leaf.link_tpc.in_deep_sleep());
+    assert!(leaf.rtc_reg_ledger.is_some());
+
+    // Fire scheduled BeaconTick -> Listen -> open_rx_listen must restore LinkTpcOwner AND rtc_reg_ledger!
+    let tick_at = out
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::BeaconTick,
+            } => Some(at_ms),
+            _ => None,
+        })
+        .expect("beacon RX must arm TimerId::BeaconTick");
+    out.clear();
+    leaf.step(
+        NodeInput::Timer {
+            now_ms: tick_at,
+            timer_id: TimerId::BeaconTick,
+        },
+        &mut out,
+    );
+    assert_eq!(leaf.power_state(), PowerState::Active);
+    assert!(
+        !leaf.link_tpc.in_deep_sleep(),
+        "BeaconTick wake from DeepSleep must clear LinkTpcOwner::in_deep_sleep"
+    );
+    assert!(leaf.rtc_reg_ledger.is_none());
+    assert!(
+        leaf.reg.has_active_eu868_duty_debt(tick_at),
+        "BeaconTick wake from DeepSleep must restore EU868 duty-cycle debt from RtcRegulatoryLedger"
+    );
+}

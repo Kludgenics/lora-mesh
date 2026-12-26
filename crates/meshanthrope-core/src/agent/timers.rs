@@ -290,9 +290,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 attempt,
                 gen,
             } => {
-                if now_ms >= self.radio.rx_until_ms() {
-                    self.maybe_enter_sleep(now_ms, out);
-                }
                 let backoff =
                     350 + ((self.cfg.node_idx as u64 * 131 + attempt as u64 * 257) % 1_100);
                 match self.uplinks.on_ack_check_timeout(
@@ -321,6 +318,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         }
                         self.uplinks.flush_obligations(out);
                     }
+                }
+                if now_ms >= self.radio.rx_until_ms() {
+                    self.maybe_enter_sleep(now_ms, out);
                 }
             }
             TimerId::P2pFallbackCheck { event_id, gen } => {

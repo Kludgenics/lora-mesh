@@ -61,6 +61,17 @@ pub enum McuKind {
     Esp32S3 = 1,
 }
 
+impl McuKind {
+    /// Highest GPIO pin index capable of waking the MCU from `DeepSleep` / `PowerDown`
+    /// (`nRF52840`: `P0.00..=P1.15` = `47`; `ESP32-S3`: `RTC_GPIO0..=21` = `21`).
+    pub const fn max_deep_sleep_wake_pin(self) -> u8 {
+        match self {
+            Self::Nrf52840 => 47,
+            Self::Esp32S3 => 21,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RadioKind {
@@ -101,6 +112,79 @@ pub struct GpioHold {
     pub hold_level: PinHoldLevel,
 }
 
+/// Hardware wake pin categories used by [`WakePinMask`] and [`McuSleepCapabilities`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WakePinSource {
+    /// LoRa `DIO1` interrupt pin. Valid ONLY when radio CAD or autonomous continuous RX is armed;
+    /// cannot wake the MCU from `RadioMode::Sleep` where `TcxoEnable=Low` / `RfSwitchRxEn=Low`.
+    Dio1Radio = 1 << 0,
+    UserButton0 = 1 << 1,
+    UserButton1 = 1 << 2,
+    SensorIrq = 1 << 3,
+    VbusOrPmu = 1 << 4,
+}
+
+/// Private-field bitmask of configured hardware wake sources (zero `pub u8` bitflags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WakePinMask(u8);
+
+impl WakePinMask {
+    pub const EMPTY: Self = Self(0);
+
+    const EXTERNAL_WAKE_BITS: u8 = (WakePinSource::UserButton0 as u8)
+        | (WakePinSource::UserButton1 as u8)
+        | (WakePinSource::SensorIrq as u8)
+        | (WakePinSource::VbusOrPmu as u8);
+
+    pub const fn with(self, src: WakePinSource) -> Self {
+        Self(self.0 | (src as u8))
+    }
+
+    pub const fn without(self, src: WakePinSource) -> Self {
+        Self(self.0 & !(src as u8))
+    }
+
+    pub const fn contains(self, src: WakePinSource) -> bool {
+        (self.0 & (src as u8)) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// True if at least one non-radio external wake source (`UserButton0 | UserButton1 | SensorIrq | VbusOrPmu`)
+    /// is configured, capable of waking the MCU when the radio is in `RadioMode::Sleep` and no timer is armed.
+    pub const fn has_external_wake(self) -> bool {
+        (self.0 & Self::EXTERNAL_WAKE_BITS) != 0
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Hardware sleep & wake capabilities derived from SSOT [`BoardProfile`] or `"MHC1"` TLV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McuSleepCapabilities {
+    /// True if the MCU can wake from `PowerState::DeepSleep` on an RTC timer (ESP32-S3: `true`;
+    /// nRF52840 System OFF stops the 32.768 kHz RTC: `false`).
+    pub deep_sleep_timer_wake: bool,
+    /// True if main SRAM survives `PowerState::DeepSleep` (`false` on both nRF52840 System OFF
+    /// and ESP32-S3 Deep Sleep; nRF52840 retains 256 KiB SRAM in `WarmSleep` / System ON).
+    pub deep_sleep_retains_sram: bool,
+    /// True if an external 32.768 kHz crystal is populated (required for `<= 500 ppm` BLE Light Sleep).
+    pub has_external_32k_xtal: bool,
+    /// Configured hardware wake pins on this board.
+    pub configured_wake_pins: WakePinMask,
+}
+
+impl McuSleepCapabilities {
+    pub const fn for_board(board: BoardTarget) -> Self {
+        board.profile().sleep_capabilities()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardProfile {
     pub id: BoardTarget,
@@ -113,6 +197,8 @@ pub struct BoardProfile {
     pub ble_off_required: bool,
     pub usb_uart_power_gate: bool,
     pub gpio_holds: &'static [GpioHold],
+    /// Default user/boot wake button GPIO (`0xFF` = unused / headless).
+    pub default_user_btn0_pin: u8,
     /// Deep sleep quiescent draw in tenths of microamps (10 = 1.0 uA).
     pub deep_sleep_tenths_ua: u32,
     /// Warm sleep quiescent draw in tenths of microamps.
@@ -136,8 +222,28 @@ pub struct BoardProfile {
 }
 
 impl BoardProfile {
+    /// Both `nRF52840` (`System OFF` `1.5-3.0 uA`, wakes via full Cortex-M reset) and `ESP32-S3`
+    /// (`DeepSleep`, retains only 8 KiB RTC RAM) wipe main SRAM in `DeepSleep`.
+    /// `nRF52840` retains 256 KiB SRAM + LFXO RTC in `WarmSleep` (`System ON`, `5.7-8.0 uA`).
     pub const fn retains_sram_in_deep_sleep(&self) -> bool {
-        matches!(self.mcu, McuKind::Nrf52840)
+        let _ = self.mcu;
+        false
+    }
+
+    pub const fn sleep_capabilities(&self) -> McuSleepCapabilities {
+        let mut pins = WakePinMask::EMPTY;
+        if self.has_hold_for(PinFunction::Dio1Wake) {
+            pins = pins.with(WakePinSource::Dio1Radio);
+        }
+        if self.default_user_btn0_pin != 0xFF {
+            pins = pins.with(WakePinSource::UserButton0);
+        }
+        McuSleepCapabilities {
+            deep_sleep_timer_wake: matches!(self.mcu, McuKind::Esp32S3),
+            deep_sleep_retains_sram: self.retains_sram_in_deep_sleep(),
+            has_external_32k_xtal: self.has_ext_xtal32k,
+            configured_wake_pins: pins,
+        }
     }
 
     pub const fn has_wifi(&self) -> bool {
@@ -373,8 +479,9 @@ pub static XIAO_NRF52840_SX1262: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &XIAO_NRF52840_HOLDS,
-    deep_sleep_tenths_ua: 15, // 1.5 uA
-    warm_sleep_tenths_ua: 57, // 5.66 uA rounded
+    default_user_btn0_pin: 0xFF, // headless (pin 0 is RadioReset)
+    deep_sleep_tenths_ua: 15,    // 1.5 uA
+    warm_sleep_tenths_ua: 57,    // 5.66 uA rounded
     mcu_light_sleep_tenths_ua: 57,
     radio_rx_tenths_ma: 46,
     mcu_active_low_mhz_tenths_ma: 15,
@@ -397,6 +504,7 @@ pub static XIAO_ESP32_S3_WIO_SX1262: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &XIAO_ESP32_S3_HOLDS,
+    default_user_btn0_pin: 0,           // GPIO0 / RTC_GPIO0 BOOT button
     deep_sleep_tenths_ua: 150,          // ~15 uA custom / 45 uA mod
     warm_sleep_tenths_ua: 800,          // light sleep w/ RTC & radio retention
     mcu_light_sleep_tenths_ua: 6000,    // 0.6 mA ESP32-S3 Light Sleep w/ SRAM + DIO1 wake
@@ -421,6 +529,7 @@ pub static HELTEC_V3: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &HELTEC_V3_HOLDS,
+    default_user_btn0_pin: 0, // GPIO0 / RTC_GPIO0 PRG button
     deep_sleep_tenths_ua: 180,
     warm_sleep_tenths_ua: 900,
     mcu_light_sleep_tenths_ua: 6500, // 0.65 mA ESP32-S3 Light Sleep w/ SRAM + DIO1 wake
@@ -445,6 +554,7 @@ pub static RAK4631_WISBLOCK: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &RAK4631_HOLDS,
+    default_user_btn0_pin: 0xFF, // headless (pin 42 is RadioNss)
     deep_sleep_tenths_ua: 20,
     warm_sleep_tenths_ua: 57,
     mcu_light_sleep_tenths_ua: 57,
@@ -469,6 +579,7 @@ pub static LILYGO_T_BEAM: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &LILYGO_TBEAM_HOLDS,
+    default_user_btn0_pin: 0, // GPIO0 / RTC_GPIO0 USER button
     deep_sleep_tenths_ua: 350,
     warm_sleep_tenths_ua: 1200,
     mcu_light_sleep_tenths_ua: 7000, // 0.70 mA ESP32-S3 Light Sleep w/ PMU
@@ -493,6 +604,7 @@ pub static LILYGO_T_ECHO: BoardProfile = BoardProfile {
     ble_off_required: true,
     usb_uart_power_gate: true,
     gpio_holds: &LILYGO_TECHO_HOLDS,
+    default_user_btn0_pin: 42, // P1.10 user/touch button
     deep_sleep_tenths_ua: 30,
     warm_sleep_tenths_ua: 80,
     mcu_light_sleep_tenths_ua: 80,
@@ -530,5 +642,41 @@ mod tests {
         assert!(HELTEC_V3.has_hold_for(PinFunction::VextPeripheral));
         assert!(LILYGO_T_BEAM.has_hold_for(PinFunction::GnssPower));
         assert!(LILYGO_T_ECHO.has_hold_for(PinFunction::EinkPower));
+
+        for board in BoardTarget::ALL {
+            let p = board.profile();
+            let caps = McuSleepCapabilities::for_board(board);
+            assert!(!p.retains_sram_in_deep_sleep());
+            assert!(!caps.deep_sleep_retains_sram);
+            assert_eq!(caps.has_external_32k_xtal, p.has_ext_xtal32k);
+            assert!(caps.configured_wake_pins.contains(WakePinSource::Dio1Radio));
+            match p.mcu {
+                McuKind::Nrf52840 => {
+                    assert!(!caps.deep_sleep_timer_wake);
+                    assert!(caps.has_external_32k_xtal);
+                }
+                McuKind::Esp32S3 => {
+                    assert!(caps.deep_sleep_timer_wake);
+                }
+            }
+        }
+        assert!(
+            !McuSleepCapabilities::for_board(BoardTarget::XiaoNrf52840Sx1262)
+                .configured_wake_pins
+                .has_external_wake()
+        );
+        assert!(
+            !McuSleepCapabilities::for_board(BoardTarget::Rak4631WisBlock)
+                .configured_wake_pins
+                .has_external_wake()
+        );
+        assert!(McuSleepCapabilities::for_board(BoardTarget::LilyGoTEcho)
+            .configured_wake_pins
+            .has_external_wake());
+        assert!(
+            McuSleepCapabilities::for_board(BoardTarget::XiaoEsp32S3WioSx1262)
+                .configured_wake_pins
+                .has_external_wake()
+        );
     }
 }

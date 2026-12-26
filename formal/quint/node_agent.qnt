@@ -368,7 +368,7 @@ module node_agent {
   action stepUplinkAckCheck(atMs: int, eventId: int, attempt: int): bool = {
     val canRetry = attempt < UPLINK_RETRY_LIMIT
     val nextRetry = if (canRetry and attempt + 1 > pendingRetryCount) attempt + 1 else pendingRetryCount
-    val nextPwr = settleSleepPower(warmValid, rtcValid)
+    val nextPwr = if (canRetry) WarmSleep else settleSleepPower(warmValid, rtcValid)
     val prevTxDone = match lastInput {
       | InTxDone(_) => true
       | _ => false

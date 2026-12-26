@@ -6,6 +6,7 @@
 //! by the type system rather than ad-hoc manual bucket restoration.
 
 use crate::dtn::{AirtimeBucket, DtnPriorityQueue, DtnQueueItem, Priority};
+use crate::persistence::RtcRegulatoryLedger;
 use crate::regulatory::{
     check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets, is_freq_in_regional_band,
     legal_fhss_channels_for_phy, select_tx_channel, subband_or_ch_for_freq, AirtimeTokenBucket,
@@ -367,6 +368,108 @@ impl RegulatoryGate {
 
     pub const fn us_dwell_buckets(&self) -> &[AirtimeTokenBucket; 50] {
         &self.us_dwell_buckets
+    }
+
+    /// Advances all EU868 sub-band buckets to `now_ms` and returns `true` if any sub-band
+    /// carries non-zero duty-cycle debt (`used_airtime_us > 0`).
+    pub fn has_active_eu868_duty_debt(&mut self, now_ms: u64) -> bool {
+        let mut any = false;
+        let mut i = 0;
+        while i < 8 {
+            let prev = self.eu_last_update_ms[i];
+            if now_ms > prev {
+                self.eu_buckets[i].advance_time_ms(now_ms - prev);
+                self.eu_last_update_ms[i] = now_ms;
+            }
+            if self.eu_buckets[i].used_airtime_us > 0 {
+                any = true;
+            }
+            i += 1;
+        }
+        any
+    }
+
+    /// Non-mutating read-only check for active EU868 duty-cycle debt at `now_ms`.
+    pub fn has_active_eu868_duty_debt_peek(&self, now_ms: u64) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            let mut b = self.eu_buckets[i];
+            let prev = self.eu_last_update_ms[i];
+            if now_ms > prev {
+                b.advance_time_ms(now_ms - prev);
+            }
+            if b.used_airtime_us > 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Snapshots EU868 duty-cycle, US915 dwell, FHSS hop cursor, and DTN bucket state into
+    /// a fixed-width [`RtcRegulatoryLedger`] for ESP32 `DeepSleep` retention.
+    pub fn save_rtc_ledger(&mut self, now_ms: u64) -> RtcRegulatoryLedger {
+        let mut eu_used = [0u32; 8];
+        let mut i = 0;
+        while i < 8 {
+            let prev = self.eu_last_update_ms[i];
+            if now_ms > prev {
+                self.eu_buckets[i].advance_time_ms(now_ms - prev);
+                self.eu_last_update_ms[i] = now_ms;
+            }
+            eu_used[i] = self.eu_buckets[i].used_airtime_us.min(u32::MAX as u64) as u32;
+            i += 1;
+        }
+        let mut us_used = [0u32; 50];
+        let mut ch = 0;
+        while ch < 50 {
+            let prev = self.us_dwell_last_update_ms[ch];
+            if now_ms > prev {
+                self.us_dwell_buckets[ch].advance_time_ms(now_ms - prev);
+                self.us_dwell_last_update_ms[ch] = now_ms;
+            }
+            us_used[ch] = self.us_dwell_buckets[ch]
+                .used_airtime_us
+                .min(u32::MAX as u64) as u32;
+            ch += 1;
+        }
+        self.refill_dtn(now_ms);
+        RtcRegulatoryLedger {
+            saved_at_ms: now_ms,
+            eu_used_airtime_us: eu_used,
+            us_dwell_used_us: us_used,
+            fhss_hop_cursor: self.fhss_hop_cursor as u32,
+            dtn_bucket: self.dtn_bucket,
+            last_dtn_refill_ms: self.last_dtn_refill_ms,
+        }
+    }
+
+    /// Restores [`RtcRegulatoryLedger`] after ESP32 `DeepSleep` wake and decays all buckets
+    /// across the elapsed sleep duration `wake_now_ms.saturating_sub(ledger.saved_at_ms)`.
+    pub fn restore_rtc_ledger(&mut self, ledger: &RtcRegulatoryLedger, wake_now_ms: u64) {
+        let elapsed_ms = wake_now_ms.saturating_sub(ledger.saved_at_ms);
+        let mut i = 0;
+        while i < 8 {
+            self.eu_buckets[i].used_airtime_us = ledger.eu_used_airtime_us[i] as u64;
+            if elapsed_ms > 0 {
+                self.eu_buckets[i].advance_time_ms(elapsed_ms);
+            }
+            self.eu_last_update_ms[i] = wake_now_ms;
+            i += 1;
+        }
+        let mut ch = 0;
+        while ch < 50 {
+            self.us_dwell_buckets[ch].used_airtime_us = ledger.us_dwell_used_us[ch] as u64;
+            if elapsed_ms > 0 {
+                self.us_dwell_buckets[ch].advance_time_ms(elapsed_ms);
+            }
+            self.us_dwell_last_update_ms[ch] = wake_now_ms;
+            ch += 1;
+        }
+        self.fhss_hop_cursor = ledger.fhss_hop_cursor as usize;
+        self.dtn_bucket = ledger.dtn_bucket;
+        self.last_dtn_refill_ms = ledger.last_dtn_refill_ms;
+        self.refill_dtn(wake_now_ms);
     }
 
     #[cfg(any(test, kani))]

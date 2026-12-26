@@ -39,6 +39,30 @@ A roaming hiker, vehicle ferry, or freshly rebooted node must discover local rep
 
 On cold boot the agent discards in-flight TX, pending and active RX PHY leases, burst and control queues, partial bundle reassembly, and pending application and cursor retries before opening a fresh discovery window. Delivered event IDs and completed reconciliation cursors remain available. The strict `node_agent.qnt` ITF replay checks the transition with outstanding retries and verifies that the cursor and delivered events survive subsequent cold boots.
 
+### 1.3 Full RTC RAM Retention Audit & `RtcRetainedState` Budget (`<= 4,096 B`)
+
+On `nRF52840` boards, normal scheduled mesh sleep stays in **`WarmSleep` (`System ON`, `5.7–8.0 µA`)** with 100% of 256 KiB SRAM and the `32.768 kHz` LFXO RTC retained (see [docs/06](./06-power-sleep-locks-amnesia-ulp-and-boards.md#123-hardware-wake-capabilities-mission-sleep--ble-idle-policy-ma-66)). On `ESP32-S3`/`C6` battery nodes that actually enter **`DeepSleep` (`15–35 µA`)**, 512 KiB main SRAM is wiped and only **8 KiB of RTC FAST/SLOW RAM** survives alongside NOR flash.
+
+`crates/meshanthrope-core/src/persistence.rs` defines a fixed-width, torn-write-fenced **`RtcRetainedState`** (zero `usize` fields) bounded at compile time in `crates/meshanthrope-core/src/sram.rs` by `const _: () = assert!(size_of::<RtcRetainedState>() <= ESP32_RTC_BUDGET_BYTES);` (`4,096 B`, leaving `>= 4 KiB` of ESP32's `8,192 B` RTC RAM for ROM, ULP, and bootloader):
+
+| State Symbol / Block | Storage Tier | Approx. Size | Survives `WarmSleep` (`nRF5x`)? | Survives ESP32 `DeepSleep`? | Protection / Hazard Closed |
+|---|---|---:|:---:|:---:|---|
+| **`ColdState`** (`device_id`, `device_cert`, `owner_acl`, `trust_roots`, `min_allowed_suite`, `config_epoch_floor`, `monotonic_reboot_epoch`) | **Tier 1: Cold Flash (`"MHCF"`)** | `728 B` | Yes | Yes | Never expires by TTL. Today `AnchorBeaconedAgent::restore_on_deep_sleep_wake` calls `restore_after_wake`, which bumps `cold.monotonic_reboot_epoch` on every `DeepSleepWake`; `restore_after_rtc_deep_sleep` (which avoids flash epoch bumps on valid RTC wakes) is unit-tested and ready for ESP32 `RTC_FAST` driver wiring (honest gap / follow-up). |
+| **Torn-write header & checksum fence (`"MRTC"`)** | **Tier 2: `RtcRetainedState`** | `16–24 B` | Yes | Yes | Rejects partial/torn RTC RAM writes cleanly (`restore_after_rtc_deep_sleep` fails closed to cold-boot recovery). |
+| **`RtcClockRetention` + `RtcMarginRetention`** | **Tier 2: `RtcRetainedState`** | `100 B` | Yes | Yes | `[u32; 4]` clock plan + `[u32; 21]` RC drift margin histogram (`meshanthrope-device::clocks` / `retention`). |
+| **`RebootNonceGuard` + `ReplayWindow`** | **Tier 2: `RtcRetainedState`** | `24 B` | Yes | Yes | Preserves outbound AEAD `(reboot_epoch, msg_counter)` and 64-packet inbound anti-replay window across ESP32 `DeepSleep` once full `RtcRetainedState` is wired to ESP32 `RTC_FAST`. |
+| **`RtcRegulatoryLedger`** (`RegulatoryGate`) | **Tier 2: `RtcRetainedState` (wired in `AnchorBeaconedAgent`)** | `264 B` (`66` words) | Yes | Yes | Preserves `saved_at_ms`, EU868 1-hour duty-cycle ring (`eu_used_airtime_us: [u32; 8]`), US915 50-ch 20 s dwell (`us_dwell_used_us: [u32; 50]`), `fhss_hop_cursor`, `dtn_bucket`, and `last_dtn_refill_ms`. If RTC retention is unavailable while EU868 debt is non-zero, `resolve_mission_power_state` holds `WarmSleep` (and `PowerDown` is always forbidden with non-zero debt). |
+| **`WorkingCellLease` + `RtcBeaconCache` + `RendezvousState` + `RtcLeafSyncRetained` + `LocalGroupSchedule[2]`** | **Tier 2: `RtcRetainedState`** | `~180 B` | Yes | Yes | Preserves working cell, ULP beacon fingerprint cache, crystal-drift guard, best anchor/micro selection, and local schedules. |
+| **`RtcTrackedCellCursor[8]`** | **Tier 2: `RtcRetainedState`** | `384 B` | Yes | Yes | Retains `leaf_cursor`, `sack_bits`, `last_beacon_fp`, and `next_beacon_at_ms` for up to 8 cells — preventing `seq = 0` catch-up storms on every ESP32 wake. |
+| **`RtcScopeKeySlot[4]`** | **Tier 2: `RtcRetainedState`** | `192 B` | Yes | Yes | Retains `[u8; 32]` `ScopedAead` keys + `(scope_id, key_epoch, suite, expires_at_s)`. |
+| **`RtcEventSeenSnapshot`** (`EventSeenBitmap`) | **Tier 2: `RtcRetainedState`** | `552 B` | Yes | Yes | 4,096-bit low bitmap + 8-entry high ring; prevents duplicate app deliveries across ESP32 `DeepSleep`. |
+| **`RtcBatteryOcvSnapshot`** | **Tier 2: `RtcRetainedState`** | `16 B` | Yes | Yes | Idle OCV median/EMA continuity (`BatterySamplerPolicy`). |
+| **`LinkTpcOwner` + `NeighborEntry[16]` + `PhyLease` + `ReasmSlot[4]` + `SharedScratch`** | **Tier 3: Volatile SRAM** | `~2,600 B` | **Yes (100% on `nRF52840`)** | **No** (wiped on `DeepSleep`/`PowerDown`) | Preserved across `WarmSleep` (`nRF52840` retains closed-loop TPC backoff across wakes); atomically cleared on true `DeepSleep`/`PowerDown` (`apply_deep_sleep_amnesia()` + `link_tpc.enter_deep_sleep()`). |
+| **`UplinkAttemptTable`, `DeferredRecordTable`, `dtn_queue`, `ctrl_queue`, `pending_burst`, `pending_coalesce`, `pending_body_fetches`, `RadioBridge`, `MobileFerry` bag** | **Tier 3: Active Volatile Obligations** | — | **Holds `>= WarmSleep`** | **Forbids `DeepSleep`** | Any non-empty volatile obligation sets `unpersisted_work_pending = true` in `MissionSleepInputs`, blocking `DeepSleep`/`PowerDown` until drained. |
+
+> [!NOTE]
+> **Implementation Status (`AGENTS.md` §6.2 Honest Gap):** `AnchorBeaconedAgent` currently wires `rtc_reg_ledger: Option<RtcRegulatoryLedger>` (`264 B` / `66` words) across ESP32 `DeepSleep` wakes and calls `restore_after_wake` (which bumps `cold.monotonic_reboot_epoch` on every `DeepSleepWake`). The full `RtcRetainedState` container (`size_of::<RtcRetainedState>() <= ESP32_RTC_BUDGET_BYTES = 4,096 B`, verified at compile time in `sram.rs` on both 32-bit MCU and 64-bit host targets) and `restore_after_rtc_deep_sleep` are unit-tested and ready for ESP32 `RTC_FAST` driver wiring in the `devices/meshanthrope-esp32` bring-up follow-up.
+
 ---
 
 ## 2. How It Fits Together

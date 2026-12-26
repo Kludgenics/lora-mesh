@@ -2574,8 +2574,14 @@ fn proof_radio_controller_unified_state_and_rejection_atomicity() {
     let ctx = PowerEvalContext {
         is_always_on: false,
         uses_cad_wor,
+        caps: crate::boards::McuSleepCapabilities::for_board(
+            crate::boards::BoardTarget::LilyGoTBeam,
+        ),
         warm_cache_retained,
         rtc_armed,
+        unpersisted_work_pending: false,
+        eu868_duty_cycle_debt_active: false,
+        rtc_regulatory_ledger_retained: true,
     };
     let mut ctrl = RadioController::<(), ()>::new_sleep();
     let mut full = AgentOutputBuf::<0>::new();
@@ -2640,10 +2646,9 @@ fn proof_radio_controller_unified_state_and_rejection_atomicity() {
     assert!(!ctrl.tx_active());
     assert!(!ctrl.has_sleep_lock(SleepLockKind::RadioTxActive));
 
-    // 5. After RX window expires, rejected settle_idle leaves state intact; accepted settle_idle
-    //    transitions to CadArmed (WarmSleep) or Sleep (minimum-needed-now floor).
+    // 5. After RX window expires, rejected settle_idle leaves state & power_state intact (unmasked!);
+    //    accepted settle_idle transitions to CadArmed (WarmSleep) or Sleep (minimum-needed-now floor).
     let settle_ms = now_ms + rx_dur + toa_ms + 10;
-    ctrl.recompute_power_state(settle_ms, ctx);
     let snap = ctrl;
     assert!(!ctrl.settle_idle(settle_ms, ctx, None, &mut full));
     assert!(ctrl == snap);
@@ -2704,8 +2709,14 @@ fn proof_radio_controller_post_tx_plan_battery_and_rejection() {
     let ctx = PowerEvalContext {
         is_always_on: false,
         uses_cad_wor: false,
+        caps: crate::boards::McuSleepCapabilities::for_board(
+            crate::boards::BoardTarget::LilyGoTBeam,
+        ),
         warm_cache_retained: false,
         rtc_armed: true,
+        unpersisted_work_pending: false,
+        eu868_duty_cycle_debt_active: false,
+        rtc_regulatory_ledger_retained: true,
     };
     let base_freq: u32 = 869_525_000;
     let disc_freq: u32 = 868_100_000;
@@ -2879,8 +2890,14 @@ fn proof_radio_controller_post_tx_plan_sink_rejection_fallback() {
     let ctx = PowerEvalContext {
         is_always_on: false,
         uses_cad_wor,
+        caps: crate::boards::McuSleepCapabilities::for_board(
+            crate::boards::BoardTarget::LilyGoTBeam,
+        ),
         warm_cache_retained: false,
         rtc_armed: true,
+        unpersisted_work_pending: false,
+        eu868_duty_cycle_debt_active: false,
+        rtc_regulatory_ledger_retained: true,
     };
     let prior = crate::agent::RxWindow::new(
         now_ms,
@@ -2965,8 +2982,14 @@ fn proof_radio_controller_always_on_unexpired_window_preservation() {
     let ctx = PowerEvalContext {
         is_always_on: true,
         uses_cad_wor: false,
+        caps: crate::boards::McuSleepCapabilities::for_board(
+            crate::boards::BoardTarget::XiaoEsp32S3WioSx1262,
+        ),
         warm_cache_retained: false,
         rtc_armed: true,
+        unpersisted_work_pending: false,
+        eu868_duty_cycle_debt_active: false,
+        rtc_regulatory_ledger_retained: true,
     };
     let base_freq: u32 = 869_525_000;
     let disc_freq: u32 = 868_100_000;
@@ -9253,4 +9276,217 @@ fn proof_cursor_handoff_coalesce_sack_and_active_cell_ssot() {
     assert!(warm.cached_working_cell.is_none());
     assert!(ulp.cell_id == 0);
     assert!(fsm.active_cell_views_consistent(&rv, &warm, &ulp));
+}
+
+/// Proves all MA-66 mission-sleep invariants on `resolve_mission_power_state` across all 6 MCU
+/// hardware archetypes (`BoardTarget::ALL` + missing `"MHC1"` `DIO1` wake pin) and symbolic
+/// radio/rail/timer/volatile-work/EU868-debt inputs.
+#[kani::proof]
+fn proof_mission_sleep_wake_capabilities_and_duty_debt_bounds() {
+    use crate::boards::{BoardTarget, McuSleepCapabilities, WakePinMask, WakePinSource};
+    use crate::mission_sleep::{
+        power_state_triggers_amnesia, resolve_mission_power_state, MissionSleepInputs,
+    };
+
+    let archetype: u8 = kani::any();
+    kani::assume(archetype <= 5);
+    let caps = match archetype {
+        0 => McuSleepCapabilities::for_board(BoardTarget::XiaoNrf52840Sx1262),
+        1 => McuSleepCapabilities::for_board(BoardTarget::LilyGoTEcho),
+        2 => McuSleepCapabilities::for_board(BoardTarget::XiaoEsp32S3WioSx1262),
+        3 => McuSleepCapabilities {
+            deep_sleep_timer_wake: true,
+            deep_sleep_retains_sram: false,
+            has_external_32k_xtal: false,
+            configured_wake_pins: WakePinMask::EMPTY.with(WakePinSource::Dio1Radio),
+        },
+        4 => McuSleepCapabilities::for_board(BoardTarget::LilyGoTBeam),
+        _ => McuSleepCapabilities {
+            deep_sleep_timer_wake: true,
+            deep_sleep_retains_sram: false,
+            has_external_32k_xtal: false,
+            configured_wake_pins: WakePinMask::EMPTY.with(WakePinSource::UserButton0),
+        },
+    };
+
+    let is_always_on: bool = kani::any();
+    let radio_sel: u8 = kani::any();
+    kani::assume(radio_sel <= 2);
+    let radio_floor = match radio_sel {
+        0 => None,
+        1 => Some(PowerState::WarmSleep),
+        _ => Some(PowerState::Active),
+    };
+    let radio_cad_or_autonomous_rx = radio_sel == 1;
+
+    let rail_sel: u8 = kani::any();
+    kani::assume(rail_sel <= 2);
+    let rail_or_aux_floor = match rail_sel {
+        0 => None,
+        1 => Some(PowerState::WarmSleep),
+        _ => Some(PowerState::Active),
+    };
+
+    let timer_armed: bool = kani::any();
+    let unpersisted_work_pending: bool = kani::any();
+    let eu868_duty_cycle_debt_active: bool = kani::any();
+    let rtc_regulatory_ledger_retained: bool = kani::any();
+    let retain_warm_sram_session: bool = kani::any();
+
+    let inp = MissionSleepInputs {
+        is_always_on,
+        caps,
+        radio_floor,
+        rail_or_aux_floor,
+        radio_cad_or_autonomous_rx,
+        timer_armed,
+        unpersisted_work_pending,
+        eu868_duty_cycle_debt_active,
+        rtc_regulatory_ledger_retained,
+        retain_warm_sram_session,
+    };
+    let pwr = resolve_mission_power_state(inp);
+
+    // 1. inv_no_unwakeable_deep_sleep
+    if pwr == PowerState::DeepSleep {
+        assert!(timer_armed && caps.deep_sleep_timer_wake && radio_sel == 0);
+    }
+    if pwr == PowerState::PowerDown {
+        assert!(!timer_armed && caps.configured_wake_pins.has_external_wake() && radio_sel == 0);
+    }
+    // 2. inv_nrf_never_deep_sleeps_with_active_schedule
+    if !caps.deep_sleep_timer_wake && timer_armed {
+        assert!(pwr >= PowerState::WarmSleep && !power_state_triggers_amnesia(pwr));
+    }
+    // 3. inv_always_on_and_missing_dio1_stay_active
+    if is_always_on
+        || (radio_cad_or_autonomous_rx
+            && !caps.configured_wake_pins.contains(WakePinSource::Dio1Radio))
+    {
+        assert!(pwr == PowerState::Active);
+    }
+    // 4. inv_mission_rails_and_volatile_work_forbid_deep_sleep
+    if unpersisted_work_pending
+        || retain_warm_sram_session
+        || matches!(
+            rail_or_aux_floor,
+            Some(PowerState::WarmSleep | PowerState::Active)
+        )
+    {
+        assert!(pwr >= PowerState::WarmSleep);
+    }
+    // 5. inv_duty_cycle_debt_protected_across_sleep
+    if eu868_duty_cycle_debt_active {
+        assert!(pwr != PowerState::PowerDown);
+        if pwr == PowerState::DeepSleep {
+            assert!(rtc_regulatory_ledger_retained);
+        }
+    }
+
+    kani::cover!(pwr == PowerState::PowerDown, "power down reached");
+    kani::cover!(pwr == PowerState::DeepSleep, "deep sleep reached");
+    kani::cover!(
+        !caps.deep_sleep_timer_wake && timer_armed && pwr == PowerState::WarmSleep,
+        "nrf52840 warm sleep with timer"
+    );
+    kani::cover!(
+        !timer_armed
+            && !caps.configured_wake_pins.has_external_wake()
+            && pwr == PowerState::WarmSleep,
+        "headless refuses unwakeable power down"
+    );
+    kani::cover!(
+        eu868_duty_cycle_debt_active
+            && !rtc_regulatory_ledger_retained
+            && pwr == PowerState::WarmSleep,
+        "unretained eu868 debt holds warm sleep"
+    );
+    kani::cover!(
+        eu868_duty_cycle_debt_active
+            && rtc_regulatory_ledger_retained
+            && pwr == PowerState::DeepSleep,
+        "retained eu868 debt allows deep sleep"
+    );
+    kani::cover!(
+        radio_cad_or_autonomous_rx
+            && !caps.configured_wake_pins.contains(WakePinSource::Dio1Radio)
+            && pwr == PowerState::Active,
+        "missing dio1 cad stays active"
+    );
+}
+
+/// Proves unmasked `OutputSink` rejection non-mutation for BOTH `RadioController::settle_idle`
+/// and `RadioController::end_rx_and_settle` when settling from an active/expired `RxWindow`
+/// on an ESP32-S3 board where an accepted settle transitions directly to `DeepSleep`.
+#[kani::proof]
+fn proof_radio_controller_settle_idle_sink_rejection_non_mutation() {
+    use crate::agent::{AgentOutputBuf, PowerEvalContext, RadioController, RadioMode, RxKind};
+    use crate::boards::{BoardTarget, McuSleepCapabilities};
+
+    let uses_cad_wor: bool = kani::any();
+    let use_end_rx: bool = kani::any();
+    let ctx = PowerEvalContext {
+        is_always_on: false,
+        uses_cad_wor,
+        caps: McuSleepCapabilities::for_board(BoardTarget::LilyGoTBeam),
+        warm_cache_retained: false,
+        rtc_armed: true,
+        unpersisted_work_pending: false,
+        eu868_duty_cycle_debt_active: false,
+        rtc_regulatory_ledger_retained: true,
+    };
+
+    let mut ctrl = RadioController::<(), ()>::new_sleep();
+    let mut ok = AgentOutputBuf::<4>::new();
+    assert!(ctrl
+        .try_open_rx(
+            100,
+            869_525_000,
+            PhyModulation::SHORT_FAST,
+            200,
+            RxKind::Ordinary,
+            |_| (),
+            ctx,
+            &mut ok,
+        )
+        .is_ok());
+    assert!(ctrl.power_state() == PowerState::Active);
+
+    // Full OutputSink rejects SetRadioMode(Sleep/Cad) at t=250 (after RX window expired):
+    // state, power_state (still Active!), and locks MUST remain 100% unchanged.
+    let snap = ctrl;
+    let mut full = AgentOutputBuf::<0>::new();
+    let rejected = if use_end_rx {
+        !ctrl.end_rx_and_settle(250, RxKind::Ordinary, ctx, None, &mut full)
+    } else {
+        !ctrl.settle_idle(250, ctx, None, &mut full)
+    };
+    assert!(rejected);
+    assert!(ctrl == snap);
+    assert!(ctrl.power_state() == PowerState::Active);
+
+    // Subsequent accepted settle succeeds and transitions to DeepSleep (or WarmSleep for CAD).
+    ok.clear();
+    let accepted = if use_end_rx {
+        ctrl.end_rx_and_settle(250, RxKind::Ordinary, ctx, None, &mut ok)
+    } else {
+        ctrl.settle_idle(250, ctx, None, &mut ok)
+    };
+    assert!(accepted);
+    if uses_cad_wor {
+        assert!(ctrl.radio_mode() == RadioMode::Cad && ctrl.power_state() == PowerState::WarmSleep);
+    } else {
+        assert!(
+            ctrl.radio_mode() == RadioMode::Sleep && ctrl.power_state() == PowerState::DeepSleep
+        );
+    }
+    kani::cover!(
+        use_end_rx && !uses_cad_wor,
+        "end_rx_and_settle reject then deep sleep"
+    );
+    kani::cover!(
+        !use_end_rx && !uses_cad_wor,
+        "settle_idle reject then deep sleep"
+    );
+    kani::cover!(uses_cad_wor, "cad reject then warm sleep");
 }

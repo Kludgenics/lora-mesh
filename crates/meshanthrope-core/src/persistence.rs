@@ -11,9 +11,12 @@
 //!         `kani_proofs.rs` (`proof_warm_cold_ttl_and_deep_sleep_amnesia_recovery`)
 
 use crate::boards::BoardTarget;
-use crate::crypto::{CipherSuite, RebootNonceGuard};
-use crate::discovery::RendezvousPhase;
+use crate::crypto::{CipherSuite, RebootNonceGuard, ReplayWindow};
+use crate::discovery::{RendezvousPhase, RendezvousState};
+use crate::dtn::AirtimeBucket;
 use crate::identity::{DeviceCert, DeviceId, DeviceOwnerAcl, MAX_DEFAULT_OWNERS, MAX_TRUST_ROOTS};
+use crate::rtc_margin::LocalGroupSchedule;
+use crate::ulp::RtcBeaconCache;
 
 pub const MAX_WORKING_CELL_TTL_S: u32 = 3_600;
 pub const MAX_SCOPE_KEY_TTL_S: u32 = 86_400;
@@ -265,6 +268,396 @@ pub fn restore_after_wake(
     }
 }
 
+/// Magic tag `"MRTC"` for torn-write-safe ESP32 RTC RAM retained state.
+pub const RTC_RETAINED_MAGIC: u32 = u32::from_le_bytes(*b"MRTC");
+/// Schema version for [`RtcRetainedState`].
+pub const RTC_RETAINED_VERSION: u16 = 1;
+/// Number of tracked cell cursors retained across ESP32 `DeepSleep`.
+pub const MAX_RTC_TRACKED_CURSORS: usize = 8;
+/// Number of scoped AEAD keys retained across ESP32 `DeepSleep`.
+pub const MAX_RTC_SCOPE_KEYS: usize = 4;
+
+/// 16-byte torn-write fence header for [`RtcRetainedState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcRetainedHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub flags: u16,
+    pub seq: u32,
+    pub checksum: u32,
+}
+
+impl RtcRetainedHeader {
+    pub const INVALID: Self = Self {
+        magic: 0,
+        version: 0,
+        flags: 0,
+        seq: 0,
+        checksum: 0,
+    };
+}
+
+/// Compact fixed-width regulatory duty-cycle & dwell ledger retained across ESP32 `DeepSleep`
+/// (`264 B` on both 32-bit and 64-bit targets, zero `usize` fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcRegulatoryLedger {
+    pub saved_at_ms: u64,
+    pub eu_used_airtime_us: [u32; 8],
+    pub us_dwell_used_us: [u32; 50],
+    pub fhss_hop_cursor: u32,
+    pub dtn_bucket: AirtimeBucket,
+    pub last_dtn_refill_ms: u64,
+}
+
+impl RtcRegulatoryLedger {
+    pub const EMPTY: Self = Self {
+        saved_at_ms: 0,
+        eu_used_airtime_us: [0u32; 8],
+        us_dwell_used_us: [0u32; 50],
+        fhss_hop_cursor: 0,
+        dtn_bucket: AirtimeBucket::new(60_000),
+        last_dtn_refill_ms: 0,
+    };
+
+    pub const fn has_eu868_debt(&self) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            if self.eu_used_airtime_us[i] > 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// Compact per-cell cursor & beacon schedule snapshot retained across ESP32 `DeepSleep` (`48 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcTrackedCellCursor {
+    pub occupied: bool,
+    pub is_micro_anchor: bool,
+    pub cell_id: u32,
+    pub working_freq_hz: u32,
+    pub leaf_cursor: u32,
+    pub sack_bits: u32,
+    pub last_beacon_fp: u64,
+    pub next_beacon_at_ms: u64,
+    pub beacon_interval_ms: u32,
+    pub last_seen_ms: u64,
+}
+
+impl RtcTrackedCellCursor {
+    pub const EMPTY: Self = Self {
+        occupied: false,
+        is_micro_anchor: false,
+        cell_id: 0,
+        working_freq_hz: 0,
+        leaf_cursor: 0,
+        sack_bits: 0,
+        last_beacon_fp: 0,
+        next_beacon_at_ms: 0,
+        beacon_interval_ms: 0,
+        last_seen_ms: 0,
+    };
+}
+
+/// Scoped AEAD key slot retained across ESP32 `DeepSleep` (includes `[u8; 32]` key material).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcScopeKeySlot {
+    pub occupied: bool,
+    pub suite: CipherSuite,
+    pub key_epoch: u16,
+    pub scope_id: u32,
+    pub key: [u8; 32],
+    pub expires_at_s: u64,
+}
+
+impl RtcScopeKeySlot {
+    pub const EMPTY: Self = Self {
+        occupied: false,
+        suite: CipherSuite::X25519ChaCha20Poly1305,
+        key_epoch: 0,
+        scope_id: 0,
+        key: [0u8; 32],
+        expires_at_s: 0,
+    };
+}
+
+/// Fixed-width `EventSeenBitmap` snapshot retained across ESP32 `DeepSleep` (`552 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcEventSeenSnapshot {
+    pub low_bits: [u64; 64],
+    pub high_ring: [u32; 8],
+    pub high_cursor: u8,
+    pub high_len: u8,
+    pub total_delivered: u32,
+}
+
+impl RtcEventSeenSnapshot {
+    pub const EMPTY: Self = Self {
+        low_bits: [0u64; 64],
+        high_ring: [u32::MAX; 8],
+        high_cursor: 0,
+        high_len: 0,
+        total_delivered: 0,
+    };
+}
+
+/// Compact `LeafSyncFsm` state retained across ESP32 `DeepSleep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcLeafSyncRetained {
+    pub best_anchor_cell_id: Option<u32>,
+    pub best_micro_cell_id: Option<u32>,
+    pub last_bcn_wake_ms: u64,
+    pub mesh_sync_watermark_ms: u64,
+    pub disc_attempts: u8,
+}
+
+impl RtcLeafSyncRetained {
+    pub const EMPTY: Self = Self {
+        best_anchor_cell_id: None,
+        best_micro_cell_id: None,
+        last_bcn_wake_ms: 0,
+        mesh_sync_watermark_ms: 0,
+        disc_attempts: 0,
+    };
+}
+
+/// Compact idle-OCV battery snapshot retained across ESP32 `DeepSleep` (`16 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcBatteryOcvSnapshot {
+    pub last_ocv_mv: u16,
+    pub ema_mv: u16,
+    pub sample_count: u16,
+    pub _reserved: u16,
+    pub last_sample_ms: u64,
+}
+
+impl RtcBatteryOcvSnapshot {
+    pub const EMPTY: Self = Self {
+        last_ocv_mv: 0,
+        ema_mv: 0,
+        sample_count: 0,
+        _reserved: 0,
+        last_sample_ms: 0,
+    };
+}
+
+/// Fixed-width ESP32 RTC Fast/Slow RAM retained state (`<= 4,096 B` compile-time capped in `sram.rs`).
+///
+/// Zero `usize` fields so layout and size are identical across 32-bit MCUs (`ESP32-S3`) and
+/// 64-bit host/Kani verification builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcRetainedState {
+    pub header: RtcRetainedHeader,
+    pub clock_retention_words: [u32; 4],
+    pub margin_retention_words: [u32; 21],
+    pub nonce_guard: RebootNonceGuard,
+    pub rx_replay: ReplayWindow,
+    pub reg_ledger: RtcRegulatoryLedger,
+    pub working_cell: Option<WorkingCellLease>,
+    pub beacon_cache: RtcBeaconCache,
+    pub rendezvous: RendezvousState,
+    pub leaf_sync: RtcLeafSyncRetained,
+    pub local_groups: [LocalGroupSchedule; 2],
+    pub tracked_cursors: [RtcTrackedCellCursor; MAX_RTC_TRACKED_CURSORS],
+    pub scope_keys: [RtcScopeKeySlot; MAX_RTC_SCOPE_KEYS],
+    pub event_seen: RtcEventSeenSnapshot,
+    pub battery_ocv: RtcBatteryOcvSnapshot,
+}
+
+#[inline]
+const fn mix_u32(acc: u32, v: u32) -> u32 {
+    acc.rotate_left(5) ^ v.wrapping_mul(0x9E37_79B1)
+}
+
+#[inline]
+const fn mix_u64(acc: u32, v: u64) -> u32 {
+    let lo = v as u32;
+    let hi = (v >> 32) as u32;
+    mix_u32(mix_u32(acc, lo), hi)
+}
+
+impl RtcRetainedState {
+    pub const EMPTY: Self = Self {
+        header: RtcRetainedHeader::INVALID,
+        clock_retention_words: [0u32; 4],
+        margin_retention_words: [0u32; 21],
+        nonce_guard: RebootNonceGuard::new(1),
+        rx_replay: ReplayWindow::new(),
+        reg_ledger: RtcRegulatoryLedger::EMPTY,
+        working_cell: None,
+        beacon_cache: RtcBeaconCache::EMPTY,
+        rendezvous: RendezvousState::new(false),
+        leaf_sync: RtcLeafSyncRetained::EMPTY,
+        local_groups: [LocalGroupSchedule::EMPTY; 2],
+        tracked_cursors: [RtcTrackedCellCursor::EMPTY; MAX_RTC_TRACKED_CURSORS],
+        scope_keys: [RtcScopeKeySlot::EMPTY; MAX_RTC_SCOPE_KEYS],
+        event_seen: RtcEventSeenSnapshot::EMPTY,
+        battery_ocv: RtcBatteryOcvSnapshot::EMPTY,
+    };
+
+    /// Deterministic integer checksum over the retained payload (excluding `header.magic` and `header.checksum`).
+    pub const fn compute_checksum(&self) -> u32 {
+        let mut h = mix_u32(
+            0xA5A5_5A5A,
+            (self.header.version as u32) | ((self.header.flags as u32) << 16),
+        );
+        h = mix_u32(h, self.header.seq);
+        let mut i = 0;
+        while i < 4 {
+            h = mix_u32(h, self.clock_retention_words[i]);
+            i += 1;
+        }
+        let mut m = 0;
+        while m < 21 {
+            h = mix_u32(h, self.margin_retention_words[m]);
+            m += 1;
+        }
+        h = mix_u32(h, self.nonce_guard.reboot_epoch);
+        h = mix_u32(h, self.nonce_guard.msg_counter);
+        h = mix_u32(h, self.rx_replay.last_epoch);
+        h = mix_u32(h, self.rx_replay.highest_seq);
+        h = mix_u64(h, self.rx_replay.bitmap);
+        h = mix_u64(h, self.reg_ledger.saved_at_ms);
+        let mut e = 0;
+        while e < 8 {
+            h = mix_u32(h, self.reg_ledger.eu_used_airtime_us[e]);
+            e += 1;
+        }
+        let mut u = 0;
+        while u < 50 {
+            h = mix_u32(h, self.reg_ledger.us_dwell_used_us[u]);
+            u += 1;
+        }
+        h = mix_u32(h, self.reg_ledger.fhss_hop_cursor);
+        h = mix_u32(h, self.reg_ledger.dtn_bucket.tokens_ms);
+        h = mix_u64(h, self.reg_ledger.last_dtn_refill_ms);
+        if let Some(wc) = self.working_cell {
+            h = mix_u32(h, 1);
+            h = mix_u32(h, wc.cell_id);
+            h = mix_u32(h, wc.working_freq_hz);
+            h = mix_u32(h, wc.epoch as u32);
+            h = mix_u64(h, wc.meta.issued_at_s);
+            h = mix_u32(h, wc.meta.ttl_s);
+        } else {
+            h = mix_u32(h, 0);
+        }
+        h = mix_u32(h, self.beacon_cache.cell_id);
+        h = mix_u64(h, self.beacon_cache.cached_state_fp);
+        h = mix_u32(h, self.rendezvous.phase as u32);
+        h = mix_u32(h, self.rendezvous.working_cell_id);
+        h = mix_u64(h, self.leaf_sync.mesh_sync_watermark_ms);
+        let mut c = 0;
+        while c < MAX_RTC_TRACKED_CURSORS {
+            let tc = self.tracked_cursors[c];
+            h = mix_u32(h, (tc.occupied as u32) | ((tc.is_micro_anchor as u32) << 1));
+            h = mix_u32(h, tc.cell_id);
+            h = mix_u32(h, tc.leaf_cursor);
+            h = mix_u64(h, tc.last_beacon_fp);
+            c += 1;
+        }
+        let mut k = 0;
+        while k < MAX_RTC_SCOPE_KEYS {
+            let sk = self.scope_keys[k];
+            h = mix_u32(h, (sk.occupied as u32) | ((sk.key_epoch as u32) << 16));
+            h = mix_u32(h, sk.scope_id);
+            let mut b = 0;
+            while b < 32 {
+                h = mix_u32(
+                    h,
+                    u32::from_le_bytes([sk.key[b], sk.key[b + 1], sk.key[b + 2], sk.key[b + 3]]),
+                );
+                b += 4;
+            }
+            k += 1;
+        }
+        let mut eb = 0;
+        while eb < 64 {
+            h = mix_u64(h, self.event_seen.low_bits[eb]);
+            eb += 1;
+        }
+        h = mix_u32(h, self.event_seen.total_delivered);
+        h = mix_u64(h, self.battery_ocv.last_sample_ms);
+        h
+    }
+
+    /// 4-phase torn-write-safe commit (`invalidate -> metadata -> checksum -> commit magic`).
+    pub fn commit_header(&mut self, seq: u32, flags: u16) {
+        self.header.magic = 0;
+        self.header.version = RTC_RETAINED_VERSION;
+        self.header.flags = flags;
+        self.header.seq = seq;
+        self.header.checksum = self.compute_checksum();
+        self.header.magic = RTC_RETAINED_MAGIC;
+    }
+
+    /// Invalidates the RTC slot header (e.g. on cold boot / reset).
+    pub fn invalidate(&mut self) {
+        self.header = RtcRetainedHeader::INVALID;
+    }
+
+    /// Fail-closed validation rejecting torn resets (`magic == 0`), version mismatch, or bit-flips.
+    pub const fn is_valid(&self) -> bool {
+        self.header.magic == RTC_RETAINED_MAGIC
+            && self.header.version == RTC_RETAINED_VERSION
+            && self.header.checksum == self.compute_checksum()
+    }
+}
+
+/// Restore node state after ESP32 RTC-retained `DeepSleep`, avoiding NOR flash wear-out by
+/// preserving `RebootNonceGuard` from a valid [`RtcRetainedState`] across `DeepSleepWake`.
+///
+/// Bumps `cold.monotonic_reboot_epoch` ONLY on `PowerDownColdBoot`, `!rtc_valid`, torn/invalid
+/// `rtc_state`, or `nonce_guard.msg_counter == u32::MAX` rollover.
+pub fn restore_after_rtc_deep_sleep(
+    cold: &mut ColdState,
+    warm: &mut WarmState,
+    rtc_state: &RtcRetainedState,
+    wake_kind: WakeKind,
+    rtc_valid: bool,
+    now_s: u64,
+) -> NodeRecoveryResult {
+    if matches!(wake_kind, WakeKind::WarmSleepWake) {
+        return restore_after_wake(cold, warm, wake_kind, rtc_valid, now_s);
+    }
+
+    warm.clear_volatile_on_deep_sleep();
+    let rtc_usable = rtc_valid
+        && matches!(wake_kind, WakeKind::DeepSleepWake)
+        && rtc_state.is_valid()
+        && rtc_state.nonce_guard.reboot_epoch >= cold.monotonic_reboot_epoch
+        && rtc_state.nonce_guard.msg_counter < u32::MAX;
+
+    let nonce_guard = if rtc_usable {
+        if let Some(wc) = rtc_state.working_cell {
+            warm.cached_working_cell = Some(wc);
+        }
+        rtc_state.nonce_guard
+    } else {
+        cold.monotonic_reboot_epoch = cold.monotonic_reboot_epoch.saturating_add(1);
+        RebootNonceGuard::new(cold.monotonic_reboot_epoch)
+    };
+
+    let effective_rtc = rtc_valid && !matches!(wake_kind, WakeKind::PowerDownColdBoot);
+    warm.reap_expired(effective_rtc, now_s);
+
+    let warm_working_valid = effective_rtc && warm.cached_working_cell.is_some();
+    let next_phase = if warm_working_valid {
+        RendezvousPhase::LocalWorkingSlot
+    } else {
+        RendezvousPhase::UnkeyedDiscovery
+    };
+
+    NodeRecoveryResult {
+        next_phase,
+        warm_working_valid,
+        volatile_cleared: true,
+        reboot_epoch: nonce_guard.reboot_epoch,
+        nonce_guard,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +751,76 @@ mod tests {
         assert_eq!(r.next_phase, RendezvousPhase::UnkeyedDiscovery);
         assert!(!r.warm_working_valid);
         assert!(warm.cached_working_cell.is_none());
+    }
+
+    #[test]
+    fn rtc_retained_state_checksum_and_nonce_preservation_across_deep_sleep() {
+        let mut cold = sample_cold();
+        let mut warm = WarmState::empty();
+        let mut rtc = RtcRetainedState::EMPTY;
+        rtc.nonce_guard = RebootNonceGuard {
+            reboot_epoch: cold.monotonic_reboot_epoch,
+            msg_counter: 42,
+        };
+        rtc.working_cell = Some(WorkingCellLease {
+            cell_id: 7,
+            working_freq_hz: 869_525_000,
+            epoch: 3,
+            meta: TtlLeaseMeta {
+                issued_at_s: 100,
+                ttl_s: 600,
+            },
+        });
+        assert!(!rtc.is_valid());
+        rtc.commit_header(1, 0);
+        assert!(rtc.is_valid());
+
+        // Valid RTC DeepSleep wake preserves nonce_guard without burning flash monotonic_reboot_epoch
+        let r1 = restore_after_rtc_deep_sleep(
+            &mut cold,
+            &mut warm,
+            &rtc,
+            WakeKind::DeepSleepWake,
+            true,
+            200,
+        );
+        assert_eq!(r1.next_phase, RendezvousPhase::LocalWorkingSlot);
+        assert_eq!(r1.nonce_guard.reboot_epoch, 1);
+        assert_eq!(r1.nonce_guard.msg_counter, 42);
+        assert_eq!(cold.monotonic_reboot_epoch, 1);
+
+        // Bit-flip in RTC payload fails closed and bumps cold.monotonic_reboot_epoch
+        let mut corrupt = rtc;
+        corrupt.reg_ledger.eu_used_airtime_us[0] ^= 1;
+        assert!(!corrupt.is_valid());
+        let r2 = restore_after_rtc_deep_sleep(
+            &mut cold,
+            &mut warm,
+            &corrupt,
+            WakeKind::DeepSleepWake,
+            true,
+            200,
+        );
+        assert_eq!(cold.monotonic_reboot_epoch, 2);
+        assert_eq!(r2.nonce_guard.reboot_epoch, 2);
+        assert_eq!(r2.nonce_guard.msg_counter, 0);
+
+        // Counter rollover (u32::MAX) also bumps cold.monotonic_reboot_epoch
+        rtc.nonce_guard = RebootNonceGuard {
+            reboot_epoch: cold.monotonic_reboot_epoch,
+            msg_counter: u32::MAX,
+        };
+        rtc.commit_header(2, 0);
+        let r3 = restore_after_rtc_deep_sleep(
+            &mut cold,
+            &mut warm,
+            &rtc,
+            WakeKind::DeepSleepWake,
+            true,
+            200,
+        );
+        assert_eq!(cold.monotonic_reboot_epoch, 3);
+        assert_eq!(r3.nonce_guard.reboot_epoch, 3);
+        assert_eq!(r3.nonce_guard.msg_counter, 0);
     }
 }

@@ -43,7 +43,29 @@ Energy integration splits autonomous radio RX from MCU sleep/clock tiers in [`Si
   $$\text{mAh/day} = t_{\text{tx,h}} \cdot I_{\text{tx}} + t_{\text{rx,h}} \cdot (I_{\text{rx}} + 1.5) + t_{\text{wait,h}} \cdot I_{\text{wait}} + t_{\text{cad,h}} \cdot 4.6 + t_{\text{warm,h}} \cdot I_{\text{warm}} + t_{\text{deep,h}} \cdot I_{\text{deep}} + \Delta_{\text{SimDevice\_hooks/boost}}$$
 
 > [!IMPORTANT]
-> **Known Model Limitations (`ENERGY_MODEL_LIMITATIONS_NOTE`):** As documented in [metrics.rs](../crates/mesh-sim-scoring/src/metrics.rs#L24-L29), `battery_mah_per_day` integrates TX, RX, non-overlapping `LowMhz`/`HighMhz` MCU wake bursts, packed `WakeScheduler` hooks, standalone quiet-interval wakes, and sleep states; opt-in per-peripheral rail tables (`+14 dBm` vs. `+22 dBm`, Wi-Fi/BLE/Thread/Display/GNSS) are tracked under follow-up task `MA-52`.
+> **Known Model Limitations (`ENERGY_MODEL_LIMITATIONS_NOTE`):** As documented in [metrics.rs](../crates/mesh-sim-scoring/src/metrics.rs#L24-L29), `battery_mah_per_day` integrates TX (including per-frame SX1262 PA current curve), RX, non-overlapping `LowMhz`/`HighMhz` MCU wake bursts, packed `WakeScheduler` hooks, standalone quiet-interval wakes, and sleep states (`WarmSleep` vs. `DeepSleep` gated by `McuSleepCapabilities`); opt-in per-peripheral rail tables (Wi-Fi/Thread/Display/GNSS) are tracked under follow-up task `MA-52`.
+
+### 2.1 Rodie `OD-139` Measured ESP32 RC Clock Drift & BLE Light-Sleep Calibration (MA-66)
+
+Hardware measurements across **`2,898` deduplicated TIMG0 16-cycle `RC_SLOW` (~136 kHz) calibration windows** (`7` overnight runs on `ESP32-C3` against `40 MHz` `XTAL_CLK` in `rodie` `OD-139`) establish why RC-only ESP32 boards (`XiaoEsp32S3WioSx1262`, `HeltecV3`) **cannot** assume `600 µA` BLE Light Sleep:
+
+| Metric (`2,898` Hardware RC Windows, 25–30 s Cadence) | Measured Value | Implication for BLE & LoRa Sleep |
+|---|---:|---|
+| **`p50(\|residual_ppm\|)` (median step drift)** | **`631.15 ppm`** | **`61.25%` of calibrated 25–30 s intervals exceed Bluetooth's `<= 500 ppm` SCA!** |
+| **`p90` / `p95(\|residual_ppm\|)`** | **`2,292.65` / `3,144.65 ppm`** | Running BLE on `RC_SLOW` without a `32.768 kHz` XTAL triggers `ATT error 0x0e` / local connection aborts. |
+| **`p99` / `max(\|residual_ppm\|)`** | **`4,603.38` / `6,679.09 ppm`** | `SimDevice::pack_due_hooks` synthesizes Rodie-calibrated RC offsets (`p50 ~ 630 ppm`, `p95 ~ 3,145 ppm`) rather than optimistic `±122 ppm` steps. |
+
+Consequently, ESP32 firmware without an external `32.768 kHz` crystal must select **`LPCLK_SEL_MAIN_XTAL` (`MainXtalDivided`)**, keeping the `40 MHz` main crystal powered during BLE Light Sleep:
+
+| Board Cohort | `32.768 kHz` XTAL | Normal Mesh Sleep Tier | BLE `LowPower` Idle Policy | BLE Connected Idle Draw (`BlePowerMode::LowPower`) |
+|---|:---:|---|---|---:|
+| **`XiaoNrf52840Sx1262` / `Rak4631WisBlock`** (`nRF52840`) | Yes | **`WarmSleep` (`5.7 µA`, 100% SRAM + `LinkTpcOwner` retained, `0` `DeepSleep` entries)** | `StayConnected` | **`~35.7 µA`** (`+30 µA` over `WarmSleep`, `~0.86 mAh/d`) |
+| **`LilyGoTEcho`** (`nRF52840`) | Yes | **`WarmSleep` (`8.0 µA`, 100% SRAM + `LinkTpcOwner` retained)** | `StayConnected` | **`~38.0 µA`** (`+30 µA` over `WarmSleep`, `~0.91 mAh/d`) |
+| **`LilyGoTBeam`** (`ESP32-S3`) | Yes | `DeepSleep` (`35.0 µA`, `RtcRetainedState` preserved) when idle | `StayConnected` | **`850 µA`** (`~20.4 mAh/d`; 32k XTAL lets 40 MHz XTAL power down) |
+| **`XiaoEsp32S3WioSx1262`** (`ESP32-S3`) | **No (RC)** | `DeepSleep` (`15.0 µA`) / Light Sleep BLE-off (`600–690 µA` w/ flash DPD) | **`DisconnectAfterIdle { 180 s }`** | **`3,700 µA` (`3.7 mA`, `~88.8 mAh/d`)** (`40 MHz` XTAL forced ON; `~17.9 mA` Modem Sleep) |
+| **`HeltecV3`** (`ESP32-S3`) | **No (RC)** | `DeepSleep` (`18.0 µA`) / Light Sleep BLE-off (`650 µA` w/ flash DPD) | **`DisconnectAfterIdle { 180 s }`** | **`3,900 µA` (`3.9 mA`, `~93.6 mAh/d`)** (`40 MHz` XTAL forced ON; `~18+ mA` Modem Sleep) |
+
+Additionally, `BlePowerMode::LowPower` keeps `CpuClockProfile::LowMhz` (avoiding the Rodie `OD-139` pitfall where holding `HighMhz` during idle BLE starved `80 MHz` TIMG0 RC calibration and expired `CalibratedGuardState` after `35 s`).
 
 ---
 
