@@ -11,16 +11,19 @@
 
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::ChaCha20Poly1305;
+use chacha20::cipher::consts::{U12, U16};
+use chacha20::cipher::Array;
+use chacha20::cipher::InOutBuf;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use meshanthrope_core::crypto::{AeadCipher, CryptoError, KEM_INIT_BYTES, KEM_RESP_BYTES};
 use meshanthrope_core::identity::{CryptoHash, CryptoVerifier};
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
-use poly1305::universal_hash::UniversalHash;
-use poly1305::Poly1305;
+use poly1305_v09::universal_hash::UniversalHash;
+use poly1305_v09::Poly1305;
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
@@ -50,8 +53,10 @@ impl AeadCipher for RustCryptoProvider {
         buffer: &mut [u8],
     ) -> [u8; 16] {
         let cipher = ChaCha20Poly1305::new(key.into());
+        let nonce = Array::<u8, U12>::try_from(nonce12.as_slice())
+            .expect("fixed-size ChaCha20-Poly1305 nonce");
         let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(nonce12), aad, buffer)
+            .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buffer))
             .expect("ChaCha20-Poly1305 encryption cannot fail on bounded <=237B payload");
         tag.into()
     }
@@ -65,8 +70,12 @@ impl AeadCipher for RustCryptoProvider {
         tag: &[u8; 16],
     ) -> Result<(), CryptoError> {
         let cipher = ChaCha20Poly1305::new(key.into());
+        let nonce = Array::<u8, U12>::try_from(nonce12.as_slice())
+            .expect("fixed-size ChaCha20-Poly1305 nonce");
+        let tag = Array::<u8, U16>::try_from(tag.as_slice())
+            .expect("fixed-size ChaCha20-Poly1305 tag");
         cipher
-            .decrypt_in_place_detached(Nonce::from_slice(nonce12), aad, buffer, tag.into())
+            .decrypt_inout_detached(&nonce, aad, InOutBuf::from(buffer), &tag)
             .map_err(|_| CryptoError::AuthenticationFailed)
     }
 
