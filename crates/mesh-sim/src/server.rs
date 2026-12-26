@@ -129,6 +129,7 @@ pub fn serve_web(
                         lbt_backoff_max_ms: 400,
                         enable_scoped_sync: false,
                         enable_graph_color_beacons: false,
+                        enable_tpc: false,
                         beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
                         profiles,
                     };

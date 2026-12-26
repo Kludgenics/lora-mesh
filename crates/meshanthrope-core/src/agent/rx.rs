@@ -153,7 +153,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             WireDecodeOutcome::Decoded(DecodedWireFrame::BodyChunk { header, data }) => {
                 self.record_neighbor(hdr.src_node, false, snr_db_x4, now_ms);
                 if hdr.dst_node == self.cfg.node_uid || hdr.dst_node == u32::MAX {
-                    self.on_rx_body_chunk(now_ms, hdr.src_node, header, data, out);
+                    self.on_rx_body_chunk(now_ms, snr_db_x4, hdr.src_node, header, data, out);
                 }
             }
             WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(up_frame)) => {
@@ -281,6 +281,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms / 1_000,
             );
             self.rendezvous.phase = rec.next_phase;
+            let _ = self.link_tpc.wake_from_deep_sleep();
         }
 
         // Crystal/temp drift is evaluated once inside `on_beacon_tick` via
@@ -1162,7 +1163,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ) {
         let always_on = self.is_infra_role();
         let is_hilltop = self.cfg.role == NodeRoleKind::HilltopAnchor;
-        let is_micro = self.cfg.role == NodeRoleKind::MicroAnchor;
         let is_leaf = self.cfg.role == NodeRoleKind::BatteryLeaf;
         let track_mmr = always_on || self.cfg.role == NodeRoleKind::MobileFerry;
         let bh = decoded.header;
@@ -1718,7 +1718,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 },
             });
         }
-        let mut last_seq = self.mmr.head_seq;
         if track_mmr {
             let mut m = 0;
             while m < unpacked_cnt {
@@ -1735,7 +1734,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     let it = unpacked[m];
                     let prio = u8_to_priority(it.priority_flags);
                     let is_pli = (it.priority_flags & ITEM_FLAG_IS_PLI) != 0;
-                    last_seq = self.record_item_in_mmr_with_record(
+                    let _ = self.record_item_in_mmr_with_record(
                         it.event_id,
                         it.origin_uid,
                         it.ts_delta_ms,
@@ -1745,71 +1744,6 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     );
                 }
                 m += 1;
-            }
-        }
-
-        // Uplink handling on HilltopAnchor / MicroAnchor
-        if always_on && is_uplink && unpacked_cnt > 0 {
-            if self.cfg.enable_uplink_ack
-                && is_target
-                && matches!(
-                    u8_to_priority(unpacked[0].priority_flags),
-                    Priority::P0Sos | Priority::P1Standard
-                )
-            {
-                self.send_link_ack(
-                    now_ms,
-                    hdr.src_node,
-                    unpacked[0].event_id,
-                    last_seq,
-                    false,
-                    PhyLeaseToken::Base,
-                    0,
-                    out,
-                );
-            }
-
-            if is_hilltop && !self.cfg.enable_fast_backbone {
-                let min_gap = self
-                    .cfg
-                    .inter_anchor_sync_interval_s
-                    .saturating_mul(1_000)
-                    .max(6_000);
-                if now_ms.saturating_sub(self.last_inter_anchor_sync_ms) >= min_gap {
-                    self.last_inter_anchor_sync_ms = now_ms;
-                    let delay = 300 + ((self.cfg.node_idx as u64 * 430) % 2_000);
-                    let at_ms = now_ms.saturating_add(delay);
-                    if self
-                        .radio
-                        .inter_anchor_sync_timer
-                        .try_arm_earlier(now_ms, at_ms)
-                    {
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms,
-                            timer_id: TimerId::InterAnchorSync,
-                        });
-                    }
-                }
-            } else if is_micro && is_target {
-                // MicroAnchor forwards opaque uplink 1-hop to upstream HilltopAnchor (never to another MicroAnchor!)
-                let sender_is_anchor = self
-                    .find_anchor_idx_by_uid(hdr.src_node)
-                    .is_some_and(|idx| self.tracked_anchors[idx].cell_id == bh.cell_id);
-                if !sender_is_anchor {
-                    if let Some(up_cid) = self.micro_upstream_cell_id {
-                        let up_uid = self
-                            .find_anchor_idx(CellId(up_cid))
-                            .map(|idx| self.tracked_anchors[idx].peer_uid)
-                            .unwrap_or(up_cid);
-                        self.send_single_item_bundle_now_or_coalesce(
-                            now_ms,
-                            last_seq,
-                            up_uid,
-                            PhyLeaseToken::Base,
-                            out,
-                        );
-                    }
-                }
             }
         }
     }
@@ -2568,6 +2502,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let _ = self.record_store.insert(idx, rec_body, policy);
         self.emit_record_deliver(event_id, idx, rec_body, out);
+        let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
+            encode_single_radio_tpc_snr_byte(snr_db_x4)
+        } else {
+            0
+        };
         self.send_link_ack(
             now_ms,
             hdr.src_node,
@@ -2575,7 +2514,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             0,
             true,
             PhyLeaseToken::Base,
-            0,
+            adr_tpc,
             out,
         );
     }
@@ -2666,6 +2605,36 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             if acked_live {
                 self.uplinks.flush_obligations(out);
             }
+            let anchor_idx = self.find_anchor_idx_by_uid(hdr.src_node);
+            // Update LinkTpcOwner BEFORE `finish_rx_listen` / `maybe_enter_sleep` so a leaf
+            // entering `DeepSleep` when `active_chat_hold_ms == 0` processes the ACK first;
+            // require `acked_live` so stale/duplicate/forged `event_id`s never advance TPC.
+            if self.cfg.enable_tpc {
+                let is_conc = anchor_idx
+                    .map(|i| self.tracked_anchors[i].is_concentrator)
+                    .unwrap_or(false);
+                if !acked_live
+                    || hdr.src_node != self.link_tpc.active_peer()
+                    || !self.link_tpc.awaiting_unicast_ack()
+                {
+                    self.link_tpc.ignore_stale_or_wrong_peer_ack();
+                } else if is_conc {
+                    if !self.link_tpc.is_concentrator_peer() {
+                        let _ = self.link_tpc.switch_peer(hdr.src_node, true);
+                    } else if decoded.adr_tpc_byte.is_some() {
+                        let _ = self.link_tpc.observe_uplink_snr_ack(0);
+                    } else {
+                        let _ = self.link_tpc.observe_ack_no_uplink_snr();
+                    }
+                } else if let Some(obs_snr_qdb) = decoded
+                    .adr_tpc_byte
+                    .and_then(decode_single_radio_tpc_snr_qdb)
+                {
+                    let _ = self.link_tpc.observe_uplink_snr_ack(obs_snr_qdb);
+                } else {
+                    let _ = self.link_tpc.observe_ack_no_uplink_snr();
+                }
+            }
             if !self.is_always_on()
                 && acked_live
                 && self.radio.ctrl.rx_kind() == Some(RxKind::Ordinary)
@@ -2683,7 +2652,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             } else if now_ms >= self.radio.rx_until_ms() {
                 self.maybe_enter_sleep(now_ms, out);
             }
-            if let Some(a_idx) = self.find_anchor_idx_by_uid(hdr.src_node) {
+            if let Some(a_idx) = anchor_idx {
                 let cid = self.tracked_anchors[a_idx].cell_id;
                 self.reward_uplink_ewma(cid);
                 if self.tracked_anchors[a_idx].is_concentrator {
@@ -2851,6 +2820,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                             freq_hz: rx_freq_hz,
                         },
                         encode_concentrator_adr_tpc(self.cfg.region, snr_db_x4),
+                    )
+                } else if !self.cfg.is_concentrator && self.cfg.enable_tpc {
+                    (
+                        PhyLeaseToken::Base,
+                        encode_single_radio_tpc_snr_byte(snr_db_x4),
                     )
                 } else {
                     (PhyLeaseToken::Base, 0)
@@ -3133,6 +3107,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     fn on_rx_body_chunk(
         &mut self,
         now_ms: u64,
+        snr_db_x4: i16,
         sender_uid: u32,
         chunk: BodyChunk,
         chunk_data: &[u8],
@@ -3201,6 +3176,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     Some(done.index.record_id),
                 );
                 if self.is_infra_role() && self.cfg.enable_uplink_ack {
+                    let adr_tpc = if self.cfg.enable_tpc && !self.cfg.is_concentrator {
+                        encode_single_radio_tpc_snr_byte(snr_db_x4)
+                    } else {
+                        0
+                    };
                     self.send_link_ack(
                         now_ms,
                         sender_uid,
@@ -3208,7 +3188,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         last_seq,
                         false,
                         PhyLeaseToken::Base,
-                        0,
+                        adr_tpc,
                         out,
                     );
                 }

@@ -57,6 +57,7 @@ fn length_dependent_per_penalizes_237b_over_24b_at_marginal_snr() {
             freq_hz: 906_875_000,
             phy: PhyPreset::ShortFast,
             payload_bytes: 24,
+            tx_power_delta_db: 0.0,
         };
         let tx237 = AirTransmission {
             payload_bytes: 237,
@@ -120,6 +121,7 @@ fn capture_fhss_orthogonality_and_half_duplex_deafness() {
         freq_hz: 902_300_000,
         phy: PhyPreset::ShortFast,
         payload_bytes: 100,
+        tx_power_delta_db: 0.0,
     };
     let tx_b_same = AirTransmission {
         tx_id: 2,
@@ -130,6 +132,7 @@ fn capture_fhss_orthogonality_and_half_duplex_deafness() {
         freq_hz: 902_300_000,
         phy: PhyPreset::ShortFast,
         payload_bytes: 100,
+        tx_power_delta_db: 0.0,
     };
     let tx_c_fhss = AirTransmission {
         freq_hz: 902_800_000,
@@ -198,6 +201,7 @@ fn capture_fhss_orthogonality_and_half_duplex_deafness() {
         freq_hz: 902_300_000,
         phy: PhyPreset::ShortFast,
         payload_bytes: 100,
+        tx_power_delta_db: 0.0,
     };
     assert!(evaluate_reception(
         &tx_a,
@@ -269,6 +273,7 @@ fn tuned_best_profiles_enforce_half_pct_beacon_and_zero_legal_violations() {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: false,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         };
@@ -319,6 +324,7 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
             freq_hz: 906_875_000,
             phy,
             payload_bytes: 24,
+            tx_power_delta_db: 0.0,
         };
         assert_eq!(
             evaluate_reception(
@@ -361,6 +367,7 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
             freq_hz: 906_875_000,
             phy,
             payload_bytes: 24,
+            tx_power_delta_db: 0.0,
         };
         let res = evaluate_reception(&tx, 1, 0, &marginal_rssi, &marginal_snr, &[], phy, base_phy);
         if should_pass {
@@ -393,6 +400,7 @@ fn per_rate_bw_penetration_and_strict_phy_tuning_match() {
         freq_hz: 906_875_000,
         phy: PhyPreset::Fsk50k,
         payload_bytes: 24,
+        tx_power_delta_db: 0.0,
     };
     assert_eq!(
         evaluate_reception(

@@ -139,6 +139,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         }
                         CursorTimeoutDecision::PenalizeAndRetry { next_attempt } => {
                             self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
+                            if self.cfg.enable_tpc {
+                                let _ = self.link_tpc.timeout_restore();
+                            }
                             self.tracked_anchors[a_idx].sync_retry_count = next_attempt;
                             let r_backoff = 900
                                 + (((self.cfg.node_idx as u64)
@@ -157,6 +160,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         }
                         CursorTimeoutDecision::PenalizeAndGiveUp => {
                             self.penalize_uplink_ewma(peer_cell.0, now_ms, true);
+                            if self.cfg.enable_tpc {
+                                let _ = self.link_tpc.timeout_restore();
+                            }
                         }
                     }
                 }
@@ -278,11 +284,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                         if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
                             self.penalize_uplink_ewma(cid, now_ms, false);
                         }
+                        if self.cfg.enable_tpc {
+                            let _ = self.link_tpc.observe_missed_ack();
+                        }
                         self.uplinks.flush_obligations(out);
                     }
                     AckCheckDecision::TerminalFailed => {
                         if let Some(cid) = self.leaf_sync.best_anchor_cell_id() {
                             self.penalize_uplink_ewma(cid, now_ms, false);
+                        }
+                        if self.cfg.enable_tpc {
+                            let _ = self.link_tpc.observe_missed_ack();
                         }
                         self.uplinks.flush_obligations(out);
                     }
@@ -299,6 +311,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     self.finish_rx_listen(now_ms, out);
                     return;
                 };
+                if self.cfg.enable_tpc {
+                    let _ = self.link_tpc.timeout_restore();
+                }
                 let fetched = self.record_store.get(&plan.record_id).map(|(idx, body)| {
                     let mut buf = [0u8; crate::records::MAX_RECORD_BODY_BYTES];
                     let n = body.len().min(crate::records::MAX_RECORD_BODY_BYTES);

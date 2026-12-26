@@ -50,6 +50,8 @@ pub struct ManagedFloodingAgent {
     sim_regime: SimRegime,
     base_phy: PhyModulation,
     working_freq_hz: u32,
+    tx_power_dbm: i32,
+    antenna_gain_dbi: f64,
     sim_duration_ms: u64,
     fhss_hop_cursor: usize,
     active_tx: Option<TxId>,
@@ -71,6 +73,8 @@ impl ManagedFloodingAgent {
             sim_regime: cfg.region.to_sim_regime(),
             base_phy: cfg.phy.to_modulation(),
             working_freq_hz: cfg.region.default_freq_hz(),
+            tx_power_dbm: nd.tx_power_dbm,
+            antenna_gain_dbi: nd.antenna_gain_dbi,
             sim_duration_ms: duration_ms,
             fhss_hop_cursor: 0,
             active_tx: None,
@@ -123,11 +127,18 @@ impl ManagedFloodingAgent {
             return;
         }
         let freq_hz = self.next_tx_freq();
+        let tx_power_cb = crate::radio::nominal_frame_tx_power_cb(
+            self.region,
+            freq_hz,
+            self.tx_power_dbm,
+            self.antenna_gain_dbi,
+        );
         let tx_id = self.next_tx_id;
         if out.push(NodeOutput::RadioTx {
             tx_id,
             freq_hz,
             phy: self.base_phy,
+            tx_power_cb,
             bytes: frame,
             len,
         }) {

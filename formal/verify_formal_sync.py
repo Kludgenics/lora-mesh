@@ -294,7 +294,7 @@ REQUIRED_REG_COMMANDS = (
     "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 25
+MIN_KANI_HARNESSES = 114
 
 
 def read_all_core_rs() -> str:
@@ -393,6 +393,8 @@ def check_kani_floor() -> list[str]:
     harnesses = re.findall(r"#\[kani::proof\]", src)
     if len(harnesses) < MIN_KANI_HARNESSES:
         return [f"Kani harness count {len(harnesses)} < floor {MIN_KANI_HARNESSES}"]
+    if "fn proof_link_tpc_owner_bounds_bypass_restore_and_reset(" not in src:
+        return ["Missing required MA-65 Kani harness `proof_link_tpc_owner_bounds_bypass_restore_and_reset` in kani_proofs.rs"]
     return []
 
 
@@ -1068,6 +1070,7 @@ def check_protocol_quint_specs(timeout_seconds: int = 30) -> list[str]:
         "inter_anchor_sync",
         "micro_anchor_tier",
         "micro_lateral_mesh",
+        "link_tpc_adr",
     )
     for name in specs:
         qnt_path = ROOT / "formal" / "quint" / f"{name}.qnt"

@@ -724,6 +724,7 @@ fn node_agent_itf_trace_replays_step_for_step_with_zero_wildcards() {
                     tx_id,
                     freq_hz,
                     phy,
+                    tx_power_cb: _,
                     bytes: _,
                     len,
                 } => {

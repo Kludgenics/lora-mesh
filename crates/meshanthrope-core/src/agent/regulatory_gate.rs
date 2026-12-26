@@ -93,6 +93,7 @@ pub enum RegReject {
 #[derive(Debug, PartialEq, Eq)]
 pub struct AdmittedTx {
     phys_freq_hz: u32,
+    tx_power_cb: i16,
     toa_us: u64,
     toa_ms: u64,
     region: SimRegime,
@@ -105,6 +106,12 @@ impl AdmittedTx {
     #[inline]
     pub const fn phys_freq_hz(&self) -> u32 {
         self.phys_freq_hz
+    }
+
+    /// Regulatory-admitted TX power in centibels (`0.01 dBm`, e.g. `2_000` = `+20.00 dBm`).
+    #[inline]
+    pub const fn tx_power_cb(&self) -> i16 {
+        self.tx_power_cb
     }
 
     #[inline]
@@ -311,6 +318,10 @@ impl RegulatoryGate {
             _ => {}
         }
 
+        let Ok(tx_power_cb) = i16::try_from(req.effective_tx_power_cb) else {
+            return Err(RegReject::ComplianceDenied);
+        };
+
         if check_tx_legal(
             req.region,
             phys_freq_hz,
@@ -332,6 +343,7 @@ impl RegulatoryGate {
 
         Ok(AdmittedTx {
             phys_freq_hz,
+            tx_power_cb,
             toa_us,
             toa_ms,
             region: req.region,

@@ -227,6 +227,7 @@ impl ReplayRig {
                 tx_id,
                 freq_hz,
                 phy,
+                tx_power_cb: _,
                 bytes,
                 len,
             } = *o

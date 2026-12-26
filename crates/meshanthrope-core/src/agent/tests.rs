@@ -2717,6 +2717,7 @@ fn leaf_stays_awake_for_body_chunk_and_anchor_waits_to_advertise_until_body_arri
                 tx_id,
                 freq_hz,
                 phy,
+                tx_power_cb: _,
                 bytes,
                 len,
             } => Some((bytes, len, tx_id, freq_hz, phy)),
@@ -2752,6 +2753,7 @@ fn leaf_stays_awake_for_body_chunk_and_anchor_waits_to_advertise_until_body_arri
                 tx_id,
                 freq_hz,
                 phy,
+                tx_power_cb: _,
                 bytes,
                 len,
             } => Some((bytes, len, tx_id, freq_hz, phy)),
@@ -6128,4 +6130,250 @@ fn discovery_beacon_tick_set_timer_rejection_does_not_arm_timer() {
         None,
         "rejected SetTimer must leave discovery_beacon_timer disarmed"
     );
+}
+
+#[test]
+fn closed_loop_single_radio_tpc_step_down_p0_bypass_miss_restore_and_cold_boot() {
+    use crate::agent::link_tpc::{decode_single_radio_tpc_snr_qdb, TPC_ADR_TIER_BASE};
+
+    // 1. Setup EU868 single-radio anchor (UID=10) + leaf (UID=20), both with enable_tpc = true.
+    let mut anchor_cfg = AnchorAgentConfig::default_eu868(10, 0, NodeRoleKind::HilltopAnchor);
+    anchor_cfg.enable_tpc = true;
+    anchor_cfg.tx_power_cb = 1_400;
+    let mut anchor = AnchorBeaconedAgent::<16, _>::new(
+        anchor_cfg.into_validated().unwrap(),
+        DeterministicTestHash,
+    );
+
+    let mut leaf_cfg = AnchorAgentConfig::default_eu868(20, 1, NodeRoleKind::BatteryLeaf);
+    leaf_cfg.enable_tpc = true;
+    leaf_cfg.tx_power_cb = 1_400;
+    leaf_cfg.enable_cell_tdma = false;
+    let mut leaf = AnchorBeaconedAgent::<16, _>::new(
+        leaf_cfg.into_validated().unwrap(),
+        DeterministicTestHash,
+    );
+
+    let mut out_a = AgentOutputBuf::<32>::new();
+    let mut out_l = AgentOutputBuf::<32>::new();
+    anchor.bootstrap(0, &mut out_a);
+    leaf.bootstrap(0, &mut out_l);
+
+    // Deliver a hilltop beacon from anchor -> leaf so leaf locks onto anchor (cell_id = 1, uid = 10).
+    let bcn = BeaconFrame {
+        ver_flags: 0x10,
+        epoch: 1,
+        cell_id: 1,
+        beacon_seq: 1,
+        cell_state_fp: 0,
+        active_cnt: 0,
+        util_pct: 5,
+        mac_trunc: 0,
+        ext_mailbox_bloom: None,
+    };
+    let mut bcn_bytes = [0u8; BEACON_EXT_LEN];
+    let bcn_len = bcn.encode(&mut bcn_bytes);
+    out_l.clear();
+    leaf.step(
+        NodeInput::RadioRx {
+            now_ms: 1_000,
+            freq_hz: leaf_cfg.working_freq_hz,
+            phy: leaf_cfg.base_phy,
+            rssi_dbm: -75,
+            snr_db_x4: 28, // +7.0 dB
+            bytes: &bcn_bytes[..bcn_len],
+        },
+        &mut out_l,
+    );
+    // Register anchor peer_uid so LinkAck resolves cleanly.
+    if let Some(a_idx) = leaf.find_anchor_idx(CellId(1)) {
+        leaf.tracked_anchors[a_idx].peer_uid = 10;
+    }
+
+    // 2. Drive 4 +7.0 dB (28 qdb: >= 24 base threshold, < 40 fast threshold) P1 uplinks ->
+    //    anchor replies with 10-byte LinkAck carrying adr_tpc_byte -> leaf steps down 1400 -> 1200 cb.
+    let mut now_ms = 5_000u64;
+    for eid in 1u32..=4 {
+        out_l.clear();
+        let idx = test_rec_idx(eid, 20, now_ms as u32, 4);
+        leaf.step(
+            NodeInput::RecordTx {
+                now_ms,
+                event_id: eid,
+                priority: Priority::P1Standard,
+                dst: None,
+                index: idx,
+                body: b"ping",
+            },
+            &mut out_l,
+        );
+        let (tx_id, tx_power_cb, frame_bytes, frame_len) = out_l
+            .iter()
+            .find_map(|o| match *o {
+                NodeOutput::RadioTx {
+                    tx_id,
+                    tx_power_cb,
+                    bytes,
+                    len,
+                    ..
+                } => Some((tx_id, tx_power_cb, bytes, len)),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "leaf must emit AppUplink RadioTx (eid={eid}, best={:?}, stats={:?}, out_len={})",
+                    leaf.best_anchor_id(),
+                    leaf.stats,
+                    out_l.len()
+                )
+            });
+        assert_eq!(tx_power_cb, 1_400, "full power before 4th qualifying ACK");
+
+        out_l.clear();
+        leaf.step(
+            NodeInput::TxDone {
+                now_ms: now_ms + 50,
+                tx_id,
+            },
+            &mut out_l,
+        );
+
+        // Anchor receives uplink at +7.0 dB SNR (28 qdb) and emits single-radio LinkAck with adr_tpc_byte.
+        out_a.clear();
+        anchor.step(
+            NodeInput::RadioRx {
+                now_ms: now_ms + 60,
+                freq_hz: anchor_cfg.working_freq_hz,
+                phy: anchor_cfg.base_phy,
+                rssi_dbm: -75,
+                snr_db_x4: 28,
+                bytes: &frame_bytes[..frame_len],
+            },
+            &mut out_a,
+        );
+        let (ack_tx_id, ack_bytes, ack_len) = out_a
+            .iter()
+            .find_map(|o| match *o {
+                NodeOutput::RadioTx {
+                    tx_id, bytes, len, ..
+                } => Some((tx_id, bytes, len)),
+                _ => None,
+            })
+            .expect("anchor must emit single-radio LinkAck");
+        let (_, ack_body) =
+            decode_frame(HeaderProfile::Baseline, &ack_bytes[..ack_len]).expect("valid LinkAck");
+        assert_eq!(
+            ack_body.len(),
+            10,
+            "single-radio LinkAck with enable_tpc must include byte 9"
+        );
+        assert_eq!(decode_single_radio_tpc_snr_qdb(ack_body[9]), Some(28));
+
+        out_a.clear();
+        anchor.step(
+            NodeInput::TxDone {
+                now_ms: now_ms + 110,
+                tx_id: ack_tx_id,
+            },
+            &mut out_a,
+        );
+
+        // Leaf receives LinkAck.
+        out_l.clear();
+        leaf.step(
+            NodeInput::RadioRx {
+                now_ms: now_ms + 120,
+                freq_hz: leaf_cfg.working_freq_hz,
+                phy: leaf_cfg.base_phy,
+                rssi_dbm: -75,
+                snr_db_x4: 28,
+                bytes: &ack_bytes[..ack_len],
+            },
+            &mut out_l,
+        );
+        now_ms += 1_000;
+    }
+
+    assert_eq!(leaf.link_tpc().current_power_cb(), 1_200);
+    assert_eq!(leaf.link_tpc().adr_tier(), TPC_ADR_TIER_BASE);
+
+    // 3. Next P1 unicast uplink transmits at stepped-down 1_200 cb (+12 dBm)!
+    out_l.clear();
+    let idx5 = test_rec_idx(5, 20, now_ms as u32, 4);
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms,
+            event_id: 5,
+            priority: Priority::P1Standard,
+            dst: None,
+            index: idx5,
+            body: b"low!",
+        },
+        &mut out_l,
+    );
+    let (tx5_id, tx5_power_cb) = out_l
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::RadioTx {
+                tx_id, tx_power_cb, ..
+            } => Some((tx_id, tx_power_cb)),
+            _ => None,
+        })
+        .expect("leaf must emit stepped-down P1 uplink");
+    assert_eq!(tx5_power_cb, 1_200);
+    out_l.clear();
+    leaf.step(
+        NodeInput::TxDone {
+            now_ms: now_ms + 50,
+            tx_id: tx5_id,
+        },
+        &mut out_l,
+    );
+
+    // 4. P0Sos bypasses TPC step-down and emits at full legal 1_400 cb (+14 dBm) without mutating TPC!
+    now_ms += 1_000;
+    out_l.clear();
+    let idx6 = test_rec_idx(6, 20, now_ms as u32, 3);
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms,
+            event_id: 6,
+            priority: Priority::P0Sos,
+            dst: None,
+            index: idx6,
+            body: b"sos",
+        },
+        &mut out_l,
+    );
+    let (tx6_id, tx6_power_cb) = out_l
+        .iter()
+        .find_map(|o| match *o {
+            NodeOutput::RadioTx {
+                tx_id, tx_power_cb, ..
+            } => Some((tx_id, tx_power_cb)),
+            _ => None,
+        })
+        .expect("leaf must emit P0Sos uplink");
+    assert_eq!(tx6_power_cb, 1_400, "P0Sos must bypass TPC step-down");
+    assert_eq!(
+        leaf.link_tpc().current_power_cb(),
+        1_200,
+        "P0Sos safety bypass must not mutate unicast TPC state"
+    );
+    out_l.clear();
+    leaf.step(
+        NodeInput::TxDone {
+            now_ms: now_ms + 50,
+            tx_id: tx6_id,
+        },
+        &mut out_l,
+    );
+
+    // 5. cold_boot() atomically clears volatile TPC state back to full legal power + base tier.
+    out_l.clear();
+    leaf.cold_boot(now_ms + 500, &mut out_l);
+    assert_eq!(leaf.link_tpc().current_power_cb(), 1_400);
+    assert_eq!(leaf.link_tpc().adr_tier(), TPC_ADR_TIER_BASE);
+    assert_eq!(leaf.link_tpc().good_frames(), 0);
+    assert_eq!(leaf.link_tpc().consecutive_misses(), 0);
 }

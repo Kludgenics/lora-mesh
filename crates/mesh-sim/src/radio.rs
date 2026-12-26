@@ -344,6 +344,66 @@ pub fn required_sir_db(desired_sf: u8, interferer_sf: u8) -> f64 {
     MATRIX[d][i]
 }
 
+/// Single source of truth for nominal per-frame legal TX power (centibels) on non-TPC
+/// simulator agents (`ManagedFlooding`, `MeshCore`, `ExperimentalMeshtastic`), matching the
+/// pre-MA-65 host formula: EU868 non-`h1.6` `(16 - ceil(gain_dbi)).clamp(0, tx_power_dbm)`
+/// and full `tx_power_dbm` on US915 / EU868 `h1.6`.
+pub fn nominal_frame_tx_power_cb(
+    region: RegionConfig,
+    freq_hz: u32,
+    tx_power_dbm: i32,
+    antenna_gain_dbi: f64,
+) -> i16 {
+    let eff_power_dbm = if matches!(region, RegionConfig::Eu868)
+        && !(869_400_000..=869_650_000).contains(&freq_hz)
+    {
+        (16 - antenna_gain_dbi.ceil() as i32).clamp(0, tx_power_dbm)
+    } else {
+        tx_power_dbm
+    };
+    (eff_power_dbm * 100).clamp(0, 3_000) as i16
+}
+
+/// Datasheet-calibrated Semtech SX1262 high-power PA supply current (mA) vs. TX output power (dBm).
+/// Piecewise-linear interpolation over Semtech SX1262 datasheet points:
+/// `+22 dBm: 118 mA`, `+20 dBm: 105 mA`, `+17 dBm: 80 mA`, `+14 dBm: 45 mA`,
+/// `+10 dBm: 30 mA`, `+2 dBm: 18 mA` (clamped outside `[2, 22]` dBm).
+pub fn sx1262_pa_tx_ma(tx_power_dbm: f64) -> f64 {
+    const POINTS: [(f64, f64); 6] = [
+        (2.0, 18.0),
+        (10.0, 30.0),
+        (14.0, 45.0),
+        (17.0, 80.0),
+        (20.0, 105.0),
+        (22.0, 118.0),
+    ];
+    if tx_power_dbm <= POINTS[0].0 {
+        return POINTS[0].1;
+    }
+    if tx_power_dbm >= POINTS[POINTS.len() - 1].0 {
+        return POINTS[POINTS.len() - 1].1;
+    }
+    for w in POINTS.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if tx_power_dbm <= x1 {
+            let t = (tx_power_dbm - x0) / (x1 - x0);
+            return y0 + t * (y1 - y0);
+        }
+    }
+    POINTS[POINTS.len() - 1].1
+}
+
+/// Board-calibrated TX supply current (mA) at `tx_power_dbm`.
+/// At `+22 dBm`, equals `board.profile().active_tx_22dbm_tenths_ma / 10.0` exactly;
+/// at lower TX powers, reduces the SX1262 PA draw according to `sx1262_pa_tx_ma`
+/// while preserving the board's MCU/regulator TX overhead.
+pub fn board_tx_ma_at_power(board: BoardTarget, tx_power_dbm: f64) -> f64 {
+    let base_22_ma = (board.profile().active_tx_22dbm_tenths_ma as f64) / 10.0;
+    let mcu_overhead_ma = (base_22_ma - 118.0).max(0.0);
+    mcu_overhead_ma + sx1262_pa_tx_ma(tx_power_dbm)
+}
+
 /// Active over-the-air RF transmission tracked by the discrete-event channel.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -356,6 +416,9 @@ pub struct AirTransmission {
     pub freq_hz: u32,
     pub phy: PhyPreset,
     pub payload_bytes: usize,
+    /// Per-frame TX power delta relative to the sender's precomputed nominal `nd.tx_power_dbm`
+    /// (`eff_frame_tx_power_dbm - nd.tx_power_dbm`, `<= 0.0` dB for legal TPC/regional backoff).
+    pub tx_power_delta_db: f64,
 }
 
 /// Authorized TX outcome carrying exact microsecond ToA and active RF channel frequency.
@@ -394,6 +457,9 @@ pub struct NodeRadioState {
     pub total_active_ms: u64,
     /// Cumulative active TX time (ms) for mAh/day energy integration.
     pub total_tx_ms: u64,
+    /// Cumulative power-weighted TX current-time product (`sum(toa_ms * tx_ma(eff_power_dbm))`)
+    /// for SX1262 PA power-level battery accounting.
+    pub total_tx_ma_ms: f64,
     /// Cumulative active RX time (ms) for mAh/day energy integration (exact interval union).
     pub total_rx_ms: u64,
     /// Disjoint recent `[start_ms, end_ms]` RX intervals used to deduplicate overlapping receptions.
@@ -495,6 +561,7 @@ impl NodeRadioState {
             lock_expiries: [None; 8],
             total_active_ms: 0,
             total_tx_ms: 0,
+            total_tx_ma_ms: 0.0,
             total_rx_ms: 0,
             rx_recent_intervals: Vec::new(),
             total_rx_attempt_ms: 0,
@@ -589,6 +656,12 @@ impl NodeRadioState {
                 end_ms,
             );
         }
+    }
+
+    /// Record an admitted TX's airtime and SX1262 PA power-calibrated current-time product.
+    pub fn record_tx_energy(&mut self, toa_ms: u64, tx_power_dbm: f64) {
+        self.total_tx_ms += toa_ms;
+        self.total_tx_ma_ms += (toa_ms as f64) * board_tx_ma_at_power(self.board, tx_power_dbm);
     }
 
     /// Modeled RX attempt energy (mAh) for `rx_attempt_ms` on this node's board profile.
@@ -989,6 +1062,33 @@ impl NodeRadioState {
         channel_util_pct: u8,
         is_p2_traffic: bool,
     ) -> Result<TxGrant, TxLegalError> {
+        self.authorize_tx_at_freq_cb(
+            now_ms,
+            region,
+            freq_hz,
+            phy,
+            payload_bytes,
+            tx_power_dbm * 100,
+            antenna_gain_dbi,
+            channel_util_pct,
+            is_p2_traffic,
+        )
+    }
+
+    /// Centibel-precision variant of `authorize_tx_at_freq` (`tx_power_cb` in `0.01 dBm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_tx_at_freq_cb(
+        &mut self,
+        now_ms: u64,
+        region: RegionConfig,
+        freq_hz: u32,
+        phy: PhyPreset,
+        payload_bytes: usize,
+        tx_power_cb: i32,
+        antenna_gain_dbi: f64,
+        channel_util_pct: u8,
+        is_p2_traffic: bool,
+    ) -> Result<TxGrant, TxLegalError> {
         self.advance_buckets(now_ms);
         let toa_us = phy.toa_us(payload_bytes);
         let num_fhss = phy.legal_fhss_channels(region);
@@ -1018,7 +1118,7 @@ impl NodeRadioState {
             }
         };
 
-        let tx_cb = tx_power_dbm * 100;
+        let tx_cb = tx_power_cb;
         let gain_cb = (antenna_gain_dbi * 100.0).round() as i32;
 
         let res = check_tx_legal(
@@ -1070,7 +1170,11 @@ impl NodeRadioState {
         let deep_ma = (p.deep_sleep_tenths_ua as f64) / 10_000.0;
 
         let tx_h = (self.total_tx_ms as f64 / 3_600_000.0) * scale_to_day;
-        let tx_mah = tx_h * tx_ma;
+        let tx_mah = if self.total_tx_ma_ms > 0.0 && board == self.board {
+            (self.total_tx_ma_ms / 3_600_000.0) * scale_to_day
+        } else {
+            tx_h * tx_ma
+        };
 
         if continuous_rx {
             let rx_h = (24.0 - tx_h).max(0.0);
@@ -1146,10 +1250,11 @@ pub fn evaluate_reception(
         return Err("phy_mismatch");
     }
 
-    let rssi_sig = rssi_matrix[target.src_idx][rx_idx] as f64;
+    let rssi_sig = (rssi_matrix[target.src_idx][rx_idx] as f64) + target.tx_power_delta_db;
     // Adjust precomputed `base_phy` SNR for `target.phy`'s actual thermal noise floor bandwidth
     let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
-    let snr_sig = (snr_matrix[target.src_idx][rx_idx] as f64) - bw_delta_db;
+    let snr_sig =
+        (snr_matrix[target.src_idx][rx_idx] as f64) + target.tx_power_delta_db - bw_delta_db;
     let demod_floor = target.phy.demod_snr_db();
 
     if snr_sig < demod_floor {
@@ -1173,7 +1278,7 @@ pub fn evaluate_reception(
             continue;
         }
         if other.start_ms < target.end_ms && other.end_ms > target.start_ms {
-            let rssi_int = rssi_matrix[other.src_idx][rx_idx] as f64;
+            let rssi_int = (rssi_matrix[other.src_idx][rx_idx] as f64) + other.tx_power_delta_db;
             let other_sf = other.phy.sf_u8().unwrap_or(7);
             if other_sf == target_sf {
                 let int_mw = 10.0_f64.powf(rssi_int / 10.0);
@@ -1244,10 +1349,11 @@ pub fn evaluate_reception_flat(
         return Err("phy_mismatch");
     }
 
-    let rssi_sig = rssi_flat[target.src_idx * n_nodes + rx_idx] as f64;
+    let rssi_sig = (rssi_flat[target.src_idx * n_nodes + rx_idx] as f64) + target.tx_power_delta_db;
     // Adjust precomputed `base_phy` SNR for `target.phy`'s actual thermal noise floor bandwidth
     let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
-    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) - bw_delta_db;
+    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) + target.tx_power_delta_db
+        - bw_delta_db;
     let demod_floor = target.phy.demod_snr_db();
 
     if snr_sig < demod_floor {
@@ -1271,7 +1377,8 @@ pub fn evaluate_reception_flat(
             continue;
         }
         if other.start_ms < target.end_ms && other.end_ms > target.start_ms {
-            let rssi_int = rssi_flat[other.src_idx * n_nodes + rx_idx] as f64;
+            let rssi_int =
+                (rssi_flat[other.src_idx * n_nodes + rx_idx] as f64) + other.tx_power_delta_db;
             let other_sf = other.phy.sf_u8().unwrap_or(7);
             if other_sf == target_sf {
                 let int_mw = 10.0_f64.powf(rssi_int / 10.0);
@@ -1341,9 +1448,10 @@ pub fn evaluate_reception_flat_mw(
         return Err("phy_mismatch");
     }
 
-    let rssi_sig = rssi_flat[target.src_idx * n_nodes + rx_idx] as f64;
+    let rssi_sig = (rssi_flat[target.src_idx * n_nodes + rx_idx] as f64) + target.tx_power_delta_db;
     let bw_delta_db = target.phy.noise_floor_dbm(6.0) - base_phy.noise_floor_dbm(6.0);
-    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) - bw_delta_db;
+    let snr_sig = (snr_flat[target.src_idx * n_nodes + rx_idx] as f64) + target.tx_power_delta_db
+        - bw_delta_db;
     let demod_floor = target.phy.demod_snr_db();
 
     if snr_sig < demod_floor {
@@ -1369,7 +1477,11 @@ pub fn evaluate_reception_flat_mw(
             let other_sf = other.phy.sf_u8().unwrap_or(7);
             let idx = other.src_idx * n_nodes + rx_idx;
             if other_sf == target_sf {
-                let int_mw = rssi_mw_flat[idx];
+                let int_mw = if other.tx_power_delta_db == 0.0 {
+                    rssi_mw_flat[idx]
+                } else {
+                    rssi_mw_flat[idx] * 10.0_f64.powf(other.tx_power_delta_db / 10.0)
+                };
                 if (other.start_ms as f64) < pre_end_ms
                     && (other.end_ms as f64) > (target.start_ms as f64)
                 {
@@ -1378,7 +1490,8 @@ pub fn evaluate_reception_flat_mw(
                     payload_co_sf_mw += int_mw;
                 }
             } else {
-                let sir = rssi_sig - (rssi_flat[idx] as f64);
+                let rssi_int = (rssi_flat[idx] as f64) + other.tx_power_delta_db;
+                let sir = rssi_sig - rssi_int;
                 if sir < required_sir_db(target_sf, other_sf) {
                     inter_sf_fail = true;
                 }

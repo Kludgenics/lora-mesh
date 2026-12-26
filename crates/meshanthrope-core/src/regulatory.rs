@@ -376,6 +376,70 @@ pub const fn default_us915_dwell_buckets() -> [AirtimeTokenBucket; 50] {
     [AirtimeTokenBucket::new(20_000, MAX_US_FHSS_DWELL_US); 50]
 }
 
+/// Single source of truth for the maximum legal conducted TX power in centibels (`0.01 dBm`)
+/// for `(region, freq_hz, phy, antenna_gain_cb)`, matching [`check_tx_legal`] identically:
+/// - `Eu868` `h1.7` (`869.40–869.65 MHz`, `bw_khz <= 250`): `+27 dBm` ERP (`2_700 + 215 - gain_cb`)
+/// - `Eu868` `h1.3..h1.6`: `+14 dBm` ERP (`1_400 + 215 - gain_cb`)
+/// - `Us915`: `min(conducted_cap, 3_600 - gain_cb)` where `conducted_cap = 3_000` (`>= 500 kHz` DTS
+///   or `>= 50` FHSS channels) or `2_400` (`25..=49` FHSS channels, e.g. `250 kHz` LoRa)
+/// - `Unknown` or out-of-band/invalid bandwidth: `0` (fail-closed)
+pub const fn max_legal_conducted_power_cb(
+    region: SimRegime,
+    freq_hz: u32,
+    phy: crate::toa::PhyModulation,
+    antenna_gain_cb: i32,
+) -> i16 {
+    let bw_khz = phy.bw_khz();
+    if bw_khz == 0 {
+        return 0;
+    }
+    let half_bw_hz = (bw_khz as u32).saturating_mul(500);
+    let raw: i32 = match region {
+        SimRegime::Unknown => 0,
+        SimRegime::Eu868 => {
+            let h17_min = 869_400_000u32.saturating_add(half_bw_hz);
+            let h17_max = 869_650_000u32.saturating_sub(half_bw_hz);
+            if bw_khz <= 250 && freq_hz >= h17_min && freq_hz <= h17_max {
+                // erp_cb = (tx_power_cb + antenna_gain_cb) - 215 <= 2_700
+                2_915i32.saturating_sub(antenna_gain_cb)
+            } else if is_freq_in_regional_band(SimRegime::Eu868, bw_khz as u32, freq_hz) {
+                // erp_cb = (tx_power_cb + antenna_gain_cb) - 215 <= 1_400
+                1_615i32.saturating_sub(antenna_gain_cb)
+            } else {
+                0
+            }
+        }
+        SimRegime::Us915 => {
+            if !is_freq_in_regional_band(SimRegime::Us915, bw_khz as u32, freq_hz) {
+                0
+            } else {
+                let num_fhss = legal_fhss_channels_for_phy(SimRegime::Us915, phy) as u16;
+                let conducted_cap =
+                    if bw_khz >= 500 || (num_fhss >= US_FHSS_NUM_CHANNELS && bw_khz < 250) {
+                        3_000
+                    } else if num_fhss >= US_FHSS_25CH_MIN && bw_khz <= 500 {
+                        2_400
+                    } else {
+                        0
+                    };
+                let eirp_cap = 3_600i32.saturating_sub(antenna_gain_cb);
+                if conducted_cap < eirp_cap {
+                    conducted_cap
+                } else {
+                    eirp_cap
+                }
+            }
+        }
+    };
+    if raw <= 0 {
+        0
+    } else if raw > 3_000 {
+        3_000
+    } else {
+        raw as i16
+    }
+}
+
 /// Legal FHSS channel count for a given regional regime and `PhyModulation`.
 pub const fn legal_fhss_channels_for_phy(regime: SimRegime, phy: crate::toa::PhyModulation) -> u8 {
     match regime {

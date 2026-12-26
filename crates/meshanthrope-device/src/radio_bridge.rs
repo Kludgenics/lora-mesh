@@ -18,6 +18,8 @@ pub struct TxFrame {
     pub tx_id: TxId,
     pub freq_hz: u32,
     pub phy: PhyModulation,
+    /// Regulatory-admitted TX power in centibels (`0.01 dBm`, e.g. `2_000` = `+20.00 dBm`).
+    pub tx_power_cb: i16,
     pub bytes: [u8; MAX_INNER_MTU],
     pub len: usize,
 }
@@ -240,12 +242,14 @@ impl<const CAP: usize> OutputSink for RadioBridge<CAP> {
                 tx_id,
                 freq_hz,
                 phy,
+                tx_power_cb,
                 bytes,
                 len,
             } => self.submit_tx(TxFrame {
                 tx_id,
                 freq_hz,
                 phy,
+                tx_power_cb,
                 bytes,
                 len,
             }),
@@ -272,6 +276,7 @@ mod tests {
             tx_id: TxId::from_sequence(1),
             freq_hz: 906_875_000,
             phy: PhyModulation::EU_DEF_FAST,
+            tx_power_cb: 1_400,
             bytes: [0xABu8; MAX_INNER_MTU],
             len: 10,
         };
@@ -279,6 +284,7 @@ mod tests {
             tx_id: TxId::from_sequence(2),
             freq_hz: 906_875_000,
             phy: PhyModulation::EU_DEF_FAST,
+            tx_power_cb: 2_000,
             bytes: [0xCDu8; MAX_INNER_MTU],
             len: 10,
         };
@@ -295,10 +301,12 @@ mod tests {
         assert!(bridge.has_pending_retry());
         assert_eq!(bridge.rejected(), 1);
         assert_eq!(bridge.staged_tx().unwrap().tx_id, TxId::from_sequence(1));
+        assert_eq!(bridge.staged_tx().unwrap().tx_power_cb, 1_400);
 
         // Second TX while pending_retry is set must be rejected without clobbering tx1.
         assert!(!bridge.push(tx2));
         assert_eq!(bridge.staged_tx().unwrap().tx_id, TxId::from_sequence(1));
+        assert_eq!(bridge.staged_tx().unwrap().tx_power_cb, 1_400);
 
         // Drain 1 slot and retry tx1 successfully.
         assert_eq!(

@@ -279,6 +279,12 @@ enum Commands {
         /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slots.
         #[arg(long, default_value_t = false)]
         graph_color_beacons: bool,
+        /// Opt-in per-link closed-loop adaptive TX power control (TPC).
+        #[arg(long, default_value_t = false)]
+        tpc: bool,
+        /// Explicitly disable per-link closed-loop adaptive TX power control (TPC).
+        #[arg(long, default_value_t = false)]
+        no_tpc: bool,
         #[arg(long, default_value = "austin")]
         terrain: String,
     },
@@ -621,6 +627,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_scoped_sync,
             only_anchor,
             graph_color_beacons,
+            tpc,
+            no_tpc,
             terrain,
         } => {
             if trace.is_some() && trace_replay.is_some() {
@@ -714,6 +722,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scoped_sync,
                 no_scoped_sync,
                 graph_color_beacons,
+                tpc,
+                no_tpc,
                 profiles,
             })
             .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;

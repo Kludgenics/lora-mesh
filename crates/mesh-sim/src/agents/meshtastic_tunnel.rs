@@ -98,6 +98,7 @@ impl OutputSink for TunnelSink<'_> {
             tx_id,
             freq_hz,
             phy,
+            tx_power_cb,
             bytes,
             len,
         } = output
@@ -143,6 +144,7 @@ impl OutputSink for TunnelSink<'_> {
                 tx_id: mapped,
                 freq_hz,
                 phy,
+                tx_power_cb,
                 bytes: frame,
                 len: total,
             }
@@ -151,6 +153,7 @@ impl OutputSink for TunnelSink<'_> {
                 tx_id: mapped,
                 freq_hz,
                 phy,
+                tx_power_cb,
                 bytes,
                 len,
             }

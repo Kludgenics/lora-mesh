@@ -237,6 +237,26 @@ fn default_alligator_cooldown_ms() -> u64 {
     30_000
 }
 
+fn default_tpc_target_snr_margin_qdb() -> i16 {
+    24
+}
+
+fn default_tpc_min_power_dbm() -> i8 {
+    2
+}
+
+fn default_tpc_step_db() -> u8 {
+    2
+}
+
+fn default_tpc_hysteresis_frames() -> u8 {
+    4
+}
+
+fn default_tpc_fail_restore_misses() -> u8 {
+    2
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MicroAnchorProxyProfile {
@@ -276,6 +296,18 @@ pub struct LeafHandheldBatteryProfile {
     pub adaptive_phy_snr_margin_qdb: i16,
     #[serde(default = "default_alligator_cooldown_ms")]
     pub alligator_cooldown_ms: u64,
+    #[serde(default)]
+    pub enable_tpc: bool,
+    #[serde(default = "default_tpc_target_snr_margin_qdb")]
+    pub tpc_target_snr_margin_qdb: i16,
+    #[serde(default = "default_tpc_min_power_dbm")]
+    pub tpc_min_power_dbm: i8,
+    #[serde(default = "default_tpc_step_db")]
+    pub tpc_step_db: u8,
+    #[serde(default = "default_tpc_hysteresis_frames")]
+    pub tpc_hysteresis_frames: u8,
+    #[serde(default = "default_tpc_fail_restore_misses")]
+    pub tpc_fail_restore_misses: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -348,6 +380,12 @@ impl RoleTuningProfileSet {
                 leaf_slot_rx_window_ms: base.leaf_slot_rx_window_ms,
                 adaptive_phy_snr_margin_qdb: base.adaptive_phy_snr_margin_qdb,
                 alligator_cooldown_ms: base.alligator_cooldown_ms,
+                enable_tpc: base.enable_tpc,
+                tpc_target_snr_margin_qdb: base.tpc_target_snr_margin_qdb,
+                tpc_min_power_dbm: base.tpc_min_power_dbm,
+                tpc_step_db: base.tpc_step_db,
+                tpc_hysteresis_frames: base.tpc_hysteresis_frames,
+                tpc_fail_restore_misses: base.tpc_fail_restore_misses,
             },
         }
     }
@@ -424,6 +462,9 @@ pub struct SimConfig {
     /// Opt-in distance-2 RF interference graph coloring for hilltop beacon slot offsets (`false` by default).
     #[serde(default)]
     pub enable_graph_color_beacons: bool,
+    /// Opt-in per-link closed-loop adaptive TX power control (TPC) (`false` by default).
+    #[serde(default)]
+    pub enable_tpc: bool,
     pub beacon_interval_s: u64,
     #[serde(default)]
     pub profiles: RoleTuningProfileSet,
@@ -634,6 +675,15 @@ impl SimConfig {
         probe.chunk_parity_mode = self.chunk_parity_mode.to_core();
         probe.enable_scoped_sync = self.enable_scoped_sync;
         probe.enable_eu_sf7_upshift = self.enable_eu_sf7_upshift;
+        probe.enable_tpc = self.enable_tpc || self.profiles.leaf_handheld_battery.enable_tpc;
+        probe.tpc_target_snr_margin_qdb = self
+            .profiles
+            .leaf_handheld_battery
+            .tpc_target_snr_margin_qdb;
+        probe.tpc_min_power_dbm = self.profiles.leaf_handheld_battery.tpc_min_power_dbm;
+        probe.tpc_step_db = self.profiles.leaf_handheld_battery.tpc_step_db;
+        probe.tpc_hysteresis_frames = self.profiles.leaf_handheld_battery.tpc_hysteresis_frames;
+        probe.tpc_fail_restore_misses = self.profiles.leaf_handheld_battery.tpc_fail_restore_misses;
         probe
             .into_validated()
             .map(|_| ())
@@ -668,6 +718,7 @@ impl SimConfig {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         }
@@ -700,6 +751,7 @@ impl Default for SimConfig {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: true,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles,
         }
@@ -751,6 +803,8 @@ pub struct BatchCandidateSpec {
     pub lbt_backoff_max_ms: u16,
     #[serde(default)]
     pub enable_graph_color_beacons: bool,
+    #[serde(default)]
+    pub enable_tpc: Option<bool>,
     pub profiles: RoleTuningProfileSet,
 }
 
@@ -764,14 +818,19 @@ impl BatchCandidateSpec {
         phy: PhyPreset,
     ) -> Result<SimConfig, String> {
         let enable_scoped_sync = self.enable_scoped_sync.unwrap_or(true);
+        let enable_tpc = self
+            .enable_tpc
+            .unwrap_or(self.profiles.leaf_handheld_battery.enable_tpc);
+        let mut profiles = self.profiles;
+        profiles.leaf_handheld_battery.enable_tpc = enable_tpc;
         let reconcile_mode = resolve_reconcile_mode(
             self.reconcile_mode,
-            self.profiles.anchor_always_on.reconcile_mode,
+            profiles.anchor_always_on.reconcile_mode,
             enable_scoped_sync,
         )?;
         let chunk_parity_mode = resolve_chunk_parity_mode(
             self.chunk_parity_mode,
-            self.profiles.anchor_always_on.chunk_parity_mode,
+            profiles.anchor_always_on.chunk_parity_mode,
         )?;
         let channel_plan = self
             .channel_plan
@@ -796,12 +855,13 @@ impl BatchCandidateSpec {
             lbt_backoff_max_ms: self.lbt_backoff_max_ms,
             enable_scoped_sync,
             enable_graph_color_beacons: self.enable_graph_color_beacons,
+            enable_tpc,
             enable_uplink_ack: self.enable_uplink_ack,
             enable_adaptive_phy: self.enable_adaptive_phy,
             enable_fsk_local: self.enable_fsk_local,
             enable_cad_wake: self.enable_cad_wake,
-            beacon_interval_s: self.profiles.anchor_always_on.beacon_interval_s,
-            profiles: self.profiles,
+            beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+            profiles,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -861,6 +921,8 @@ pub struct CliSimConfigInputs {
     pub scoped_sync: bool,
     pub no_scoped_sync: bool,
     pub graph_color_beacons: bool,
+    pub tpc: bool,
+    pub no_tpc: bool,
     pub profiles: RoleTuningProfileSet,
 }
 
@@ -906,15 +968,24 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
         "--no-scoped-sync",
         true,
     )?;
+    let enable_tpc = resolve_bool_pair(
+        inputs.tpc,
+        inputs.no_tpc,
+        "--tpc",
+        "--no-tpc",
+        inputs.profiles.leaf_handheld_battery.enable_tpc,
+    )?;
+    let mut profiles = inputs.profiles;
+    profiles.leaf_handheld_battery.enable_tpc = enable_tpc;
 
     let reconcile_mode = resolve_reconcile_mode(
         inputs.reconcile_mode,
-        inputs.profiles.anchor_always_on.reconcile_mode,
+        profiles.anchor_always_on.reconcile_mode,
         enable_scoped_sync,
     )?;
     let chunk_parity_mode = resolve_chunk_parity_mode(
         inputs.chunk_parity_mode,
-        inputs.profiles.anchor_always_on.chunk_parity_mode,
+        profiles.anchor_always_on.chunk_parity_mode,
     )?;
     let channel_plan = inputs
         .channel_plan
@@ -956,8 +1027,9 @@ pub fn build_sim_config_from_cli(inputs: CliSimConfigInputs) -> Result<SimConfig
         lbt_backoff_max_ms: inputs.lbt_backoff_max_ms,
         enable_scoped_sync,
         enable_graph_color_beacons: inputs.graph_color_beacons,
-        beacon_interval_s: inputs.profiles.anchor_always_on.beacon_interval_s,
-        profiles: inputs.profiles,
+        enable_tpc,
+        beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
+        profiles,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -1252,6 +1324,7 @@ fn build_builtin_assignment_with_audience(
                             cfg.phy.to_modulation(),
                             role,
                         )
+                        .with_rf_power(nd.tx_power_dbm, nd.antenna_gain_dbi)
                         .with_channel(channel),
                     )
                 }

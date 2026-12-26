@@ -89,6 +89,7 @@ fn eu868_short_fast_and_eu_def_fast_zero_legal_and_half_pct_beacon() {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: false,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -139,6 +140,7 @@ fn us915_uplink_ack_and_base_zero_legal_and_half_pct_beacon() {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: false,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -189,6 +191,7 @@ fn us915_200node_300s_honest_compliance_both_modes() {
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: false,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };
@@ -263,6 +266,7 @@ fn evaluate_reception_flat_matches_evaluate_reception_bit_for_bit() {
             freq_hz: 906_875_000,
             phy: PhyPreset::ShortFast,
             payload_bytes: 32,
+            tx_power_delta_db: 0.0,
         },
         AirTransmission {
             tx_id: 21,
@@ -273,6 +277,7 @@ fn evaluate_reception_flat_matches_evaluate_reception_bit_for_bit() {
             freq_hz: 906_875_000,
             phy: PhyPreset::LongFast,
             payload_bytes: 48,
+            tx_power_delta_db: 0.0,
         },
     ];
 
@@ -293,6 +298,7 @@ fn evaluate_reception_flat_matches_evaluate_reception_bit_for_bit() {
                     freq_hz: 906_875_000,
                     phy: PhyPreset::ShortFast,
                     payload_bytes: 120,
+                    tx_power_delta_db: 0.0,
                 };
                 let r_nested = evaluate_reception(
                     &target,
@@ -367,6 +373,7 @@ fn eu868_long_fast_and_us915_short_turbo_enforce_half_pct_beacon_and_compliance(
             lbt_backoff_max_ms: 400,
             enable_scoped_sync: false,
             enable_graph_color_beacons: false,
+            enable_tpc: false,
             beacon_interval_s: profiles.anchor_always_on.beacon_interval_s,
             profiles: profiles.clone(),
         };

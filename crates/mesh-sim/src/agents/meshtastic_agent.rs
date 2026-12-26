@@ -78,6 +78,8 @@ pub struct ExperimentalMeshtasticAgent {
     region: RegionConfig,
     phy: PhyModulation,
     role: Role,
+    tx_power_dbm: i32,
+    antenna_gain_dbi: f64,
     host: Host,
     workspace: Workspace,
     router: TransactionalRouter,
@@ -134,6 +136,8 @@ impl ExperimentalMeshtasticAgent {
             region,
             phy,
             role,
+            tx_power_dbm: 14,
+            antenna_gain_dbi: 0.0,
             host: Host::new(),
             workspace: Workspace::new(),
             router,
@@ -157,6 +161,14 @@ impl ExperimentalMeshtasticAgent {
             pending_rejection_timer: None,
             retry_not_before: None,
         }
+    }
+
+    /// Configure this node's hardware TX power (`dBm`) and antenna gain (`dBi`) so per-frame
+    /// `NodeOutput::RadioTx.tx_power_cb` matches `radio::nominal_frame_tx_power_cb`.
+    pub fn with_rf_power(mut self, tx_power_dbm: i32, antenna_gain_dbi: f64) -> Self {
+        self.tx_power_dbm = tx_power_dbm;
+        self.antenna_gain_dbi = antenna_gain_dbi;
+        self
     }
     /// Enable legacy PSK channel frames and routing acknowledgements.
     pub fn with_channel(mut self, channel: Channel) -> Self {
@@ -411,11 +423,18 @@ impl ExperimentalMeshtasticAgent {
                             channels,
                             self.fhss_cursor,
                         );
+                        let tx_power_cb = crate::radio::nominal_frame_tx_power_cb(
+                            self.region,
+                            freq_hz,
+                            self.tx_power_dbm,
+                            self.antenna_gain_dbi,
+                        );
                         let tx_id = self.next_tx;
                         if out.push(NodeOutput::RadioTx {
                             tx_id,
                             freq_hz,
                             phy: self.phy,
+                            tx_power_cb,
                             bytes: frame,
                             len: bytes.len(),
                         }) {

@@ -35,7 +35,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     /// Attempt to transmit immediately without falling back to `ctrl_queue`.
     ///
     /// Use for callers that own their own retry timer or coalescing queue
-    /// (`handle_record_tx`, `handle_app_tx`, `serve_sync_cursor_req` single-chunk replies)
+    /// (`handle_record_tx`, `serve_sync_cursor_req` single-chunk replies)
     /// so a busy radio (`TxRejectReason::RadioBusy`) never duplicates frames into `ctrl_queue`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_transmit_no_queue(
@@ -343,6 +343,13 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         let configured_power = Centibel(self.cfg.tx_power_cb);
         let antenna_gain = Centibel(self.cfg.antenna_gain_cb);
+        #[derive(Clone, Copy)]
+        enum TpcCommit {
+            SafetyBypass,
+            Unicast,
+            SwitchAndUnicast { peer: u32, is_concentrator: bool },
+        }
+        let mut tpc_commit: Option<TpcCommit> = None;
         let eff_power = if self.cfg.region == SimRegime::Eu868
             && (is_discovery || concentrator_freq.is_some())
         {
@@ -352,6 +359,96 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         {
             let backoff_cb = (self.concentrator_adr_backoff_2db.min(10) as i32) * 200;
             Centibel(configured_power.0.saturating_sub(backoff_cb).max(200))
+        } else if self.cfg.enable_tpc {
+            let subband_reg_max_cb = crate::regulatory::max_legal_conducted_power_cb(
+                self.cfg.region,
+                nominal_freq,
+                phy,
+                antenna_gain.0,
+            );
+            let _ = self.link_tpc.update_reg_ceiling(subband_reg_max_cb);
+            let subband_full_cb = self
+                .link_tpc
+                .config()
+                .full_legal_power_cb_for(subband_reg_max_cb);
+            let is_safety_bypass = is_discovery
+                || dst_uid.is_none()
+                || dst_uid == Some(NodeUid(u32::MAX))
+                || matches!(
+                    purpose,
+                    TxPurpose::Beacon { .. }
+                        | TxPurpose::Traffic(
+                            TxTrafficClass::Beacon | TxTrafficClass::Discovery | TxTrafficClass::P0
+                        )
+                );
+            let is_fast_leased_phy = matches!(phy_token, PhyLeaseToken::Peer(_))
+                && phy != self.cfg.base_phy
+                && self.link_tpc.adr_tier() != TPC_ADR_TIER_FAST
+                && !self.link_tpc.lease_override_active();
+            let is_concentrator_token = matches!(
+                phy_token,
+                PhyLeaseToken::ConcentratorUplink { .. }
+                    | PhyLeaseToken::ConcentratorRx1 { .. }
+                    | PhyLeaseToken::ScheduledBackbone { .. }
+            );
+            if is_safety_bypass {
+                tpc_commit = Some(TpcCommit::SafetyBypass);
+                Centibel(subband_full_cb as i32)
+            } else if is_fast_leased_phy || is_concentrator_token {
+                // Fast leased PHYs (ShortTurbo/FSK_50K) must not inherit base_phy stepped-down
+                // power unless ADR_TIER_FAST or an explicit PhyLease power override is active.
+                Centibel(subband_full_cb as i32)
+            } else if let Some(NodeUid(dst)) = dst_uid {
+                let (expects_link_ack, is_direct_data) =
+                    match crate::wire_intent::decode_raw_wire_frame(frame_bytes) {
+                        WireDecodeOutcome::Decoded(DecodedWireFrame::AppUplink(up)) => (
+                            self.cfg.enable_uplink_ack
+                                && !self.is_infra_role()
+                                && matches!(
+                                    u8_to_priority(up.header.prio_flags),
+                                    Priority::P1Standard
+                                ),
+                            false,
+                        ),
+                        WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(_)) => (true, true),
+                        _ => (false, false),
+                    };
+                let anchor_idx = self.find_anchor_idx_by_uid(dst);
+                let is_concentrator = anchor_idx
+                    .map(|i| self.tracked_anchors[i].is_concentrator)
+                    .unwrap_or(false);
+                let preferred_upstream_cell = match self.cfg.role {
+                    NodeRoleKind::MicroAnchor => self.micro_upstream_cell_id,
+                    _ => self.leaf_sync.primary_cell_id(),
+                };
+                let is_preferred_upstream = anchor_idx.is_some_and(|i| {
+                    preferred_upstream_cell == Some(self.tracked_anchors[i].cell_id)
+                });
+                if dst == self.link_tpc.active_peer() {
+                    if expects_link_ack {
+                        tpc_commit = Some(TpcCommit::Unicast);
+                    }
+                    let pwr = self
+                        .link_tpc
+                        .effective_tx_power_cb(TxPowerClass::Unicast)
+                        .min(subband_full_cb);
+                    Centibel(pwr as i32)
+                } else if expects_link_ack
+                    && (self.link_tpc.active_peer() == 0
+                        || is_preferred_upstream
+                        || (is_direct_data && preferred_upstream_cell.is_none()))
+                {
+                    tpc_commit = Some(TpcCommit::SwitchAndUnicast {
+                        peer: dst,
+                        is_concentrator,
+                    });
+                    Centibel(subband_full_cb as i32)
+                } else {
+                    Centibel(subband_full_cb as i32)
+                }
+            } else {
+                Centibel(subband_full_cb as i32)
+            }
         } else {
             configured_power
         };
@@ -371,6 +468,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         }) {
             Ok(tok) => tok,
             Err(_) => {
+                self.link_tpc.reject_tx_attempt();
                 self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
                 if self.cfg.sim.is_spammer {
                     self.stats.spam_rejected = self.stats.spam_rejected.saturating_add(1);
@@ -380,6 +478,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
 
         let phys_freq_hz = admitted.phys_freq_hz();
+        let tx_power_cb = admitted.tx_power_cb();
         let toa_ms = admitted.toa_ms();
         let mut bytes = [0u8; MAX_INNER_MTU];
         bytes[..len].copy_from_slice(frame_bytes);
@@ -388,10 +487,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             tx_id,
             freq_hz: phys_freq_hz,
             phy,
+            tx_power_cb,
             bytes,
             len,
         }) {
             admitted.rollback(&mut self.reg);
+            self.link_tpc.reject_tx_attempt();
             self.stats.radio_output_rejected = self.stats.radio_output_rejected.saturating_add(1);
             return TxSubmitOutcome::Rejected(TxRejectReason::OutputRejected);
         }
@@ -411,6 +512,24 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms / 1_000,
             );
             self.rendezvous.phase = rec.next_phase;
+            let _ = self.link_tpc.wake_from_deep_sleep();
+        }
+        if let Some(commit) = tpc_commit {
+            match commit {
+                TpcCommit::SafetyBypass => {
+                    let _ = self.link_tpc.commit_safety_bypass_tx();
+                }
+                TpcCommit::Unicast => {
+                    let _ = self.link_tpc.commit_unicast_tx();
+                }
+                TpcCommit::SwitchAndUnicast {
+                    peer,
+                    is_concentrator,
+                } => {
+                    let _ = self.link_tpc.switch_peer(peer, is_concentrator);
+                    let _ = self.link_tpc.commit_unicast_tx();
+                }
+            }
         }
         let (class, post_beacon, post_tx_plan) = match purpose {
             TxPurpose::Traffic(class) => {
@@ -1349,7 +1468,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         body[1..5].copy_from_slice(&event_id.to_le_bytes());
         body[5..9].copy_from_slice(&head_seq.to_le_bytes());
         body[9] = adr_tpc_byte;
-        let body_len = if self.cfg.is_concentrator { 10 } else { 9 };
+        let body_len = if self.cfg.is_concentrator || adr_tpc_byte != 0 {
+            10
+        } else {
+            9
+        };
         let hdr = FrameHeader {
             msg_type: MsgType::DirectP2p as u8,
             proto_ver: 1,

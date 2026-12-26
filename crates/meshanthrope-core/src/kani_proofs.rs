@@ -8227,3 +8227,292 @@ fn proof_discovery_scan_retry_and_channel_isolation() {
         cell
     ));
 }
+
+/// Proof: Hardened `LinkTpcOwner` enforces bounded TX power (`[effective_min, full_legal]`),
+/// fail-closed dynamic regulatory sub-band ceiling clamping, `P0Sos`/beacon/discovery safety-bypass
+/// preservation (without arming/consuming `awaiting_unicast_ack`), asymmetric-link `adr_tpc_byte==0`
+/// & SX1302 concentrator non-step-down, proactive brownout SNR step-up, missed-ACK/timeout/
+/// peer-switch/`DeepSleep`/`cold_boot` immediate restore, odd/out-of-range `PhyLease.tx_pwr_dbm`
+/// clamping, and single-radio SNR byte bijection.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_link_tpc_owner_bounds_bypass_restore_and_reset() {
+    use crate::agent::link_tpc::{
+        decode_single_radio_tpc_snr_qdb, encode_single_radio_tpc_snr_byte, LinkTpcConfig,
+        LinkTpcOwner, TxPowerClass, SINGLE_RADIO_TPC_SNR_MAX_QDB, SINGLE_RADIO_TPC_SNR_MIN_QDB,
+        TPC_ADR_TIER_BASE, TPC_ADR_TIER_FAST, TPC_MIN_POWER_CB,
+    };
+    use crate::regulatory::{
+        check_tx_legal, default_eu868_buckets, default_us915_dwell_buckets,
+        legal_fhss_channels_for_phy, max_legal_conducted_power_cb, subband_or_ch_for_freq,
+        SimRegime,
+    };
+    use crate::toa::PhyModulation;
+
+    // 0. SSOT `max_legal_conducted_power_cb` parity with `check_tx_legal` across EU868 & US915.
+    let reg_sel: u8 = kani::any();
+    let gain_cb: i32 = kani::any();
+    kani::assume((-200..=1_200).contains(&gain_cb));
+    let (region, freq_hz, phy) = match reg_sel % 4 {
+        0 => (SimRegime::Eu868, 869_525_000, PhyModulation::SHORT_FAST), // h1.7 (+27 dBm ERP)
+        1 => (SimRegime::Eu868, 868_100_000, PhyModulation::EU_DEF_FAST), // h1.5 (+14 dBm ERP)
+        2 => (SimRegime::Us915, 902_500_000, PhyModulation::SHORT_FAST), // 25-ch 250k (+24 dBm)
+        _ => (SimRegime::Us915, 906_875_000, PhyModulation::SHORT_TURBO), // 500k DTS (+30 dBm)
+    };
+    let max_pwr = max_legal_conducted_power_cb(region, freq_hz, phy, gain_cb);
+    let mut eu_b = default_eu868_buckets();
+    let mut us_b = default_us915_dwell_buckets();
+    let num_fhss = legal_fhss_channels_for_phy(region, phy);
+    let sb = match subband_or_ch_for_freq(region, phy.bw_khz() as u32, num_fhss, freq_hz) {
+        Some(idx) => idx,
+        None => panic!("valid test frequency must map to subband/channel"),
+    };
+    assert!(check_tx_legal(
+        region,
+        freq_hz,
+        sb,
+        num_fhss as u16,
+        phy.bw_khz(),
+        10_000,
+        max_pwr as i32,
+        gain_cb,
+        10,
+        false,
+        &mut eu_b,
+        &mut us_b,
+    )
+    .is_ok());
+    // Above `max_pwr` (when not capped by the 3_000 cb hardware ceiling) MUST fail closed.
+    if max_pwr < 3_000 {
+        let mut eu_b2 = default_eu868_buckets();
+        let mut us_b2 = default_us915_dwell_buckets();
+        assert!(check_tx_legal(
+            region,
+            freq_hz,
+            sb,
+            num_fhss as u16,
+            phy.bw_khz(),
+            10_000,
+            (max_pwr as i32) + 1,
+            gain_cb,
+            10,
+            false,
+            &mut eu_b2,
+            &mut us_b2,
+        )
+        .is_err());
+    }
+    kani::cover!(
+        reg_sel % 4 == 0 && gain_cb == 215 && max_pwr == 2_700,
+        "eu868 h1.7 dipole +27 dBm ERP"
+    );
+    kani::cover!(
+        reg_sel % 4 == 1 && gain_cb == 215 && max_pwr == 1_400,
+        "eu868 h1.5 dipole +14 dBm ERP"
+    );
+
+    // 1. Single-radio LinkAck SNR byte bijection & non-zero reservation.
+    let raw_snr: i16 = kani::any();
+    let enc = encode_single_radio_tpc_snr_byte(raw_snr);
+    assert!(enc != 0);
+    assert!(decode_single_radio_tpc_snr_qdb(0).is_none());
+    let Some(dec) = decode_single_radio_tpc_snr_qdb(enc) else {
+        panic!("non-zero SNR byte must decode");
+    };
+    assert!(dec >= SINGLE_RADIO_TPC_SNR_MIN_QDB && dec <= SINGLE_RADIO_TPC_SNR_MAX_QDB);
+    if raw_snr >= SINGLE_RADIO_TPC_SNR_MIN_QDB && raw_snr <= SINGLE_RADIO_TPC_SNR_MAX_QDB {
+        assert!(dec == raw_snr);
+    }
+    kani::cover!(raw_snr == SINGLE_RADIO_TPC_SNR_MIN_QDB, "snr min bound");
+    kani::cover!(raw_snr == SINGLE_RADIO_TPC_SNR_MAX_QDB, "snr max bound");
+
+    // 2. Symbolic LinkTpcConfig bounds & fail-closed regulatory ceiling.
+    let configured_max_power_cb: i16 = kani::any();
+    let reg_max_power_cb: i16 = kani::any();
+    let min_power_cb: i16 = kani::any();
+    let step_cb: i16 = kani::any();
+    let hysteresis_frames: u8 = kani::any();
+    let fail_restore_misses: u8 = kani::any();
+    let snr_margin_qdb: i16 = kani::any();
+    kani::assume((200..=3_000).contains(&configured_max_power_cb));
+    kani::assume((200..=3_000).contains(&reg_max_power_cb));
+    kani::assume((0..=2_200).contains(&min_power_cb));
+    kani::assume((100..=600).contains(&step_cb));
+    kani::assume((1..=4).contains(&hysteresis_frames));
+    kani::assume((1..=3).contains(&fail_restore_misses));
+    kani::assume((8..=48).contains(&snr_margin_qdb));
+
+    let cfg = LinkTpcConfig {
+        configured_max_power_cb,
+        reg_max_power_cb,
+        min_power_cb,
+        step_cb,
+        hysteresis_frames,
+        fail_restore_misses,
+        max_per_permille: 20,
+        snr_floor_base_qdb: 0,
+        snr_floor_fast_qdb: 16,
+        snr_margin_qdb,
+        snr_step_up_margin_qdb: 8,
+        max_tx_gen: 255,
+    };
+
+    let expected_full = if configured_max_power_cb < reg_max_power_cb {
+        configured_max_power_cb
+    } else {
+        reg_max_power_cb
+    };
+    let mut tpc = LinkTpcOwner::new(cfg, 1);
+    let full_legal = tpc.full_legal_power_cb();
+    let eff_min = tpc.effective_min_power_cb();
+    assert!(full_legal == expected_full);
+    assert!(eff_min >= TPC_MIN_POWER_CB || eff_min == full_legal);
+    assert!(eff_min <= full_legal);
+    assert!(tpc.current_power_cb() == full_legal);
+    assert!(tpc.adr_tier() == TPC_ADR_TIER_BASE);
+    assert!(!tpc.awaiting_unicast_ack());
+
+    // Stale ACK before any unicast TX MUST fail and preserve state.
+    let pre_stale = tpc;
+    assert!(!tpc.observe_uplink_snr_ack(snr_margin_qdb));
+    assert!(tpc == pre_stale);
+
+    // 3. Closed-loop TX->ACK: `hysteresis_frames` qualifying ACKs at base-tier margin
+    //    (below fast-tier threshold) step down without going below eff_min, OR at fast-tier
+    //    margin (`snr_margin_qdb + 16`) promote `TPC_ADR_TIER_FAST` before cutting PA power.
+    let fast_snr_branch: bool = kani::any();
+    let ack_snr = if fast_snr_branch {
+        snr_margin_qdb.saturating_add(16)
+    } else {
+        snr_margin_qdb
+    };
+    let mut i = 0u8;
+    while i < hysteresis_frames {
+        assert!(tpc.commit_unicast_tx());
+        assert!(tpc.observe_uplink_snr_ack(ack_snr));
+        i += 1;
+    }
+    assert!(tpc.current_power_cb() >= eff_min && tpc.current_power_cb() <= full_legal);
+    assert!(tpc.good_frames() == 0);
+    assert!(!tpc.awaiting_unicast_ack());
+    if fast_snr_branch {
+        assert!(tpc.adr_tier() == TPC_ADR_TIER_FAST);
+        assert!(tpc.current_power_cb() == full_legal);
+    }
+    let stepped_pwr = tpc.current_power_cb();
+    kani::cover!(
+        tpc.adr_tier() == TPC_ADR_TIER_FAST,
+        "adr tier fast promoted"
+    );
+    kani::cover!(stepped_pwr < full_legal, "stepped down below full legal");
+    kani::cover!(stepped_pwr == eff_min, "clamped at min power floor");
+
+    // 4. Safety-bypass (`P0Sos` / beacon / discovery) ALWAYS emits full legal power and
+    //    never mutates unicast power, ADR tier, hysteresis, or `awaiting_unicast_ack`.
+    let before_bypass = (
+        tpc.current_power_cb(),
+        tpc.adr_tier(),
+        tpc.good_frames(),
+        tpc.consecutive_misses(),
+        tpc.awaiting_unicast_ack(),
+    );
+    let bypass_pwr = tpc.effective_tx_power_cb(TxPowerClass::SafetyBypass);
+    assert!(bypass_pwr == full_legal);
+    assert!(tpc.commit_safety_bypass_tx());
+    assert!(tpc.last_tx_power_cb() == full_legal);
+    assert!(tpc.last_tx_bypassed());
+    assert!(
+        (
+            tpc.current_power_cb(),
+            tpc.adr_tier(),
+            tpc.good_frames(),
+            tpc.consecutive_misses(),
+            tpc.awaiting_unicast_ack()
+        ) == before_bypass
+    );
+
+    // 5. Asymmetric-link ACK without uplink SNR (`adr_tpc_byte == 0`) NEVER steps down power.
+    let pwr_before_no_snr = tpc.current_power_cb();
+    assert!(tpc.commit_unicast_tx());
+    assert!(tpc.observe_ack_no_uplink_snr());
+    assert!(tpc.current_power_cb() == pwr_before_no_snr);
+    assert!(tpc.good_frames() == 0);
+
+    // 6. Proactive brownout SNR step-up on weak uplink SNR (`-8 qdb < 8 qdb`).
+    if tpc.current_power_cb() < full_legal {
+        let pwr_before_brownout = tpc.current_power_cb();
+        assert!(tpc.commit_unicast_tx());
+        assert!(tpc.observe_uplink_snr_ack(-8));
+        assert!(tpc.adr_tier() == TPC_ADR_TIER_BASE);
+        assert!(tpc.current_power_cb() >= pwr_before_brownout);
+        assert!(tpc.current_power_cb() <= full_legal);
+        // Second weak ACK drives EWMA below `8 qdb` even from high initial SNR.
+        if tpc.current_power_cb() == pwr_before_brownout {
+            assert!(tpc.commit_unicast_tx());
+            assert!(tpc.observe_uplink_snr_ack(-8));
+        }
+        kani::cover!(
+            tpc.current_power_cb() > pwr_before_brownout,
+            "brownout stepped power up"
+        );
+    }
+
+    // 7. Adversarial PhyLease tx_pwr_dbm & dynamic sub-band ceiling update clamp strictly.
+    let lease_pwr_dbm: i8 = kani::any();
+    assert!(tpc.apply_phy_lease_tx_pwr_dbm(lease_pwr_dbm));
+    assert!(tpc.current_power_cb() >= eff_min && tpc.current_power_cb() <= full_legal);
+    let new_reg_max: i16 = kani::any();
+    kani::assume((200..=3_000).contains(&new_reg_max));
+    let _ = tpc.update_reg_ceiling(new_reg_max);
+    let new_full = tpc.full_legal_power_cb();
+    let new_min = tpc.effective_min_power_cb();
+    assert!(tpc.current_power_cb() >= new_min && tpc.current_power_cb() <= new_full);
+    assert!(tpc.current_power_cb() <= new_reg_max);
+
+    // 8. Consecutive missed ACKs reaching `fail_restore_misses` immediately restore full power.
+    let mut m = 0u8;
+    while m < fail_restore_misses {
+        assert!(tpc.commit_unicast_tx());
+        assert!(tpc.observe_missed_ack());
+        m += 1;
+    }
+    assert!(tpc.current_power_cb() == new_full);
+    assert!(tpc.adr_tier() == TPC_ADR_TIER_BASE);
+    assert!(tpc.good_frames() == 0);
+    assert!(!tpc.lease_override_active());
+
+    // 9. Concentrator peer switch prevents single-radio step-down, and restore triggers clear state.
+    let trigger: u8 = kani::any();
+    match trigger % 4 {
+        0 => {
+            assert!(tpc.timeout_restore());
+            assert!(!tpc.in_deep_sleep());
+        }
+        1 => {
+            assert!(tpc.switch_peer(2, true));
+            assert!(tpc.active_peer() == 2 && tpc.is_concentrator_peer());
+            assert!(tpc.commit_unicast_tx());
+            assert!(tpc.observe_uplink_snr_ack(64));
+            assert!(tpc.current_power_cb() == new_full && tpc.adr_tier() == TPC_ADR_TIER_BASE);
+        }
+        2 => {
+            tpc.enter_deep_sleep();
+            assert!(tpc.in_deep_sleep());
+            assert!(tpc.current_power_cb() == new_full);
+            assert!(tpc.wake_from_deep_sleep());
+            assert!(!tpc.in_deep_sleep());
+        }
+        _ => {
+            tpc.cold_boot_reset(1);
+            assert!(tpc.active_peer() == 1);
+            assert!(tpc.current_power_cb() == full_legal);
+        }
+    }
+    assert!(tpc.adr_tier() == TPC_ADR_TIER_BASE);
+    assert!(tpc.good_frames() == 0);
+    assert!(tpc.consecutive_misses() == 0);
+    kani::cover!(trigger % 4 == 0, "timeout restore");
+    kani::cover!(trigger % 4 == 1, "concentrator peer switch");
+    kani::cover!(trigger % 4 == 2, "deep sleep restore");
+    kani::cover!(trigger % 4 == 3, "cold boot reset");
+}

@@ -511,6 +511,17 @@ impl SimDevice {
         sim_duration_ms: u64,
         total_tx_ms: u64,
     ) -> f64 {
+        self.estimate_autonomous_rx_mah_per_day_with_tx_ma_ms(sim_duration_ms, total_tx_ms, 0.0)
+    }
+
+    /// Power-level-aware variant of `estimate_autonomous_rx_mah_per_day` accepting cumulative
+    /// `total_tx_ma_ms = sum(toa_ms * board_tx_ma_at_power(board, eff_power_dbm))`.
+    pub fn estimate_autonomous_rx_mah_per_day_with_tx_ma_ms(
+        &self,
+        sim_duration_ms: u64,
+        total_tx_ms: u64,
+        total_tx_ma_ms: f64,
+    ) -> f64 {
         let p = self.board.profile();
         let dur_s = (sim_duration_ms.max(1) as f64) / 1000.0;
         let scale_to_day = 86_400.0 / dur_s;
@@ -522,6 +533,16 @@ impl SimDevice {
         let mcu_high_ma = (CpuClockProfile::HighMhz.active_mcu_tenths_ma(self.board) as f64) / 10.0;
 
         let tx_h = ((total_tx_ms.min(sim_duration_ms) as f64) / 3_600_000.0) * scale_to_day;
+        let tx_mah = if total_tx_ma_ms > 0.0 {
+            let clamped_ma_ms = if total_tx_ms > sim_duration_ms && total_tx_ms > 0 {
+                total_tx_ma_ms * (sim_duration_ms as f64 / total_tx_ms as f64)
+            } else {
+                total_tx_ma_ms
+            };
+            (clamped_ma_ms / 3_600_000.0) * scale_to_day
+        } else {
+            tx_h * tx_ma
+        };
         let rx_h = (24.0 - tx_h).max(0.0);
 
         let low_h = (((self.mcu_low_mhz_us as f64) / 3_600_000_000.0) * scale_to_day).min(rx_h);
@@ -530,7 +551,7 @@ impl SimDevice {
             (((self.mcu_high_mhz_us as f64) / 3_600_000_000.0) * scale_to_day).min(rem_rx_h);
         let mcu_light_h = (rem_rx_h - high_h).max(0.0);
 
-        tx_h * tx_ma
+        tx_mah
             + rx_h * radio_rx_ma
             + mcu_light_h * mcu_light_ma
             + low_h * mcu_low_ma

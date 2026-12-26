@@ -408,6 +408,7 @@ enum EtherEventKind {
         agent_tx_id: meshanthrope_core::agent::TxId,
         freq_hz: u32,
         phy: meshanthrope_core::toa::PhyModulation,
+        tx_power_cb: i16,
         bytes: [u8; MAX_INNER_MTU],
         len: usize,
         attempt: u8,
@@ -1715,6 +1716,7 @@ impl<'a> SimEther<'a> {
                     agent_tx_id,
                     freq_hz,
                     phy,
+                    tx_power_cb,
                     bytes,
                     len,
                     attempt,
@@ -1725,6 +1727,7 @@ impl<'a> SimEther<'a> {
                         agent_tx_id,
                         freq_hz,
                         phy,
+                        tx_power_cb,
                         bytes,
                         len,
                         attempt,
@@ -2228,12 +2231,26 @@ impl<'a> SimEther<'a> {
                 .duration_ms
                 .saturating_sub(tx_ms.saturating_add(active_rx_ms));
             let tx_h = (tx_ms as f64 / 3_600_000.0) * scale_to_day;
+            let tx_mah = if r.total_tx_ma_ms > 0.0 {
+                let clamped_ma_ms =
+                    if r.total_tx_ms > self.scenario.duration_ms && r.total_tx_ms > 0 {
+                        r.total_tx_ma_ms * (self.scenario.duration_ms as f64 / r.total_tx_ms as f64)
+                    } else {
+                        r.total_tx_ma_ms
+                    };
+                (clamped_ma_ms / 3_600_000.0) * scale_to_day
+            } else {
+                tx_h * tx_ma
+            };
             let rx_h = (active_rx_ms as f64 / 3_600_000.0) * scale_to_day;
             let sleep_h = (sleep_ms as f64 / 3_600_000.0) * scale_to_day;
-            tx_h * tx_ma + rx_h * cont_rx_ma + sleep_h * deep_ma
+            tx_mah + rx_h * cont_rx_ma + sleep_h * deep_ma
         } else if self.is_infra_node[i] {
-            self.sim_devices[i]
-                .estimate_autonomous_rx_mah_per_day(self.scenario.duration_ms, r.total_tx_ms)
+            self.sim_devices[i].estimate_autonomous_rx_mah_per_day_with_tx_ma_ms(
+                self.scenario.duration_ms,
+                r.total_tx_ms,
+                r.total_tx_ma_ms,
+            )
         } else {
             let base = r.estimate_mah_per_day(self.scenario.duration_ms, is_always_on);
             if !is_always_on {
@@ -2419,6 +2436,7 @@ impl<'a> SimEther<'a> {
                     tx_id: agent_tx_id,
                     freq_hz,
                     phy,
+                    tx_power_cb,
                     bytes,
                     len,
                 } => {
@@ -2428,6 +2446,7 @@ impl<'a> SimEther<'a> {
                         agent_tx_id,
                         freq_hz,
                         phy,
+                        tx_power_cb,
                         bytes,
                         len,
                         0,
@@ -2455,7 +2474,8 @@ impl<'a> SimEther<'a> {
                 && other.start_ms <= now_ms
                 && now_ms < other.end_ms
             {
-                let rssi = self.rf.rssi[other.src_idx * n_nodes + node_idx];
+                let rssi = self.rf.rssi[other.src_idx * n_nodes + node_idx]
+                    + other.tx_power_delta_db as f32;
                 if rssi >= cad_floor {
                     return true;
                 }
@@ -2472,6 +2492,7 @@ impl<'a> SimEther<'a> {
         agent_tx_id: meshanthrope_core::agent::TxId,
         freq_hz: u32,
         phy: meshanthrope_core::toa::PhyModulation,
+        tx_power_cb: i16,
         bytes: [u8; MAX_INNER_MTU],
         len: usize,
         lbt_attempt: u8,
@@ -2538,6 +2559,7 @@ impl<'a> SimEther<'a> {
                             agent_tx_id,
                             freq_hz,
                             phy,
+                            tx_power_cb,
                             bytes,
                             len,
                             attempt: lbt_attempt + 1,
@@ -2549,25 +2571,42 @@ impl<'a> SimEther<'a> {
         }
         let nd = &self.scenario.nodes[node_idx];
         let util_pct = self.calc_util_pct(start_ms);
-        let eff_power_dbm = if matches!(self.cfg.region, RegionConfig::Eu868)
-            && !(869_400_000..=869_650_000).contains(&freq_hz)
-        {
-            (16 - nd.antenna_gain_dbi.ceil() as i32).clamp(0, nd.tx_power_dbm)
-        } else {
-            nd.tx_power_dbm
-        };
+        let req_power_cb = i32::from(tx_power_cb);
+        let max_node_power_cb = nd.tx_power_dbm * 100;
+        let eff_power_dbm = f64::from(tx_power_cb) / 100.0;
+        let logged_power_dbm = eff_power_dbm
+            .round()
+            .clamp(f64::from(i8::MIN), f64::from(i8::MAX)) as i8;
+        let tx_power_delta_db = eff_power_dbm - (nd.tx_power_dbm as f64);
 
-        let grant = match self.radios[node_idx].authorize_tx_at_freq(
-            start_ms,
-            self.cfg.region,
-            freq_hz,
-            phy_preset,
-            len,
-            eff_power_dbm,
-            nd.antenna_gain_dbi,
-            util_pct,
-            false,
-        ) {
+        let grant = if req_power_cb < 0 || req_power_cb > max_node_power_cb {
+            self.radios[node_idx].legal_tx_blocked += 1;
+            Err(match self.cfg.region {
+                RegionConfig::Eu868 => {
+                    if (869_400_000..=869_650_000).contains(&freq_hz) {
+                        meshanthrope_core::regulatory::TxLegalError::EuH17ErpGt27Dbm
+                    } else {
+                        meshanthrope_core::regulatory::TxLegalError::EuErpGt14Dbm
+                    }
+                }
+                RegionConfig::Us915 => {
+                    meshanthrope_core::regulatory::TxLegalError::Us915EirpGt36Dbm
+                }
+            })
+        } else {
+            self.radios[node_idx].authorize_tx_at_freq_cb(
+                start_ms,
+                self.cfg.region,
+                freq_hz,
+                phy_preset,
+                len,
+                req_power_cb,
+                nd.antenna_gain_dbi,
+                util_pct,
+                false,
+            )
+        };
+        let grant = match grant {
             Ok(g) => g,
             Err(error) => {
                 self.legal_tx_violations += 1;
@@ -2594,7 +2633,7 @@ impl<'a> SimEther<'a> {
                         freq_hz,
                         phy: format!("{:?}", phy_preset),
                         frame_bytes: len as u16,
-                        tx_power_dbm: eff_power_dbm as i8,
+                        tx_power_dbm: logged_power_dbm,
                         admitted: false,
                         denial_reason: Some(format!("{error:?}")),
                         msg_type: msg_type.to_string(),
@@ -2646,7 +2685,7 @@ impl<'a> SimEther<'a> {
         );
         self.node_timing[node_idx].commit_tx(start_ms, end_ms);
         self.radios[node_idx].tx_busy_until_ms = end_ms;
-        self.radios[node_idx].total_tx_ms += toa_ms;
+        self.radios[node_idx].record_tx_energy(toa_ms, eff_power_dbm);
         self.total_tx_count += 1;
         self.next_tx_id += 1;
         let air_tx_id = self.next_tx_id;
@@ -2688,6 +2727,7 @@ impl<'a> SimEther<'a> {
                     freq_hz: grant.freq_hz,
                     phy: phy_preset,
                     payload_bytes: len,
+                    tx_power_delta_db,
                 };
                 let mut audible_awake = Vec::new();
                 for &rx in &self.rf.audible[node_idx] {
@@ -2765,7 +2805,18 @@ impl<'a> SimEther<'a> {
         };
 
         let tx_mod = phy_preset.to_modulation();
+        let n_nodes = self.scenario.nodes.len();
+        let cad_bw_delta_db =
+            (phy_preset.noise_floor_dbm(6.0) - self.cfg.phy.noise_floor_dbm(6.0)) as f32;
+        let cad_demod_floor = phy_preset.demod_snr_db() as f32;
         for &rx in &self.rf.audible[node_idx] {
+            if tx_power_delta_db < 0.0 {
+                let adj_snr = self.rf.snr[node_idx * n_nodes + rx] + tx_power_delta_db as f32
+                    - cad_bw_delta_db;
+                if adj_snr < cad_demod_floor {
+                    continue;
+                }
+            }
             if self.scenario.nodes[rx].join_time_ms <= start_ms
                 && self.node_timing[rx].can_cad_wake(start_ms)
             {
@@ -2790,6 +2841,7 @@ impl<'a> SimEther<'a> {
             freq_hz: grant.freq_hz,
             phy: phy_preset,
             payload_bytes: len,
+            tx_power_delta_db,
         };
         self.active_air.push(tx.clone());
         let trace_tx_row_idx = if let Some(t) = self.trace.as_deref_mut() {
@@ -2815,7 +2867,7 @@ impl<'a> SimEther<'a> {
                 freq_hz,
                 phy: format!("{:?}", phy_preset),
                 frame_bytes: len as u16,
-                tx_power_dbm: eff_power_dbm as i8,
+                tx_power_dbm: logged_power_dbm,
                 admitted: true,
                 denial_reason: None,
                 msg_type: msg_type.to_string(),

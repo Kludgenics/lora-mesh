@@ -12,6 +12,7 @@ pub mod discovery_join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
 pub mod leaf_sync;
+pub mod link_tpc;
 pub mod radio_power;
 pub mod regulatory_gate;
 pub mod sync_schedule;
@@ -25,6 +26,14 @@ pub use discovery_join::{
     TrackedAnchorSlotView, JOIN_ACK_TIMER_TAG, MAX_PENDING_JOIN_ACKS,
 };
 pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
+pub use link_tpc::{
+    decode_single_radio_tpc_snr_qdb, encode_single_radio_tpc_snr_byte, ewma_per_permille, ewma_snr,
+    LinkTpcConfig, LinkTpcOwner, TxPowerClass, SINGLE_RADIO_TPC_SNR_MAX_QDB,
+    SINGLE_RADIO_TPC_SNR_MIN_QDB, TPC_ADR_TIER_BASE, TPC_ADR_TIER_FAST,
+    TPC_DEFAULT_FAIL_RESTORE_MISSES, TPC_DEFAULT_HYSTERESIS_FRAMES, TPC_DEFAULT_SNR_FLOOR_BASE_QDB,
+    TPC_DEFAULT_SNR_FLOOR_FAST_QDB, TPC_DEFAULT_SNR_MARGIN_QDB, TPC_DEFAULT_SNR_STEP_UP_MARGIN_QDB,
+    TPC_DEFAULT_STEP_CB, TPC_MAX_PER_PERMILLE, TPC_MIN_POWER_CB,
+};
 pub use radio_power::{
     AlwaysOnIdleRx, AuxSleepLockKind, CadWakeToken, CompletedTx, PostTxRxPlan, PowerEvalContext,
     RadioController, RadioPowerState, RadioTransitionError, RxKind, RxWindow,
@@ -446,6 +455,9 @@ pub enum NodeOutput {
         tx_id: TxId,
         freq_hz: u32,
         phy: PhyModulation,
+        /// Regulatory-admitted TX power in centibels (`0.01 dBm`, e.g. `2_000` = `+20.00 dBm`),
+        /// emitted directly from [`AdmittedTx::tx_power_cb`].
+        tx_power_cb: i16,
         bytes: [u8; MAX_INNER_MTU],
         len: usize,
     },
@@ -863,6 +875,19 @@ pub struct AnchorAgentConfig {
     /// Standalone hardware flag (outside Optuna): `true` on `HilltopAnchor` backed by an SX1302
     /// multi-channel/multi-SF LoRaWAN concentrator + UDP forwarder.
     pub is_concentrator: bool,
+    /// MA-65: Opt-in closed-loop single-radio adaptive TX power (TPC) & ADR hysteresis.
+    /// Default `false` so existing behavior is bit-for-bit preserved when disabled.
+    pub enable_tpc: bool,
+    /// MA-65: Target SNR margin above demod floor in quarter-dB (`0..=64`, default `24` = `+6.0 dB`).
+    pub tpc_target_snr_margin_qdb: i16,
+    /// MA-65: Minimum TX power floor in dBm (`2..=22`, default `2` = `+2 dBm`).
+    pub tpc_min_power_dbm: i8,
+    /// MA-65: Power step-down increment in dB (`1..=6`, default `2` = `2 dB`).
+    pub tpc_step_db: u8,
+    /// MA-65: Consecutive qualifying ACKs required before stepping down (`1..=16`, default `4`).
+    pub tpc_hysteresis_frames: u8,
+    /// MA-65: Consecutive missed ACKs/retries triggering immediate full-power restore (`1..=8`, default `2`).
+    pub tpc_fail_restore_misses: u8,
     /// Simulator-only runtime hooks (`SimRuntimeHooks::PRODUCTION` on real MCU firmware).
     pub sim: SimRuntimeHooks,
 }
@@ -994,6 +1019,12 @@ impl AnchorAgentConfig {
             enable_scoped_sync: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
+            enable_tpc: false,
+            tpc_target_snr_margin_qdb: TPC_DEFAULT_SNR_MARGIN_QDB,
+            tpc_min_power_dbm: 2,
+            tpc_step_db: 2,
+            tpc_hysteresis_frames: TPC_DEFAULT_HYSTERESIS_FRAMES,
+            tpc_fail_restore_misses: TPC_DEFAULT_FAIL_RESTORE_MISSES,
             sim: SimRuntimeHooks::PRODUCTION,
         }
     }
@@ -1003,6 +1034,52 @@ impl AnchorAgentConfig {
             Some(FskLocalPermit(()))
         } else {
             None
+        }
+    }
+
+    /// Derive the immutable [`LinkTpcConfig`] for [`LinkTpcOwner`] from this agent config.
+    #[inline]
+    pub const fn link_tpc_config(&self) -> LinkTpcConfig {
+        let configured_max_power_cb = if self.tx_power_cb < 0 {
+            0
+        } else if self.tx_power_cb > i16::MAX as i32 {
+            i16::MAX
+        } else {
+            self.tx_power_cb as i16
+        };
+        let reg_max_power_cb = crate::regulatory::max_legal_conducted_power_cb(
+            self.region,
+            self.working_freq_hz,
+            self.base_phy,
+            self.antenna_gain_cb,
+        );
+        let min_dbm = if self.tpc_min_power_dbm < 2 {
+            2
+        } else if self.tpc_min_power_dbm > 22 {
+            22
+        } else {
+            self.tpc_min_power_dbm
+        };
+        let step_db = if self.tpc_step_db < 1 {
+            1
+        } else if self.tpc_step_db > 6 {
+            6
+        } else {
+            self.tpc_step_db
+        };
+        LinkTpcConfig {
+            configured_max_power_cb,
+            reg_max_power_cb,
+            min_power_cb: (min_dbm as i16) * 100,
+            step_cb: (step_db as i16) * 100,
+            hysteresis_frames: self.tpc_hysteresis_frames,
+            fail_restore_misses: self.tpc_fail_restore_misses,
+            max_per_permille: TPC_MAX_PER_PERMILLE,
+            snr_floor_base_qdb: TPC_DEFAULT_SNR_FLOOR_BASE_QDB,
+            snr_floor_fast_qdb: TPC_DEFAULT_SNR_FLOOR_FAST_QDB,
+            snr_margin_qdb: self.tpc_target_snr_margin_qdb,
+            snr_step_up_margin_qdb: TPC_DEFAULT_SNR_STEP_UP_MARGIN_QDB,
+            max_tx_gen: 255,
         }
     }
 
@@ -1086,6 +1163,12 @@ impl AnchorAgentConfig {
             enable_scoped_sync: false,
             local_scope_mask: crate::iblt::ScopeMask64::ALL,
             is_concentrator: false,
+            enable_tpc: false,
+            tpc_target_snr_margin_qdb: TPC_DEFAULT_SNR_MARGIN_QDB,
+            tpc_min_power_dbm: 2,
+            tpc_step_db: 2,
+            tpc_hysteresis_frames: TPC_DEFAULT_HYSTERESIS_FRAMES,
+            tpc_fail_restore_misses: TPC_DEFAULT_FAIL_RESTORE_MISSES,
             sim: SimRuntimeHooks::PRODUCTION,
         }
     }
@@ -1916,6 +1999,7 @@ pub struct AnchorBeaconedAgent<
     last_inter_anchor_sync_ms: u64,
     concentrator_adr_tier: u8,
     concentrator_adr_backoff_2db: u8,
+    link_tpc: LinkTpcOwner,
     last_ma_sync_sched_ms: u64,
     cell_scope_mask: crate::iblt::ScopeMask64,
     last_telemetry: Option<TxTelemetry>,
@@ -2050,6 +2134,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
+            link_tpc: LinkTpcOwner::new(cfg.link_tpc_config(), 0),
             last_ma_sync_sched_ms: 0,
             cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
@@ -2213,6 +2298,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             last_inter_anchor_sync_ms: 0,
             concentrator_adr_tier: 0,
             concentrator_adr_backoff_2db: 0,
+            link_tpc: LinkTpcOwner::new(cfg.link_tpc_config(), 0),
             last_ma_sync_sched_ms: 0,
             cell_scope_mask: crate::iblt::ScopeMask64::EMPTY,
             last_telemetry: None,
@@ -2318,6 +2404,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.last_inter_anchor_sync_ms = 0;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
+        self.link_tpc.reset_with_config(cfg.link_tpc_config(), 0);
         self.last_ma_sync_sched_ms = 0;
         self.cell_scope_mask = crate::iblt::ScopeMask64::EMPTY;
         self.last_telemetry = None;
@@ -2455,6 +2542,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         self.last_telemetry = None;
         self.concentrator_adr_tier = 0;
         self.concentrator_adr_backoff_2db = 0;
+        self.link_tpc.cold_boot_reset(0);
         for anchor in &mut self.tracked_anchors {
             anchor.pending_cursor_tx = None;
             anchor.pending_cursor_target_seq = 0;
@@ -2988,6 +3076,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         &self.cfg
     }
 
+    pub const fn link_tpc(&self) -> &LinkTpcOwner {
+        &self.link_tpc
+    }
+
     pub fn leaf_cursor(&self, peer_cell_id: u32) -> u32 {
         let mut i = 0;
         while i < MAX_TRACKED_ANCHORS {
@@ -3284,6 +3376,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         let next_power = self.radio.ctrl.recompute_power_state(now_ms, ctx);
         if matches!(next_power, PowerState::DeepSleep | PowerState::PowerDown) {
             apply_deep_sleep_amnesia(&mut self.warm);
+            self.link_tpc.enter_deep_sleep();
         }
     }
 
@@ -3411,6 +3504,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             PowerState::DeepSleep | PowerState::PowerDown
         ) {
             apply_deep_sleep_amnesia(&mut self.warm);
+            self.link_tpc.enter_deep_sleep();
         }
     }
 
@@ -3497,6 +3591,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             PowerState::DeepSleep | PowerState::PowerDown
         ) {
             apply_deep_sleep_amnesia(&mut self.warm);
+            self.link_tpc.enter_deep_sleep();
         }
     }
 
@@ -3515,6 +3610,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 now_ms / 1_000,
             );
             self.rendezvous.phase = rec.next_phase;
+            let _ = self.link_tpc.wake_from_deep_sleep();
         }
         self.rendezvous.force_discovery_reset();
         let (attempts_after, is_odd_attempt) = self.leaf_sync.begin_discovery_scan();

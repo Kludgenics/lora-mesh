@@ -347,6 +347,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                         tx_id,
                         freq_hz,
                         phy,
+                        tx_power_cb: _,
                         bytes,
                         len,
                     } = *ev
@@ -649,6 +650,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                         tx_id,
                         freq_hz,
                         phy,
+                        tx_power_cb: _,
                         bytes,
                         len,
                     } = *ev
@@ -812,6 +814,7 @@ fn eu868_discovery_itf_trace_conforms_to_real_anchor_agents() {
                         tx_id,
                         freq_hz,
                         phy,
+                        tx_power_cb: _,
                         bytes,
                         len,
                     } = *ev

@@ -86,6 +86,8 @@ fn default_cli_inputs(region: RegionConfig, phy: PhyPreset) -> CliSimConfigInput
         scoped_sync: false,
         no_scoped_sync: false,
         graph_color_beacons: false,
+        tpc: false,
+        no_tpc: false,
         profiles: RoleTuningProfileSet::for_region(region),
     }
 }
@@ -492,6 +494,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             enable_adaptive_phy: _,
             enable_fsk_local: _,
             enable_cad_wake: _,
+            enable_tpc: _,
+            tpc_target_snr_margin_qdb: _,
+            tpc_min_power_dbm: _,
+            tpc_step_db: _,
+            tpc_hysteresis_frames: _,
+            tpc_fail_restore_misses: _,
             cad_wake_window_ms: _,
             cad_wake_cooldown_ms: _,
             cursor_backoff_base_ms: _,
@@ -562,6 +570,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             "enable_adaptive_phy",
             "enable_fsk_local",
             "enable_cad_wake",
+            "enable_tpc",
+            "tpc_target_snr_margin_qdb",
+            "tpc_min_power_dbm",
+            "tpc_step_db",
+            "tpc_hysteresis_frames",
+            "tpc_fail_restore_misses",
             "cad_wake_window_ms",
             "cad_wake_cooldown_ms",
             "cursor_backoff_base_ms",
@@ -627,6 +641,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             lbt_backoff_max_ms: _,
             enable_scoped_sync: _,
             enable_graph_color_beacons: _,
+            enable_tpc: _,
             beacon_interval_s: _,
             profiles,
         } = SimConfig::default();
@@ -653,6 +668,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             "lbt_backoff_max_ms",
             "enable_scoped_sync",
             "enable_graph_color_beacons",
+            "enable_tpc",
             "beacon_interval_s",
             "profiles",
         ] {
@@ -744,6 +760,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             leaf_slot_rx_window_ms: _,
             adaptive_phy_snr_margin_qdb: _,
             alligator_cooldown_ms: _,
+            enable_tpc: _,
+            tpc_target_snr_margin_qdb: _,
+            tpc_min_power_dbm: _,
+            tpc_step_db: _,
+            tpc_hysteresis_frames: _,
+            tpc_fail_restore_misses: _,
         } = leaf_handheld_battery;
         for f in [
             "wor_cad_interval_ms",
@@ -759,6 +781,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
             "leaf_slot_rx_window_ms",
             "adaptive_phy_snr_margin_qdb",
             "alligator_cooldown_ms",
+            "enable_tpc",
+            "tpc_target_snr_margin_qdb",
+            "tpc_min_power_dbm",
+            "tpc_step_db",
+            "tpc_hysteresis_frames",
+            "tpc_fail_restore_misses",
         ] {
             rust_fields.insert(format!("LeafHandheldBatteryProfile::{f}"));
         }
@@ -853,6 +881,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
     prof_a.leaf_handheld_battery.leaf_slot_rx_window_ms = 800;
     prof_a.leaf_handheld_battery.adaptive_phy_snr_margin_qdb = -4;
     prof_a.leaf_handheld_battery.alligator_cooldown_ms = 20_000;
+    prof_a.leaf_handheld_battery.enable_tpc = false;
+    prof_a.leaf_handheld_battery.tpc_target_snr_margin_qdb = 16;
+    prof_a.leaf_handheld_battery.tpc_min_power_dbm = 4;
+    prof_a.leaf_handheld_battery.tpc_step_db = 1;
+    prof_a.leaf_handheld_battery.tpc_hysteresis_frames = 3;
+    prof_a.leaf_handheld_battery.tpc_fail_restore_misses = 1;
 
     let mut prof_b = RoleTuningProfileSet::for_region(RegionConfig::Eu868);
     prof_b.anchor_always_on.beacon_interval_s = 100;
@@ -882,6 +916,12 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
     prof_b.leaf_handheld_battery.leaf_slot_rx_window_ms = 1_900;
     prof_b.leaf_handheld_battery.adaptive_phy_snr_margin_qdb = 20;
     prof_b.leaf_handheld_battery.alligator_cooldown_ms = 45_000;
+    prof_b.leaf_handheld_battery.enable_tpc = true;
+    prof_b.leaf_handheld_battery.tpc_target_snr_margin_qdb = 32;
+    prof_b.leaf_handheld_battery.tpc_min_power_dbm = 8;
+    prof_b.leaf_handheld_battery.tpc_step_db = 3;
+    prof_b.leaf_handheld_battery.tpc_hysteresis_frames = 6;
+    prof_b.leaf_handheld_battery.tpc_fail_restore_misses = 3;
 
     let batch_a = serde_json::from_value::<BatchCandidateSpec>(serde_json::json!({
         "id": 100,
@@ -903,6 +943,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         "lbt_max_retries": 2,
         "lbt_backoff_max_ms": 200,
         "enable_graph_color_beacons": false,
+        "enable_tpc": false,
         "profiles": prof_a,
     }))
     .unwrap()
@@ -929,6 +970,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         "lbt_max_retries": 7,
         "lbt_backoff_max_ms": 1500,
         "enable_graph_color_beacons": true,
+        "enable_tpc": true,
         "profiles": prof_b,
     }))
     .unwrap()
@@ -951,6 +993,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         no_fsk_local: true,
         lbt_max_retries: 2,
         lbt_backoff_max_ms: 200,
+        no_tpc: true,
         profiles: prof_a.clone(),
         ..default_cli_inputs(RegionConfig::Eu868, PhyPreset::EuDefFast)
     })
@@ -976,6 +1019,7 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         lbt_max_retries: 7,
         lbt_backoff_max_ms: 1500,
         graph_color_beacons: true,
+        tpc: true,
         profiles: prof_b.clone(),
         ..default_cli_inputs(RegionConfig::Eu868, PhyPreset::EuDefFast)
     })
@@ -1013,6 +1057,18 @@ fn two_value_cli_and_batch_propagation_reaches_anchor_agent_and_matches_knob_inv
         assert_eq!(cfg_a.lbt_backoff_max_ms, 200);
         assert_eq!(cfg_b.lbt_backoff_max_ms, 1500);
         assert!(!cfg_a.enable_graph_color_beacons && cfg_b.enable_graph_color_beacons);
+        assert!(!cfg_a.enable_tpc && cfg_b.enable_tpc);
+        assert!(!ca.enable_tpc && cb.enable_tpc);
+        assert_eq!(ca.tpc_target_snr_margin_qdb, 16);
+        assert_eq!(cb.tpc_target_snr_margin_qdb, 32);
+        assert_eq!(ca.tpc_min_power_dbm, 4);
+        assert_eq!(cb.tpc_min_power_dbm, 8);
+        assert_eq!(ca.tpc_step_db, 1);
+        assert_eq!(cb.tpc_step_db, 3);
+        assert_eq!(ca.tpc_hysteresis_frames, 3);
+        assert_eq!(cb.tpc_hysteresis_frames, 6);
+        assert_eq!(ca.tpc_fail_restore_misses, 1);
+        assert_eq!(cb.tpc_fail_restore_misses, 3);
 
         // Numeric profile knobs
         assert_ne!(

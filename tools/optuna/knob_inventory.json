@@ -37,7 +37,8 @@
     { "field": "SimConfig::beacon_interval_s", "reason": "derived mirror of profiles.anchor_always_on.beacon_interval_s" },
     { "field": "SimConfig::profiles", "reason": "container struct whose fields are individually inventoried" },
     { "field": "AnchorAlwaysOnProfile::chunk_parity_mode", "reason": "optional profile-level override of top-level chunk_parity_mode" },
-    { "field": "AnchorAlwaysOnProfile::reconcile_mode", "reason": "optional profile-level override of top-level reconcile_mode" }
+    { "field": "AnchorAlwaysOnProfile::reconcile_mode", "reason": "optional profile-level override of top-level reconcile_mode" },
+    { "field": "LeafHandheldBatteryProfile::enable_tpc", "reason": "optional profile-level mirror/override of top-level SimConfig::enable_tpc" }
   ],
   "knobs": [
     {
@@ -643,6 +644,72 @@
       "rust_consumer": "AnchorAgentConfig::alligator_cooldown_ms",
       "sim_field": "LeafHandheldBatteryProfile::alligator_cooldown_ms",
       "optuna_param": "alligator_cooldown_ms",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "enable_tpc",
+      "json_path": "enable_tpc",
+      "units": "bool",
+      "domain": [false, true],
+      "activating_mode": "always",
+      "rust_consumer": "AnchorAgentConfig::enable_tpc",
+      "sim_field": "SimConfig::enable_tpc",
+      "optuna_param": "enable_tpc",
+      "cli_flag": "--tpc / --no-tpc"
+    },
+    {
+      "name": "tpc_target_snr_margin_qdb",
+      "json_path": "profiles.leaf_handheld_battery.tpc_target_snr_margin_qdb",
+      "units": "quarter_db",
+      "domain": [0, 64],
+      "activating_mode": "enable_tpc=true",
+      "rust_consumer": "AnchorAgentConfig::tpc_target_snr_margin_qdb",
+      "sim_field": "LeafHandheldBatteryProfile::tpc_target_snr_margin_qdb",
+      "optuna_param": "tpc_target_snr_margin_qdb",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "tpc_min_power_dbm",
+      "json_path": "profiles.leaf_handheld_battery.tpc_min_power_dbm",
+      "units": "dBm",
+      "domain": [2, 22],
+      "activating_mode": "enable_tpc=true",
+      "rust_consumer": "AnchorAgentConfig::tpc_min_power_dbm",
+      "sim_field": "LeafHandheldBatteryProfile::tpc_min_power_dbm",
+      "optuna_param": "tpc_min_power_dbm",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "tpc_step_db",
+      "json_path": "profiles.leaf_handheld_battery.tpc_step_db",
+      "units": "dB",
+      "domain": [1, 6],
+      "activating_mode": "enable_tpc=true",
+      "rust_consumer": "AnchorAgentConfig::tpc_step_db",
+      "sim_field": "LeafHandheldBatteryProfile::tpc_step_db",
+      "optuna_param": "tpc_step_db",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "tpc_hysteresis_frames",
+      "json_path": "profiles.leaf_handheld_battery.tpc_hysteresis_frames",
+      "units": "frames",
+      "domain": [1, 16],
+      "activating_mode": "enable_tpc=true",
+      "rust_consumer": "AnchorAgentConfig::tpc_hysteresis_frames",
+      "sim_field": "LeafHandheldBatteryProfile::tpc_hysteresis_frames",
+      "optuna_param": "tpc_hysteresis_frames",
+      "cli_flag": "--profile-json"
+    },
+    {
+      "name": "tpc_fail_restore_misses",
+      "json_path": "profiles.leaf_handheld_battery.tpc_fail_restore_misses",
+      "units": "frames",
+      "domain": [1, 8],
+      "activating_mode": "enable_tpc=true",
+      "rust_consumer": "AnchorAgentConfig::tpc_fail_restore_misses",
+      "sim_field": "LeafHandheldBatteryProfile::tpc_fail_restore_misses",
+      "optuna_param": "tpc_fail_restore_misses",
       "cli_flag": "--profile-json"
     }
   ]

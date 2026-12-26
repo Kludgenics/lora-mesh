@@ -706,8 +706,10 @@ fn proof_radio_bridge_commit_after_accept_retry_and_tx_id_fencing() {
     let seq2: u64 = kani::any();
     let other_seq: u64 = kani::any();
     let len: usize = kani::any();
+    let tx_power_cb: i16 = kani::any();
     let fill_count: u8 = kani::any();
     kani::assume(len <= MAX_INNER_MTU);
+    kani::assume((200..=3_000).contains(&tx_power_cb));
     kani::assume(fill_count <= 2);
     kani::assume(other_seq != seq1);
 
@@ -721,6 +723,7 @@ fn proof_radio_bridge_commit_after_accept_retry_and_tx_id_fencing() {
         tx_id: TxId::from_sequence(seq1),
         freq_hz: 906_875_000,
         phy: PhyModulation::EU_DEF_FAST,
+        tx_power_cb,
         bytes: [0u8; MAX_INNER_MTU],
         len,
     };
@@ -728,6 +731,7 @@ fn proof_radio_bridge_commit_after_accept_retry_and_tx_id_fencing() {
         tx_id: TxId::from_sequence(seq2),
         freq_hz: 906_875_000,
         phy: PhyModulation::EU_DEF_FAST,
+        tx_power_cb,
         bytes: [0u8; MAX_INNER_MTU],
         len,
     };
@@ -742,7 +746,10 @@ fn proof_radio_bridge_commit_after_accept_retry_and_tx_id_fencing() {
         // Second TX while retry is staged must be rejected without clobbering seq1.
         assert!(!bridge.push(tx2));
         match bridge.staged_tx() {
-            Some(s) => assert!(s.tx_id == TxId::from_sequence(seq1)),
+            Some(s) => {
+                assert!(s.tx_id == TxId::from_sequence(seq1));
+                assert!(s.tx_power_cb == tx_power_cb);
+            }
             None => panic!("rejected TX must remain staged"),
         }
         assert!(bridge.pop_command().is_some());

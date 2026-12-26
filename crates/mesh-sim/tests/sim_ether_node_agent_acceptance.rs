@@ -68,6 +68,7 @@ struct RecordedRx {
 struct ScriptedTxAgent {
     freq_hz: u32,
     phy: PhyModulation,
+    tx_power_cb: i16,
     payload: Vec<u8>,
     reported_len: Option<usize>,
     listen_mode: RadioMode,
@@ -92,6 +93,7 @@ impl NodeAgent for ScriptedTxAgent {
                 tx_id: TxId::from_sequence(u64::from(event_id)),
                 freq_hz: self.freq_hz,
                 phy: self.phy,
+                tx_power_cb: self.tx_power_cb,
                 bytes: buf,
                 len: self.reported_len.unwrap_or(self.payload.len()),
             });
@@ -387,6 +389,7 @@ fn sim_ether_enforces_rx_listen_gating_and_preamble_to_end_coverage() {
         Box::new(ScriptedTxAgent {
             freq_hz: freq,
             phy: phy_mod,
+            tx_power_cb: (scenario.nodes[0].tx_power_dbm * 100) as i16,
             payload: payload.clone(),
             reported_len: None,
             listen_mode: RadioMode::Sleep,
@@ -499,6 +502,7 @@ fn sim_ether_rejects_mismatched_freq_or_phy_and_delivers_exact_bytes_on_match() 
         Box::new(ScriptedTxAgent {
             freq_hz: working_freq,
             phy: phy.to_modulation(),
+            tx_power_cb: (scenario.nodes[0].tx_power_dbm * 100) as i16,
             payload: payload.clone(),
             reported_len: None,
             listen_mode: RadioMode::Sleep,
@@ -628,6 +632,7 @@ fn sim_ether_blocks_rogue_node_agent_illegal_tx_and_increments_legal_tx_violatio
             Box::new(ScriptedTxAgent {
                 freq_hz: c.tx_freq_hz,
                 phy: c.tx_phy,
+                tx_power_cb: (c.tx_power_dbm * 100) as i16,
                 payload: payload.clone(),
                 reported_len: c.reported_len,
                 listen_mode: RadioMode::Sleep,
@@ -1316,6 +1321,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
                         tx_id: TxId::from_sequence(1),
                         freq_hz: self.freq_hz,
                         phy: self.phy,
+                        tx_power_cb: 2_000,
                         bytes,
                         len: 24,
                     });
@@ -1337,6 +1343,7 @@ fn sim_ether_wakes_s3_cad_node_on_activity() {
                         tx_id: TxId::from_sequence(2),
                         freq_hz: self.freq_hz,
                         phy: self.phy,
+                        tx_power_cb: 2_000,
                         bytes,
                         len: 24,
                     });

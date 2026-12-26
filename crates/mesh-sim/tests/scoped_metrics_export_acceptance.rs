@@ -235,6 +235,7 @@ impl NodeAgent for ScriptedFrameAgent {
                         tx_id: TxId::from_sequence(self.tx_seq),
                         freq_hz: self.freq_hz,
                         phy: self.phy,
+                        tx_power_cb: 2_000,
                         bytes: frame,
                         len: flen,
                     });
@@ -1332,6 +1333,7 @@ fn multichunk_databundle_sim_ether_attributes_exact_bytes_and_excludes_infra_ene
                             tx_id: TxId::from_sequence((ci + 1) as u64),
                             freq_hz: self.freq_hz,
                             phy: self.phy,
+                            tx_power_cb: 2_000,
                             bytes: frame,
                             len: flen,
                         });

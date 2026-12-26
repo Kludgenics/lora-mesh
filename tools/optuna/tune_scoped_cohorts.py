@@ -170,6 +170,16 @@ def sample_candidate(trial: optuna.Trial, region: str, phy: str) -> dict[str, An
     l["alligator_cooldown_ms"] = trial.suggest_int(
         "alligator_cooldown_ms", 15000, 60000, step=5000
     )
+    enable_tpc = trial.suggest_categorical("enable_tpc", [False, True])
+    l["enable_tpc"] = enable_tpc
+    if enable_tpc:
+        l["tpc_target_snr_margin_qdb"] = trial.suggest_int(
+            "tpc_target_snr_margin_qdb", 12, 48, step=4
+        )
+        l["tpc_min_power_dbm"] = trial.suggest_int("tpc_min_power_dbm", 2, 14, step=2)
+        l["tpc_step_db"] = trial.suggest_int("tpc_step_db", 1, 4)
+        l["tpc_hysteresis_frames"] = trial.suggest_int("tpc_hysteresis_frames", 2, 8)
+        l["tpc_fail_restore_misses"] = trial.suggest_int("tpc_fail_restore_misses", 1, 4)
 
     # 4. MicroAnchor & ferry numeric knobs (conditional cooldown <= leaf_slot_rx_window_ms when ma_coalesce is on)
     m["upstream_sync_interval_s"] = trial.suggest_int("upstream_sync_interval_s", 8, 28, step=2)
