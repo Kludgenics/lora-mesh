@@ -117,19 +117,7 @@ COHORT_MODES = (
     },
 )
 
-BASELINE_REALISTIC_MODES = (
-    {
-        "name": "realistic_civic",
-        "duration_s": 3600,
-        "flags": ["--realistic", "--repair-observer"],
-        "is_controls_json": False,
-        "parquet_on_seed42": False,
-        "stress_case": False,
-    },
-)
-
 NON_STRESS_MODES = (
-    "realistic_civic",
     "public_uniform",
     "scoped_uniform",
     "scoped_bursty",
@@ -1110,7 +1098,7 @@ def build_jobs(
 ) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     for tr in TERRAIN_REGIONS:
-        for mode in BASELINE_REALISTIC_MODES + COHORT_MODES:
+        for mode in COHORT_MODES:
             if modes_filter and mode["name"] not in modes_filter:
                 continue
             for seed in seeds:

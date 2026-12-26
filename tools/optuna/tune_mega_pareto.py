@@ -2,7 +2,7 @@
 `mesh-sim batch-eval` daemons (precomputed DEM/RF matrices shared across all trials).
 
 Evaluates every Optuna ask-tell batch across multiple scenarios simultaneously (e.g., Real
-Texas 30-min peak trace + Austin `--realistic` + Hill-Country) so the optimizer cannot
+Texas 30-min peak trace + Austin `--cohorts-burst` + Hill-Country) so the optimizer cannot
 overfit to a single trace or hilltop geometry.
 
 Objectives (4-way Pareto):
@@ -37,7 +37,7 @@ class BatchEvalDaemon:
         duration_s: int,
         terrain: str,
         trace: Path | None = None,
-        realistic: bool = False,
+        cohorts_burst: bool = True,
         region: str = "us915",
         phy: str = "short_fast",
         seed: int = 42,
@@ -59,8 +59,8 @@ class BatchEvalDaemon:
         ]
         if trace is not None:
             cmd.extend(["--trace", str(trace)])
-        elif realistic:
-            cmd.append("--realistic")
+        elif cohorts_burst:
+            cmd.append("--cohorts-burst")
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -224,7 +224,7 @@ def main() -> None:
                 args.bin,
                 args.duration_s,
                 "hill",
-                realistic=True,
+                cohorts_burst=True,
                 region="eu868",
                 phy=args.phy,
             ),
@@ -233,7 +233,7 @@ def main() -> None:
                 args.bin,
                 args.duration_s,
                 "austin",
-                realistic=True,
+                cohorts_burst=True,
                 region="eu868",
                 phy=args.phy,
             ),
@@ -251,11 +251,11 @@ def main() -> None:
                 phy=args.phy,
             ),
             BatchEvalDaemon(
-                "austin_real",
+                "austin_burst",
                 args.bin,
                 args.duration_s,
                 "austin",
-                realistic=True,
+                cohorts_burst=True,
                 region="us915",
                 phy=args.phy,
             ),

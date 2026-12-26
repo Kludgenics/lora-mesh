@@ -718,7 +718,13 @@ fn cli_paired_controls_smoke_and_legacy_json_unchanged() {
             "--no-p2-maps",
         ][..],
         &["benchmark", "--cohorts", "--spatial-preset", "bogus"][..],
-        &["benchmark", "--controls-out-json", "out.json"][..],
+        &[
+            "benchmark",
+            "--trace",
+            "missing.jsonl",
+            "--controls-out-json",
+            "out.json",
+        ][..],
     ] {
         let out = Command::new(bin)
             .args(bad_args)

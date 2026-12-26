@@ -9,7 +9,9 @@ use crate::protocols::{
 };
 use crate::radio::{PhyPreset, RegionConfig};
 use crate::terrain::{LinkProfile, TerrainGrid};
-use crate::workload::{build_scenario, Roadway, ScenarioOptions, SimNode};
+use crate::workload::{
+    build_default_burst_scenario, build_scenario, NodeRole, Roadway, ScenarioOptions, SimNode,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -140,7 +142,25 @@ pub fn serve_web(
                         let _ = req.respond(resp);
                         continue;
                     }
-                    let scenario = build_scenario(&terrain, &opts, trace_path.as_deref());
+                    let scenario = if trace_path.is_none() && opts.custom_repeaters.is_some() {
+                        let mut sc = build_default_burst_scenario(&terrain, &opts).scenario;
+                        if let Some(custom) = opts.custom_repeaters.as_deref() {
+                            let mut idx = 0usize;
+                            for node in sc.nodes.iter_mut() {
+                                if node.role == NodeRole::RepeaterHilltop {
+                                    if let Some(&(x, y)) = custom.get(idx) {
+                                        node.x_m = x;
+                                        node.y_m = y;
+                                        node.elev_m = terrain.elevation_at(x, y);
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                        sc
+                    } else {
+                        build_scenario(&terrain, &opts, trace_path.as_deref())
+                    };
                     let result = run_head_to_head(&terrain, &scenario, &cfg);
                     let resp = SimulateResponse {
                         nodes: scenario.nodes,

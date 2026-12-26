@@ -12,10 +12,8 @@
 //! Formal: `formal/alloy/lora_topology_and_bridge.als` (`witness_micro_anchor_shadowed_leaf`,
 //!         `NoMicroAnchorChaining`, `OpaqueMicroAnchorIsolation`)
 
+use crate::cohorts::{build_cohort_scenario, CohortScenarioBundle, CohortScenarioOptions};
 use crate::terrain::TerrainGrid;
-use meshanthrope_apps::location::{
-    PositionFix, POS_FLAG_3D_FIX, POS_FLAG_HEADING_VALID, POS_FLAG_MOBILE, POS_FLAG_SPEED_VALID,
-};
 use meshanthrope_apps::{
     build_record_index, RecordIndexSpec, KIND_BULLETIN_POST, KIND_CHAT_MSG, KIND_KEY_ANNOUNCE,
     KIND_NODE_INFO, KIND_OWNER_BINDING, KIND_POSITION, KIND_TELEMETRY_REQ, KIND_TELEMETRY_RESP,
@@ -441,11 +439,31 @@ struct MqttTraceRecord {
     app_payload_bytes: usize,
 }
 
-pub fn build_scenario(
+/// Build the canonical default multi-cohort burst scenario (`CohortsBurst`) with
+/// audience metadata from [`ScenarioOptions`].
+pub fn build_default_burst_scenario(
     terrain: &TerrainGrid,
     opts: &ScenarioOptions,
-    trace_jsonl_path: Option<&Path>,
-) -> Scenario {
+) -> CohortScenarioBundle {
+    build_cohort_scenario(
+        terrain,
+        &CohortScenarioOptions {
+            num_nodes: opts.num_nodes,
+            num_anchors: opts.num_repeaters,
+            duration_s: opts.duration_s,
+            seed: opts.seed,
+            inject_new_client: opts.inject_new_client,
+            inject_spammer: opts.inject_spammer,
+            burst_threads: true,
+            ..CohortScenarioOptions::default()
+        },
+    )
+    .expect("valid default burst cohort scenario options")
+}
+
+/// Build deterministic Austin/Hill Country node topology and roadways with `events: Vec::new()`,
+/// honoring `opts.custom_repeaters`.
+pub fn build_topology_nodes(terrain: &TerrainGrid, opts: &ScenarioOptions) -> Scenario {
     let mut rng = StdRng::seed_from_u64(opts.seed);
     let duration_ms = opts.duration_s * 1000;
     let num_repeaters = opts.num_repeaters.clamp(2, 12);
@@ -502,8 +520,6 @@ pub fn build_scenario(
             subscribed_scopes: Vec::new(),
         });
     }
-
-    let rep_count = nodes.len();
 
     // 2. Mobile Vehicles following real Austin roadways
     let vehicle_specs: &[(&str, usize, f64, bool)] = &[
@@ -709,9 +725,37 @@ pub fn build_scenario(
         }
     }
 
-    // Replay MQTT JSONL trace if provided; otherwise build the canonical indexed realistic workload.
+    Scenario {
+        duration_ms,
+        nodes,
+        events: Vec::new(),
+        roadways,
+    }
+}
+
+pub fn build_scenario(
+    terrain: &TerrainGrid,
+    opts: &ScenarioOptions,
+    trace_jsonl_path: Option<&Path>,
+) -> Scenario {
+    let Some(path) = trace_jsonl_path else {
+        if opts.custom_repeaters.is_some() {
+            return build_topology_nodes(terrain, opts);
+        }
+        return build_default_burst_scenario(terrain, opts).scenario;
+    };
+
+    let mut scenario = build_topology_nodes(terrain, opts);
+    let duration_ms = scenario.duration_ms;
+    let rep_count = scenario
+        .nodes
+        .iter()
+        .filter(|n| n.role == NodeRole::RepeaterHilltop)
+        .count();
+    let leaf_count = scenario.nodes.len().saturating_sub(rep_count);
+
     let mut events = Vec::new();
-    if let Some(path) = trace_jsonl_path {
+    if leaf_count > 0 {
         if let Ok(file) = File::open(path) {
             let reader = BufReader::new(file);
             let mut base_ts: Option<u64> = None;
@@ -723,12 +767,11 @@ pub fn build_scenario(
                     if rel_ms >= duration_ms {
                         continue;
                     }
-                    let origin_idx =
-                        rep_count + (rec.origin_node as usize % (nodes.len() - rep_count));
+                    let origin_idx = rep_count + (rec.origin_node as usize % leaf_count);
                     let dest_idx = if rec.dest_node == u32::MAX {
                         None
                     } else {
-                        Some(rep_count + (rec.dest_node as usize % (nodes.len() - rep_count)))
+                        Some(rep_count + (rec.dest_node as usize % leaf_count))
                     };
                     let priority = match rec.priority.as_str() {
                         "P0" => AppPriority::P0,
@@ -738,7 +781,7 @@ pub fn build_scenario(
                     let is_pli = matches!(rec.portnum.as_str(), "POSITION_APP" | "NODEINFO_APP");
                     let plen = rec.app_payload_bytes.clamp(16, 175);
                     let r_idx = synthetic_record_index(
-                        nodes[origin_idx].node_uid,
+                        scenario.nodes[origin_idx].node_uid,
                         &rec.portnum,
                         1,
                         eid,
@@ -764,426 +807,18 @@ pub fn build_scenario(
         }
     }
 
-    if events.is_empty() {
-        return populate_realistic_events(terrain, opts, duration_ms, nodes, roadways);
+    if events.is_empty() && opts.custom_repeaters.is_none() {
+        return build_default_burst_scenario(terrain, opts).scenario;
     }
 
     events.sort_by_key(|e| (e.tx_time_ms, e.event_id));
-    Scenario {
-        duration_ms,
-        nodes,
-        events,
-        roadways,
-    }
-}
-
-/// Realistic Austin civic mesh scenario builder (Phase C).
-///
-/// Replaces blind unsolicited periodic `TELEMETRY_APP` broadcasts with strictly on-demand
-/// addressed telemetry requests (`TELEMETRY_REQ`), and emits real non-zero payloads for:
-/// - `NODEINFO_APP` roster announcements (including `NewClient-0` after join),
-/// - `BOARD_POST` / `BOARD_EDIT` / `BOARD_TOMBSTONE` / `TEXT_MESSAGE_APP` shared board traffic,
-/// - `POSITION_APP` GNSS fixes (`is_pli = true`) for the 4 moving Austin vehicles every 15-30 s
-///   plus static nodes,
-/// - `KEY_ANNOUNCE` / `DM_APP` / `OWNER_CONTROL` crypto & pairwise messaging,
-/// - `TELEMETRY_REQ` on-demand addressed telemetry probes (`0` unsolicited `TELEMETRY_APP`).
-pub fn build_realistic_scenario(terrain: &TerrainGrid, opts: &ScenarioOptions) -> Scenario {
-    build_scenario(terrain, opts, None)
-}
-
-fn populate_realistic_events(
-    terrain: &TerrainGrid,
-    opts: &ScenarioOptions,
-    duration_ms: u64,
-    nodes: Vec<SimNode>,
-    roadways: Vec<Roadway>,
-) -> Scenario {
-    let mut rng = StdRng::seed_from_u64(opts.seed ^ 0x5245_414C_4953_5449);
-    let rep_count = nodes
-        .iter()
-        .filter(|n| n.role == NodeRole::RepeaterHilltop)
-        .count();
-    let active_leaf_ids: Vec<usize> = nodes
-        .iter()
-        .filter(|n| {
-            !matches!(
-                n.role,
-                NodeRole::RepeaterHilltop | NodeRole::Spammer | NodeRole::NewClient
-            )
-        })
-        .map(|n| n.id)
-        .collect();
-    let mobile_ids: Vec<usize> = nodes
-        .iter()
-        .filter(|n| n.role == NodeRole::MobileVehicle)
-        .map(|n| n.id)
-        .collect();
-
-    let mut events = Vec::new();
-    let mut eid = 1u32;
-
-    // 1. NodeInfo announcements (staggered across the first 40 s for active nodes)
-    for (idx, &nid) in active_leaf_ids.iter().enumerate() {
-        let t_ms = 1_500 + ((idx as u64 * 180) % 35_000);
-        if t_ms < duration_ms.saturating_sub(5_000) {
-            let nd = &nodes[nid];
-            let mut payload = Vec::with_capacity(48);
-            payload.extend_from_slice(b"NI\x01");
-            payload.extend_from_slice(&nd.node_uid.to_le_bytes());
-            let lbl = nd.label.as_bytes();
-            let llen = lbl.len().min(24);
-            payload.push(llen as u8);
-            payload.extend_from_slice(&lbl[..llen]);
-            payload.push(nd.board.to_core() as u8);
-            let plen = payload.len();
-            let r_idx = meshanthrope_apps::node_info_record_index(
-                nd.node_uid,
-                1,
-                t_ms as u32,
-                1,
-                plen as u16,
-                &RustCryptoProvider,
-            );
-            events.push(AppEvent {
-                event_id: eid,
-                tx_time_ms: t_ms,
-                origin_idx: nid,
-                dest_idx: None,
-                priority: AppPriority::P2,
-                portnum: "NODEINFO_APP".to_string(),
-                payload_bytes: plen,
-                is_pli: false,
-                payload,
-                record_index: r_idx,
-            });
-            eid += 1;
-        }
-    }
-
-    // 2. Moving Austin vehicles: periodic GNSS POSITION_APP fixes every 20 s
-    for (v_i, &vid) in mobile_ids.iter().enumerate() {
-        let mut t_ms = 4_000 + (v_i as u64) * 3_500;
-        let mut pos_ver = 1u16;
-        while t_ms < duration_ms.saturating_sub(5_000) {
-            let nd = &nodes[vid];
-            let (x_m, y_m) = nd.pos_at(t_ms);
-            let (lat, lon) = austin_xy_to_latlon(x_m, y_m, terrain);
-            let (speed_cm_s, heading_x100) = nd.heading_and_speed_at(t_ms);
-            let fix = PositionFix {
-                lat_1e7: (lat * 1e7).round() as i32,
-                lon_1e7: (lon * 1e7).round() as i32,
-                alt_m: nd.elev_m.round() as i16,
-                speed_cm_s,
-                heading_deg_x100: heading_x100,
-                fix_ts_s: (t_ms / 1000) as u32,
-                flags: POS_FLAG_3D_FIX
-                    | POS_FLAG_MOBILE
-                    | POS_FLAG_HEADING_VALID
-                    | POS_FLAG_SPEED_VALID,
-            };
-            let mut payload = Vec::with_capacity(24);
-            payload.extend_from_slice(PLI_WIRE_PREFIX);
-            if let Ok(fix_bytes) = fix.encode_array() {
-                payload.extend_from_slice(&fix_bytes);
-            }
-            let plen = payload.len();
-            let r_idx = meshanthrope_apps::position_record_index(
-                nd.node_uid,
-                2,
-                t_ms as u32,
-                pos_ver,
-                plen as u16,
-                &RustCryptoProvider,
-            );
-            pos_ver = pos_ver.saturating_add(1);
-            events.push(AppEvent {
-                event_id: eid,
-                tx_time_ms: t_ms,
-                origin_idx: vid,
-                dest_idx: None,
-                priority: AppPriority::P1,
-                portnum: "POSITION_APP".to_string(),
-                payload_bytes: plen,
-                is_pli: true,
-                payload,
-                record_index: r_idx,
-            });
-            eid += 1;
-            t_ms += 20_000;
-        }
-    }
-
-    // 3. Static node GNSS position updates (subset staggered over the run)
-    for (i, &nid) in active_leaf_ids.iter().step_by(6).enumerate() {
-        if nodes[nid].role == NodeRole::MobileVehicle {
-            continue;
-        }
-        let t_ms = 8_000 + ((i as u64 * 2_900) % duration_ms.saturating_sub(15_000).max(5_000));
-        let nd = &nodes[nid];
-        let (lat, lon) = austin_xy_to_latlon(nd.x_m, nd.y_m, terrain);
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(PLI_WIRE_PREFIX);
-        payload.extend_from_slice(&((lat * 1e7).round() as i32).to_le_bytes());
-        payload.extend_from_slice(&((lon * 1e7).round() as i32).to_le_bytes());
-        payload.extend_from_slice(&(nd.elev_m.round() as i16).to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&((t_ms / 1000) as u32).to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        let plen = payload.len();
-        let r_idx = meshanthrope_apps::position_record_index(
-            nd.node_uid,
-            2,
-            t_ms as u32,
-            1,
-            plen as u16,
-            &RustCryptoProvider,
-        );
-        events.push(AppEvent {
-            event_id: eid,
-            tx_time_ms: t_ms,
-            origin_idx: nid,
-            dest_idx: None,
-            priority: AppPriority::P1,
-            portnum: "POSITION_APP".to_string(),
-            payload_bytes: plen,
-            is_pli: true,
-            payload,
-            record_index: r_idx,
-        });
-        eid += 1;
-    }
-
-    // 4. Shared Message Board posts / edits / tombstones + SOS + DM + OwnerControl
-    let num_board_events = ((opts.duration_s as f64) * 0.25).max(8.0) as usize;
-    for i in 0..num_board_events {
-        if active_leaf_ids.is_empty() {
-            break;
-        }
-        let origin_idx = active_leaf_ids[rng.random_range(0..active_leaf_ids.len())];
-        let t_ms = rng.random_range(5_000..duration_ms.saturating_sub(10_000).max(6_000));
-        let (priority, portnum, dest_idx, text) = match i % 6 {
-            0 => (
-                AppPriority::P0,
-                "SOS_ALERT",
-                None,
-                format!("SOS #{i} from {}", nodes[origin_idx].label),
-            ),
-            1 => (
-                AppPriority::P1,
-                "BOARD_POST",
-                None,
-                format!("Austin civic board post #{i}"),
-            ),
-            2 => (
-                AppPriority::P1,
-                "BOARD_EDIT",
-                None,
-                format!("Austin civic board edit #{i}"),
-            ),
-            3 => (
-                AppPriority::P1,
-                "BOARD_TOMBSTONE",
-                None,
-                format!("TOMB #{i}"),
-            ),
-            4 => {
-                let d = active_leaf_ids[rng.random_range(0..active_leaf_ids.len())];
-                let dest = if d == origin_idx {
-                    active_leaf_ids[(i + 1) % active_leaf_ids.len()]
-                } else {
-                    d
-                };
-                (
-                    AppPriority::P1,
-                    "DM_APP",
-                    Some(dest),
-                    format!("Private DM #{i}"),
-                )
-            }
-            _ => {
-                let d = active_leaf_ids[(i + 3) % active_leaf_ids.len()];
-                (
-                    AppPriority::P1,
-                    "OWNER_CONTROL",
-                    Some(d),
-                    format!("OWNER_CTL #{i}"),
-                )
-            }
-        };
-        let payload = text.into_bytes();
-        let plen = payload.len();
-        let r_idx = synthetic_record_index(
-            nodes[origin_idx].node_uid,
-            portnum,
-            1,
-            eid,
-            t_ms,
-            priority,
-            plen,
-        );
-        events.push(AppEvent {
-            event_id: eid,
-            tx_time_ms: t_ms,
-            origin_idx,
-            dest_idx,
-            priority,
-            portnum: portnum.to_string(),
-            payload_bytes: plen,
-            is_pli: false,
-            payload,
-            record_index: r_idx,
-        });
-        eid += 1;
-    }
-
-    // 5. On-demand addressed telemetry probes (ZERO unsolicited TELEMETRY_APP broadcasts!)
-    let num_telem_probes = (opts.duration_s / 30).clamp(3, 12) as usize;
-    for p in 0..num_telem_probes {
-        if active_leaf_ids.len() < 2 {
-            break;
-        }
-        let requester = active_leaf_ids[(p * 7) % active_leaf_ids.len()];
-        let target = if p % 2 == 0 && rep_count > 0 {
-            p % rep_count
-        } else {
-            let idx = (p * 13 + 1) % active_leaf_ids.len();
-            if active_leaf_ids[idx] == requester {
-                active_leaf_ids[(idx + 1) % active_leaf_ids.len()]
-            } else {
-                active_leaf_ids[idx]
-            }
-        };
-        let t_ms = 25_000
-            + (p as u64) * ((duration_ms.saturating_sub(40_000)) / num_telem_probes.max(1) as u64);
-        if t_ms < duration_ms.saturating_sub(10_000) {
-            let mut payload = Vec::with_capacity(16);
-            payload.extend_from_slice(b"TREQ");
-            payload.extend_from_slice(&(p as u32 + 1).to_le_bytes()); // nonce
-            payload.push(if p % 3 == 0 { 1 } else { 0 }); // detail_level: 0=public, 1=owner
-            let plen = payload.len();
-            let r_idx = synthetic_record_index(
-                nodes[requester].node_uid,
-                "TELEMETRY_REQ",
-                1,
-                eid,
-                t_ms,
-                AppPriority::P1,
-                plen,
-            );
-            events.push(AppEvent {
-                event_id: eid,
-                tx_time_ms: t_ms,
-                origin_idx: requester,
-                dest_idx: Some(target),
-                priority: AppPriority::P1,
-                portnum: "TELEMETRY_REQ".to_string(),
-                payload_bytes: plen,
-                is_pli: false,
-                payload,
-                record_index: r_idx,
-            });
-            eid += 1;
-        }
-    }
-
-    // 6. Optional Sybil / RF Spammer
-    if let Some(spammer) = nodes.iter().find(|n| n.role == NodeRole::Spammer) {
-        let mut t = spammer.join_time_ms;
-        while t < duration_ms.saturating_sub(5_000) {
-            let payload = vec![0xDE; 175];
-            let r_idx = synthetic_record_index(
-                spammer.node_uid,
-                "SPAM_FLOOD",
-                1,
-                eid,
-                t,
-                AppPriority::P2,
-                payload.len(),
-            );
-            events.push(AppEvent {
-                event_id: eid,
-                tx_time_ms: t,
-                origin_idx: spammer.id,
-                dest_idx: None,
-                priority: AppPriority::P2,
-                portnum: "SPAM_FLOOD".to_string(),
-                payload_bytes: payload.len(),
-                is_pli: false,
-                payload,
-                record_index: r_idx,
-            });
-            eid += 1;
-            t += 1_500;
-        }
-    }
-
-    events.sort_by_key(|e| (e.tx_time_ms, e.event_id));
-    Scenario {
-        duration_ms,
-        nodes,
-        events,
-        roadways,
-    }
+    scenario.events = events;
+    scenario
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn realistic_scenario_has_zero_unsolicited_telemetry_and_real_payloads() {
-        let terrain = TerrainGrid::procedural_hill_country(8_000.0, 8_000.0, 32, 32);
-        let opts = ScenarioOptions {
-            num_nodes: 200,
-            num_repeaters: 6,
-            duration_s: 180,
-            seed: 42,
-            inject_new_client: true,
-            inject_spammer: true,
-            custom_repeaters: None,
-        };
-        let sc = build_realistic_scenario(&terrain, &opts);
-        assert_eq!(sc.nodes.len(), 200);
-        assert!(
-            !sc.events.iter().any(|e| e.portnum == "TELEMETRY_APP"),
-            "realistic scenario must emit 0 unsolicited TELEMETRY_APP broadcasts"
-        );
-        assert!(
-            sc.events
-                .iter()
-                .any(|e| e.portnum == "TELEMETRY_REQ" && e.dest_idx.is_some()),
-            "realistic scenario must include on-demand addressed TELEMETRY_REQ probes"
-        );
-        assert!(sc.events.iter().any(|e| e.portnum == "NODEINFO_APP"));
-        assert!(sc
-            .events
-            .iter()
-            .any(|e| e.portnum == "POSITION_APP" && e.is_pli));
-        assert!(sc.events.iter().any(|e| e.portnum == "BOARD_POST"));
-        assert!(sc.events.iter().any(|e| e.portnum == "BOARD_EDIT"));
-        assert!(sc.events.iter().any(|e| e.portnum == "BOARD_TOMBSTONE"));
-        assert!(sc
-            .events
-            .iter()
-            .any(|e| e.portnum == "DM_APP" && e.dest_idx.is_some()));
-        assert!(sc
-            .events
-            .iter()
-            .any(|e| e.portnum == "OWNER_CONTROL" && e.dest_idx.is_some()));
-
-        let mut buf = [0u8; 216];
-        for ev in &sc.events {
-            let len = ev.effective_payload(&mut buf);
-            assert!(len > 0);
-            assert!(
-                buf[..len].iter().any(|&b| b != 0),
-                "event {} ({}) must not have an all-zero payload",
-                ev.event_id,
-                ev.portnum
-            );
-        }
-    }
 
     #[test]
     fn austin_latlon_xy_roundtrip_is_accurate() {

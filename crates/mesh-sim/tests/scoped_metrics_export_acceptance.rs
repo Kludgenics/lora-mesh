@@ -1210,7 +1210,7 @@ fn cli_trace_replay_conflicts_and_smoke_parquet_export() {
             "a.jsonl",
             "--cohorts-uniform",
         ][..],
-        &["benchmark", "--trace-replay", "a.jsonl", "--realistic"][..],
+        &["benchmark", "--trace-replay", "a.jsonl", "--cohorts-burst"][..],
     ] {
         let out = Command::new(bin)
             .args(bad_args)

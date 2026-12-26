@@ -36,7 +36,7 @@ def run_benchmark(
     profile: dict[str, Any],
     duration_s: int,
     trace_path: Path | None,
-    realistic: bool,
+    cohorts_burst: bool,
     region: str = "us915",
     phy: str = "short_fast",
     terrain: str = "austin",
@@ -63,8 +63,8 @@ def run_benchmark(
         ]
         if trace_path is not None:
             cmd.extend(["--trace", str(trace_path)])
-        elif realistic:
-            cmd.append("--realistic")
+        elif cohorts_burst:
+            cmd.append("--cohorts-burst")
         subprocess.run(cmd, check=True, capture_output=True, text=True)
         report = json.loads(out_path.read_text(encoding="utf-8"))
         for run in report["runs"]:
@@ -77,7 +77,7 @@ def run_ablation(
     bin_path: Path,
     duration_s: int,
     trace_path: Path | None,
-    realistic: bool,
+    cohorts_burst: bool,
     workers: int,
 ) -> list[tuple[str, dict[str, Any]]]:
     configs: list[tuple[str, dict[str, Any]]] = []
@@ -100,7 +100,7 @@ def run_ablation(
     results: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {
-            ex.submit(run_benchmark, bin_path, prof, duration_s, trace_path, realistic): label
+            ex.submit(run_benchmark, bin_path, prof, duration_s, trace_path, cohorts_burst): label
             for label, prof in configs
         }
         for fut in as_completed(futs):
@@ -110,7 +110,7 @@ def run_ablation(
     ordered = [(label, results[label]) for label, _ in configs]
     print(
         f"\n=== Combinatorial Ablation (W=1024, duration={duration_s}s, "
-        f"{'trace=' + trace_path.name if trace_path else 'realistic'}) ==="
+        f"{'trace=' + trace_path.name if trace_path else 'cohorts-burst'}) ==="
     )
     print(
         f"{'Combo':<13} | {'Util%':>7} | {'PDR%':>6} | {'MsgPDR%':>7} | {'Fresh%':>6} | "
@@ -132,7 +132,7 @@ def run_optuna(
     bin_path: Path,
     duration_s: int,
     trace_path: Path | None,
-    realistic: bool,
+    cohorts_burst: bool,
     trials: int,
     workers: int,
     out_json: Path,
@@ -171,7 +171,7 @@ def run_optuna(
             "circuit_p2_suppress_util_pct", 15, 50, step=5
         )
 
-        r = run_benchmark(bin_path, prof, duration_s, trace_path, realistic)
+        r = run_benchmark(bin_path, prof, duration_s, trace_path, cohorts_burst)
         if r["legal_tx_violations"] > 0:
             return (0.0, 0.0, 9999.0, 9999.0)
         trial.set_user_attr("metrics", r)
@@ -230,7 +230,7 @@ def main() -> None:
     ap.add_argument("--mode", choices=["ablation", "optuna"], default="ablation")
     ap.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     ap.add_argument("--trace", type=Path, default=None)
-    ap.add_argument("--realistic", action="store_true")
+    ap.add_argument("--cohorts-burst", action="store_true", default=True)
     ap.add_argument("--duration-s", type=int, default=1800)
     ap.add_argument("--trials", type=int, default=48)
     ap.add_argument("--workers", type=int, default=4)
@@ -241,13 +241,13 @@ def main() -> None:
     )
     args = ap.parse_args()
     if args.mode == "ablation":
-        run_ablation(args.bin, args.duration_s, args.trace, args.realistic, args.workers)
+        run_ablation(args.bin, args.duration_s, args.trace, args.cohorts_burst, args.workers)
     else:
         run_optuna(
             args.bin,
             args.duration_s,
             args.trace,
-            args.realistic,
+            args.cohorts_burst,
             args.trials,
             args.workers,
             args.out_json,

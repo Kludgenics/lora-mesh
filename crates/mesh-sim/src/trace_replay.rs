@@ -31,8 +31,8 @@ use serde_json::Value;
 use crate::scoped_scoring::{AudienceMetadata, UserCohort};
 use crate::terrain::TerrainGrid;
 use crate::workload::{
-    build_scenario, AppEvent, AppPriority, NodeRole, Scenario, ScenarioOptions, SimBoardTarget,
-    SimNode,
+    build_topology_nodes, AppEvent, AppPriority, NodeRole, Scenario, ScenarioOptions,
+    SimBoardTarget, SimNode,
 };
 
 /// Base synthetic `scope_id` assigned to `InferredChannelLabel` trace channels so they
@@ -784,9 +784,7 @@ pub fn read_canonical_replay_records(
 
 fn build_replay_base_scenario(terrain: &TerrainGrid, opts: &ScenarioOptions) -> Scenario {
     if opts.num_nodes >= 20 {
-        let mut sc = build_scenario(terrain, opts, None);
-        sc.events.clear();
-        return sc;
+        return build_topology_nodes(terrain, opts);
     }
 
     let rep_count = opts.num_repeaters.min(opts.num_nodes.saturating_sub(1));

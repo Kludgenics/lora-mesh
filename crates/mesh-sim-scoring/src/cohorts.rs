@@ -184,31 +184,31 @@ pub fn allocate_cohort_counts(
     })
 }
 
-/// CLI generator flags passed to `mesh-sim benchmark`.
+/// CLI generator flags passed to `mesh-sim benchmark` and `mesh-sim batch-eval`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BenchmarkGeneratorFlags {
     pub cohorts: bool,
     pub cohorts_uniform: bool,
-    pub realistic: bool,
+    pub cohorts_burst: bool,
     pub has_trace: bool,
 }
 
-/// Mutually exclusive benchmark workload generator mode (defaulting to `Realistic` when omitted).
+/// Mutually exclusive benchmark workload generator mode (defaulting to `CohortsBurst` when omitted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeneratorMode {
-    Realistic,
+    CohortsBurst,
     TraceReplay,
     Cohorts,
     CohortsUniform,
 }
 
-/// Rejection reasons for conflicting `mesh-sim benchmark` generator flags.
+/// Rejection reasons for conflicting `mesh-sim` generator flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeneratorFlagError {
     CohortsWithUniform,
-    CohortsWithRealistic,
+    CohortsWithBurst,
+    BurstWithUniform,
     CohortsWithTrace,
-    RealisticWithTrace,
 }
 
 impl GeneratorFlagError {
@@ -217,34 +217,34 @@ impl GeneratorFlagError {
             Self::CohortsWithUniform => {
                 "--cohorts and --cohorts-uniform are mutually exclusive generator modes"
             }
-            Self::CohortsWithRealistic => {
-                "--cohorts/--cohorts-uniform cannot be combined with --realistic"
+            Self::CohortsWithBurst => {
+                "--cohorts and --cohorts-burst are mutually exclusive generator modes"
+            }
+            Self::BurstWithUniform => {
+                "--cohorts-burst and --cohorts-uniform are mutually exclusive generator modes"
             }
             Self::CohortsWithTrace => {
                 "--cohorts/--cohorts-uniform/--cohorts-burst cannot be combined with --trace/--trace-replay"
-            }
-            Self::RealisticWithTrace => {
-                "--realistic cannot be combined with --trace/--trace-replay"
             }
         }
     }
 }
 
-/// Validate `mesh-sim benchmark` workload generator flags, failing closed on any conflict.
+/// Validate `mesh-sim` workload generator flags, failing closed on any conflict.
 pub const fn validate_benchmark_generator_flags(
     flags: BenchmarkGeneratorFlags,
 ) -> Result<GeneratorMode, GeneratorFlagError> {
     if flags.cohorts && flags.cohorts_uniform {
         return Err(GeneratorFlagError::CohortsWithUniform);
     }
-    if (flags.cohorts || flags.cohorts_uniform) && flags.realistic {
-        return Err(GeneratorFlagError::CohortsWithRealistic);
+    if flags.cohorts && flags.cohorts_burst {
+        return Err(GeneratorFlagError::CohortsWithBurst);
     }
-    if (flags.cohorts || flags.cohorts_uniform) && flags.has_trace {
+    if flags.cohorts_burst && flags.cohorts_uniform {
+        return Err(GeneratorFlagError::BurstWithUniform);
+    }
+    if (flags.cohorts || flags.cohorts_uniform || flags.cohorts_burst) && flags.has_trace {
         return Err(GeneratorFlagError::CohortsWithTrace);
-    }
-    if flags.realistic && flags.has_trace {
-        return Err(GeneratorFlagError::RealisticWithTrace);
     }
     if flags.cohorts {
         Ok(GeneratorMode::Cohorts)
@@ -253,7 +253,7 @@ pub const fn validate_benchmark_generator_flags(
     } else if flags.has_trace {
         Ok(GeneratorMode::TraceReplay)
     } else {
-        Ok(GeneratorMode::Realistic)
+        Ok(GeneratorMode::CohortsBurst)
     }
 }
 

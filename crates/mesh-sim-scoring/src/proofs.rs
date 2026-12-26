@@ -1283,51 +1283,51 @@ fn proof_generator_flag_conflicts_and_mtu_fit() {
     let flags = BenchmarkGeneratorFlags {
         cohorts: kani::any(),
         cohorts_uniform: kani::any(),
-        realistic: kani::any(),
+        cohorts_burst: kani::any(),
         has_trace: kani::any(),
     };
     let flag_res = validate_benchmark_generator_flags(flags);
     let enabled_count = u8::from(flags.cohorts)
         + u8::from(flags.cohorts_uniform)
-        + u8::from(flags.realistic)
+        + u8::from(flags.cohorts_burst)
         + u8::from(flags.has_trace);
     assert!(flag_res.is_ok() == (enabled_count <= 1));
 
     if flags.cohorts && flags.cohorts_uniform {
         assert!(flag_res == Err(GeneratorFlagError::CohortsWithUniform));
-    } else if (flags.cohorts || flags.cohorts_uniform) && flags.realistic {
-        assert!(flag_res == Err(GeneratorFlagError::CohortsWithRealistic));
-    } else if (flags.cohorts || flags.cohorts_uniform) && flags.has_trace {
+    } else if flags.cohorts && flags.cohorts_burst {
+        assert!(flag_res == Err(GeneratorFlagError::CohortsWithBurst));
+    } else if flags.cohorts_burst && flags.cohorts_uniform {
+        assert!(flag_res == Err(GeneratorFlagError::BurstWithUniform));
+    } else if (flags.cohorts || flags.cohorts_uniform || flags.cohorts_burst) && flags.has_trace {
         assert!(flag_res == Err(GeneratorFlagError::CohortsWithTrace));
-    } else if flags.realistic && flags.has_trace {
-        assert!(flag_res == Err(GeneratorFlagError::RealisticWithTrace));
     } else if flags.cohorts {
         assert!(flag_res == Ok(GeneratorMode::Cohorts));
     } else if flags.cohorts_uniform {
         assert!(flag_res == Ok(GeneratorMode::CohortsUniform));
-    } else if flags.realistic {
-        assert!(flag_res == Ok(GeneratorMode::Realistic));
+    } else if flags.cohorts_burst {
+        assert!(flag_res == Ok(GeneratorMode::CohortsBurst));
     } else if flags.has_trace {
         assert!(flag_res == Ok(GeneratorMode::TraceReplay));
     } else {
-        assert!(flag_res == Ok(GeneratorMode::Realistic));
+        assert!(flag_res == Ok(GeneratorMode::CohortsBurst));
     }
 
     kani::cover!(
         !flags.cohorts
             && !flags.cohorts_uniform
-            && !flags.realistic
+            && !flags.cohorts_burst
             && !flags.has_trace
-            && flag_res == Ok(GeneratorMode::Realistic)
+            && flag_res == Ok(GeneratorMode::CohortsBurst)
     );
-    kani::cover!(flags.realistic && flag_res == Ok(GeneratorMode::Realistic));
+    kani::cover!(flags.cohorts_burst && flag_res == Ok(GeneratorMode::CohortsBurst));
     kani::cover!(flag_res == Ok(GeneratorMode::Cohorts));
     kani::cover!(flag_res == Ok(GeneratorMode::CohortsUniform));
     kani::cover!(flag_res == Ok(GeneratorMode::TraceReplay));
     kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithUniform));
-    kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithRealistic));
+    kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithBurst));
+    kani::cover!(flag_res == Err(GeneratorFlagError::BurstWithUniform));
     kani::cover!(flag_res == Err(GeneratorFlagError::CohortsWithTrace));
-    kani::cover!(flag_res == Err(GeneratorFlagError::RealisticWithTrace));
 
     // Part B: Single-frame indexed-record wire-fit preflight against independent pinned literals.
     let fit_inp = RecordWireFitInput {

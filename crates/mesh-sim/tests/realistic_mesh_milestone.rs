@@ -28,7 +28,7 @@ use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::sim_ether::SimEther;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::workload::{
-    austin_xy_to_latlon, build_realistic_scenario, build_scenario, AppEvent, AppPriority, NodeRole,
+    austin_xy_to_latlon, build_scenario, build_topology_nodes, AppEvent, AppPriority, NodeRole,
     ScenarioOptions,
 };
 use meshanthrope_apps::board::{
@@ -775,7 +775,7 @@ fn realistic_200node_austin_all_five_user_goals() {
         inject_spammer: true,
         custom_repeaters: None,
     };
-    let mut scenario = build_scenario(&terrain, &opts, None);
+    let mut scenario = build_topology_nodes(&terrain, &opts);
     let n = scenario.nodes.len();
     assert_eq!(n, 200);
 
@@ -1781,7 +1781,7 @@ fn realistic_hill_country_head_to_head_real_payload_fairness() {
         inject_spammer: true,
         custom_repeaters: None,
     };
-    let scenario = build_realistic_scenario(&terrain, &opts);
+    let scenario = build_scenario(&terrain, &opts, None);
     assert!(
         !scenario.events.iter().any(|e| e.portnum == "TELEMETRY_APP"),
         "realistic Hill Country scenario must have 0 unsolicited TELEMETRY_APP broadcasts"

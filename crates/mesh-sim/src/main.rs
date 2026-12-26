@@ -22,9 +22,7 @@ use mesh_sim::scoped_scoring::{AudienceMetadata, UserCohort};
 use mesh_sim::server;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::trace_replay::{load_scoped_replay_scenario, ReplayConfig};
-use mesh_sim::workload::{
-    build_realistic_scenario, build_scenario, NodeRole, Scenario, ScenarioOptions,
-};
+use mesh_sim::workload::{build_scenario, NodeRole, Scenario, ScenarioOptions};
 use mesh_sim_scoring::{
     validate_benchmark_generator_flags, BenchmarkGeneratorFlags, GeneratorMode,
 };
@@ -174,16 +172,13 @@ enum Commands {
         /// Export per-protocol Parquet report directories (`nodes`, `events`, `tx_frames`, `rx_outcomes`, `deliveries`, `missing_state`).
         #[arg(long)]
         parquet_dir: Option<PathBuf>,
-        /// Use realistic application-layer scenario (`NodeInfo`, `Board`, `Position`, `KeyAnnounce`, on-demand `Telemetry`, 0 unsolicited `TELEMETRY_APP`).
-        #[arg(long, default_value_t = false)]
-        realistic: bool,
-        /// Use deterministic multi-cohort workload (8 anchors, 104 civic, 56 tactical, 32 quiet sensors).
+        /// Use deterministic uniform-spaced multi-cohort workload (8 anchors, 104 civic, 56 tactical, 32 quiet sensors).
         #[arg(long, default_value_t = false)]
         cohorts: bool,
         /// Uniform public broadcast control sharing the exact same cohort population, mobility, and inventory baseline.
         #[arg(long, default_value_t = false)]
         cohorts_uniform: bool,
-        /// Bursty multi-turn thread schedule control sharing the exact same event inventory as `--cohorts` (`MA-44`).
+        /// Bursty multi-turn thread schedule control sharing the exact same event inventory as `--cohorts` (default workload, `MA-44`).
         #[arg(long, default_value_t = false)]
         cohorts_burst: bool,
         /// Spatial clustering & terrain-exposure preset (`default|clustered|common-obstruction|differing-exposure`, `MA-44`).
@@ -300,8 +295,6 @@ enum Commands {
         seed: u64,
         #[arg(long)]
         trace: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        realistic: bool,
         #[arg(long, default_value_t = false)]
         cohorts: bool,
         #[arg(long, default_value_t = false)]
@@ -589,7 +582,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             profile_json,
             out_json,
             parquet_dir,
-            realistic,
             cohorts,
             cohorts_uniform,
             cohorts_burst,
@@ -634,18 +626,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if trace.is_some() && trace_replay.is_some() {
                 return Err("--trace and --trace-replay cannot be combined".into());
             }
-            if cohorts_burst && cohorts_uniform {
-                return Err("--cohorts-burst and --cohorts-uniform cannot be combined".into());
-            }
             if include_p2_maps && no_p2_maps {
                 return Err("--include-p2-maps and --no-p2-maps cannot be combined".into());
             }
             let parsed_spatial_preset = SpatialPreset::parse(&spatial_preset)?;
             let include_p2_map_slices = !no_p2_maps || include_p2_maps;
             let generator_mode = validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
-                cohorts: cohorts || cohorts_burst,
+                cohorts,
                 cohorts_uniform,
-                realistic,
+                cohorts_burst,
                 has_trace: trace.is_some() || trace_replay.is_some(),
             })
             .map_err(|err| err.message())?;
@@ -653,25 +642,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if controls_out_json.is_some()
                 && !matches!(
                     generator_mode,
-                    GeneratorMode::Cohorts | GeneratorMode::CohortsUniform
+                    GeneratorMode::Cohorts
+                        | GeneratorMode::CohortsUniform
+                        | GeneratorMode::CohortsBurst
                 )
             {
                 return Err(
-                    "--controls-out-json requires --cohorts, --cohorts-burst, or --cohorts-uniform"
-                        .into(),
+                    "--controls-out-json cannot be combined with --trace/--trace-replay".into(),
                 );
             }
             if public_only
                 && !matches!(
                     generator_mode,
-                    GeneratorMode::Cohorts | GeneratorMode::CohortsUniform
+                    GeneratorMode::Cohorts
+                        | GeneratorMode::CohortsUniform
+                        | GeneratorMode::CohortsBurst
                 )
                 && trace_replay.is_none()
             {
-                return Err(
-                    "--public-only requires --cohorts, --cohorts-burst, --cohorts-uniform, or --trace-replay"
-                        .into(),
-                );
+                return Err("--public-only cannot be combined with legacy --trace".into());
             }
             if causal_absence_2h && duration_s <= TWO_HOUR_ABSENCE_MS / 1_000 {
                 return Err(
@@ -729,7 +718,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
             let cohort_bundle = match generator_mode {
-                GeneratorMode::Cohorts | GeneratorMode::CohortsUniform => {
+                GeneratorMode::Cohorts
+                | GeneratorMode::CohortsUniform
+                | GeneratorMode::CohortsBurst => {
                     let bundle = build_cohort_scenario(
                         &terrain,
                         &CohortScenarioOptions {
@@ -740,7 +731,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             inject_new_client: opts.inject_new_client,
                             inject_spammer: opts.inject_spammer,
                             uniform_control: generator_mode == GeneratorMode::CohortsUniform,
-                            burst_threads: cohorts_burst,
+                            burst_threads: generator_mode == GeneratorMode::CohortsBurst,
                             spatial_preset: parsed_spatial_preset,
                             include_p2_map_slices,
                             ..CohortScenarioOptions::default()
@@ -767,7 +758,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     Some(bundle)
                 }
-                _ => None,
+                GeneratorMode::TraceReplay => None,
             };
             let replay_bundle = if let Some(replay_path) = trace_replay.as_deref() {
                 let (sc, aud, rep) = load_scoped_replay_scenario(
@@ -794,8 +785,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bundle.scenario.clone()
             } else if let Some((sc, _)) = replay_bundle.as_ref() {
                 sc.clone()
-            } else if generator_mode == GeneratorMode::Realistic {
-                build_realistic_scenario(&terrain, &opts)
             } else {
                 build_scenario(&terrain, &opts, trace.as_deref())
             };
@@ -991,7 +980,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             duration_s,
             seed,
             trace,
-            realistic,
             cohorts,
             cohorts_burst,
             inject_spammer,
@@ -1025,25 +1013,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_spammer,
                 custom_repeaters: None,
             };
-            let (scenario, audience) = if (cohorts || cohorts_burst) && trace.is_none() {
-                let bundle = build_cohort_scenario(
-                    &terrain_grid,
-                    &CohortScenarioOptions {
-                        num_nodes: opts.num_nodes,
-                        num_anchors: opts.num_repeaters,
-                        duration_s: opts.duration_s,
-                        seed: opts.seed,
-                        inject_new_client: opts.inject_new_client,
-                        inject_spammer: opts.inject_spammer,
-                        burst_threads: cohorts_burst,
-                        ..CohortScenarioOptions::default()
-                    },
-                )?;
-                (bundle.scenario, Some(bundle.audience))
-            } else if realistic && trace.is_none() {
-                (build_realistic_scenario(&terrain_grid, &opts), None)
-            } else {
-                (build_scenario(&terrain_grid, &opts, trace.as_deref()), None)
+            let generator_mode = validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
+                cohorts,
+                cohorts_uniform: false,
+                cohorts_burst,
+                has_trace: trace.is_some(),
+            })
+            .map_err(|err| err.message())?;
+            let (scenario, audience) = match generator_mode {
+                GeneratorMode::Cohorts
+                | GeneratorMode::CohortsBurst
+                | GeneratorMode::CohortsUniform => {
+                    let bundle = build_cohort_scenario(
+                        &terrain_grid,
+                        &CohortScenarioOptions {
+                            num_nodes: opts.num_nodes,
+                            num_anchors: opts.num_repeaters,
+                            duration_s: opts.duration_s,
+                            seed: opts.seed,
+                            inject_new_client: opts.inject_new_client,
+                            inject_spammer: opts.inject_spammer,
+                            uniform_control: generator_mode == GeneratorMode::CohortsUniform,
+                            burst_threads: generator_mode == GeneratorMode::CohortsBurst,
+                            ..CohortScenarioOptions::default()
+                        },
+                    )?;
+                    (bundle.scenario, Some(bundle.audience))
+                }
+                GeneratorMode::TraceReplay => {
+                    (build_scenario(&terrain_grid, &opts, trace.as_deref()), None)
+                }
             };
             let base_cfg = SimConfig::for_region(region_cfg, phy_cfg);
             let pre = precompute_scenario(&terrain_grid, &scenario, &base_cfg);

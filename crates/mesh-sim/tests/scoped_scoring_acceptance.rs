@@ -15,8 +15,8 @@ use mesh_sim::scoped_scoring::{
 use mesh_sim::sim_ether::SimEther;
 use mesh_sim::terrain::TerrainGrid;
 use mesh_sim::workload::{
-    build_realistic_scenario, AppEvent, AppPriority, NodeRole, Scenario, ScenarioOptions,
-    SimBoardTarget, SimNode,
+    build_scenario, AppEvent, AppPriority, NodeRole, Scenario, ScenarioOptions, SimBoardTarget,
+    SimNode,
 };
 use meshanthrope_apps::{KIND_BULLETIN_POST, KIND_NODE_INFO, KIND_POSITION};
 use meshanthrope_core::agent::{NodeAgent, NodeInput, NodeOutput, OutputSink, RadioMode};
@@ -732,7 +732,7 @@ fn sim_ether_sleeping_and_passive_nodes_and_legacy_summary_invariance() {
         inject_spammer: false,
         custom_repeaters: None,
     };
-    let sc = build_realistic_scenario(&hill, &opts);
+    let sc = build_scenario(&hill, &opts, None);
     let h2h_plain = run_head_to_head(&hill, &sc, &cfg);
     let cohorts: Vec<UserCohort> = sc
         .nodes

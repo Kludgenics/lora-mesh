@@ -206,7 +206,8 @@ fn public_only_and_validation_guards_work() {
 
     // Invalid flag combinations must fail closed.
     for bad_args in [
-        &["benchmark", "--realistic", "--public-only"][..],
+        &["benchmark", "--trace", "missing.jsonl", "--public-only"][..],
+        &["benchmark", "--cohorts", "--cohorts-burst"][..],
         &[
             "benchmark",
             "--cohorts",

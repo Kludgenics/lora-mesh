@@ -593,16 +593,25 @@ fn cli_rejects_conflicting_generator_flags() {
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
             cohorts: false,
             cohorts_uniform: false,
-            realistic: false,
+            cohorts_burst: false,
             has_trace: false,
         }),
-        Ok(GeneratorMode::Realistic)
+        Ok(GeneratorMode::CohortsBurst)
+    );
+    assert_eq!(
+        validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
+            cohorts: false,
+            cohorts_uniform: false,
+            cohorts_burst: true,
+            has_trace: false,
+        }),
+        Ok(GeneratorMode::CohortsBurst)
     );
     assert_eq!(
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
             cohorts: true,
             cohorts_uniform: true,
-            realistic: false,
+            cohorts_burst: false,
             has_trace: false,
         }),
         Err(GeneratorFlagError::CohortsWithUniform)
@@ -611,16 +620,25 @@ fn cli_rejects_conflicting_generator_flags() {
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
             cohorts: true,
             cohorts_uniform: false,
-            realistic: true,
+            cohorts_burst: true,
             has_trace: false,
         }),
-        Err(GeneratorFlagError::CohortsWithRealistic)
+        Err(GeneratorFlagError::CohortsWithBurst)
     );
     assert_eq!(
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
             cohorts: false,
             cohorts_uniform: true,
-            realistic: false,
+            cohorts_burst: true,
+            has_trace: false,
+        }),
+        Err(GeneratorFlagError::BurstWithUniform)
+    );
+    assert_eq!(
+        validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
+            cohorts: false,
+            cohorts_uniform: true,
+            cohorts_burst: false,
             has_trace: true,
         }),
         Err(GeneratorFlagError::CohortsWithTrace)
@@ -629,19 +647,19 @@ fn cli_rejects_conflicting_generator_flags() {
         validate_benchmark_generator_flags(BenchmarkGeneratorFlags {
             cohorts: false,
             cohorts_uniform: false,
-            realistic: true,
+            cohorts_burst: true,
             has_trace: true,
         }),
-        Err(GeneratorFlagError::RealisticWithTrace)
+        Err(GeneratorFlagError::CohortsWithTrace)
     );
 
     let bin = env!("CARGO_BIN_EXE_mesh-sim");
     for bad_args in [
         &["benchmark", "--cohorts", "--cohorts-uniform"][..],
-        &["benchmark", "--cohorts", "--realistic"][..],
-        &["benchmark", "--cohorts-uniform", "--realistic"][..],
+        &["benchmark", "--cohorts", "--cohorts-burst"][..],
+        &["benchmark", "--cohorts-burst", "--cohorts-uniform"][..],
         &["benchmark", "--cohorts", "--trace", "missing.jsonl"][..],
-        &["benchmark", "--realistic", "--trace", "missing.jsonl"][..],
+        &["benchmark", "--cohorts-burst", "--trace", "missing.jsonl"][..],
     ] {
         let out = Command::new(bin)
             .args(bad_args)

@@ -6,7 +6,7 @@ use std::path::Path;
 use mesh_sim::protocols::{run_protocol_with_trace, ProtocolKind, SimConfig};
 use mesh_sim::radio::{PhyPreset, RegionConfig};
 use mesh_sim::terrain::TerrainGrid;
-use mesh_sim::workload::{build_realistic_scenario, ScenarioOptions};
+use mesh_sim::workload::{build_scenario, ScenarioOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn count_parquet_rows(path: &Path) -> (usize, usize) {
@@ -34,7 +34,7 @@ fn parquet_report_writes_and_reads_all_six_tables_with_consistent_invariants() {
         inject_spammer: true,
         custom_repeaters: None,
     };
-    let scenario = build_realistic_scenario(&terrain, &opts);
+    let scenario = build_scenario(&terrain, &opts, None);
     let cfg = SimConfig::for_region(RegionConfig::Us915, PhyPreset::ShortFast);
 
     let (result, trace) =
