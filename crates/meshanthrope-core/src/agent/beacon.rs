@@ -82,7 +82,7 @@ pub enum LeafSyncMode {
 /// [`ActiveUplinkState`], and wake timers.
 ///
 /// ```compile_fail
-/// use meshanthrope_core::agent::leaf_sync::LeafSyncFsm;
+/// use meshanthrope_core::agent::beacon::LeafSyncFsm;
 ///
 /// fn bypass_anti_churn(fsm: &mut LeafSyncFsm) {
 ///     fsm.binding = PrimaryBinding::Unkeyed;
@@ -90,7 +90,7 @@ pub enum LeafSyncMode {
 /// ```
 ///
 /// ```
-/// use meshanthrope_core::agent::leaf_sync::{LeafSyncFsm, LeafSyncMode};
+/// use meshanthrope_core::agent::beacon::{LeafSyncFsm, LeafSyncMode};
 /// use meshanthrope_core::persistence::ActiveUplinkState;
 /// use meshanthrope_core::ulp::RtcBeaconCache;
 ///
@@ -1031,4 +1031,579 @@ impl Default for LeafSyncFsm {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Layer-2 Vertical Protocol-Action Handlers (narrow borrows + `ActionSink`)
+// Zero `&mut AnchorBeaconedAgent`, zero `.slot(...)` / `find_anchor_idx` reach-ins.
+// ---------------------------------------------------------------------------
+
+use crate::agent::cursor_handoff::CursorHandoffOwner;
+use crate::agent::radio_session::{ActionSink, TxAdmissionMode, TxRequest};
+use crate::agent::sync_schedule::CoalesceSchedule;
+use crate::agent::{
+    CellId, PhyLeaseToken, PostTxRxIntent, ReadyTxFrame, TxPurpose, TxTrafficClass,
+    FLAG_BEACON_CONCENTRATOR, FLAG_BEACON_POST_BCAST, MAX_SLOTTED_BEACON_GUARD_MS,
+};
+use crate::codec::{BeaconFrame, BEACON_EXT_LEN};
+use crate::regulatory::SimRegime;
+use crate::toa::{phy_toa_ms_ceil, PhyModulation};
+
+/// Encode and submit an anchor `BeaconFrame` via `ActionSink`.
+pub(crate) fn send_beacon_frame(
+    bytes: &[u8],
+    broadcast_base_seq: Option<u32>,
+    sink: &mut impl ActionSink,
+) {
+    let Ok(frame) = ReadyTxFrame::new(
+        PhyLeaseToken::Base,
+        TxTrafficClass::Beacon,
+        None,
+        PostTxRxIntent::PreservePrior,
+        bytes,
+    ) else {
+        return;
+    };
+    let req = TxRequest::new(
+        TxPurpose::Beacon { broadcast_base_seq },
+        frame,
+        TxAdmissionMode::QueueIfBusy,
+    );
+    let _ = sink.submit_tx(req, sink.now_ms());
+}
+
+/// Read-only snapshot for periodic `HilltopAnchor` beacon generation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AnchorBeaconCtx {
+    pub region: SimRegime,
+    pub cell_id: u32,
+    pub next_beacon_seq: u16,
+    pub active_epoch: u16,
+    pub util_pct: u8,
+    pub is_concentrator: bool,
+    pub enable_cell_tdma: bool,
+    pub enable_sync_circuit: bool,
+    pub tdma_overlap_beacons: u8,
+    pub bundle_burst_cap: usize,
+    pub coalesce_schedule: CoalesceSchedule,
+    pub head_seq: u32,
+    pub mmr_state_fp: u64,
+    pub state_plane_fp: u64,
+    pub state_plane_empty: bool,
+    pub coalesce_empty: bool,
+    pub bcast_hist: [u32; 4],
+    pub mailbox_bloom: u64,
+    pub cell_interest_bloom: u64,
+}
+
+/// Encoded anchor beacon frame ready for `send_beacon_frame`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EncodedAnchorBeacon {
+    pub buf: [u8; BEACON_EXT_LEN],
+    pub len: usize,
+    pub bcast_base_seq: Option<u32>,
+}
+
+/// Compute whether this beacon carries a `PostBeaconBroadcast` base sequence and encode it.
+pub(crate) fn encode_anchor_beacon(ctx: &AnchorBeaconCtx) -> EncodedAnchorBeacon {
+    let allow_overlap = match ctx.region {
+        SimRegime::Us915 => true,
+        SimRegime::Eu868 => ctx.util_pct < 25,
+        SimRegime::Unknown => false,
+    };
+    let overlap_idx = if allow_overlap {
+        (ctx.tdma_overlap_beacons.clamp(1, 3) - 1) as usize
+    } else {
+        0
+    };
+    let latest_bcast = ctx.bcast_hist[0];
+    let raw_base = ctx.bcast_hist[overlap_idx];
+    let has_deferred_coalesce =
+        !ctx.coalesce_empty && ctx.coalesce_schedule.flushes_on_next_beacon();
+    let bcast_base_seq = if ctx.enable_cell_tdma
+        && (ctx.head_seq > latest_bcast
+            || (allow_overlap && latest_bcast > raw_base)
+            || has_deferred_coalesce)
+    {
+        Some(raw_base.max(ctx.head_seq.saturating_sub(ctx.bundle_burst_cap as u32)))
+    } else if !ctx.state_plane_empty {
+        Some(ctx.head_seq)
+    } else {
+        None
+    };
+
+    let mut ver_flags = if bcast_base_seq.is_some() {
+        0x10 | FLAG_BEACON_POST_BCAST
+    } else {
+        0x10
+    };
+    if ctx.is_concentrator {
+        ver_flags |= FLAG_BEACON_CONCENTRATOR;
+    }
+    let bm = if ctx.enable_sync_circuit {
+        ctx.mailbox_bloom | ctx.cell_interest_bloom
+    } else {
+        ctx.mailbox_bloom
+    };
+    let beacon = BeaconFrame {
+        ver_flags,
+        cell_id: ctx.cell_id,
+        beacon_seq: ctx.next_beacon_seq,
+        epoch: ctx.active_epoch,
+        util_pct: ctx.util_pct,
+        active_cnt: (ctx.head_seq & 0xFFFF) as u16,
+        cell_state_fp: ctx.mmr_state_fp ^ ctx.state_plane_fp,
+        mac_trunc: 0xA5A5_5A5A,
+        ext_mailbox_bloom: (bm != 0).then_some(bm),
+    };
+    let mut buf = [0u8; BEACON_EXT_LEN];
+    let len = beacon.encode(&mut buf);
+    EncodedAnchorBeacon {
+        buf,
+        len,
+        bcast_base_seq,
+    }
+}
+
+/// Outcome of a sleepy-leaf `TimerId::BeaconTick` wake evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafBeaconTickOutcome {
+    Ignored,
+    FailoverToDiscovery,
+    Listen {
+        win_ms: u64,
+        proactive_sync_timer: Option<(u32, u64)>,
+    },
+}
+
+/// Read-only context for sleepy-leaf `TimerId::BeaconTick` handling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeafBeaconTickCtx {
+    pub now_ms: u64,
+    pub last_sync_ms: u64,
+    pub beacon_interval_s: u64,
+    pub base_phy: PhyModulation,
+    pub node_idx: u16,
+    pub sleep_clock_ppm: u32,
+}
+
+/// Evaluate a sleepy leaf's scheduled beacon wake, arming proactive cursor sync via
+/// `CursorHandoffOwner::proactive_sync_target` without `.slot(...)` reach-ins.
+pub(crate) fn on_timer_leaf_beacon_tick(
+    ctx: &LeafBeaconTickCtx,
+    leaf_sync: &mut LeafSyncFsm,
+    cursor_handoff: &mut CursorHandoffOwner,
+) -> LeafBeaconTickOutcome {
+    let Some(prev_bcn_wake_ms) = leaf_sync.try_consume_beacon_wake(ctx.now_ms) else {
+        return LeafBeaconTickOutcome::Ignored;
+    };
+    let decision = leaf_sync.evaluate_leaf_beacon_wake(
+        ctx.now_ms,
+        ctx.last_sync_ms,
+        prev_bcn_wake_ms,
+        ctx.beacon_interval_s,
+        ctx.sleep_clock_ppm,
+    );
+    let (miss_expand_ms, proactive_sync) = match decision {
+        LeafBeaconWakeDecision::FailoverToDiscovery => {
+            return LeafBeaconTickOutcome::FailoverToDiscovery;
+        }
+        LeafBeaconWakeDecision::Listen {
+            extra_window_ms,
+            proactive_cursor_sync,
+        } => (extra_window_ms, proactive_cursor_sync),
+    };
+    let guard = (leaf_sync.max_guard_ms() as u64).min(MAX_SLOTTED_BEACON_GUARD_MS);
+    let bcn_toa = phy_toa_ms_ceil(ctx.base_phy, BEACON_EXT_LEN) as u64;
+    let win_ms = bcn_toa
+        .saturating_add(guard * 2)
+        .saturating_add(120)
+        .saturating_add(miss_expand_ms);
+    let proactive_sync_timer = if proactive_sync {
+        leaf_sync.best_anchor_cell_id().and_then(|best_cid| {
+            let _target = cursor_handoff.proactive_sync_target(best_cid, ctx.now_ms)?;
+            let jitter = 80 + ((ctx.node_idx as u64 * 97) % 350);
+            Some((
+                best_cid,
+                ctx.now_ms.saturating_add(win_ms).saturating_add(jitter),
+            ))
+        })
+    } else {
+        None
+    };
+    LeafBeaconTickOutcome::Listen {
+        win_ms,
+        proactive_sync_timer,
+    }
+}
+
+/// Emit any deferred proactive cursor-sync timer via `ActionSink`.
+#[inline]
+pub(crate) fn arm_proactive_sync_timer(cell_id: u32, at_ms: u64, sink: &mut impl ActionSink) {
+    let _ = sink.set_timer(
+        at_ms,
+        TimerId::LeafCursorSync {
+            peer_cell: CellId(cell_id),
+            attempt: 0,
+        },
+    );
+}
+
+/// Outcome of a `MicroAnchor` receiving a `HilltopAnchor` beacon.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MicroBeaconOutcome {
+    pub new_upstream: Option<(u32, u32)>,
+    pub schedule_upstream_sync_at: Option<u64>,
+}
+
+/// Bundled beacon RX metadata shared by `on_rx_beacon_micro_anchor` and `on_rx_beacon_leaf`.
+#[derive(Clone, Copy)]
+pub(crate) struct BeaconRxMeta {
+    pub now_ms: u64,
+    pub snr_db_x4: i16,
+    pub snap: crate::agent::cursor_handoff::BeaconAnchorSnapshot,
+}
+
+/// Narrow-borrow `MicroAnchor` beacon RX handler (zero `&mut AnchorBeaconedAgent`, zero `.slot`).
+pub(crate) fn on_rx_beacon_micro_anchor(
+    cfg: &crate::agent::AnchorAgentConfig,
+    meta: BeaconRxMeta,
+    beacon: &BeaconFrame,
+    micro_upstream_cell_id: Option<u32>,
+    last_ma_sync_sched_ms: u64,
+    cursor_handoff: &CursorHandoffOwner,
+    ulp_cache: &mut RtcBeaconCache,
+) -> MicroBeaconOutcome {
+    let mut outcome = MicroBeaconOutcome::default();
+    let update_up = match micro_upstream_cell_id {
+        None => true,
+        Some(cur_cid) if cur_cid == beacon.cell_id => false,
+        Some(cur_cid) => cursor_handoff.should_switch_anchor(
+            cur_cid,
+            meta.snr_db_x4,
+            meta.snap,
+            meta.now_ms,
+            cfg.anchor_hyst_db_x4,
+            super::cursor_handoff::AnchorSwitchPolicy::MicroUpstream,
+        ),
+    };
+    let effective_up = if update_up {
+        outcome.new_upstream = Some((beacon.cell_id, meta.snap.peer_uid));
+        Some(beacon.cell_id)
+    } else {
+        micro_upstream_cell_id
+    };
+    if effective_up != Some(beacon.cell_id) {
+        return outcome;
+    }
+    if (beacon.active_cnt as u32) > meta.snap.known_seq {
+        if meta.now_ms.saturating_sub(last_ma_sync_sched_ms) >= 15_000 {
+            let delay = 3_500 + ((cfg.node_idx as u64 * 271) % 6_000);
+            outcome.schedule_upstream_sync_at = Some(meta.now_ms.saturating_add(delay));
+        }
+    } else if beacon.cell_state_fp != 0 {
+        ulp_cache.cached_state_fp = beacon.cell_state_fp;
+    }
+    outcome
+}
+
+/// Compute `(snoop_ms, jitter_ms)` for a leaf reacting to its primary hilltop beacon.
+pub(crate) fn plan_leaf_beacon_sync_window(
+    cfg: &crate::agent::AnchorAgentConfig,
+    snr_db_x4: i16,
+    beacon: &BeaconFrame,
+    has_post_bcast: bool,
+) -> (u64, u64) {
+    if cfg.enable_cell_tdma {
+        let slot_hash = (cfg.node_uid as u64).wrapping_mul(2_654_435_761)
+            ^ (beacon.beacon_seq as u64).wrapping_mul(40_503);
+        let slot_idx = slot_hash % 32;
+        if has_post_bcast {
+            let bcast_snoop = if cfg.region == SimRegime::Eu868 {
+                3_400u64
+            } else {
+                2_200u64
+            };
+            return (bcast_snoop, bcast_snoop + slot_idx * 60);
+        }
+        return (1_500u64, 100 + slot_idx * 60);
+    }
+    let excess = snr_db_x4
+        .saturating_sub(crate::agent::demod_snr_x4(cfg.base_phy))
+        .clamp(0, 220) as u64;
+    let delay = cfg.cursor_backoff_base_ms
+        + ((220 - excess) * cfg.cursor_backoff_snr_scale_ms) / 4
+        + ((cfg.node_idx as u64 * 173 + beacon.beacon_seq as u64 * 43) % 700);
+    (1_200u64, delay)
+}
+
+/// Outcome of a `BatteryLeaf` / `MobileFerry` processing a hilltop beacon after ULP wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafBeaconRxPlan {
+    SecondaryPostBcastSnoop,
+    SecondaryDone,
+    PrimarySync {
+        snoop_ms: u64,
+        has_post_bcast: bool,
+        cursor_sync_at_ms: Option<u64>,
+    },
+    PrimaryCaughtUp,
+}
+
+/// Narrow-borrow leaf beacon anchor-selection and sync-window planner.
+pub(crate) fn on_rx_beacon_leaf(
+    cfg: &crate::agent::AnchorAgentConfig,
+    meta: BeaconRxMeta,
+    beacon: &BeaconFrame,
+    cursor_handoff: &mut CursorHandoffOwner,
+    leaf_sync: &mut LeafSyncFsm,
+    ulp_cache: &mut RtcBeaconCache,
+    anchor_switches: &mut u64,
+) -> LeafBeaconRxPlan {
+    leaf_sync.reset_disc_attempts();
+    let prev_anchor = leaf_sync.best_anchor_cell_id();
+    let update_anchor = match prev_anchor {
+        None => true,
+        Some(cur_cid) if cur_cid == beacon.cell_id => true,
+        Some(cur_cid) => cursor_handoff.should_switch_anchor(
+            cur_cid,
+            meta.snr_db_x4,
+            meta.snap,
+            meta.now_ms,
+            cfg.anchor_hyst_db_x4,
+            super::cursor_handoff::AnchorSwitchPolicy::LeafPrimary,
+        ),
+    };
+    if update_anchor && prev_anchor.is_some_and(|prev| prev != beacon.cell_id) {
+        *anchor_switches = anchor_switches.saturating_add(1);
+    }
+    leaf_sync.lock_hilltop_on_beacon(
+        beacon.cell_id,
+        update_anchor,
+        cfg.working_freq_hz,
+        beacon.epoch.max(1),
+        meta.now_ms / 1_000,
+        ulp_cache,
+    );
+    let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
+    if leaf_sync.best_anchor_cell_id() != Some(beacon.cell_id) {
+        cursor_handoff.mark_beacon_post_bcast_and_sync_target(beacon.cell_id, has_post_bcast, None);
+        return if has_post_bcast {
+            LeafBeaconRxPlan::SecondaryPostBcastSnoop
+        } else {
+            LeafBeaconRxPlan::SecondaryDone
+        };
+    }
+    let need_sync = (beacon.active_cnt as u32) > meta.snap.known_seq;
+    let sync_target = need_sync.then_some(beacon.active_cnt as u32);
+    cursor_handoff.mark_beacon_post_bcast_and_sync_target(
+        beacon.cell_id,
+        has_post_bcast,
+        sync_target,
+    );
+    if !need_sync && beacon.cell_state_fp != 0 {
+        ulp_cache.cached_state_fp = beacon.cell_state_fp;
+    }
+    if !(need_sync || has_post_bcast) {
+        return LeafBeaconRxPlan::PrimaryCaughtUp;
+    }
+    let (snoop_ms, jitter_ms) =
+        plan_leaf_beacon_sync_window(cfg, meta.snr_db_x4, beacon, has_post_bcast);
+    let cursor_sync_at_ms = (meta.snap.cd_until_ms <= meta.now_ms && need_sync)
+        .then(|| meta.now_ms.saturating_add(jitter_ms));
+    LeafBeaconRxPlan::PrimarySync {
+        snoop_ms,
+        has_post_bcast,
+        cursor_sync_at_ms,
+    }
+}
+
+/// Evaluate leaf ULP silent-skip decision on beacon RX and relock hilltop cache
+/// if staying in low power. Returns `true` if the leaf stays in low power.
+pub(crate) fn on_rx_beacon_leaf_ulp_skip(
+    cfg: &crate::agent::AnchorAgentConfig,
+    beacon: &BeaconFrame,
+    active_epoch: u16,
+    now_ms: u64,
+    is_infra_role: bool,
+    leaf_sync: &mut LeafSyncFsm,
+    ulp_cache: &mut RtcBeaconCache,
+) -> bool {
+    let ulp_decision = leaf_sync.evaluate_leaf_rx_beacon_and_relock(
+        ulp_cache,
+        beacon,
+        active_epoch,
+        Some(cfg.node_uid as u64),
+        cfg.working_freq_hz,
+        now_ms / 1_000,
+    );
+    if !matches!(ulp_decision, crate::ulp::UlpWakeDecision::StayInLowPower) {
+        return false;
+    }
+    if !is_infra_role || leaf_sync.best_anchor_cell_id().is_some() {
+        let is_primary = leaf_sync.best_anchor_cell_id() == Some(beacon.cell_id);
+        leaf_sync.lock_hilltop_on_beacon(
+            beacon.cell_id,
+            is_primary,
+            cfg.working_freq_hz,
+            beacon.epoch.max(1),
+            now_ms / 1_000,
+            ulp_cache,
+        );
+    }
+    true
+}
+
+/// Narrow-borrow periodic micro-anchor pull timer scheduler.
+pub(crate) fn ensure_periodic_micro_anchor_pull(
+    cfg: &crate::agent::AnchorAgentConfig,
+    is_infra_role: bool,
+    now_ms: u64,
+    peer_cell: crate::agent::CellId,
+    leaf_sync: &mut LeafSyncFsm,
+    out: &mut dyn crate::agent::OutputSink,
+) {
+    if is_infra_role
+        || leaf_sync
+            .scheduled_micro_pull()
+            .is_some_and(|s| s.cell_id == peer_cell.0 && s.at_ms > now_ms)
+    {
+        return;
+    }
+    let grace = if leaf_sync.best_anchor_cell_id().is_none() {
+        22_000 + ((cfg.node_idx as u64 * 173) % 5_000)
+    } else {
+        (cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(20_000)
+    };
+    let at_ms = now_ms.saturating_add(grace);
+    if cfg.sim.sim_duration_ms != 0 && at_ms >= cfg.sim.sim_duration_ms {
+        return;
+    }
+    let timer = crate::agent::NodeOutput::SetTimer {
+        at_ms,
+        timer_id: crate::agent::TimerId::MicroAnchorPull {
+            peer_cell,
+            attempt: 0,
+            periodic: true,
+        },
+    };
+    if out.push(timer) {
+        let _ = leaf_sync.arm_micro_pull(now_ms, peer_cell.0, at_ms);
+    }
+}
+
+/// Narrow-borrow slotted beacon wake scheduler for battery leaves.
+pub(crate) fn schedule_next_slotted_beacon_wake(
+    cfg: &crate::agent::AnchorAgentConfig,
+    is_infra_role: bool,
+    now_ms: u64,
+    leaf_sync: &mut LeafSyncFsm,
+    cursor_handoff: &CursorHandoffOwner,
+    out: &mut dyn crate::agent::OutputSink,
+) {
+    if is_infra_role || leaf_sync.is_beacon_wake_armed(now_ms) {
+        return;
+    }
+    let interval_ms = cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+    let guard =
+        (leaf_sync.max_guard_ms() as u64).clamp(40, crate::agent::MAX_SLOTTED_BEACON_GUARD_MS);
+    let min_t = now_ms.saturating_add(guard).saturating_add(60);
+    let min_gap_ms = (interval_ms / 3).max(16_000);
+    let spaced_floor = leaf_sync
+        .last_bcn_wake_ms()
+        .saturating_add(min_gap_ms)
+        .max(min_t);
+    let (best_anchor_next, earliest_spaced) = cursor_handoff.next_slotted_beacon_target(
+        leaf_sync.best_anchor_cell_id(),
+        min_t,
+        spaced_floor,
+        interval_ms,
+    );
+    let target_bcn = match (best_anchor_next, earliest_spaced) {
+        (Some(b), Some(e)) => b.min(e),
+        (Some(b), None) => b,
+        (None, Some(e)) => e,
+        (None, None) => now_ms.saturating_add(interval_ms),
+    };
+    let wake_at = target_bcn
+        .saturating_sub(guard)
+        .saturating_sub(20)
+        .max(now_ms.saturating_add(50));
+    if cfg.sim.sim_duration_ms != 0 && wake_at >= cfg.sim.sim_duration_ms {
+        return;
+    }
+    if leaf_sync.arm_beacon_wake(now_ms, wake_at) {
+        let _ = out.push(crate::agent::NodeOutput::SetTimer {
+            at_ms: wake_at,
+            timer_id: crate::agent::TimerId::BeaconTick,
+        });
+    }
+}
+
+/// Narrow-borrow micro-anchor pull suppression check (zero `.slot` reach-ins).
+pub(crate) fn should_suppress_micro_pull_now(
+    cfg: &crate::agent::AnchorAgentConfig,
+    now_ms: u64,
+    leaf_sync: &LeafSyncFsm,
+    cursor_handoff: &CursorHandoffOwner,
+) -> bool {
+    let bcn_interval_ms = cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+    let has_active_or_terminal_wake = leaf_sync.is_beacon_wake_armed(now_ms)
+        || (cfg.sim.sim_duration_ms > 0
+            && now_ms.saturating_add(bcn_interval_ms) >= cfg.sim.sim_duration_ms);
+    let health = cursor_handoff.hilltop_health_for_suppression(
+        leaf_sync.best_anchor_cell_id(),
+        has_active_or_terminal_wake,
+        now_ms,
+        bcn_interval_ms,
+    );
+    crate::agent::should_suppress_micro_pull(
+        cfg.ma_suppress_when_hilltop_heard,
+        health.has_healthy_hilltop,
+        health.has_recent_hilltop_beacon,
+    )
+}
+
+/// Narrow-borrow `TimerId::MicroAnchorPull` handler (zero `.slot` reach-ins).
+/// Returns `Some((anchor_idx, target_seq))` when the caller should transmit a cursor sync request.
+pub(crate) fn on_timer_micro_anchor_pull(
+    cfg: &crate::agent::AnchorAgentConfig,
+    now_ms: u64,
+    peer_cell: crate::agent::CellId,
+    periodic: bool,
+    leaf_sync: &mut LeafSyncFsm,
+    cursor_handoff: &CursorHandoffOwner,
+    out: &mut dyn crate::agent::OutputSink,
+) -> Option<(usize, u32)> {
+    if !leaf_sync.try_consume_micro_pull(now_ms, peer_cell.0, periodic) {
+        return None;
+    }
+    if periodic {
+        let ma_ms = crate::agent::sync_schedule::micro_anchor_pull_interval_ms(
+            cfg.upstream_sync_interval_s,
+            cfg.region,
+            cfg.enable_ma_coalesce,
+            cfg.sync_schedule_tuning(),
+        );
+        let at_ms = now_ms.saturating_add(ma_ms);
+        if (cfg.sim.sim_duration_ms == 0 || at_ms < cfg.sim.sim_duration_ms)
+            && out.push(crate::agent::NodeOutput::SetTimer {
+                at_ms,
+                timer_id: crate::agent::TimerId::MicroAnchorPull {
+                    peer_cell,
+                    attempt: 0,
+                    periodic: true,
+                },
+            })
+        {
+            leaf_sync.set_scheduled_micro_pull(Some(ScheduledMicroPull {
+                cell_id: peer_cell.0,
+                at_ms,
+            }));
+        }
+    }
+    if should_suppress_micro_pull_now(cfg, now_ms, leaf_sync, cursor_handoff) {
+        return None;
+    }
+    cursor_handoff.micro_pull_target_by_cell(peer_cell.0)
 }

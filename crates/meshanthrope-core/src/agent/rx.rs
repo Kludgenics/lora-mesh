@@ -197,193 +197,105 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if beacon.util_pct > self.util_pct && self.forced_util_pct.is_none() {
             self.util_pct = beacon.util_pct.min(100);
         }
-
-        // HilltopAnchor learns hilltop reachability/SNR via SignedDiscoveryAdvert (carries src_node uid)
-        // and, when `enable_sync_circuit` is enabled, learns neighbor interest blooms from beacons.
         if self.cfg.role == NodeRoleKind::HilltopAnchor {
-            if self.cfg.enable_sync_circuit {
-                if let Some(bm) = beacon.ext_mailbox_bloom {
-                    let mut n = 0;
-                    while n < MAX_NEIGHBORS {
-                        if let Some(nb) = &self.neighbors[n] {
-                            if nb.uid == beacon.cell_id {
-                                self.peer_interest_blooms[n] = (bm as u32) | ((bm >> 32) as u32);
-                                break;
-                            }
-                        }
-                        n += 1;
-                    }
-                }
-            }
+            self.record_hilltop_beacon_interest_bloom(beacon);
             return;
         }
-
         let prot = self.active_uplink_protection();
-        let Some(a_idx) =
+        let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
+        let Some(snap) =
             self.cursor_handoff
-                .upsert_anchor(beacon.cell_id, 0, false, prot, true, false, false)
+                .record_beacon_rx(beacon, snr_db_x4, now_ms, bcn_interval_ms, prot)
         else {
             return;
         };
-        let bcn_interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let (up_ewma, anchor_peer_uid, anchor_known_seq, anchor_cd_until) = {
-            let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) else {
-                return;
-            };
-            anchor.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
-            anchor.last_heard_ms = now_ms;
-            anchor.last_beacon_seq = beacon.beacon_seq;
-            anchor.last_beacon_at_ms = now_ms;
-            if (beacon.ver_flags & FLAG_BEACON_CONCENTRATOR) != 0 {
-                anchor.is_concentrator = true;
-            }
-            anchor.next_beacon_at_ms = now_ms.saturating_add(bcn_interval_ms);
-            anchor.last_beacon_fp = beacon.cell_state_fp;
-            if beacon.active_cnt > 0 {
-                let cnt32 = beacon.active_cnt as u32;
-                if cnt32 > anchor.last_known_head_seq {
-                    anchor.last_known_head_seq = cnt32;
-                }
-            }
-            (
-                anchor.uplink_ewma_permille,
-                anchor.peer_uid,
-                anchor.leaf_cursor(),
-                anchor.alligator_cooldown_until_ms,
-            )
+        let meta = beacon::BeaconRxMeta {
+            now_ms,
+            snr_db_x4,
+            snap,
         };
-
-        // MicroAnchor listening to HilltopAnchor beacon
         if self.cfg.role == NodeRoleKind::MicroAnchor {
-            let score = CursorHandoffOwner::anchor_score_x4(SnrQuarterDb(snr_db_x4), up_ewma);
-            let update_up = match self.micro_upstream_cell_id {
-                None => true,
-                Some(cur_cid) => {
-                    if cur_cid == beacon.cell_id {
-                        false
-                    } else if let Some(cur_a) = self
-                        .find_anchor_idx(CellId(cur_cid))
-                        .and_then(|c_idx| self.cursor_handoff.slot(c_idx))
-                    {
-                        let cur_ewma = cur_a.uplink_ewma_permille;
-                        let cur_sc =
-                            CursorHandoffOwner::anchor_score_x4(cur_a.last_snr_db_x4, cur_ewma);
-                        (cur_ewma < 350 && up_ewma > cur_ewma + 150)
-                            || score >= cur_sc + (self.cfg.anchor_hyst_db_x4 as i32)
-                    } else {
-                        true
-                    }
-                }
-            };
-            if update_up {
-                self.micro_upstream_cell_id = Some(beacon.cell_id);
-                self.micro_policy = Some(MicroAnchorProxyPolicy::new_micro_anchor(
-                    self.cfg.node_uid,
-                    anchor_peer_uid,
-                ));
-            }
-            if self.micro_upstream_cell_id == Some(beacon.cell_id) {
-                if (beacon.active_cnt as u32) > anchor_known_seq {
-                    if now_ms.saturating_sub(self.last_ma_sync_sched_ms) >= 15_000 {
-                        self.last_ma_sync_sched_ms = now_ms;
-                        let delay = 3_500 + ((self.cfg.node_idx as u64 * 271) % 6_000);
-                        let _ = out.push(NodeOutput::SetTimer {
-                            at_ms: now_ms.saturating_add(delay),
-                            timer_id: TimerId::MicroAnchorUpstreamSync,
-                        });
-                    }
-                } else if beacon.cell_state_fp != 0 {
-                    self.ulp_cache.cached_state_fp = beacon.cell_state_fp;
-                }
-            }
+            self.handle_rx_beacon_micro_anchor(meta, beacon, out);
             return;
         }
-
-        // BatteryLeaf / MobileFerry handling HilltopAnchor beacon
         if matches!(
             self.power_state(),
             PowerState::DeepSleep | PowerState::PowerDown
         ) {
             self.restore_on_deep_sleep_wake(now_ms, true, true);
         }
-
-        // Crystal/temp drift is evaluated once inside `on_beacon_tick` via
-        // `evaluate_leaf_beacon_wake`; a physically received HilltopAnchor beacon
-        // always runs ULP check + atomic relock through `LeafSyncFsm::evaluate_leaf_rx_beacon_and_relock`.
-        let ulp_decision = self.leaf_sync.evaluate_leaf_rx_beacon_and_relock(
-            &mut self.ulp_cache,
+        let is_infra = self.is_infra_role();
+        if beacon::on_rx_beacon_leaf_ulp_skip(
+            &self.cfg,
             beacon,
             self.active_epoch,
-            Some(self.cfg.node_uid as u64),
-            self.cfg.working_freq_hz,
-            now_ms / 1_000,
-        );
-        if matches!(ulp_decision, UlpWakeDecision::StayInLowPower) {
+            now_ms,
+            is_infra,
+            &mut self.leaf_sync,
+            &mut self.ulp_cache,
+        ) {
             self.stats.ulp_silent_skips = self.stats.ulp_silent_skips.saturating_add(1);
             self.last_sync_ms = now_ms;
-            if !self.is_infra_role() || self.leaf_sync.best_anchor_cell_id().is_some() {
-                let is_primary = self.leaf_sync.best_anchor_cell_id() == Some(beacon.cell_id);
-                self.leaf_sync.lock_hilltop_on_beacon(
-                    beacon.cell_id,
-                    is_primary,
-                    self.cfg.working_freq_hz,
-                    beacon.epoch.max(1),
-                    now_ms / 1_000,
-                    &mut self.ulp_cache,
-                );
-            }
             self.schedule_next_slotted_beacon_wake(now_ms, out);
             self.maybe_enter_sleep(now_ms, out);
             return;
         }
-
         self.stats.ulp_main_wakes = self.stats.ulp_main_wakes.saturating_add(1);
         self.last_sync_ms = now_ms;
         self.rtc_valid = true;
-        self.leaf_sync.reset_disc_attempts();
-
-        // Bidirectional anchor selection
-        let score = CursorHandoffOwner::anchor_score_x4(SnrQuarterDb(snr_db_x4), up_ewma);
-        let prev_anchor = self.leaf_sync.best_anchor_cell_id();
-        let update_anchor = match prev_anchor {
-            None => true,
-            Some(cur_cid) => {
-                if cur_cid == beacon.cell_id {
-                    true
-                } else if let Some(cur_a) = self
-                    .find_anchor_idx(CellId(cur_cid))
-                    .and_then(|c_idx| self.cursor_handoff.slot(c_idx))
-                {
-                    let cur_ewma = cur_a.uplink_ewma_permille;
-                    let cur_sc =
-                        CursorHandoffOwner::anchor_score_x4(cur_a.last_snr_db_x4, cur_ewma);
-                    let cur_cd = cur_a.alligator_cooldown_until_ms;
-                    (cur_cd > now_ms && anchor_cd_until <= now_ms)
-                        || (cur_ewma < 350 && up_ewma > cur_ewma + 150)
-                        || score >= cur_sc + (self.cfg.anchor_hyst_db_x4 as i32)
-                } else {
-                    true
-                }
-            }
-        };
-        if update_anchor && prev_anchor.is_some_and(|prev| prev != beacon.cell_id) {
-            self.stats.anchor_switches = self.stats.anchor_switches.saturating_add(1);
-        }
-        self.leaf_sync.lock_hilltop_on_beacon(
-            beacon.cell_id,
-            update_anchor,
-            self.cfg.working_freq_hz,
-            beacon.epoch.max(1),
-            now_ms / 1_000,
+        let plan = beacon::on_rx_beacon_leaf(
+            &self.cfg,
+            meta,
+            beacon,
+            &mut self.cursor_handoff,
+            &mut self.leaf_sync,
             &mut self.ulp_cache,
+            &mut self.stats.anchor_switches,
         );
         self.schedule_next_slotted_beacon_wake(now_ms, out);
-        let has_post_bcast = (beacon.ver_flags & FLAG_BEACON_POST_BCAST) != 0;
-        if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
-            anchor.last_beacon_had_post_bcast = has_post_bcast;
+        self.apply_leaf_beacon_rx_plan(now_ms, beacon.cell_id, plan, out);
+    }
+
+    fn handle_rx_beacon_micro_anchor(
+        &mut self,
+        meta: beacon::BeaconRxMeta,
+        beacon: &BeaconFrame,
+        out: &mut dyn OutputSink,
+    ) {
+        let outcome = beacon::on_rx_beacon_micro_anchor(
+            &self.cfg,
+            meta,
+            beacon,
+            self.micro_upstream_cell_id,
+            self.last_ma_sync_sched_ms,
+            &self.cursor_handoff,
+            &mut self.ulp_cache,
+        );
+        if let Some((cell_id, peer_uid)) = outcome.new_upstream {
+            self.micro_upstream_cell_id = Some(cell_id);
+            self.micro_policy = Some(MicroAnchorProxyPolicy::new_micro_anchor(
+                self.cfg.node_uid,
+                peer_uid,
+            ));
         }
-        if self.leaf_sync.best_anchor_cell_id() != Some(beacon.cell_id) {
-            if has_post_bcast {
+        if let Some(at_ms) = outcome.schedule_upstream_sync_at {
+            self.last_ma_sync_sched_ms = meta.now_ms;
+            let _ = out.push(NodeOutput::SetTimer {
+                at_ms,
+                timer_id: TimerId::MicroAnchorUpstreamSync,
+            });
+        }
+    }
+
+    fn apply_leaf_beacon_rx_plan(
+        &mut self,
+        now_ms: u64,
+        beacon_cell_id: u32,
+        plan: beacon::LeafBeaconRxPlan,
+        out: &mut dyn OutputSink,
+    ) {
+        match plan {
+            beacon::LeafBeaconRxPlan::SecondaryPostBcastSnoop => {
                 self.open_rx_listen_kind(
                     now_ms,
                     self.cfg.working_freq_hz,
@@ -393,73 +305,56 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     out,
                 );
             }
+            beacon::LeafBeaconRxPlan::SecondaryDone | beacon::LeafBeaconRxPlan::PrimaryCaughtUp => {
+            }
+            beacon::LeafBeaconRxPlan::PrimarySync {
+                snoop_ms,
+                has_post_bcast,
+                cursor_sync_at_ms,
+            } => {
+                let rx_kind = if has_post_bcast {
+                    RxKind::PostBeaconSnoop
+                } else {
+                    RxKind::Ordinary
+                };
+                self.open_rx_listen_kind(
+                    now_ms,
+                    self.cfg.working_freq_hz,
+                    self.cfg.base_phy,
+                    now_ms.saturating_add(snoop_ms),
+                    rx_kind,
+                    out,
+                );
+                if let Some(at_ms) = cursor_sync_at_ms {
+                    let _ = out.push(NodeOutput::SetTimer {
+                        at_ms,
+                        timer_id: TimerId::LeafCursorSync {
+                            peer_cell: CellId(beacon_cell_id),
+                            attempt: 0,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn record_hilltop_beacon_interest_bloom(&mut self, beacon: &BeaconFrame) {
+        if !self.cfg.enable_sync_circuit {
             return;
         }
-
-        let need_sync = (beacon.active_cnt as u32) > anchor_known_seq;
-
-        if need_sync || has_post_bcast {
-            if need_sync {
-                let target_seq = beacon.active_cnt as u32;
-                if let Some(anchor) = self.cursor_handoff.slot_mut(a_idx) {
-                    anchor.pending_cursor_target_seq = target_seq;
-                    anchor.sync_retry_count = 0;
-                }
+        let Some(bm) = beacon.ext_mailbox_bloom else {
+            return;
+        };
+        let mut n = 0;
+        while n < MAX_NEIGHBORS {
+            if self.neighbors[n]
+                .as_ref()
+                .is_some_and(|nb| nb.uid == beacon.cell_id)
+            {
+                self.peer_interest_blooms[n] = (bm as u32) | ((bm >> 32) as u32);
+                return;
             }
-
-            let (snoop_ms, jitter_ms) = if self.cfg.enable_cell_tdma {
-                let slot_hash = (self.cfg.node_uid as u64).wrapping_mul(2_654_435_761)
-                    ^ (beacon.beacon_seq as u64).wrapping_mul(40_503);
-                let slot_idx = slot_hash % 32;
-                if has_post_bcast {
-                    let bcast_snoop = if self.cfg.region == SimRegime::Eu868 {
-                        3_400u64
-                    } else {
-                        2_200u64
-                    };
-                    (bcast_snoop, bcast_snoop + slot_idx * 60)
-                } else {
-                    (1_500u64, 100 + slot_idx * 60)
-                }
-            } else {
-                let excess = snr_db_x4
-                    .saturating_sub(demod_snr_x4(self.cfg.base_phy))
-                    .clamp(0, 220) as u64;
-                let delay = self.cfg.cursor_backoff_base_ms
-                    + ((220 - excess) * self.cfg.cursor_backoff_snr_scale_ms) / 4
-                    + ((self.cfg.node_idx as u64 * 173 + beacon.beacon_seq as u64 * 43) % 700);
-                (1_200u64, delay)
-            };
-
-            // Open RxListen window for PostBeaconBroadcast (even in one-way RX-only alligator state!)
-            let rx_kind = if has_post_bcast {
-                RxKind::PostBeaconSnoop
-            } else {
-                RxKind::Ordinary
-            };
-            self.open_rx_listen_kind(
-                now_ms,
-                self.cfg.working_freq_hz,
-                self.cfg.base_phy,
-                now_ms.saturating_add(snoop_ms),
-                rx_kind,
-                out,
-            );
-
-            // Only schedule SyncCursorReq if anchor is not in alligator cooldown and cursor lags
-            let in_cooldown = anchor_cd_until > now_ms;
-            if !in_cooldown && need_sync {
-                let _ = out.push(NodeOutput::SetTimer {
-                    at_ms: now_ms.saturating_add(jitter_ms),
-                    timer_id: TimerId::LeafCursorSync {
-                        peer_cell: CellId(beacon.cell_id),
-                        attempt: 0,
-                    },
-                });
-            }
-        }
-        if !need_sync && beacon.cell_state_fp != 0 {
-            self.ulp_cache.cached_state_fp = beacon.cell_state_fp;
+            n += 1;
         }
     }
 
@@ -473,32 +368,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         peer_cell: CellId,
         out: &mut dyn OutputSink,
     ) {
-        if self.is_infra_role()
-            || self
-                .leaf_sync
-                .scheduled_micro_pull()
-                .is_some_and(|s| s.cell_id == peer_cell.0 && s.at_ms > now_ms)
-        {
-            return;
-        }
-        let grace = if self.leaf_sync.best_anchor_cell_id().is_none() {
-            22_000 + ((self.cfg.node_idx as u64 * 173) % 5_000)
-        } else {
-            (self.cfg.upstream_sync_interval_s.clamp(5, 60) * 1_000).max(20_000)
-        };
-        let at_ms = now_ms.saturating_add(grace);
-        if (self.cfg.sim.sim_duration_ms == 0 || at_ms < self.cfg.sim.sim_duration_ms)
-            && out.push(NodeOutput::SetTimer {
-                at_ms,
-                timer_id: TimerId::MicroAnchorPull {
-                    peer_cell,
-                    attempt: 0,
-                    periodic: true,
-                },
-            })
-        {
-            let _ = self.leaf_sync.arm_micro_pull(now_ms, peer_cell.0, at_ms);
-        }
+        let is_infra = self.is_infra_role();
+        beacon::ensure_periodic_micro_anchor_pull(
+            &self.cfg,
+            is_infra,
+            now_ms,
+            peer_cell,
+            &mut self.leaf_sync,
+            out,
+        );
     }
 
     pub(super) fn schedule_next_slotted_beacon_wake(
@@ -506,47 +384,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         now_ms: u64,
         out: &mut dyn OutputSink,
     ) {
-        if self.is_infra_role() {
-            return;
-        }
-        if self.leaf_sync.is_beacon_wake_armed(now_ms) {
-            return;
-        }
-        let interval_ms = self.cfg.beacon_interval_s.clamp(30, 600) * 1_000;
-        let guard = (self.leaf_sync.max_guard_ms() as u64).clamp(40, MAX_SLOTTED_BEACON_GUARD_MS);
-        let min_t = now_ms.saturating_add(guard).saturating_add(60);
-        let min_gap_ms = (interval_ms / 3).max(16_000);
-        let spaced_floor = self
-            .leaf_sync
-            .last_bcn_wake_ms()
-            .saturating_add(min_gap_ms)
-            .max(min_t);
-
-        let (best_anchor_next, earliest_spaced) = self.cursor_handoff.next_slotted_beacon_target(
-            self.leaf_sync.best_anchor_cell_id(),
-            min_t,
-            spaced_floor,
-            interval_ms,
+        let is_infra = self.is_infra_role();
+        beacon::schedule_next_slotted_beacon_wake(
+            &self.cfg,
+            is_infra,
+            now_ms,
+            &mut self.leaf_sync,
+            &self.cursor_handoff,
+            out,
         );
-
-        let target_bcn = match (best_anchor_next, earliest_spaced) {
-            (Some(b), Some(e)) => b.min(e),
-            (Some(b), None) => b,
-            (None, Some(e)) => e,
-            (None, None) => now_ms.saturating_add(interval_ms),
-        };
-        let wake_at = target_bcn
-            .saturating_sub(guard)
-            .saturating_sub(20)
-            .max(now_ms.saturating_add(50));
-        if (self.cfg.sim.sim_duration_ms == 0 || wake_at < self.cfg.sim.sim_duration_ms)
-            && self.leaf_sync.arm_beacon_wake(now_ms, wake_at)
-        {
-            let _ = out.push(NodeOutput::SetTimer {
-                at_ms: wake_at,
-                timer_id: TimerId::BeaconTick,
-            });
-        }
     }
 
     fn on_rx_discovery_advert(

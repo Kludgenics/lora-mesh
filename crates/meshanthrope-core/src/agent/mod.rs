@@ -8,12 +8,12 @@
 //! Spec: `docs/01`–`docs/15`
 //! Formal: `formal/quint/node_agent.qnt`, `crates/meshanthrope-core/src/kani_proofs.rs`
 
+pub mod beacon;
 pub mod body_fetch;
 pub mod cursor_handoff;
 pub mod join;
 #[cfg(any(kani, test))]
 pub(crate) mod kani_fixtures;
-pub mod leaf_sync;
 pub mod link_tpc;
 pub mod radio_power;
 pub mod radio_session;
@@ -21,6 +21,7 @@ pub mod regulatory_gate;
 pub mod sync_schedule;
 pub mod tx_scheduler;
 pub mod uplink;
+pub use beacon::{LeafSyncFsm, LeafSyncMode};
 pub use body_fetch::{
     ActiveReassembler, BodyChunkOutcome, BodyFetchStage, BodyPumpAction, BodyTransferFsm,
     LeaseRenewOutcome, PendingBodyFetch, ReasmIngestOutcome, RxPhyLease, BODY_FETCH_MAX_RETRIES,
@@ -41,7 +42,6 @@ pub use join::{
     JoinAckScheduleRequest, JoinAckTimerToken, LeafDiscoveryScanPlan, PendingJoinAck,
     TrackedAnchorSlotView, MAX_PENDING_JOIN_ACKS,
 };
-pub use leaf_sync::{LeafSyncFsm, LeafSyncMode};
 pub use link_tpc::{
     decode_single_radio_tpc_snr_qdb, encode_single_radio_tpc_snr_byte, ewma_per_permille, ewma_snr,
     LinkTpcConfig, LinkTpcOwner, TxPowerClass, SINGLE_RADIO_TPC_SNR_MAX_QDB,
@@ -96,8 +96,7 @@ use crate::crypto::{
     open_frame_header, seal_frame_header, AeadCipher, CipherSuite, RebootNonceGuard, ReplayWindow,
 };
 use crate::discovery::{
-    JoinAdmissionTable, RendezvousPhase, ScheduledMicroPull, SignedDiscoveryAdvert,
-    SIGNED_DISCOVERY_ADVERT_LEN,
+    JoinAdmissionTable, RendezvousPhase, SignedDiscoveryAdvert, SIGNED_DISCOVERY_ADVERT_LEN,
 };
 use crate::dtn::Priority;
 use crate::identity::{CryptoHash, CryptoVerifier, DeviceId};
@@ -126,7 +125,7 @@ use crate::rtc_margin::{
 };
 use crate::state_plane::{LatestStateSlot, LatestStateTable};
 use crate::toa::{phy_toa_ms_ceil, BandwidthKhz, PhyModulation, SpreadingFactor};
-use crate::ulp::{RtcBeaconCache, UlpWakeDecision};
+use crate::ulp::RtcBeaconCache;
 
 /// Named key-table entry replacing raw `(u32, [u8; 32], bool)` tuples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

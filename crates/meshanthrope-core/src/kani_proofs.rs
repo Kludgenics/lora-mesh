@@ -3558,7 +3558,7 @@ fn proof_rtc_margin_and_local_group_schedule_bounds() {
 /// 3. Consecutive wakes advance drift linearly (incremental `delta_s`), never quadratically.
 #[kani::proof]
 fn proof_sleepy_leaf_missed_beacon_recovery_no_silent_stall() {
-    use crate::agent::leaf_sync::LeafSyncFsm;
+    use crate::agent::beacon::LeafSyncFsm;
     use crate::discovery::{
         LeafBeaconWakeDecision, RendezvousPhase, MAX_MISSED_BEACONS_BEFORE_FALLBACK,
     };
@@ -5007,7 +5007,7 @@ fn proof_pending_burst_fsm_and_ctrl_queue_invariants() {
 #[kani::proof]
 #[kani::unwind(4)]
 fn proof_leaf_sync_fsm_liveness_and_micro_anchor_stability() {
-    use crate::agent::leaf_sync::{LeafSyncFsm, LeafSyncMode};
+    use crate::agent::beacon::{LeafSyncFsm, LeafSyncMode};
 
     let mut fsm = LeafSyncFsm::new();
     let now_ms: u64 = kani::any();
@@ -5988,7 +5988,7 @@ fn proof_eu868_discovery_plan_and_join_ack_ordering() {
 /// multiplication across early reschedules, re-discovery resets, and stale in-flight firings.
 #[kani::proof]
 fn proof_single_flight_timer_prevents_zombie_chain_multiplication() {
-    use crate::agent::leaf_sync::LeafSyncFsm;
+    use crate::agent::beacon::LeafSyncFsm;
     use crate::agent::sync_schedule::SingleFlightTimer;
 
     let mut slot = SingleFlightTimer::new();
@@ -10293,7 +10293,7 @@ fn proof_radio_controller_settle_idle_sink_rejection_non_mutation() {
 #[kani::proof]
 #[kani::solver(kissat)]
 fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
-    use crate::agent::leaf_sync::LeafSyncFsm;
+    use crate::agent::beacon::LeafSyncFsm;
     use crate::agent::MAX_SLOTTED_BEACON_GUARD_MS;
     use crate::codec::BeaconFrame;
     use crate::discovery::{LeafBeaconWakeDecision, RendezvousPhase};

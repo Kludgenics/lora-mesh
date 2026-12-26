@@ -1008,11 +1008,11 @@ def check_cursor_handoff_conformance() -> list[str]:
         if variant not in agent_mod_src:
             errs.append(f"TimerId missing required typed variant `{variant}` in agent/mod.rs")
 
-    leaf_sync_src = (CORE_DIR / "agent" / "leaf_sync.rs").read_text(encoding="utf-8")
+    leaf_sync_src = (CORE_DIR / "agent" / "beacon.rs").read_text(encoding="utf-8")
     if "pub const fn active_cell_views_consistent" not in leaf_sync_src:
-        errs.append("leaf_sync.rs missing 4-way SSOT verifier `active_cell_views_consistent`")
+        errs.append("beacon.rs missing 4-way SSOT verifier `active_cell_views_consistent`")
     if "fn set_best_anchor(" in leaf_sync_src:
-        errs.append("Superseded uncoupled `set_best_anchor` must remain deleted in leaf_sync.rs")
+        errs.append("Superseded uncoupled `set_best_anchor` must remain deleted in beacon.rs")
 
     handoff_itf = ROOT / "crates" / "meshanthrope-core" / "tests" / "cross_anchor_handoff_itf_conformance.rs"
     if not handoff_itf.exists():

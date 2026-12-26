@@ -998,6 +998,30 @@ pub struct CursorTimeoutOutcome {
     pub updated_target_seq: u32,
 }
 
+/// Policy governing whether alligator-cooldown override is permitted when
+/// switching anchors on beacon RX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorSwitchPolicy {
+    MicroUpstream,
+    LeafPrimary,
+}
+
+/// Tell-Don't-Ask health summary for micro-anchor pull suppression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HilltopSuppressionHealth {
+    pub has_healthy_hilltop: bool,
+    pub has_recent_hilltop_beacon: bool,
+}
+
+/// Tell-Don't-Ask snapshot returned by [`CursorHandoffOwner::record_beacon_rx`].
+#[derive(Clone, Copy, Debug)]
+pub struct BeaconAnchorSnapshot {
+    pub up_ewma: u16,
+    pub peer_uid: u32,
+    pub known_seq: u32,
+    pub cd_until_ms: u64,
+}
+
 /// Single-owner FSM managing `[Option<TrackedAnchor>; MAX_TRACKED_ANCHORS]`,
 /// `CoalesceWindow` + `FLAG_BUNDLE_HANDOFF_SAFE` certification, SACK intersection,
 /// contiguous cursor advancement, EWMA health scoring, and alligator failover.
@@ -1162,6 +1186,134 @@ impl CursorHandoffOwner {
             i += 1;
         }
         None
+    }
+
+    /// Snapshot of tracked anchor metrics returned by [`Self::record_beacon_rx`].
+    pub fn record_beacon_rx(
+        &mut self,
+        beacon: &crate::codec::BeaconFrame,
+        snr_db_x4: i16,
+        now_ms: u64,
+        bcn_interval_ms: u64,
+        prot: ActiveUplinkProtection,
+    ) -> Option<BeaconAnchorSnapshot> {
+        let a_idx = self.upsert_anchor(beacon.cell_id, 0, false, prot, true, false, false)?;
+        let anchor = self.anchors[a_idx].as_mut()?;
+        anchor.last_snr_db_x4 = SnrQuarterDb(snr_db_x4);
+        anchor.last_heard_ms = now_ms;
+        anchor.last_beacon_seq = beacon.beacon_seq;
+        anchor.last_beacon_at_ms = now_ms;
+        if (beacon.ver_flags & crate::agent::FLAG_BEACON_CONCENTRATOR) != 0 {
+            anchor.is_concentrator = true;
+        }
+        anchor.next_beacon_at_ms = now_ms.saturating_add(bcn_interval_ms);
+        anchor.last_beacon_fp = beacon.cell_state_fp;
+        if beacon.active_cnt > 0 {
+            let cnt32 = beacon.active_cnt as u32;
+            if cnt32 > anchor.last_known_head_seq {
+                anchor.last_known_head_seq = cnt32;
+            }
+        }
+        Some(BeaconAnchorSnapshot {
+            up_ewma: anchor.uplink_ewma_permille,
+            peer_uid: anchor.peer_uid,
+            known_seq: anchor.leaf_cursor(),
+            cd_until_ms: anchor.alligator_cooldown_until_ms,
+        })
+    }
+
+    /// Tell-Don't-Ask bidirectional anchor hysteresis comparison for `on_rx_beacon`.
+    pub fn should_switch_anchor(
+        &self,
+        cur_cid: u32,
+        new_snr_x4: i16,
+        new_snap: BeaconAnchorSnapshot,
+        now_ms: u64,
+        hyst_x4: i16,
+        policy: AnchorSwitchPolicy,
+    ) -> bool {
+        let Some(c_idx) = self.find_idx_by_cell(cur_cid) else {
+            return true;
+        };
+        let Some(cur_a) = self.anchors[c_idx].as_ref() else {
+            return true;
+        };
+        let score = Self::anchor_score_x4(SnrQuarterDb(new_snr_x4), new_snap.up_ewma);
+        let cur_ewma = cur_a.uplink_ewma_permille;
+        let cur_sc = Self::anchor_score_x4(cur_a.last_snr_db_x4, cur_ewma);
+        let check_cooldown = matches!(policy, AnchorSwitchPolicy::LeafPrimary);
+        let cd_switch = check_cooldown
+            && cur_a.alligator_cooldown_until_ms > now_ms
+            && new_snap.cd_until_ms <= now_ms;
+        cd_switch
+            || (cur_ewma < 350 && new_snap.up_ewma > cur_ewma + 150)
+            || score >= cur_sc + (hyst_x4 as i32)
+    }
+
+    /// Tell-Don't-Ask hilltop health query for micro-anchor pull suppression.
+    pub fn hilltop_health_for_suppression(
+        &self,
+        best_anchor_cid: Option<u32>,
+        has_active_or_terminal_wake: bool,
+        now_ms: u64,
+        bcn_interval_ms: u64,
+    ) -> HilltopSuppressionHealth {
+        let Some(cid) = best_anchor_cid else {
+            return HilltopSuppressionHealth {
+                has_healthy_hilltop: false,
+                has_recent_hilltop_beacon: false,
+            };
+        };
+        let Some(anchor) = self.find_idx_by_cell(cid).and_then(|idx| self.slot(idx)) else {
+            return HilltopSuppressionHealth {
+                has_healthy_hilltop: false,
+                has_recent_hilltop_beacon: false,
+            };
+        };
+        let has_healthy_hilltop = crate::discovery::is_hilltop_sync_healthy(
+            has_active_or_terminal_wake,
+            anchor.last_heard_ms,
+            now_ms,
+            bcn_interval_ms,
+            anchor.uplink_ewma_permille,
+            anchor.alligator_cooldown_until_ms,
+        );
+        let has_recent_hilltop_beacon = anchor.last_heard_ms > 0
+            && now_ms.saturating_sub(anchor.last_heard_ms) <= bcn_interval_ms.saturating_mul(3);
+        HilltopSuppressionHealth {
+            has_healthy_hilltop,
+            has_recent_hilltop_beacon,
+        }
+    }
+
+    /// Tell-Don't-Ask target lookup for a `MicroAnchorPull` timer firing.
+    pub fn micro_pull_target_by_cell(&self, cell_id: u32) -> Option<(usize, u32)> {
+        let idx = self.find_idx_by_cell(cell_id)?;
+        let anchor = self.slot(idx)?;
+        let target = anchor
+            .last_known_head_seq
+            .max(anchor.leaf_cursor().saturating_add(1));
+        Some((idx, target))
+    }
+
+    /// Tell-Don't-Ask update of post-beacon broadcast flag and optional cursor sync target.
+    pub fn mark_beacon_post_bcast_and_sync_target(
+        &mut self,
+        cell_id: u32,
+        has_post_bcast: bool,
+        sync_target: Option<u32>,
+    ) {
+        let Some(idx) = self.find_idx_by_cell(cell_id) else {
+            return;
+        };
+        let Some(anchor) = self.anchors[idx].as_mut() else {
+            return;
+        };
+        anchor.last_beacon_had_post_bcast = has_post_bcast;
+        if let Some(target_seq) = sync_target {
+            anchor.pending_cursor_target_seq = target_seq;
+            anchor.sync_retry_count = 0;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1865,6 +2017,23 @@ impl CursorHandoffOwner {
         if let Some(idx) = self.find_idx_by_uid(uid) {
             self.record_link_ack_progress(idx, head_seq);
         }
+    }
+
+    /// Tell-Don't-Ask proactive sync arming for a sleepy leaf after a missed beacon.
+    /// Returns `Some(target_seq)` and clears `sync_retry_count` iff `cell_id` is tracked and
+    /// not inside alligator cooldown.
+    pub fn proactive_sync_target(&mut self, cell_id: u32, now_ms: u64) -> Option<u32> {
+        let idx = self.find_idx_by_cell(cell_id)?;
+        let anchor = self.anchors[idx].as_mut()?;
+        if anchor.alligator_cooldown_until_ms > now_ms {
+            return None;
+        }
+        let target = anchor
+            .last_known_head_seq
+            .max(anchor.leaf_cursor().saturating_add(1));
+        anchor.pending_cursor_target_seq = target;
+        anchor.sync_retry_count = 0;
+        Some(target)
     }
 
     /// Update `last_known_head_seq` on a MicroAnchor's upstream cell when matching `sender_uid`

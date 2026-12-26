@@ -591,8 +591,8 @@ pub const fn allow_tracked_anchor_authenticated_advert_update(
 // Zero `&mut AnchorBeaconedAgent`, zero `.slot(...)` reach-ins.
 // ---------------------------------------------------------------------------
 
+use crate::agent::beacon::LeafSyncFsm;
 use crate::agent::cursor_handoff::CursorHandoffOwner;
-use crate::agent::leaf_sync::LeafSyncFsm;
 use crate::agent::radio_session::{ActionSink, TxAdmissionMode, TxRequest};
 use crate::agent::{
     demod_snr_x4, phy_to_code, PhyLeaseToken, PostTxRxIntent, ReadyTxFrame, TxPurpose,

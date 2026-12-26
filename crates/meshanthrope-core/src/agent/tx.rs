@@ -87,20 +87,8 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         broadcast_base_seq: Option<u32>,
         out: &mut dyn OutputSink,
     ) {
-        if let Ok(frame) = ReadyTxFrame::new(
-            PhyLeaseToken::Base,
-            TxTrafficClass::Beacon,
-            None,
-            PostTxRxIntent::PreservePrior,
-            bytes,
-        ) {
-            let req = TxRequest::new(
-                TxPurpose::Beacon { broadcast_base_seq },
-                frame,
-                TxAdmissionMode::QueueIfBusy,
-            );
-            let _ = self.transmit_tx_request(now_ms, req, out);
-        }
+        let mut sink = radio_session::AgentActionSink::new(self, out, now_ms);
+        beacon::send_beacon_frame(bytes, broadcast_base_seq, &mut sink);
     }
 
     fn make_open_or_extend_plan(
