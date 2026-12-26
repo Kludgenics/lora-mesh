@@ -2417,8 +2417,11 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         }
         // Serve from local LRU cache (bumps recency so hot records stay pinned).
+        let phy_max_chunk = self.body_chunk_max_bytes();
         if let Some((_idx, stored_body)) = self.record_store.get_lru(&req.record_id) {
-            let max_chunk = (req.max_chunk_bytes as usize).clamp(32, 192);
+            let max_chunk = (req.max_chunk_bytes as usize)
+                .min(phy_max_chunk)
+                .clamp(32, 192);
             let Ok(total_chunks) = BodyChunk::total_chunks_for(stored_body.len(), max_chunk) else {
                 return;
             };

@@ -7327,3 +7327,130 @@ fn esp32_beacon_tick_wake_from_deep_sleep_restores_link_tpc_and_rtc_ledger() {
         "BeaconTick wake from DeepSleep must restore EU868 duty-cycle debt from RtcRegulatoryLedger"
     );
 }
+
+#[test]
+fn agent_stats_table_is_complete_and_merges_every_field() {
+    let mut a = AgentStats::new();
+    let mut b = AgentStats::new();
+    let n = AgentStats::FIELD_NAMES.len();
+    assert_eq!(a.fields().count(), n);
+    assert!(a
+        .fields()
+        .map(|(k, _)| k)
+        .eq(AgentStats::FIELD_NAMES.iter().copied()));
+    assert_eq!(a.arrays().count(), AgentStats::ARRAY_NAMES.len());
+    b.ulp_silent_skips = 1;
+    b.oversize_for_phy = 2;
+    b.app_payload_exceeds_mtu = 3;
+    b.oversize_by_msg_type[MsgType::DataBundle as usize] = 4;
+    a.merge(&b);
+    assert_eq!(
+        (
+            a.ulp_silent_skips,
+            a.oversize_for_phy,
+            a.app_payload_exceeds_mtu,
+            a.oversize_by_msg_type[MsgType::DataBundle as usize]
+        ),
+        (1, 2, 3, 4)
+    );
+    assert_eq!(a.fields().filter(|(_, v)| *v != 0).count(), 3);
+}
+
+#[test]
+fn oversize_record_body_is_refused_and_counted_not_truncated() {
+    let mut leaf = make_agent(0x2001, 1, NodeRoleKind::BatteryLeaf, SimRegime::Us915);
+    let mut out = AgentOutputBuf::<16>::new();
+
+    // Body > MAX_RECORD_BODY_BYTES (512 B) is refused before mutating state and counted.
+    let too_big = [0x5Au8; MAX_RECORD_BODY_BYTES + 1];
+    leaf.step(
+        NodeInput::RecordTx {
+            now_ms: 500,
+            event_id: 77,
+            priority: Priority::P0Sos,
+            dst: None,
+            index: test_rec_idx(77, 0x2001, 500, too_big.len()),
+            body: &too_big,
+        },
+        &mut out,
+    );
+    assert!(!out.iter().any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert_eq!(leaf.telemetry_stats().app_payload_exceeds_mtu, 1);
+    assert_eq!(
+        leaf.record_store.live_count(),
+        0,
+        "oversized record rejection must not mutate record_store"
+    );
+
+    // US915 LongFast (SF11/250 kHz) has a 28 B dwell cap, too small for even an IndexOnly frame:
+    // must be refused before mutating `record_store` and counted in `app_payload_exceeds_mtu`.
+    let mut lf_cfg = AnchorAgentConfig::default_us915(0x2003, 3, NodeRoleKind::BatteryLeaf);
+    lf_cfg.base_phy = PhyModulation::LONG_FAST;
+    lf_cfg.join_time_ms = 0;
+    let mut lf_leaf = AnchorBeaconedAgent::<64, DeterministicTestHash>::new(
+        lf_cfg.into_validated().unwrap(),
+        DeterministicTestHash,
+    );
+    let mut out_lf = AgentOutputBuf::<16>::new();
+    lf_leaf.step(
+        NodeInput::RecordTx {
+            now_ms: 500,
+            event_id: 79,
+            priority: Priority::P0Sos,
+            dst: None,
+            index: test_rec_idx(79, 0x2003, 500, 10),
+            body: &[0x42u8; 10],
+        },
+        &mut out_lf,
+    );
+    assert!(!out_lf
+        .iter()
+        .any(|o| matches!(o, NodeOutput::RadioTx { .. })));
+    assert_eq!(lf_leaf.telemetry_stats().app_payload_exceeds_mtu, 1);
+    assert_eq!(
+        lf_leaf.record_store.live_count(),
+        0,
+        "IndexOnly-unencodable rejection on US915 LongFast must not mutate record_store"
+    );
+
+    // On US915 MeshCoreUs (SF7/62.5 kHz), every emitted frame stays <= phy_max_frame_bytes
+    // so ToA <= 400 ms US915 FHSS dwell; larger inline bodies downgrade cleanly to IndexOnly.
+    let mut cfg = AnchorAgentConfig::default_us915(0x2002, 2, NodeRoleKind::BatteryLeaf);
+    cfg.base_phy = PhyModulation::MESHCORE_US;
+    cfg.join_time_ms = 0;
+    let mut narrow_leaf = AnchorBeaconedAgent::<64, DeterministicTestHash>::new(
+        cfg.into_validated().unwrap(),
+        DeterministicTestHash,
+    );
+    let cap = crate::regulatory::phy_max_frame_bytes(SimRegime::Us915, PhyModulation::MESHCORE_US);
+    assert!(cap > 0 && cap < MAX_INNER_MTU);
+    let body_100 = [0x33u8; 100];
+    let mut out2 = AgentOutputBuf::<16>::new();
+    narrow_leaf.step(
+        NodeInput::RecordTx {
+            now_ms: 500,
+            event_id: 78,
+            priority: Priority::P0Sos,
+            dst: None,
+            index: test_rec_idx(78, 0x2002, 500, body_100.len()),
+            body: &body_100,
+        },
+        &mut out2,
+    );
+    let mut tx_count = 0usize;
+    let mut last_len = 0usize;
+    for o in out2.iter() {
+        if let NodeOutput::RadioTx { len, .. } = *o {
+            tx_count += 1;
+            last_len = len;
+        }
+    }
+    assert_eq!(tx_count, 1);
+    assert!(
+        last_len <= cap,
+        "MeshCoreUs frame {} must stay <= legal dwell cap {}",
+        last_len,
+        cap
+    );
+    assert_eq!(narrow_leaf.telemetry_stats().oversize_for_phy, 0);
+}

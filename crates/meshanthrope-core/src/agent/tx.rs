@@ -303,6 +303,27 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         };
         let frame_bytes = frame.0;
         let len = frame_bytes.len();
+        let phy_cap = self.tx_mtu(phy);
+        // `phy_cap == 0` (unknown region) is left to the fail-closed `check_tx_legal` gate below.
+        if phy_cap > 0 && len > phy_cap {
+            // Never emit a frame that can never be legal on this PHY; surface it loudly.
+            self.stats.oversize_for_phy = self.stats.oversize_for_phy.saturating_add(1);
+            if let Some(&b0) = frame_bytes.first() {
+                let t = if matches!(len, BEACON_MIN_LEN | BEACON_STD_LEN | BEACON_EXT_LEN)
+                    && (b0 & 0xF0) == 0x10
+                    && BeaconFrame::decode(frame_bytes).is_ok()
+                {
+                    MsgType::Beacon as usize
+                } else {
+                    crate::codec::unpack_ver_type(b0).2 as usize
+                };
+                self.stats.oversize_by_msg_type[t] =
+                    self.stats.oversize_by_msg_type[t].saturating_add(1);
+            }
+            // An oversize frame is a legality block; `oversize_for_phy` is the detailed subset.
+            self.stats.legal_tx_blocked = self.stats.legal_tx_blocked.saturating_add(1);
+            return TxSubmitOutcome::Rejected(TxRejectReason::RegulatoryBlocked);
+        }
         if self.radio.tx_active() {
             if !queue_if_busy {
                 return TxSubmitOutcome::Rejected(TxRejectReason::RadioBusy);
@@ -933,6 +954,17 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if now_ms < self.cfg.join_time_ms {
             return;
         }
+        // Refuse payloads exceeding `MAX_RECORD_BODY_BYTES` before mutating any state:
+        // never silently truncate an application record body.
+        if body.len() > MAX_RECORD_BODY_BYTES {
+            self.stats.app_payload_exceeds_mtu =
+                self.stats.app_payload_exceeds_mtu.saturating_add(1);
+            if let Some(gen) = existing_gen {
+                self.uplinks.mark_attempt_failed(event_id, gen, attempt);
+                self.uplinks.flush_obligations(out);
+            }
+            return;
+        }
         let is_direct_p2p = self.is_direct_p2p_eligible(dst, now_ms);
         let wants_uplink_ack = !self.is_infra_role()
             && !self.cfg.sim.is_spammer
@@ -945,6 +977,41 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         if existing_gen.is_none() && needs_tracking && !self.uplinks.can_admit_new() {
             self.stats.ctrl_queue_full_drops = self.stats.ctrl_queue_full_drops.saturating_add(1);
             return;
+        }
+
+        // Preflight minimum `IndexOnly` wire fit against the selected uplink PHY MTU BEFORE
+        // mutating `record_store`, `uplinks`, or `dtn` (`AGENTS.md` §5.5 / §5.9).
+        let uplink_tok = self.select_uplink_phy_token(is_direct_p2p, event_id, attempt);
+        let (rx1_freq, rx1_phy) =
+            Self::uplink_rx1_freq_phy(uplink_tok, self.cfg.working_freq_hz, self.cfg.base_phy);
+        let phy_mtu = self.tx_mtu(rx1_phy);
+        if phy_mtu > 0 {
+            let profile = if is_direct_p2p
+                && index.is_encrypted()
+                && self.lookup_scope_key(index.scope_id).is_some()
+            {
+                HeaderProfile::ScopedAead
+            } else {
+                HeaderProfile::Baseline
+            };
+            let hdr_off = if is_direct_p2p {
+                crate::codec::DIRECT_P2P_DATA_HDR_LEN
+            } else {
+                crate::codec::APP_UPLINK_HDR_LEN
+            };
+            let max_body_payload = profile
+                .max_payload()
+                .min(phy_mtu.saturating_sub(profile.header_len()))
+                .min(MAX_INNER_MTU);
+            if max_body_payload < hdr_off + 1 + index.wire_len() {
+                self.stats.app_payload_exceeds_mtu =
+                    self.stats.app_payload_exceeds_mtu.saturating_add(1);
+                if let Some(gen) = existing_gen {
+                    self.uplinks.mark_attempt_failed(event_id, gen, attempt);
+                    self.uplinks.flush_obligations(out);
+                }
+                return;
+            }
         }
 
         if index.origin_uid == 0 {
@@ -1050,18 +1117,21 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
 
         let saved_nonce = self.nonce_guard;
         let mut frame = [0u8; MAX_INNER_MTU];
-        let Some((tx_len, dst_uid_wire)) = self.encode_record_uplink_frame(
+        let Some((tx_len, dst_uid_wire, sent_index_only)) = self.encode_record_uplink_frame(
             now_ms,
             event_id,
             priority,
             dst,
             is_direct_p2p,
+            rx1_phy,
             &index,
             body,
             &mut frame,
         ) else {
             self.nonce_guard = saved_nonce;
             dtn_res.rollback(&mut self.reg);
+            self.stats.app_payload_exceeds_mtu =
+                self.stats.app_payload_exceeds_mtu.saturating_add(1);
             if let Some(gen) = existing_gen {
                 self.uplinks.mark_attempt_failed(event_id, gen, attempt);
                 self.uplinks.flush_obligations(out);
@@ -1069,10 +1139,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return;
         };
 
-        let needs_body_serve_rx = !self.is_always_on() && body.len() > INLINE_BODY_MAX_LEN;
-        let uplink_tok = self.select_uplink_phy_token(is_direct_p2p, event_id, attempt);
-        let (rx1_freq, rx1_phy) =
-            Self::uplink_rx1_freq_phy(uplink_tok, self.cfg.working_freq_hz, self.cfg.base_phy);
+        let needs_body_serve_rx = !self.is_always_on() && sent_index_only;
         let post_tx_rx = if self.is_always_on() {
             PostTxRxIntent::PreservePrior
         } else if is_direct_p2p {
@@ -1314,36 +1381,45 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         priority: Priority,
         dst: Option<u32>,
         is_direct_p2p: bool,
+        uplink_phy: PhyModulation,
         index: &RecordIndex,
         body: &[u8],
         frame: &mut [u8; MAX_INNER_MTU],
-    ) -> Option<(usize, u32)> {
+    ) -> Option<(usize, u32, bool)> {
+        let phy_mtu = self.tx_mtu(uplink_phy);
         if is_direct_p2p {
             let d_uid = dst.unwrap_or(u32::MAX);
             let use_scoped_aead =
                 index.is_encrypted() && self.lookup_scope_key(index.scope_id).is_some();
             let mut p2p_body = [0u8; MAX_INNER_MTU];
-            let max_body_payload = if use_scoped_aead {
-                HeaderProfile::ScopedAead.max_payload()
+            let profile = if use_scoped_aead {
+                HeaderProfile::ScopedAead
             } else {
-                HeaderProfile::Baseline.max_payload()
+                HeaderProfile::Baseline
+            };
+            let max_body_payload = if phy_mtu > 0 {
+                profile
+                    .max_payload()
+                    .min(phy_mtu.saturating_sub(profile.header_len()))
+            } else {
+                profile.max_payload()
             }
             .min(p2p_body.len());
+            let hdr_off = crate::codec::DIRECT_P2P_DATA_HDR_LEN;
+            if max_body_payload < hdr_off + 1 + index.wire_len() {
+                return None;
+            }
             p2p_body[0] = DIRECT_P2P_SUBTYPE_DATA;
             p2p_body[1..5].copy_from_slice(&event_id.to_le_bytes());
             let pf = priority_to_u8(priority);
             p2p_body[5..9]
                 .copy_from_slice(&crate::codec::pack_ts_prio(index.ts_delta_ms, pf).to_le_bytes());
-            let hdr_off = crate::codec::DIRECT_P2P_DATA_HDR_LEN;
             let max_inline_slice = max_body_payload
                 .saturating_sub(hdr_off)
                 .saturating_sub(1 + index.wire_len())
                 .min(INLINE_BODY_MAX_LEN);
-            let inline_slice: &[u8] = if body.len() <= max_inline_slice {
-                body
-            } else {
-                &[]
-            };
+            let sent_index_only = body.len() > max_inline_slice;
+            let inline_slice: &[u8] = if sent_index_only { &[] } else { body };
             let rec_len = encode_inline_record(
                 index,
                 inline_slice,
@@ -1373,7 +1449,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     &self.crypto,
                 )
                 .ok()?;
-                Some((flen, d_uid))
+                Some((flen, d_uid, sent_index_only))
             } else {
                 let hdr = FrameHeader {
                     msg_type: MsgType::DirectP2p as u8,
@@ -1391,7 +1467,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     frame,
                 )
                 .ok()?;
-                Some((flen, d_uid))
+                Some((flen, d_uid, sent_index_only))
             }
         } else {
             let target_uid = if self.is_infra_role() {
@@ -1400,7 +1476,18 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 self.best_healthy_anchor_uid(now_ms)
             };
             let mut up_body = [0u8; MAX_INNER_MTU];
-            let max_up_body = HeaderProfile::Baseline.max_payload().min(up_body.len());
+            let max_up_body = if phy_mtu > 0 {
+                HeaderProfile::Baseline
+                    .max_payload()
+                    .min(phy_mtu.saturating_sub(HeaderProfile::Baseline.header_len()))
+            } else {
+                HeaderProfile::Baseline.max_payload()
+            }
+            .min(up_body.len());
+            let hdr_off = crate::codec::APP_UPLINK_HDR_LEN;
+            if max_up_body < hdr_off + 1 + index.wire_len() {
+                return None;
+            }
             let mut up_hdr = [0u8; crate::codec::APP_UPLINK_HDR_LEN];
             crate::codec::AppUplinkHeader {
                 event_id,
@@ -1409,16 +1496,12 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
             .encode(&mut up_hdr);
             up_body[..crate::codec::APP_UPLINK_HDR_LEN].copy_from_slice(&up_hdr);
-            let hdr_off = crate::codec::APP_UPLINK_HDR_LEN;
             let max_inline_slice = max_up_body
                 .saturating_sub(hdr_off)
                 .saturating_sub(1 + index.wire_len())
                 .min(INLINE_BODY_MAX_LEN);
-            let inline_slice: &[u8] = if body.len() <= max_inline_slice {
-                body
-            } else {
-                &[]
-            };
+            let sent_index_only = body.len() > max_inline_slice;
+            let inline_slice: &[u8] = if sent_index_only { &[] } else { body };
             let rec_len =
                 encode_inline_record(index, inline_slice, &mut up_body[hdr_off..max_up_body])
                     .ok()?;
@@ -1443,7 +1526,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 frame,
             )
             .ok()?;
-            Some((flen, target_uid))
+            Some((flen, target_uid, sent_index_only))
         }
     }
 

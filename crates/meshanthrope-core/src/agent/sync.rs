@@ -794,18 +794,20 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
     ) -> PreparedChunk {
         let bid = self.next_bundle_id;
         self.next_bundle_id = self.next_bundle_id.wrapping_add(1);
-        let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+        let max_body = self.base_body_budget();
         let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
         let stride = match self.cfg.chunk_parity_mode {
             ChunkParityMode::RlncBroadcast => {
                 // Reserve 6 bytes in RLNC coded chunk for `orig_total_len: u16` + `coeffs: [u8; 4]`.
-                (max_body - overhead - 6).min(crate::rlnc::RLNC_MAX_PAYLOAD)
+                max_body
+                    .saturating_sub(overhead + 6)
+                    .clamp(1, crate::rlnc::RLNC_MAX_PAYLOAD)
             }
             ChunkParityMode::XorFec => {
                 // Reserve 2 bytes in XOR parity chunk for `orig_total_len: u16`.
-                max_body - overhead - 2
+                max_body.saturating_sub(overhead + 2).max(1)
             }
-            ChunkParityMode::None => max_body - overhead,
+            ChunkParityMode::None => max_body.saturating_sub(overhead).max(1),
         };
         let total = if payload_len == 0 {
             1
@@ -1340,9 +1342,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 let actual_end_seq =
                     compute_packed_batch_end_seq(&seqs, collected, packed, batch_end_seq);
                 payload[0..4].copy_from_slice(&actual_end_seq.to_le_bytes());
-                let max_body = TransportAdapter::NativeLora.max_payload(HeaderProfile::Baseline);
+                let max_body = self.base_body_budget();
                 let overhead = crate::codec::DATA_BUNDLE_HDR_LEN + crate::codec::CHUNK_HDR_LEN;
-                let max_single = max_body - overhead;
+                let max_single = max_body.saturating_sub(overhead);
                 if plen <= max_single {
                     let mut body = [0u8; MAX_INNER_MTU];
                     let bh = DataBundleHeader {
@@ -2059,6 +2061,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out: &mut dyn OutputSink,
     ) -> bool {
         let hi_clamped = hi_ts.clamp(lo_ts.saturating_add(1), MAX_EPOCH_TS_DELTA_MS);
+        let neg_budget = self.neg_body_budget();
         let mut neg_buf = [0u8; MAX_INNER_MTU];
         let neg_len = if force_mode2_if_small {
             let mut ids = [[0u8; 16]; 12];
@@ -2067,7 +2070,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             let mut i = 0;
             while i < items.len() {
                 if items[i].ts_delta_ms >= lo_ts && items[i].ts_delta_ms < hi_clamped {
-                    if cnt < max_mode2_ids(HeaderProfile::Baseline) {
+                    if cnt < max_mode2_ids(neg_budget) {
                         ids[cnt] = items[i].id;
                         cnt += 1;
                     } else {
@@ -2077,13 +2080,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
                 i += 1;
             }
-            if cnt <= max_mode2_ids(HeaderProfile::Baseline) {
-                let Ok(n) = encode_neg_mode2(
-                    HeaderProfile::Baseline,
-                    hi_clamped as u64,
-                    &ids[..cnt],
-                    &mut neg_buf,
-                ) else {
+            if cnt <= max_mode2_ids(neg_budget) {
+                let Ok(n) =
+                    encode_neg_mode2(neg_budget, hi_clamped as u64, &ids[..cnt], &mut neg_buf)
+                else {
                     return false;
                 };
                 n
@@ -2107,7 +2107,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 }
                 i += 1;
             }
-            if in_range <= max_mode2_ids(HeaderProfile::Baseline) {
+            if in_range <= max_mode2_ids(neg_budget) {
                 let mut ids = [[0u8; 16]; 12];
                 let mut c = 0usize;
                 let mut j = 0;
@@ -2118,12 +2118,9 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     }
                     j += 1;
                 }
-                let Ok(n) = encode_neg_mode2(
-                    HeaderProfile::Baseline,
-                    hi_clamped as u64,
-                    &ids[..c],
-                    &mut neg_buf,
-                ) else {
+                let Ok(n) =
+                    encode_neg_mode2(neg_budget, hi_clamped as u64, &ids[..c], &mut neg_buf)
+                else {
                     return false;
                 };
                 n
@@ -2135,7 +2132,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             }
         };
 
-        if 6 + neg_len > HeaderProfile::Baseline.max_payload() {
+        if 6 + neg_len > self.base_body_budget() {
             return false;
         }
         let mut body = [0u8; MAX_INNER_MTU];
@@ -2210,13 +2207,15 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
         out_buf: &mut [u8; MAX_INNER_MTU],
     ) -> Option<usize> {
         let span = hi_ts.saturating_sub(lo_ts);
-        let max_k = if lo_ts > 0 { 6 } else { 7 };
+        let neg_budget = self.neg_body_budget();
+        let max_k = (if lo_ts > 0 { 6 } else { 7 })
+            .min(max_mode1_ranges(neg_budget).saturating_sub(if lo_ts > 0 { 1 } else { 0 }));
         let k = self
             .cfg
             .neg_mode1_split_k
-            .clamp(2, max_k)
+            .clamp(2, max_k.max(2))
             .min(span as usize);
-        if k >= 2 && span >= k as u32 {
+        if k >= 2 && max_k >= 2 && span >= k as u32 {
             let mut ranges = [NegRangeFp::ZERO; 7];
             let mut prev_t = lo_ts;
             let mut i = 1usize;
@@ -2241,14 +2240,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                 prev_t = up_t;
                 i += 1;
             }
-            encode_neg_mode1_with_skip(
-                HeaderProfile::Baseline,
-                lo_ts,
-                [0; 4],
-                &ranges[..k],
-                out_buf,
-            )
-            .ok()
+            encode_neg_mode1_with_skip(neg_budget, lo_ts, [0; 4], &ranges[..k], out_buf).ok()
         } else {
             let mid_p = [0x80, 0x00, 0x00, 0x00];
             let ranges = [
@@ -2275,8 +2267,7 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
                     ),
                 },
             ];
-            encode_neg_mode1_with_skip(HeaderProfile::Baseline, lo_ts, [0; 4], &ranges, out_buf)
-                .ok()
+            encode_neg_mode1_with_skip(neg_budget, lo_ts, [0; 4], &ranges, out_buf).ok()
         }
     }
 
@@ -2477,6 +2468,10 @@ impl<const W: usize, H: CryptoHash + CryptoVerifier + AeadCipher, const R: usize
             return false;
         };
         let body_len = bh_len + r_len;
+        let phy_mtu = self.tx_mtu(self.cfg.base_phy);
+        if phy_mtu > 0 && body_len > self.base_body_budget() {
+            return false;
+        }
         let is_ma = self.cfg.role == NodeRoleKind::MicroAnchor;
         let mut flags_suite = 0x01u8;
         if is_ma {

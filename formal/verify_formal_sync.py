@@ -294,7 +294,7 @@ REQUIRED_REG_COMMANDS = (
     "run witness_eu868_discovery_and_working_split",
 )
 
-MIN_KANI_HARNESSES = 123
+MIN_KANI_HARNESSES = 124
 
 
 def read_all_core_rs() -> str:

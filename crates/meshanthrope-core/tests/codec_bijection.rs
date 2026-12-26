@@ -545,18 +545,49 @@ fn varint_negentropy_and_record_codecs_bijection_and_canonicality() {
         },
     ];
     let mut nb = [0u8; MAX_INNER_MTU];
-    let wn =
-        encode_neg_mode1_with_skip(HeaderProfile::Baseline, 500, [0, 0, 0, 9], &ranges, &mut nb)
-            .unwrap();
+    let wn = encode_neg_mode1_with_skip(
+        HeaderProfile::Baseline.max_payload(),
+        500,
+        [0, 0, 0, 9],
+        &ranges,
+        &mut nb,
+    )
+    .unwrap();
     let mut dec_r = [NegRangeFp::ZERO; 4];
     let (sl_ts, sl_p, rc) = decode_neg_mode1_with_skip(&nb[..wn], &mut dec_r).unwrap();
     assert_eq!((sl_ts, sl_p, rc), (500, [0, 0, 0, 9], 2));
     assert_eq!(&dec_r[..rc], &ranges);
     let mut nb2 = [0u8; MAX_INNER_MTU];
-    let wn2 =
-        encode_neg_mode1_with_skip(HeaderProfile::Baseline, sl_ts, sl_p, &dec_r[..rc], &mut nb2)
-            .unwrap();
+    let wn2 = encode_neg_mode1_with_skip(
+        HeaderProfile::Baseline.max_payload(),
+        sl_ts,
+        sl_p,
+        &dec_r[..rc],
+        &mut nb2,
+    )
+    .unwrap();
     assert_eq!(&nb2[..wn2], &nb[..wn]);
+
+    // Exact-size output buffer succeeds even when `out.len() < max_body`, and overflow
+    // leaves `out` untouched (`AGENTS.md` §8.3 preflight non-mutation).
+    let mut exact_out = [0xAAu8; 64];
+    let wn_exact = encode_neg_mode1_with_skip(
+        HeaderProfile::Baseline.max_payload(),
+        500,
+        [0, 0, 0, 9],
+        &ranges,
+        &mut exact_out,
+    )
+    .unwrap();
+    assert_eq!(&exact_out[..wn_exact], &nb[..wn]);
+
+    // When `skip + ranges` overflows `max_body`, `out` MUST remain completely untouched.
+    let mut sentinel = [0xCCu8; 64];
+    assert_eq!(
+        encode_neg_mode1_with_skip(51, 500, [0, 0, 0, 9], &ranges, &mut sentinel),
+        Err(CodecError::PayloadExceedsMtu)
+    );
+    assert_eq!(sentinel, [0xCCu8; 64]);
 
     // Reject trailing Skip entry and all-zero Skip entry.
     let bad_zero_skip = [NEGENTROPY_VERSION, 0, 0, 0, 0, 0, NegMode::Skip as u8];
@@ -593,15 +624,20 @@ fn varint_negentropy_and_record_codecs_bijection_and_canonicality() {
     let ids = [[0xAA; 16], [0xBB; 16]];
     assert_eq!(
         encode_neg_mode2(
-            HeaderProfile::Baseline,
+            HeaderProfile::Baseline.max_payload(),
             0x0001_0000_0000_0000,
             &ids,
             &mut nb
         ),
         Err(CodecError::PayloadExceedsMtu)
     );
-    let m2_len =
-        encode_neg_mode2(HeaderProfile::Baseline, 0xFFFF_FFFF_FFFF, &ids, &mut nb).unwrap();
+    let m2_len = encode_neg_mode2(
+        HeaderProfile::Baseline.max_payload(),
+        0xFFFF_FFFF_FFFF,
+        &ids,
+        &mut nb,
+    )
+    .unwrap();
     let mut out_ids = [[0u8; 16]; 4];
     assert_eq!(
         decode_neg_mode2(&nb[..m2_len], &mut out_ids),

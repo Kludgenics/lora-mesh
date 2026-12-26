@@ -728,8 +728,13 @@ fn proof_negentropy_mode2_roundtrip_and_diff_soundness() {
     }));
 
     let mut out = [0u8; 216];
-    let written =
-        encode_neg_mode2(HeaderProfile::Baseline, 500, &[id_b], &mut out).expect("encode mode2");
+    let written = encode_neg_mode2(
+        HeaderProfile::Baseline.max_payload(),
+        500,
+        &[id_b],
+        &mut out,
+    )
+    .expect("encode mode2");
     assert!(written <= 216);
 
     let mut peer_ids = [[0u8; 16]; 2];
@@ -4689,7 +4694,7 @@ fn proof_packet_codecs_bijective_roundtrip_and_canonical_bounds() {
     let ub: u64 = kani::any();
     let ids = [[0x77u8; 16]];
     let mut mb = [0u8; 26];
-    let enc = encode_neg_mode2(HeaderProfile::Baseline, ub, &ids, &mut mb);
+    let enc = encode_neg_mode2(HeaderProfile::Baseline.max_payload(), ub, &ids, &mut mb);
     if ub > 0xFFFF_FFFF_FFFF {
         assert!(enc == Err(CodecError::PayloadExceedsMtu));
     } else {
@@ -6361,7 +6366,8 @@ fn proof_wire_intent_cursor_classification() {
 }
 
 /// Proof #76c: `DirectP2p` subtype validation rejects truncated `LinkAck` (`< 9 B`),
-/// truncated `DirectData` (`< 13 B`), truncated `BodyReq`/`BodyChunk`, empty bodies,
+/// truncated or non-canonical `DirectData` (`9 B` header + `1 B` `SUBTYPE_RECORD_INLINE`
+/// + `>= 32 B` `RecordIndex` = `>= 42 B`), truncated `BodyReq`/`BodyChunk`, empty bodies,
 /// and unknown byte-0 subtypes as `Malformed`.
 #[kani::proof]
 #[kani::unwind(8)]
@@ -6369,9 +6375,9 @@ fn proof_wire_intent_direct_p2p_subtype_validation() {
     use crate::codec::{FrameHeader, MsgType};
     use crate::wire_intent::{decode_decoded_frame, DecodedWireFrame, WireDecodeOutcome};
 
-    let body: [u8; 24] = kani::any();
+    let body: [u8; 48] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 24);
+    kani::assume(len <= 48);
     let hdr = FrameHeader {
         msg_type: MsgType::DirectP2p as u8,
         proto_ver: 1,
@@ -6397,16 +6403,41 @@ fn proof_wire_intent_direct_p2p_subtype_validation() {
             kani::cover!(len == 9);
         }
     } else if body[0] == 0x01 {
-        // Independent literal: DIRECT_P2P_SUBTYPE_DATA requires >= 9 B.
-        if len < 9 {
+        // Independent oracle for MA-61 Slice 3 DIRECT_P2P_SUBTYPE_DATA:
+        // 9 B DirectP2p data header + 1 B SUBTYPE_RECORD_INLINE (0xB3) + >= 32 B RecordIndex.
+        let valid_record = if len < 42 || body[9] != 0xB3 {
+            false
+        } else {
+            let flags = body[39];
+            let body_len = u16::from_le_bytes([body[40], body[41]]) as usize;
+            let has_key = (flags & 0x01) != 0;
+            let has_recipient = (flags & 0x02) != 0;
+            let is_tombstone = (flags & 0x10) != 0;
+            let is_inline = (flags & 0x20) != 0;
+            let idx_len = 32 + if has_key { 6 } else { 0 } + if has_recipient { 4 } else { 0 };
+            let total_hdr = 9 + 1 + idx_len;
+            if body_len > 512 || len < total_hdr {
+                false
+            } else {
+                let rem = len - total_hdr;
+                if is_tombstone {
+                    rem == body_len && is_inline == (rem != 0)
+                } else if is_inline {
+                    rem == body_len
+                } else {
+                    rem == 0 && body_len > 0
+                }
+            }
+        };
+        if !valid_record {
             assert!(out == WireDecodeOutcome::Malformed);
-            kani::cover!(len == 5);
+            kani::cover!(len == 9);
         } else {
             assert!(matches!(
                 out,
                 WireDecodeOutcome::Decoded(DecodedWireFrame::DirectData(_))
             ));
-            kani::cover!(len == 9);
+            kani::cover!(len == 42);
         }
     } else if body[0] != 0xB1 && body[0] != 0xB2 {
         // Unknown byte-0 subtype MUST be Malformed.
@@ -9581,4 +9612,95 @@ fn proof_beacon_tick_to_rx_single_drift_evaluation_across_clock_sources() {
     kani::cover!(kind == 1 && ppm == RC_CALIBRATED_FLOOR_PPM && interval_s == 70 && delta_s == 70);
     kani::cover!(kind == 1 && ppm == 5_001 && interval_s == 75 && delta_s == 75);
     kani::cover!(kind == 2 && rv.max_guard_ms > 2_500 && clamped_guard == 2_500);
+}
+
+/// Proof #86: `phy_max_frame_bytes` is the exact maximal frame length `<= MAX_INNER_MTU`
+/// whose ToA stays within `max_single_tx_toa_us`, fails closed (`0`) on `SimRegime::Unknown`,
+/// and `max_mode1_ranges` / `max_mode2_ids` never exceed either the effective body budget
+/// or their fixed storage bounds.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_phy_max_frame_bytes_and_neg_budget_bounds() {
+    use crate::reconcile::{
+        max_mode1_ranges, max_mode2_ids, negentropy_mode1_wire_bytes, negentropy_mode2_wire_bytes,
+        MAX_MODE1_RANGES_STORAGE, MAX_MODE2_IDS_STORAGE,
+    };
+    use crate::regulatory::{max_single_tx_toa_us, phy_max_frame_bytes};
+    use crate::toa::{phy_toa_us, PhyModulation};
+
+    let regime_idx: u8 = kani::any();
+    kani::assume(regime_idx < 3);
+    let regime = match regime_idx {
+        0 => SimRegime::Us915,
+        1 => SimRegime::Eu868,
+        _ => SimRegime::Unknown,
+    };
+    const PHYS: [PhyModulation; 6] = [
+        PhyModulation::MESHCORE_US,
+        PhyModulation::SHORT_FAST,
+        PhyModulation::SHORT_TURBO,
+        PhyModulation::LONG_FAST,
+        PhyModulation::EU_DEF_FAST,
+        PhyModulation::FSK_50K,
+    ];
+    let mut saw_dwell_capped = false;
+    let mut saw_full_mtu = false;
+    let mut saw_unknown_zero = false;
+    let mut i = 0;
+    while i < PHYS.len() {
+        let phy = PHYS[i];
+        let cap = max_single_tx_toa_us(regime, phy.bw_khz());
+        let max_bytes = phy_max_frame_bytes(regime, phy);
+        assert!(max_bytes <= MAX_INNER_MTU);
+        if regime == SimRegime::Unknown {
+            assert!(max_bytes == 0);
+            saw_unknown_zero = true;
+        } else if max_bytes > 0 {
+            assert!(phy_toa_us(phy, max_bytes) <= cap);
+        }
+        if max_bytes < MAX_INNER_MTU {
+            assert!(phy_toa_us(phy, max_bytes + 1) > cap);
+        }
+        if regime == SimRegime::Us915 && max_bytes > 0 && max_bytes < MAX_INNER_MTU {
+            saw_dwell_capped = true;
+        }
+        if regime == SimRegime::Us915 && max_bytes == MAX_INNER_MTU {
+            saw_full_mtu = true;
+        }
+
+        let body_budget = max_bytes.saturating_sub(HeaderProfile::Baseline.header_len());
+        let neg_budget = body_budget.saturating_sub(6);
+        let m1 = max_mode1_ranges(neg_budget);
+        let m2 = max_mode2_ids(neg_budget);
+        assert!(m1 <= MAX_MODE1_RANGES_STORAGE);
+        assert!(m2 <= MAX_MODE2_IDS_STORAGE);
+        if m1 > 0 {
+            assert!(negentropy_mode1_wire_bytes(m1) <= neg_budget);
+        }
+        if m2 > 0 {
+            assert!(negentropy_mode2_wire_bytes(m2) <= neg_budget);
+        }
+        i += 1;
+    }
+
+    // Also verify symbolic `neg_budget` bounds for arbitrary `0..=MAX_INNER_MTU`.
+    let sym_budget: usize = kani::any();
+    kani::assume(sym_budget <= MAX_INNER_MTU);
+    let sm1 = max_mode1_ranges(sym_budget);
+    let sm2 = max_mode2_ids(sym_budget);
+    assert!(sm1 <= MAX_MODE1_RANGES_STORAGE);
+    assert!(sm2 <= MAX_MODE2_IDS_STORAGE);
+    if sm1 > 0 {
+        assert!(negentropy_mode1_wire_bytes(sm1) <= sym_budget);
+    }
+    if sm2 > 0 {
+        assert!(negentropy_mode2_wire_bytes(sm2) <= sym_budget);
+    }
+
+    kani::cover!(
+        saw_dwell_capped,
+        "US915 dwell-capped PHY strictly below 237 B"
+    );
+    kani::cover!(saw_full_mtu, "US915 full 237 B MTU");
+    kani::cover!(saw_unknown_zero, "Unknown regime fails closed");
 }
